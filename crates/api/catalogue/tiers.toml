@@ -5,5 +5,31 @@
 # PR 7a (`0500` à `0504`) : aucune exception. `tiers_identifiant`, `tiers_adresse`, `tiers_contact`
 # et `tiers_compte_bancaire` sont des tables de dossier ordinaires (RLS forcée, politique de la
 # forme exacte, dossier en contexte), de régime « configuration modifiable et journalisée » (C du
-# plan) : ni ajout seul, ni fonction `SECURITY DEFINER`. La PR 7b déclarera ici ses tables en
-# ajout seul (fusion, rupture de fusion, anonymisation), avec leur justification.
+# plan) : ni ajout seul, ni fonction `SECURITY DEFINER`.
+#
+# PR 7b (`0505`, `0506`) : trois tables de dossier ordinaires (RLS forcée, politique de la forme
+# exacte) en ajout seul, ci-dessous. Les vues `tiers_fusion_active` et `tiers_resolu` sont en
+# `security_invoker` ; la fonction de déclencheur `tiers_fusion_profondeur` est ordinaire (droits de
+# l'appelant, sous RLS), sans `SECURITY DEFINER`, `EXECUTE` retiré à PUBLIC.
+
+[[ajout_seul]]
+nom = "tiers_fusion"
+justification = """
+Fusion de tiers par lien (ADR 0031 point 6, plan D1, migration 0505) : le tiers est dans le \
+contenu haché des écritures validées (règle absolue 5), les lignes ne sont jamais réécrites ; la \
+fusion est un lien tracé, défait par une ligne de rupture (F1.26), jamais modifié ni supprimé. \
+Ni UPDATE ni DELETE pour le rôle applicatif."""
+
+[[ajout_seul]]
+nom = "tiers_fusion_rupture"
+justification = """
+Rupture d'une fusion de tiers (ADR 0031 point 6, migration 0505) : une fusion se défait par une \
+rupture en ajout seul, au plus une par fusion, jamais par une suppression. Ni UPDATE ni DELETE \
+pour le rôle applicatif."""
+
+[[ajout_seul]]
+nom = "tiers_anonymisation"
+justification = """
+Trace d'anonymisation d'un tiers (ADR 0031 point 7, plan B6, migration 0506) : tiers, instant, \
+auteur, aucune donnée personnelle ; l'anonymisation est irréversible. Ni UPDATE ni DELETE pour le \
+rôle applicatif."""
