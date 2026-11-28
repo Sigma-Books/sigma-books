@@ -1,0 +1,55 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT empreinte, rang, id FROM ligne_releve WHERE cabinet_id = $1 AND dossier_id = $2 AND compte_tresorerie_id = $3 AND empreinte = ANY($4::bytea[])",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "empreinte",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "empreinte"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "rang",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "rang"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "ByteaArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "1ef29c06e3e44d608306af91bb43eabc4925789e1dcfc93d4fce73361336d332"
+}

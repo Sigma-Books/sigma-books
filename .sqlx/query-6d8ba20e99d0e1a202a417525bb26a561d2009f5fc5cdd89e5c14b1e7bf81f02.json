@@ -1,0 +1,224 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, compte_tresorerie_id, depot_id, profil_id, profil_version,\n                   empreinte_fichier, rang, solde_debut::text AS solde_debut,\n                   solde_fin::text AS solde_fin, source_soldes, premiere_date, derniere_date,\n                   lignes_lues, lignes_importees, lignes_ignorees, lignes_confirmees, importe_par,\n                   importe_le\n            FROM releve_import WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "compte_tresorerie_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "compte_tresorerie_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "depot_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "depot_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "profil_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "profil_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "profil_version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "profil_version"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "empreinte_fichier",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "empreinte_fichier"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "rang",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "rang"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "solde_debut",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "solde_fin",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "source_soldes",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "source_soldes"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "premiere_date",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "premiere_date"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "derniere_date",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "derniere_date"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "lignes_lues",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "lignes_lues"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "lignes_importees",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "lignes_importees"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "lignes_ignorees",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "lignes_ignorees"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "lignes_confirmees",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "lignes_confirmees"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "importe_par",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "importe_par"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "importe_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "importe_le"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "6d8ba20e99d0e1a202a417525bb26a561d2009f5fc5cdd89e5c14b1e7bf81f02"
+}

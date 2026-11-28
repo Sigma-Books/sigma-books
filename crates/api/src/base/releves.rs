@@ -1,6 +1,9 @@
 //! Profils d'import et dépôts de relevés en base (L3-22, PR 12a de `docs/lots/L3.md` ;
 //! migrations `0561_profil_releve.sql` et `0562_depot_releve.sql` ; ADR 0034 points 4 à 6).
 //!
+//! Import des lignes, règles, comptes désignés et propositions (PR 12b, migrations `0570` à
+//! `0574`) : sous-module [`import`].
+//!
 //! Niveau « requête » de l'isolation (ADR 0011) : chaque requête filtre par le cabinet et le
 //! dossier du contexte, en plus de la RLS ; un identifiant d'un autre dossier ne rend rien. Les
 //! deux tables sont en **ajout seul** : aucune fonction ne modifie ni ne supprime une ligne.
@@ -9,6 +12,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{ErreurBase, TransactionTenant};
+
+pub mod import;
 
 fn contexte(tx: &TransactionTenant) -> Result<(Uuid, Uuid), ErreurBase> {
     let dossier = tx

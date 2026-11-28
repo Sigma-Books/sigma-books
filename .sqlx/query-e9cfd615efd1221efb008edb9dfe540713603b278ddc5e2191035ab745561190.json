@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, solde_fin::text AS \"solde_fin!\" FROM releve_import\n           WHERE cabinet_id = $1 AND dossier_id = $2 AND compte_tresorerie_id = $3\n             AND solde_fin IS NOT NULL AND derniere_date <= $4\n           ORDER BY derniere_date DESC, rang DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "solde_fin!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Date"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "e9cfd615efd1221efb008edb9dfe540713603b278ddc5e2191035ab745561190"
+}

@@ -1,7 +1,8 @@
-//! Relevés importés, partie 1/2 (L3-22, PR 12a de `docs/lots/L3.md` ; ADR 0034 points 4 à 6 ;
-//! spec §9.2) : profils d'import du dossier, versionnés ; dépôt du fichier CSV comme pièce ;
-//! analyse (aperçu, **sans écriture de lignes**). L'import des lignes, les doublons de lignes, le
-//! contrôle des soldes, les règles et les propositions de brouillon sont de la PR 12b.
+//! Relevés importés (L3-22 ; ADR 0034 points 4 à 8 ; spec §9.2, §9.3) : profils d'import du
+//! dossier, versionnés ; dépôt du fichier CSV comme pièce ; analyse (aperçu, **sans écriture de
+//! lignes**) : PR 12a. Import des lignes brutes, doublons et confirmation journalisée, contrôle
+//! des soldes ([`import`]) ; règles de suggestion et compte d'attente désigné ([`regles`]) ;
+//! propositions de brouillon ([`propositions`]) : PR 12b.
 //!
 //! # Profils (ADR 0034 point 6)
 //! Un profil est une **donnée** validée par `formats` (Tryton `StatementImportCSV`,
@@ -80,6 +81,10 @@ use crate::serveur::audit::Trace;
 use crate::serveur::erreur::{CategorieErreur, ErreurApi, MotifConflit, MotifReleve};
 use crate::serveur::pipeline::{DossierAutorise, Garde, id_chemin};
 
+mod import;
+mod propositions;
+mod regles;
+
 /// Cas d'usage du module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cas {
@@ -99,6 +104,26 @@ pub enum Cas {
     LireDepot,
     /// Analyse d'un dépôt avec un profil : aperçu, sans écriture.
     Analyser,
+    /// Importer les lignes d'un dépôt avec un profil (PR 12b).
+    Importer,
+    /// Imports du dossier (les plus récents).
+    ListerImports,
+    /// Un import.
+    LireImport,
+    /// Lignes d'un import, paginées.
+    LignesImport,
+    /// Propositions de brouillon tirées des lignes d'un import.
+    Proposer,
+    /// Règles de suggestion du dossier (dernière version de chacune).
+    ListerRegles,
+    /// Créer une règle de suggestion (version 1).
+    CreerRegle,
+    /// Publier la version suivante d'une règle.
+    VersionnerRegle,
+    /// Compte d'attente désigné du dossier (rôle `attente_releve`).
+    LireCompteAttente,
+    /// Désigner le compte d'attente du dossier.
+    DesignerCompteAttente,
 }
 
 /// Tranche du module.
@@ -170,6 +195,68 @@ pub const ROUTES: &[Route] = &[
         Action::ImporterReleve,
         Cas::Analyser,
     ),
+    // PR 12b : règles et compte d'attente (avant les propositions), import, lignes,
+    // propositions.
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/regles",
+        Action::ConsulterTresorerie,
+        Cas::ListerRegles,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/regles",
+        Action::ParametrerReleves,
+        Cas::CreerRegle,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/regles/{regle}/versions",
+        Action::ParametrerReleves,
+        Cas::VersionnerRegle,
+    ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/compte-attente",
+        Action::ConsulterTresorerie,
+        Cas::LireCompteAttente,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/compte-attente",
+        Action::ParametrerTresorerie,
+        Cas::DesignerCompteAttente,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/depots/{depot}/imports/{profil}",
+        Action::ImporterReleve,
+        Cas::Importer,
+    ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/imports",
+        Action::ConsulterTresorerie,
+        Cas::ListerImports,
+    ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/imports/{import}",
+        Action::ConsulterTresorerie,
+        Cas::LireImport,
+    ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/imports/{import}/lignes",
+        Action::ConsulterTresorerie,
+        Cas::LignesImport,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/imports/{import}/propositions",
+        Action::ImporterReleve,
+        Cas::Proposer,
+    ),
 ];
 
 /// Réglages d'instance des relevés (ADR 0034 point 6 : valeurs initiales, **lues par `api` et
@@ -186,6 +273,14 @@ pub struct ReglagesReleves {
     pub versions_max: i32,
     /// Délai de traitement d'un dépôt (réception du corps comprise).
     pub delai_depot: Duration,
+    /// Règles de suggestion par dossier, au plus (PR 12b ; choix Sigma, comme les profils).
+    pub regles_max: i64,
+    /// Versions d'une règle, au plus (50, comme les profils).
+    pub regle_versions_max: i32,
+    /// Bornes d'une expression régulière de règle (ADR 0034 point 8 : linéaire, taille bornée).
+    pub bornes_motif: formats::motif::BornesMotif,
+    /// Lignes proposées en brouillon par appel, au plus.
+    pub propositions_max: usize,
 }
 
 impl Default for ReglagesReleves {
@@ -203,6 +298,13 @@ impl Default for ReglagesReleves {
             profils_max: 20,
             versions_max: 50,
             delai_depot: crate::pieces::DELAI_DEPOT_PAR_DEFAUT,
+            regles_max: 100,
+            regle_versions_max: 50,
+            bornes_motif: formats::motif::BornesMotif {
+                longueur_source: 256,
+                taille_programme: 1 << 16,
+            },
+            propositions_max: 100,
         }
     }
 }
@@ -262,6 +364,27 @@ pub(crate) async fn executer(
         Cas::Analyser => {
             exiger_role(tx, &saisie).await?;
             analyser(tx, &dossier, requete).await
+        }
+        Cas::ListerImports => import::lister(tx, requete).await,
+        Cas::LireImport => import::lire(tx, requete).await,
+        Cas::LignesImport => import::lignes(tx, requete).await,
+        Cas::ListerRegles => regles::lister(tx, requete).await,
+        Cas::LireCompteAttente => regles::lire_compte_attente(tx, requete).await,
+        Cas::Importer => {
+            exiger_role(tx, &saisie).await?;
+            import::importer(tx, &dossier, requete).await
+        }
+        Cas::Proposer => {
+            exiger_role(tx, &saisie).await?;
+            propositions::proposer(tx, &dossier, requete).await
+        }
+        Cas::CreerRegle | Cas::VersionnerRegle => {
+            exiger_role(tx, &parametrage).await?;
+            regles::publier_regle(tx, &dossier, requete, cas == Cas::VersionnerRegle).await
+        }
+        Cas::DesignerCompteAttente => {
+            exiger_role(tx, &parametrage).await?;
+            regles::designer_compte_attente(tx, &dossier, requete).await
         }
     }
 }
@@ -1096,6 +1219,8 @@ mod tests {
             Cas::ListerDepots,
             Cas::LireDepot,
             Cas::Analyser,
+            Cas::Importer,
+            Cas::Proposer,
         ] {
             assert_eq!(limites_route(cas), None);
         }

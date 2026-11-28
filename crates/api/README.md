@@ -81,7 +81,7 @@ Sous-plages de la voie L3 (réservées par la PR 2 du lot ; une PR n'écrit que 
 | `0510`–`0519` | Conditions de règlement, `brouillon_ligne.date_echeance`, `echeance_ligne`, `echeance_report` (PR 8 : `0510`–`0514`) |
 | `0520`–`0539` | Lettrage : `lettrage`, `lettrage_lien`, `lettrage_rupture`, `compteur_lettrage`, règles (PR 9a : `0520`–`0529`, dont `0520` `lettrage` ; PR 9b : `0530`–`0539`) |
 | `0540`–`0559` | Comptes de trésorerie (PR 11 : `0540` `compte_tresorerie`, `0541` `arrete_caisse` ; `0542`–`0549` libres) |
-| `0560`–`0579` | Profils, relevés importés, lignes de relevé, règles et propositions (PR 12a : `0560`–`0569`, dont `0560` type `text/csv` de `piece`, `0561` `profil_releve`, `0562` `depot_releve` ; PR 12b : `0570`–`0579`) |
+| `0560`–`0579` | Profils, relevés importés, lignes de relevé, règles et propositions (PR 12a : `0560`–`0569`, dont `0560` type `text/csv` de `piece`, `0561` `profil_releve`, `0562` `depot_releve` ; PR 12b : `0570`–`0579`, dont `0570` `compteur_pointage`, `0571` `releve_import` et `ligne_releve`, `0572` `regle_releve`, `0573` `compte_role_dossier`, `0574` `proposition_releve`) |
 | `0580`–`0589` | Pointage, `etat_rapprochement` (PR 13a : `0580`–`0584`) |
 | `0590`–`0599` | Alertes de L3 (nouveaux sujets de `tache`, PR 15 : `0590`), correctifs |
 
@@ -705,7 +705,7 @@ migrations `0540_compte_tresorerie.sql` et `0541_arrete_caisse.sql`, catalogue `
 Code : `src/serveur/routes/releves.rs` (cas d'usage), `src/base/releves.rs` (tables), analyseur
 pur `crates/formats` (profil, type texte, limites, alertes), migrations `0560` à `0562`, catalogue
 `releves.toml`. L'import des lignes, les doublons de lignes, le contrôle des soldes, les règles et
-les propositions de brouillon sont de la PR 12b.
+les propositions de brouillon sont de la PR 12b (section suivante).
 
 - **Profil d'import** (`{"nom", "profil"}`, forme `formats::releve::ProfilBrut` en JSON) : validé
   par `formats` (422 `releve_profil_*` : encodage hors liste, format de date sans année,
@@ -741,6 +741,58 @@ les propositions de brouillon sont de la PR 12b.
 | `POST …/releves/comptes/{compte_tresorerie}/depots[?nom=&empreinte=]` | `DeposerReleve` |
 | `GET …/releves/depots[?compte=]`, `GET …/releves/depots/{depot}` | `ConsulterTresorerie` |
 | `GET …/releves/depots/{depot}/analyse/{profil}[?version=&lignes=]` | `ImporterReleve` |
+
+## Relevés : import, doublons, soldes, règles, propositions (L3-22, PR 12b ; ADR 0034 points 5, 7, 8)
+
+Code : `src/serveur/routes/releves/{import,regles,propositions}.rs` (cas d'usage, sous-modules de
+`releves`), `src/base/releves/import.rs` (tables), migrations `0570` à `0574`, catalogue
+`releves.toml`. Sources des moteurs et choix Sigma : en-tête de chaque sous-module.
+
+- **Import** (`POST …/releves/depots/{depot}/imports/{profil}[?version=]`, corps facultatif
+  `{"solde_debut","solde_fin","confirmer":[lignes physiques]}`) : relecture de la pièce, analyse
+  par `formats` hors de la boucle asynchrone, lignes **brutes** en ajout seul (`ligne_releve` :
+  montants `NUMERIC`, textes tels quels avec leurs alertes, texte brut, empreinte
+  `releve-ligne-v1` et rang d'occurrence). **Aucune écriture** (ni brouillon). Pièce écartée :
+  409 `piece_ecartee` ; compte de trésorerie archivé : import **admis** (aucune écriture).
+- **Doublons** : une ligne dont (empreinte, rang) existe sur le compte est **ignorée et
+  signalée** (`ignorees`, avertissement `lignes_deja_importees`, comme OCA) ; rien de nouveau, ou
+  fichier identique déjà importé dans le dossier : 409 `releve_deja_importe` avec `imports` (renvoi)
+  et `lignes_deja_importees`. `confirmer` importe des doublons jugés distincts au rang suivant
+  (`confirmee`), chacun avec sa trace d'audit (`issue=confirmation_doublon`) ; une ligne non en
+  doublon : 422 `releve_confirmation_invalide`.
+- **Soldes** : déclarés (les deux) ou lus sur toutes les lignes, contrôlés (422
+  `releve_soldes_incoherents`, avec la ligne pour un solde lu) ; inconnus : aucun contrôle.
+  Rupture avec le relevé précédent du compte : avertissement `releve_rupture_solde`.
+- **Concurrence** : `compteur_pointage` du compte `FOR UPDATE` (rang 8, ADR 0032) avant la
+  recherche des doublons ; seconde barrière `UNIQUE (compte, empreinte, rang)`.
+- **Règles** (`ParametrerReleves`) : ordonnées par `rang`, la première qui correspond l'emporte ;
+  critères compte de trésorerie, sens, montant signé min et max, libellé (`contient`,
+  `ne_contient_pas` sans casse, sur libellé ou référence ; `expression` linéaire bornée par
+  `bornes_motif`) ; effet : compte, tiers, libellé ; versionnées en ajout seul (désactiver =
+  version `actif: false`) ; au plus `regles_max` (100) et `regle_versions_max` (50).
+- **Compte d'attente** (`ParametrerTresorerie`) : rôle `attente_releve` de `syscohada`, désigné
+  par numéro (compte de mouvement actif, ni collectif ni de trésorerie), versionné en ajout seul ;
+  la lecture rend aussi les suggestions des données (4711, 4712, à confirmer).
+- **Propositions** (`ImporterReleve`) : `{"lignes":[…]}` facultatif (sinon lignes sans
+  proposition en cours, `propositions_max` = 100 par appel) ; un **brouillon** par ligne par
+  `routes::brouillard::proposer` (mêmes contrôles que la saisie), relevé en pièce principale ;
+  contrepartie : règle, sinon compte d'attente (409 `releve_compte_attente_non_designe` s'il manque).
+  Compte de trésorerie archivé : 409 `compte_tresorerie_archive`. Ligne ignorée avec un code :
+  `deja_proposee`, `montant_nul`, `devise_differente`, refus de la saisie ; aucune proposée : 409
+  `releve_aucune_proposition`. Statut des lignes : `a_proposer`, `proposee`, `comptabilisee`,
+  `a_justifier` (proposition sur le compte d'attente).
+- **Audit** : identifiants, empreintes, nombres, versions ; jamais un libellé, un montant ni un
+  solde.
+
+| Route | Cedar |
+|---|---|
+| `GET …/releves/regles[?apres=&limite=]`, `GET …/releves/compte-attente` | `ConsulterTresorerie` |
+| `POST …/releves/regles`, `POST …/releves/regles/{regle}/versions` | `ParametrerReleves` |
+| `POST …/releves/compte-attente` | `ParametrerTresorerie` |
+| `POST …/releves/depots/{depot}/imports/{profil}[?version=]` | `ImporterReleve` |
+| `GET …/releves/imports[?compte=&depot=&apres=&limite=]`, `GET …/releves/imports/{import}` | `ConsulterTresorerie` |
+| `GET …/releves/imports/{import}/lignes[?apres=&limite=<1…500>]` | `ConsulterTresorerie` |
+| `POST …/releves/imports/{import}/propositions` | `ImporterReleve` |
 
 ## Lettrage (L3-18, PR 9a ; ADR 0032)
 

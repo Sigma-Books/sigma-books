@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO ligne_releve (cabinet_id, dossier_id, id, import_id, compte_tresorerie_id,\n            ligne, date, date_valeur, libelle, reference, montant, solde, devise,\n            identifiant_transaction, brut, alertes, empreinte, rang, confirmee)\n        SELECT $1, $2, u.id, $3, $4, u.ligne, u.date, u.date_valeur, u.libelle, u.reference,\n               u.montant::numeric, u.solde::numeric, u.devise, u.identifiant, u.brut, u.alertes,\n               u.empreinte, u.rang, u.confirmee\n        FROM UNNEST($5::uuid[], $6::int4[], $7::date[], $8::date[], $9::text[], $10::text[],\n                    $11::text[], $12::text[], $13::text[], $14::text[], $15::text[], $16::text[],\n                    $17::bytea[], $18::int4[], $19::bool[])\n             AS u(id, ligne, date, date_valeur, libelle, reference, montant, solde, devise,\n                  identifiant, brut, alertes, empreinte, rang, confirmee)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "UuidArray",
+        "Int4Array",
+        "DateArray",
+        "DateArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "ByteaArray",
+        "Int4Array",
+        "BoolArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b2ad0340ec747b09d222e1526579f7dd9477c31ce36840b3c897708d73efe3c0"
+}

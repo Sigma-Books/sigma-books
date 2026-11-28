@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE compteur_pointage SET imports = $4 WHERE cabinet_id = $1 AND dossier_id = $2 AND compte_tresorerie_id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a5c6b0c1ab0cf8fe7a3cda7520d0fd6e8968b913978e41826467c585e9368330"
+}
