@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tiers_fusion_rupture r SET motif = NULL FROM tiers_fusion f WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.motif IS NOT NULL AND f.cabinet_id = r.cabinet_id AND f.dossier_id = r.dossier_id AND f.id = r.fusion_id AND (f.source_id = $3 OR f.cible_id = $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d63776343cbee6593bf5a07b2aad06211078877d42cffd9c6b25d65d0a2ccb70"
+}

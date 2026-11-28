@@ -272,10 +272,21 @@ pub async fn tiers_rattaches(
     tiers: Uuid,
 ) -> Result<Vec<Uuid>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
+    // Même règle que la vue `tiers_resolu`, sans la parcourir pour tout le dossier : lui-même
+    // s'il n'est la source d'aucune fusion non rompue, plus les sources des fusions vers lui
+    // (index `tiers_fusion_source` et `tiers_fusion_cible`).
     Ok(sqlx::query_scalar!(
-        r#"SELECT tiers_id AS "tiers!" FROM tiers_resolu
-           WHERE cabinet_id = $1 AND dossier_id = $2 AND resolu_id = $3
-           ORDER BY tiers_id"#,
+        r#"SELECT x.tiers AS "tiers!" FROM (
+               SELECT t.id AS tiers FROM tiers t
+                WHERE t.cabinet_id = $1 AND t.dossier_id = $2 AND t.id = $3
+                  AND NOT EXISTS (SELECT 1 FROM tiers_fusion_active f
+                                   WHERE f.cabinet_id = $1 AND f.dossier_id = $2
+                                     AND f.source_id = $3)
+               UNION ALL
+               SELECT f.source_id FROM tiers_fusion_active f
+                WHERE f.cabinet_id = $1 AND f.dossier_id = $2 AND f.cible_id = $3
+           ) x
+           ORDER BY x.tiers"#,
         cabinet,
         dossier,
         tiers,

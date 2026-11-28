@@ -14,6 +14,11 @@
 -- - `tiers_fusion_rupture` (fusion, instant, auteur, motif) : ajout seul ; une fusion est rompue
 --   au plus une fois. Une fusion se **défait par une rupture**, jamais par une suppression
 --   (menace F1.26 : « réversible par une rupture »).
+-- - **Seule exception à l'ajout seul** : le `motif` (texte libre, qui peut nommer une personne)
+--   est mis à `NULL` par l'anonymisation complète du tiers source ou cible (ADR 0031 point 7,
+--   amendement du 2026-11-28 ; VP17 ; loi n° 2008-12 art. 35 et 69, lue par extraits : choix
+--   Sigma). `UPDATE (motif)` seul est accordé, et le déclencheur `tiers_fusion_motif_efface`
+--   refuse toute autre colonne changée et toute valeur non nulle ; jamais de `DELETE`.
 -- - Vue `tiers_resolu` : **seule** résolution du tiers d'une ligne (ADR 0031 point 6 :
 --   « faite en un seul endroit ») : pour chaque tiers, la cible de la fusion non rompue dont il
 --   est la source, sinon lui-même. Les lettrages, l'échéancier et les éditions de L3 la lisent
@@ -30,7 +35,9 @@ CREATE TABLE tiers_fusion (
     id uuid NOT NULL,
     source_id uuid NOT NULL,
     cible_id uuid NOT NULL,
-    motif text NOT NULL CHECK (length(motif) <= 200 AND length(btrim(motif)) >= 1),
+    -- `NULL` seulement après l'anonymisation complète d'un des deux tiers (l'API l'exige à la
+    -- fusion et à la rupture).
+    motif text CHECK (length(motif) <= 200 AND length(btrim(motif)) >= 1),
     fusionne_le timestamptz NOT NULL DEFAULT now(),
     fusionne_par uuid NOT NULL REFERENCES utilisateur (id),
     PRIMARY KEY (cabinet_id, dossier_id, id),
@@ -55,15 +62,18 @@ CREATE POLICY tiers_fusion_tenant ON tiers_fusion
         AND dossier_id = NULLIF(current_setting('sigma.dossier', true), '')::uuid
     );
 
--- Ajout seul : ni UPDATE ni DELETE (catalogue `tiers.toml`, liste `ajout_seul`).
+-- Ajout seul, hors l'effacement du motif (ci-dessous) ; jamais de DELETE.
 GRANT SELECT, INSERT ON tiers_fusion TO sigma_application;
+GRANT UPDATE (motif) ON tiers_fusion TO sigma_application;
 
 CREATE TABLE tiers_fusion_rupture (
     cabinet_id uuid NOT NULL,
     dossier_id uuid NOT NULL,
     id uuid NOT NULL,
     fusion_id uuid NOT NULL,
-    motif text NOT NULL CHECK (length(motif) <= 200 AND length(btrim(motif)) >= 1),
+    -- `NULL` seulement après l'anonymisation complète d'un des deux tiers (l'API l'exige à la
+    -- fusion et à la rupture).
+    motif text CHECK (length(motif) <= 200 AND length(btrim(motif)) >= 1),
     rompu_le timestamptz NOT NULL DEFAULT now(),
     rompu_par uuid NOT NULL REFERENCES utilisateur (id),
     PRIMARY KEY (cabinet_id, dossier_id, id),
@@ -88,6 +98,32 @@ CREATE POLICY tiers_fusion_rupture_tenant ON tiers_fusion_rupture
     );
 
 GRANT SELECT, INSERT ON tiers_fusion_rupture TO sigma_application;
+GRANT UPDATE (motif) ON tiers_fusion_rupture TO sigma_application;
+
+-- Seconde barrière de l'effacement du motif (le droit de colonne est la première) : une mise à
+-- jour ne peut que mettre `motif` à `NULL` ; toute autre colonne changée est refusée. Fonction
+-- ordinaire (droits de l'appelant), commune aux deux tables.
+CREATE FUNCTION tiers_fusion_motif_efface() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+    IF NEW.motif IS NOT NULL
+       OR (to_jsonb(NEW) - 'motif') IS DISTINCT FROM (to_jsonb(OLD) - 'motif') THEN
+        RAISE EXCEPTION 'fusion de tiers : seul l''effacement du motif est admis'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+REVOKE EXECUTE ON FUNCTION tiers_fusion_motif_efface() FROM PUBLIC;
+
+CREATE TRIGGER tiers_fusion_motif_efface
+    BEFORE UPDATE ON tiers_fusion
+    FOR EACH ROW EXECUTE FUNCTION tiers_fusion_motif_efface();
+CREATE TRIGGER tiers_fusion_rupture_motif_efface
+    BEFORE UPDATE ON tiers_fusion_rupture
+    FOR EACH ROW EXECUTE FUNCTION tiers_fusion_motif_efface();
 
 -- Fusions non rompues.
 CREATE VIEW tiers_fusion_active WITH (security_invoker = true) AS

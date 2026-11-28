@@ -881,8 +881,9 @@ profondeur).
 Migrations `0505` (`tiers_fusion`, `tiers_fusion_rupture`, vues `tiers_fusion_active` et
 `tiers_resolu` en `security_invoker`, déclencheur `tiers_fusion_profondeur`), `0506`
 (`tiers_anonymisation`, une ligne par tiers et par étape) et `0595` (le déclencheur
-`lettrage_lien_controle` de `0520` compare le tiers **résolu**) : trois tables **en ajout seul**
-(catalogue `tiers.toml`). Actions `FusionnerTiers`, `RompreFusionTiers`, `AnonymiserTiers` :
+`lettrage_lien_controle` de `0520` compare le tiers **résolu**) : trois tables **en ajout seul**,
+à une exception près : le `motif` des fusions et ruptures peut être mis à `NULL` (`UPDATE (motif)`
+et déclencheur `tiers_fusion_motif_efface` ; anonymisation complète, VP17). Actions `FusionnerTiers`, `RompreFusionTiers`, `AnonymiserTiers` :
 **administrateur** et session **fraîche** (403 sinon) ; le rôle est relu en base.
 
 - `POST …/tiers/{source}/fusion` `{cible, motif}` : lien en ajout seul, **aucune ligne d'écriture
@@ -893,8 +894,9 @@ Migrations `0505` (`tiers_fusion`, `tiers_fusion_rupture`, vues `tiers_fusion_ac
   `identifiants_differents` (par type). Verrous `FOR UPDATE` des deux tiers par identifiant
   croissant (un lettrage prend leur ligne `FOR SHARE`).
 - `POST …/tiers/{source}/fusion/rupture` `{motif}` : ligne de rupture ; aucune fusion non rompue :
-  409 `aucun_changement` ; un lettrage non rompu lie des lignes de la source à des lignes de la
-  cible : 409 `fusion_non_rompable`. La source reste archivée.
+  409 `aucun_changement` ; un lettrage non rompu lie des lignes de la source à celles d'un autre
+  tiers (la cible ou une autre source de la même cible) : 409 `fusion_non_rompable`. La source
+  reste archivée.
 - **Tiers résolu** : vue `tiers_resolu` (`resolu_id`), lue par `base::tiers::resoudre`,
   `base::lettrage::tiers_resolus` et `tiers_rattaches`, et par le déclencheur du lettrage ; toute
   requête qui regroupe des lignes par tiers (éditions) la joint ; jamais une lecture directe de
@@ -903,16 +905,18 @@ Migrations `0505` (`tiers_fusion`, `tiers_fusion_rupture`, vues `tiers_fusion_ac
   sources de ses fusions non rompues. Conditions des deux étapes : tous **archivés** (409
   `tiers_non_archive`), **solde nul** par compte sur leurs lignes validées (409
   `tiers_solde_non_nul`), aucune **échéance saisie** encore ouverte (409
-  `tiers_echeance_ouverte`).
+  `tiers_echeance_ouverte`), aucun **brouillon** qui les cite (409 `tiers_brouillon_en_cours`).
   - `contact` : adresses, moyens de contact et coordonnées bancaires supprimés, motif d'archivage
     remplacé par une mention fixe ; nom et identifiants légaux conservés.
-  - `complete` : en plus, nom remplacé par une mention fixe et identifiants légaux supprimés,
+  - `complete` : en plus, nom remplacé par une mention fixe, identifiants légaux supprimés et
+    motifs des fusions et ruptures qui citent le tiers mis à `NULL`,
     seulement si la dernière écriture validée précède la date du jour du dossier d'au moins la
     rétention du pack de son pays à cette date, relevée par le réglage d'instance (409
     `anonymisation_delai_non_ecoule`) ; sans écriture, rien à conserver. Inscrit aussi l'étape
     `contact` si elle manquait.
   Code, type, compte collectif et ligne du tiers toujours conservés. Étape déjà faite : 409
-  `aucun_changement`. Audit : étape et noms de tables, jamais de valeur ni de motif.
+  `aucun_changement` (une donnée ressaisie après l'étape `contact` s'efface par l'étape
+  `complete`, qui refait l'effacement des contacts). Audit : étape et noms de tables, jamais de valeur ni de motif.
 
 ## Échéancier (lot L3, PR 8 ; ADR 0033)
 

@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH lignes AS (\n               SELECT k.lettrage_id, l.tiers_id FROM lettrage_lien k\n               JOIN ecriture_validee_ligne l\n                 ON l.cabinet_id = k.cabinet_id AND l.dossier_id = k.dossier_id\n                AND l.ecriture_id = k.debit_ecriture_id AND l.position = k.debit_position\n               WHERE k.cabinet_id = $1 AND k.dossier_id = $2\n               UNION ALL\n               SELECT k.lettrage_id, l.tiers_id FROM lettrage_lien k\n               JOIN ecriture_validee_ligne l\n                 ON l.cabinet_id = k.cabinet_id AND l.dossier_id = k.dossier_id\n                AND l.ecriture_id = k.credit_ecriture_id AND l.position = k.credit_position\n               WHERE k.cabinet_id = $1 AND k.dossier_id = $2\n           )\n           SELECT EXISTS (\n               SELECT 1 FROM lignes g\n               WHERE NOT EXISTS (SELECT 1 FROM lettrage_rupture r\n                                  WHERE r.cabinet_id = $1 AND r.dossier_id = $2\n                                    AND r.lettrage_id = g.lettrage_id)\n               GROUP BY g.lettrage_id\n               HAVING bool_or(g.tiers_id = $3) AND bool_or(g.tiers_id IS DISTINCT FROM $3)\n           ) AS \"lettree!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "lettree!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c347c19dd191c6d5d923355bf1be13e8760841cc8c22c1d7c930665862bd2306"
+}

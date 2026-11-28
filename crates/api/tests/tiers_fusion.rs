@@ -71,13 +71,44 @@ async fn creer_client(b: &Banc, nom: &str) -> String {
 }
 
 async fn fusionner(b: &Banc, source: &str, cible: &str) -> Reponse {
+    fusionner_motif(b, source, cible, "Doublon constaté").await
+}
+
+async fn fusionner_motif(b: &Banc, source: &str, cible: &str, motif: &str) -> Reponse {
     poster(
         b,
         &format!("/{source}/fusion"),
         b.c.administrateur,
-        &format!(r#"{{"cible":"{cible}","motif":"Doublon constaté"}}"#),
+        &format!(r#"{{"cible":"{cible}","motif":"{motif}"}}"#),
     )
     .await
+}
+
+async fn rompre(b: &Banc, source: &str, motif: &str) -> Reponse {
+    poster(
+        b,
+        &format!("/{source}/fusion/rupture"),
+        b.c.administrateur,
+        &format!(r#"{{"motif":"{motif}"}}"#),
+    )
+    .await
+}
+
+/// Motifs non effacés des fusions (et de leurs ruptures) qui citent `id`.
+async fn motifs_restants(b: &Banc, id: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM tiers_fusion f \
+                  WHERE (f.source_id = $1::uuid OR f.cible_id = $1::uuid) \
+                    AND f.motif IS NOT NULL) \
+              + (SELECT count(*) FROM tiers_fusion_rupture r JOIN tiers_fusion f \
+                     ON f.dossier_id = r.dossier_id AND f.id = r.fusion_id \
+                  WHERE (f.source_id = $1::uuid OR f.cible_id = $1::uuid) \
+                    AND r.motif IS NOT NULL)",
+    )
+    .bind(id)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap()
 }
 
 async fn archiver(b: &Banc, id: &str, motif: &str) {
@@ -474,24 +505,25 @@ async fn remplir_fiche(b: &Banc, id: &str) {
 /// Tout le texte des lignes qui citent le tiers `id`, dans **toutes** les tables (et vues) qui ont
 /// une colonne `tiers_id`, plus sa ligne de `tiers` : chaque colonne, sérialisée.
 async fn tout_ce_qui_cite(b: &Banc, id: &str) -> String {
-    let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT table_name::text FROM information_schema.columns \
-         WHERE table_schema = 'public' AND column_name = 'tiers_id' ORDER BY 1",
+    let tables: Vec<(String, String)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text FROM information_schema.columns \
+         WHERE table_schema = 'public' AND column_name IN ('tiers_id', 'source_id', 'cible_id') \
+         ORDER BY 1, 2",
     )
     .fetch_all(&b.env.admin)
     .await
     .unwrap();
-    assert!(tables.len() >= 6, "{tables:?}");
+    assert!(tables.len() >= 8, "{tables:?}");
     let mut tout: String =
         sqlx::query_scalar("SELECT row_to_json(t)::text FROM tiers t WHERE id = $1::uuid")
             .bind(id)
             .fetch_one(&b.env.admin)
             .await
             .unwrap();
-    for table in tables {
+    for (table, colonne) in tables {
         let texte: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT coalesce(string_agg(row_to_json(x)::text, ' '), '') FROM {table} x \
-             WHERE tiers_id = $1::uuid"
+             WHERE {colonne} = $1::uuid"
         )))
         .bind(id)
         .fetch_one(&b.env.admin)
@@ -499,6 +531,17 @@ async fn tout_ce_qui_cite(b: &Banc, id: &str) -> String {
         .unwrap();
         tout.push_str(&texte);
     }
+    // Ruptures des fusions qui citent le tiers (elles le citent par leur fusion).
+    let texte: String = sqlx::query_scalar(
+        "SELECT coalesce(string_agg(row_to_json(r)::text, ' '), '') FROM tiers_fusion_rupture r \
+         JOIN tiers_fusion f ON f.dossier_id = r.dossier_id AND f.id = r.fusion_id \
+         WHERE f.source_id = $1::uuid OR f.cible_id = $1::uuid",
+    )
+    .bind(id)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    tout.push_str(&texte);
     tout
 }
 
@@ -685,6 +728,29 @@ async fn anonymisation_en_deux_etapes_sous_conditions() {
         "tiers_echeance_ouverte"
     );
 
+    // Un brouillon qui cite le tiers : mouvement en cours, aucune étape (Tryton, Odoo).
+    let brouille = creer_client(&b, "Brouillé").await;
+    b.creer(&contenu(
+        &journal_de_saisie(),
+        &jour,
+        &[
+            format!(
+                r#"{{"compte":"{}","sens":"debit","montant":"300","tiers":"{brouille}"}}"#,
+                comptes().collectif
+            ),
+            ligne(commun::banc::caisse(), "credit", "300"),
+        ],
+        "",
+    ))
+    .await;
+    archiver(&b, &brouille, "Départ").await;
+    for etape in ["contact", "complete"] {
+        assert_eq!(
+            code(&anonymiser(&b, &brouille, etape).await),
+            "tiers_brouillon_en_cours"
+        );
+    }
+
     // Un tiers sans aucune écriture (créé par erreur) : rien à conserver, l'anonymisation
     // complète est admise d'emblée et inscrit aussi l'étape `contact`.
     let sans = creer_client(&b, "Sans écriture").await;
@@ -733,7 +799,12 @@ async fn anonymisation_complete_apres_la_retention_avec_les_sources_de_fusion() 
         code(&anonymiser(&b, &cible, "contact").await),
         "tiers_solde_non_nul"
     );
-    let r = fusionner(&b, &source, &cible).await;
+    // Les motifs de fusion et de rupture, textes libres, nomment la personne.
+    let r = fusionner_motif(&b, &source, &cible, "Doublon de Awa Ndiaye").await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let r = rompre(&b, &source, "Awa Ndiaye fusionnée trop tôt").await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let r = fusionner_motif(&b, &source, &cible, "Doublon de Awa Ndiaye").await;
     assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
     // Une source désarchivée bloque l'anonymisation de sa cible (chacun soumis aux conditions).
     let r = poster(
@@ -757,11 +828,31 @@ async fn anonymisation_complete_apres_la_retention_avec_les_sources_de_fusion() 
     assert_eq!(r.json()["anonymises"], serde_json::json!(attendus));
     verifier_contacts_effaces(&b, &cible).await;
     verifier_contacts_effaces(&b, &source).await;
+    // Les motifs (identité) restent jusqu'à l'anonymisation complète, ni avant ni plus.
+    assert_eq!(motifs_restants(&b, &cible).await, 3);
+    // Session périmée : l'étape complète exige la ré-authentification.
+    let r = anonymiser_par(&b, &cible, "complete", b.c.administrateur, Some(3600)).await;
+    assert_eq!(r.statut, StatusCode::FORBIDDEN);
+    let rang = rang_audit(&b).await;
     let r = anonymiser(&b, &cible, "complete").await;
     assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
     assert_eq!(r.json()["anonymises"], serde_json::json!(attendus));
     verifier_anonymise(&b, &cible).await;
     verifier_anonymise(&b, &source).await;
+    assert_eq!(motifs_restants(&b, &cible).await, 0);
+    // Audit : noms des tables touchées, dont les motifs de fusion ; aucune valeur.
+    let tout = audit_depuis(&b, rang).await;
+    assert!(
+        tout.contains("tiers_fusion,tiers_fusion_rupture\n")
+            && tout.contains("donnee=etape\nvaleur=complete\n"),
+        "{tout}"
+    );
+    for (rang_valeur, valeur) in CONTACT.iter().chain(&IDENTITE).enumerate() {
+        assert!(
+            !tout.contains(valeur),
+            "valeur n° {rang_valeur} dans l'audit"
+        );
+    }
     // Aucune écriture validée touchée.
     assert_eq!(b.chaine().await, chaine_avant);
     assert!(b.chaine_valide().await);
@@ -949,14 +1040,22 @@ async fn rls_ajout_seul_et_profondeur_en_base() {
         api::base::tiers::resoudre(&mut tx, tb[1]).await.unwrap(),
         None
     );
-    // Ni UPDATE ni DELETE (ajout seul) : refusés par les droits, même sur ses propres lignes.
-    for requete in [
-        "UPDATE tiers_fusion SET motif = 'x'",
-        "DELETE FROM tiers_fusion",
-        "UPDATE tiers_fusion_rupture SET motif = 'x'",
-        "DELETE FROM tiers_fusion_rupture",
-        "UPDATE tiers_anonymisation SET anonymise_le = now()",
-        "DELETE FROM tiers_anonymisation",
+    // Ajout seul, même sur ses propres lignes : aucun DELETE, aucun UPDATE hors du motif des
+    // fusions et ruptures (droits : 42501) ; le motif ne peut qu'être mis à NULL (déclencheur
+    // `tiers_fusion_motif_efface` : 23514).
+    for (requete, attendu) in [
+        ("UPDATE tiers_fusion SET source_id = cible_id", "42501"),
+        ("UPDATE tiers_fusion SET fusionne_le = now()", "42501"),
+        ("DELETE FROM tiers_fusion", "42501"),
+        ("UPDATE tiers_fusion SET motif = 'x'", "23514"),
+        ("UPDATE tiers_fusion_rupture SET rompu_le = now()", "42501"),
+        ("DELETE FROM tiers_fusion_rupture", "42501"),
+        ("UPDATE tiers_fusion_rupture SET motif = 'x'", "23514"),
+        (
+            "UPDATE tiers_anonymisation SET anonymise_le = now()",
+            "42501",
+        ),
+        ("DELETE FROM tiers_anonymisation", "42501"),
     ] {
         let mut tx = ouvrir_transaction(&env.application, contexte(&b))
             .await
@@ -965,7 +1064,22 @@ async fn rls_ajout_seul_et_profondeur_en_base() {
             .execute(tx.connexion())
             .await
             .unwrap_err();
-        assert_eq!(code_sql(&erreur).as_deref(), Some("42501"), "{requete}");
+        assert_eq!(code_sql(&erreur).as_deref(), Some(attendu), "{requete}");
+    }
+    // Mise à NULL du motif : admise (effacement de l'anonymisation complète), une fois.
+    let mut tx = ouvrir_transaction(&env.application, contexte(&b))
+        .await
+        .unwrap();
+    for requete in [
+        "UPDATE tiers_fusion SET motif = NULL",
+        "UPDATE tiers_fusion_rupture SET motif = NULL",
+    ] {
+        let n = sqlx::query(requete)
+            .execute(tx.connexion())
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(n, 1, "{requete}");
     }
     drop(tx);
     // Insertions pour le dossier de B depuis le contexte de A : refusées par `WITH CHECK`.
@@ -1061,4 +1175,255 @@ async fn rls_ajout_seul_et_profondeur_en_base() {
         .await
         .unwrap();
     assert_eq!(n, 1);
+}
+
+/// Deux sources A et Y fusionnées dans C : leurs lignes se lettrent ensemble (même tiers résolu) ;
+/// rompre l'une ou l'autre fusion casserait l'invariant « même tiers » du lettrage : 409
+/// `fusion_non_rompable` tant que le lettrage n'est pas rompu (garde d'invariant : aucun moteur
+/// n'a de rupture de fusion). `tiers_rattaches(C)` rend C, A et Y.
+#[tokio::test]
+async fn deux_sources_lettrees_entre_elles_bloquent_la_rupture() {
+    let b = banc().await;
+    let jour = texte_date(aujourd_hui());
+    let cible = creer_client(&b, "Cible").await;
+    let a = creer_client(&b, "Source A").await;
+    let y = creer_client(&b, "Source Y").await;
+    let ea = ecriture_du_tiers(&b, &jour, &a, "debit", "700").await;
+    let ey = ecriture_du_tiers(&b, &jour, &y, "credit", "700").await;
+    // Avant fusion : tiers différents, le lettrage est refusé.
+    let r = lettrer(&b, &[ea, ey]).await;
+    assert_eq!(r.statut, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.texte());
+    assert_eq!(code(&r), "lettrage_tiers_differents");
+    for s in [&a, &y] {
+        let r = fusionner(&b, s, &cible).await;
+        assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    }
+    let mut tx = ouvrir_transaction(
+        &b.env.application,
+        ContexteTenant::dossier(b.c.cabinet, b.c.dossier, b.c.administrateur),
+    )
+    .await
+    .unwrap();
+    let mut attendus: Vec<Uuid> = [&cible, &a, &y]
+        .iter()
+        .map(|t| t.parse().unwrap())
+        .collect();
+    attendus.sort();
+    assert_eq!(
+        api::base::lettrage::tiers_rattaches(&mut tx, cible.parse().unwrap())
+            .await
+            .unwrap(),
+        attendus
+    );
+    // Une source n'a plus de lignes propres : elles sont rattachées à la cible.
+    assert_eq!(
+        api::base::lettrage::tiers_rattaches(&mut tx, a.parse().unwrap())
+            .await
+            .unwrap(),
+        Vec::<Uuid>::new()
+    );
+    drop(tx);
+    let r = lettrer(&b, &[ea, ey]).await;
+    assert!(r.statut.is_success(), "{}", r.texte());
+    let lettrage = r.json()["id"].as_str().unwrap().to_owned();
+    for s in [&a, &y] {
+        let r = rompre(&b, s, "Erreur").await;
+        assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+        assert_eq!(code(&r), "fusion_non_rompable");
+    }
+    let r = envoyer(
+        &b.routeur,
+        &format!(
+            "/api/cabinets/{}/dossiers/{}/lettrage/lettrages/{lettrage}/rupture",
+            b.c.cabinet, b.c.dossier
+        ),
+        Some(b.c.collaborateur),
+        r#"{"motif":"À refaire"}"#,
+        None,
+    )
+    .await;
+    assert!(r.statut.is_success(), "{}", r.texte());
+    let r = rompre(&b, &a, "Erreur").await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+}
+
+/// Concurrence : une rupture de fusion tient les tiers `FOR UPDATE` ; un lettrage des lignes de
+/// la source et de la cible attend (constaté par `pg_blocking_pids`, sans mesure de durée), puis
+/// relit le tiers résolu après la rupture et est refusé : il ne se glisse jamais entre le contrôle
+/// `fusion_non_rompable` et la rupture.
+#[tokio::test]
+async fn un_lettrage_concurrent_attend_la_rupture_de_fusion() {
+    let b = banc().await;
+    let jour = texte_date(aujourd_hui());
+    let cible = b.f.tiers.to_string();
+    let source = creer_client(&b, "Source").await;
+    let es = ecriture_du_tiers(&b, &jour, &source, "debit", "400").await;
+    let ec = ecriture_du_tiers(&b, &jour, &cible, "credit", "400").await;
+    let r = fusionner(&b, &source, &cible).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let fusion: Uuid = r.json()["fusion"].as_str().unwrap().parse().unwrap();
+    // Rupture en cours (comme la route) : verrous des deux tiers, contrôle, ligne de rupture.
+    let mut rupture = ouvrir_transaction(
+        &b.env.application,
+        ContexteTenant::dossier(b.c.cabinet, b.c.dossier, b.c.administrateur),
+    )
+    .await
+    .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(rupture.connexion())
+        .await
+        .unwrap();
+    let (s, c): (Uuid, Uuid) = (source.parse().unwrap(), cible.parse().unwrap());
+    assert_eq!(
+        api::base::tiers::verrouiller_ensemble(&mut rupture, &[s, c])
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        !api::base::tiers::fusion_lettree(&mut rupture, s)
+            .await
+            .unwrap()
+    );
+    let lignes = [es, ec];
+    let lettrage = lettrer(&b, &lignes);
+    let rupture_terminee = async {
+        loop {
+            let bloques: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(pid)
+            .fetch_one(&b.env.admin)
+            .await
+            .unwrap();
+            if bloques > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        api::base::tiers::rompre(
+            &mut rupture,
+            Uuid::new_v4(),
+            fusion,
+            "Rupture concurrente",
+            b.c.administrateur.uuid(),
+        )
+        .await
+        .unwrap();
+        rupture.confirmer().await.unwrap();
+    };
+    let (rep, ()) = tokio::join!(lettrage, rupture_terminee);
+    assert_eq!(
+        rep.statut,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        rep.texte()
+    );
+    assert_eq!(code(&rep), "lettrage_tiers_differents");
+    assert_eq!(b.compter("lettrage_lien").await, 0);
+}
+
+/// Migration `0595` et vues de `0505`, en base, sous le rôle applicatif : `tiers_fusion_active`
+/// et `tiers_resolu` suivent fusion et rupture ; le déclencheur `lettrage_lien_controle` admet un
+/// lien entre une ligne de la source et une ligne de la cible, refuse un lien avec un tiers non
+/// fusionné (23514).
+#[tokio::test]
+async fn declencheur_du_lettrage_et_vues_du_tiers_resolu() {
+    let b = banc().await;
+    let jour = texte_date(aujourd_hui());
+    let cible = b.f.tiers;
+    let source: Uuid = creer_client(&b, "Source").await.parse().unwrap();
+    let autre: Uuid = creer_client(&b, "Autre").await.parse().unwrap();
+    let es = ecriture_du_tiers(&b, &jour, &source.to_string(), "debit", "100").await;
+    let ec = ecriture_du_tiers(&b, &jour, &cible.to_string(), "credit", "100").await;
+    let ea = ecriture_du_tiers(&b, &jour, &autre.to_string(), "credit", "100").await;
+    let contexte = || ContexteTenant::dossier(b.c.cabinet, b.c.dossier, b.c.administrateur);
+    let mut tx = ouvrir_transaction(&b.env.application, contexte())
+        .await
+        .unwrap();
+    let mut attendu = vec![(source, source), (autre, autre)];
+    attendu.sort();
+    assert_eq!(resolus(&mut tx, &[source, autre]).await, attendu);
+    drop(tx);
+    let r = fusionner(&b, &source.to_string(), &cible.to_string()).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let mut tx = ouvrir_transaction(&b.env.application, contexte())
+        .await
+        .unwrap();
+    let mut attendu = vec![(source, cible), (autre, autre)];
+    attendu.sort();
+    assert_eq!(resolus(&mut tx, &[source, autre]).await, attendu);
+    let actives: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tiers_fusion_active WHERE source_id = $1 AND cible_id = $2",
+    )
+    .bind(source)
+    .bind(cible)
+    .fetch_one(tx.connexion())
+    .await
+    .unwrap();
+    assert_eq!(actives, 1);
+    drop(tx);
+    // Lien direct en base (sans l'API ni `compta-core`) : seule barrière, le déclencheur.
+    let compte: Uuid =
+        sqlx::query_scalar("SELECT id FROM compte WHERE dossier_id = $1 AND numero = $2")
+            .bind(b.c.dossier.uuid())
+            .bind(comptes().collectif.as_str())
+            .fetch_one(&b.env.admin)
+            .await
+            .unwrap();
+    let lier = |credit: Uuid, rang: i64| {
+        let b = &b;
+        async move {
+            let mut tx = ouvrir_transaction(&b.env.application, contexte())
+                .await
+                .unwrap();
+            let lettrage = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO lettrage (cabinet_id, dossier_id, id, compte_id, lettre, rang, \
+                 date_operation, origine, auteur, cree_le) \
+                 VALUES ($1, $2, $3, $4, $5, $6, current_date, 'manuelle', $7, now())",
+            )
+            .bind(b.c.cabinet.uuid())
+            .bind(b.c.dossier.uuid())
+            .bind(lettrage)
+            .bind(compte)
+            .bind(if rang == 1 { "ZZ" } else { "ZY" })
+            .bind(rang + 100)
+            .bind(b.c.administrateur.uuid())
+            .execute(tx.connexion())
+            .await
+            .unwrap();
+            let r = sqlx::query(
+                "INSERT INTO lettrage_lien (cabinet_id, dossier_id, lettrage_id, position, \
+                 debit_ecriture_id, debit_position, credit_ecriture_id, credit_position, \
+                 montant) VALUES ($1, $2, $3, 1, $4, 1, $5, 1, 100)",
+            )
+            .bind(b.c.cabinet.uuid())
+            .bind(b.c.dossier.uuid())
+            .bind(lettrage)
+            .bind(es)
+            .bind(credit)
+            .execute(tx.connexion())
+            .await
+            .map(|_| ());
+            drop(tx);
+            r
+        }
+    };
+    // Tiers non fusionné : refusé ; cible de la fusion : admis.
+    let erreur = lier(ea, 2).await.unwrap_err();
+    assert_eq!(code_sql(&erreur).as_deref(), Some("23514"));
+    lier(ec, 1).await.unwrap();
+}
+
+/// (tiers, tiers résolu) lus dans la vue `tiers_resolu`, par tiers.
+async fn resolus(tx: &mut api::base::TransactionTenant, ids: &[Uuid]) -> Vec<(Uuid, Uuid)> {
+    sqlx::query_as::<_, (Uuid, Uuid)>(
+        "SELECT tiers_id, resolu_id FROM tiers_resolu WHERE tiers_id = ANY($1) ORDER BY tiers_id",
+    )
+    .bind(ids.to_vec())
+    .fetch_all(tx.connexion())
+    .await
+    .unwrap()
 }

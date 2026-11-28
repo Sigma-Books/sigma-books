@@ -49,13 +49,16 @@
 //! `Erase`) : tous **archivés** (409 `tiers_non_archive` ; `:1380-1383`), solde nul sur chaque
 //! compte (409 `tiers_solde_non_nul` ; `account/party.py:364-370`), aucune échéance saisie encore
 //! ouverte (409 `tiers_echeance_ouverte` ; `account_invoice/party.py:80-97`,
-//! `account_payment/party.py:208-222`).
+//! `account_payment/party.py:208-222`), aucun brouillon qui les cite (409
+//! `tiers_brouillon_en_cours` ; factures en brouillon de Tryton, écritures brouillon d'Odoo
+//! `account/models/partner.py:796-806`).
 //! - `contact` (« effacement des données de contact »), disponible tout de suite : adresses,
 //!   moyens de contact, coordonnées bancaires supprimés, motif d'archivage remplacé (VP17) ; le
 //!   nom et les identifiants légaux restent (ils figurent sur les pièces justificatives conservées
 //!   dix ans, AUDCIF art. 24).
-//! - `complete` (« anonymisation complète ») : en plus, nom remplacé par une mention fixe et
-//!   identifiants légaux supprimés, seulement si la dernière écriture validée précède la date du
+//! - `complete` (« anonymisation complète ») : en plus, nom remplacé par une mention fixe,
+//!   identifiants légaux supprimés et motifs des fusions et ruptures qui le citent mis à `NULL`
+//!   (VP17, choix Sigma), seulement si la dernière écriture validée précède la date du
 //!   jour du dossier d'au moins la rétention du pack de son pays à cette date, relevée par le
 //!   réglage d'instance (409 `anonymisation_delai_non_ecoule` ; ADR 0030 §5).
 //!
@@ -1735,9 +1738,10 @@ async fn rompre_fusion(
     let Some(fusion) = fusion_de(tiers::fusions_actives(tx, source).await?) else {
         return Err(aucun_changement());
     };
-    // Un lettrage non rompu qui associe des lignes de la source à des lignes de la cible n'a pu se
-    // faire que par la fusion : elle ne se rompt pas (ADR 0031 point 6).
-    if tiers::fusion_lettree(tx, source, fusion.cible).await? {
+    // Un lettrage non rompu qui associe des lignes de la source à celles d'un autre tiers (la
+    // cible, ou une autre source de la même cible) n'a pu se faire que par la fusion : elle ne se
+    // rompt pas (ADR 0031 point 6 ; garde de l'invariant « même tiers » du lettrage).
+    if tiers::fusion_lettree(tx, source).await? {
         return Err(conflit(MotifConflit::FusionNonRompable));
     }
     let id = Uuid::new_v4();
@@ -1777,6 +1781,62 @@ async fn groupe_anonymisation(
     Ok(groupe)
 }
 
+/// Conditions de l'anonymisation (ADR 0031 point 7, amendement du 2026-11-28), sur le tiers et
+/// les sources de ses fusions non rompues (`groupe`, déjà verrouillé).
+async fn controler_anonymisation(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+    groupe: &[Uuid],
+    etape: EtapeAnonymisation,
+) -> Result<(), ErreurApi> {
+    // Conditions des deux étapes, sur le tiers et ses sources (Tryton `Erase`) : archivés, ...
+    for t in groupe {
+        let entete = tiers::lire_entete(tx, *t)
+            .await?
+            .ok_or(ErreurApi::Introuvable)?;
+        if entete.actif {
+            return Err(conflit(MotifConflit::TiersNonArchive));
+        }
+    }
+    // ... solde nul sur chaque compte, ...
+    if !tiers::comptes_non_soldes(tx, groupe).await?.is_empty() {
+        return Err(conflit(MotifConflit::TiersSoldeNonNul));
+    }
+    // ... aucune échéance saisie encore ouverte, aucun brouillon qui les cite ; ...
+    if tiers::echeances_ouvertes(tx, groupe).await? > 0 {
+        return Err(conflit(MotifConflit::TiersEcheanceOuverte));
+    }
+    if tiers::brouillons_en_cours(tx, groupe).await? > 0 {
+        return Err(conflit(MotifConflit::TiersBrouillonEnCours));
+    }
+    // ... et, pour l'anonymisation complète seulement, la rétention écoulée depuis la dernière
+    // écriture (aucune écriture : rien à conserver).
+    if etape == EtapeAnonymisation::Complete
+        && let Some(derniere) = tiers::derniere_ecriture(tx, groupe).await?
+    {
+        let registre = requete
+            .fiscal
+            .ok_or(ErreurApi::Interne(CategorieErreur::Donnee))?;
+        let propres = crate::parametres_fiscaux::lire_propres(tx, registre).await?;
+        let fiscal = crate::parametres_fiscaux::ParametresDuDossier::nouveau(
+            registre,
+            &dossier.contexte().pays,
+            &propres,
+        );
+        let du_pays = fiscal.retention_des_pieces(derniere);
+        // Le réglage d'instance ne peut que relever la rétention du pays (ADR 0030 §5).
+        let annees = requete
+            .pieces
+            .map_or(du_pays, |p| p.annees_de_retention(du_pays));
+        let aujourd_hui = dossier.contexte().date_du_jour(requete.maintenant)?;
+        if !delai_ecoule(derniere, annees, aujourd_hui) {
+            return Err(conflit(MotifConflit::AnonymisationDelaiNonEcoule));
+        }
+    }
+    Ok(())
+}
+
 async fn anonymiser(
     tx: &mut TransactionTenant,
     garde: &Garde,
@@ -1813,47 +1873,7 @@ async fn anonymiser(
     if a_traiter.is_empty() {
         return Err(aucun_changement());
     }
-    // Conditions des deux étapes, sur le tiers et ses sources (Tryton `Erase`) : archivés, ...
-    for t in &groupe {
-        let entete = tiers::lire_entete(tx, *t)
-            .await?
-            .ok_or(ErreurApi::Introuvable)?;
-        if entete.actif {
-            return Err(conflit(MotifConflit::TiersNonArchive));
-        }
-    }
-    // ... solde nul sur chaque compte, ...
-    if !tiers::comptes_non_soldes(tx, &groupe).await?.is_empty() {
-        return Err(conflit(MotifConflit::TiersSoldeNonNul));
-    }
-    // ... aucune échéance saisie encore ouverte ; ...
-    if tiers::echeances_ouvertes(tx, &groupe).await? > 0 {
-        return Err(conflit(MotifConflit::TiersEcheanceOuverte));
-    }
-    // ... et, pour l'anonymisation complète seulement, la rétention écoulée depuis la dernière
-    // écriture (aucune écriture : rien à conserver).
-    if etape == EtapeAnonymisation::Complete
-        && let Some(derniere) = tiers::derniere_ecriture(tx, &groupe).await?
-    {
-        let registre = requete
-            .fiscal
-            .ok_or(ErreurApi::Interne(CategorieErreur::Donnee))?;
-        let propres = crate::parametres_fiscaux::lire_propres(tx, registre).await?;
-        let fiscal = crate::parametres_fiscaux::ParametresDuDossier::nouveau(
-            registre,
-            &dossier.contexte().pays,
-            &propres,
-        );
-        let du_pays = fiscal.retention_des_pieces(derniere);
-        // Le réglage d'instance ne peut que relever la rétention du pays (ADR 0030 §5).
-        let annees = requete
-            .pieces
-            .map_or(du_pays, |p| p.annees_de_retention(du_pays));
-        let aujourd_hui = dossier.contexte().date_du_jour(requete.maintenant)?;
-        if !delai_ecoule(derniere, annees, aujourd_hui) {
-            return Err(conflit(MotifConflit::AnonymisationDelaiNonEcoule));
-        }
-    }
+    controler_anonymisation(tx, dossier, requete, &groupe, etape).await?;
     // Effet : une trace par tiers, sans valeur (étape, noms des tables touchées). L'étape
     // complète comprend l'effacement des contacts (refait : une donnée ressaisie depuis la
     // première étape est effacée aussi) et inscrit l'étape `contact` si elle manquait.
@@ -1865,7 +1885,9 @@ async fn anonymiser(
             tiers::inscrire_etape(tx, *t, EtapeAnonymisation::Contact, auteur).await?;
         }
         if etape == EtapeAnonymisation::Complete {
-            for table in tiers::effacer_identite(tx, *t).await? {
+            let identite = tiers::effacer_identite(tx, *t).await?;
+            let motifs = tiers::effacer_motifs_fusion(tx, *t).await?;
+            for table in identite.into_iter().chain(motifs) {
                 if !tables.contains(&table) {
                     tables.push(table);
                 }

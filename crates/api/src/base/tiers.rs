@@ -1208,18 +1208,16 @@ pub async fn rompre(
     Ok(())
 }
 
-/// Vrai si un lettrage **non rompu** associe des lignes validées de `source` à des lignes de
-/// `cible` : il n'a pu se faire que par la fusion (même tiers résolu, ADR 0032), qui ne se rompt
-/// donc pas (409 `fusion_non_rompable`, ADR 0031 point 6). Lu sous les verrous des deux tiers :
-/// un lettrage concurrent prend leur ligne `FOR SHARE` et attend.
+/// Vrai si un lettrage **non rompu** contient une ligne validée de `source` et une ligne d'un
+/// **autre** tiers : il n'a pu se faire que par la fusion (même tiers résolu, ADR 0032), avec la
+/// cible ou avec une autre source de la même cible ; rompre la fusion casserait l'invariant
+/// « même tiers » du lettrage (409 `fusion_non_rompable`, ADR 0031 point 6). Garde d'invariant :
+/// aucun moteur n'a de rupture de fusion. Lu sous les verrous des tiers de la fusion : un
+/// lettrage concurrent prend leur ligne `FOR SHARE` et attend.
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
-pub async fn fusion_lettree(
-    tx: &mut TransactionTenant,
-    source: Uuid,
-    cible: Uuid,
-) -> Result<bool, ErreurBase> {
+pub async fn fusion_lettree(tx: &mut TransactionTenant, source: Uuid) -> Result<bool, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
     Ok(sqlx::query_scalar!(
         r#"WITH lignes AS (
@@ -1237,17 +1235,15 @@ pub async fn fusion_lettree(
            )
            SELECT EXISTS (
                SELECT 1 FROM lignes g
-               WHERE g.tiers_id IN ($3, $4)
-                 AND NOT EXISTS (SELECT 1 FROM lettrage_rupture r
+               WHERE NOT EXISTS (SELECT 1 FROM lettrage_rupture r
                                   WHERE r.cabinet_id = $1 AND r.dossier_id = $2
                                     AND r.lettrage_id = g.lettrage_id)
                GROUP BY g.lettrage_id
-               HAVING count(DISTINCT g.tiers_id) = 2
+               HAVING bool_or(g.tiers_id = $3) AND bool_or(g.tiers_id IS DISTINCT FROM $3)
            ) AS "lettree!""#,
         cabinet,
         dossier,
         source,
-        cible,
     )
     .fetch_one(tx.connexion())
     .await?)
@@ -1406,6 +1402,30 @@ pub async fn echeances_ouvertes(
     .await?)
 }
 
+/// Lignes de **brouillon** qui citent un des tiers `ids` : un mouvement en cours, comme les
+/// factures en brouillon de Tryton (`account_invoice/party.py:80-97`, état hors `paid` et
+/// `cancelled`) et les écritures brouillon d'Odoo (`account/models/partner.py:796-806`). Tant
+/// qu'il en reste, aucune étape d'anonymisation : un brouillon ne peut donc jamais être validé
+/// sur un tiers anonymisé (un tiers archivé n'accepte déjà plus de nouvelle ligne).
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn brouillons_en_cours(
+    tx: &mut TransactionTenant,
+    ids: &[Uuid],
+) -> Result<i64, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query_scalar!(
+        r#"SELECT count(*) AS "nombre!" FROM brouillon_ligne
+           WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = ANY($3)"#,
+        cabinet,
+        dossier,
+        ids,
+    )
+    .fetch_one(tx.connexion())
+    .await?)
+}
+
 /// Étape `contact` sur le tiers `id` (déjà verrouillé, conditions contrôlées par l'appelant) :
 /// motif d'archivage remplacé par une mention fixe ; adresses, moyens de contact et coordonnées
 /// bancaires **supprimés** (tables de régime C). Le nom et les identifiants légaux restent. Rend
@@ -1514,6 +1534,51 @@ pub async fn effacer_identite(
         .into_iter()
         .filter_map(|(table, n)| (n > 0).then_some(table))
         .collect())
+}
+
+/// Partie de l'étape `complete` propre aux fusions : le **motif** (texte libre) de toute fusion
+/// dont le tiers `id` est source ou cible, et de leurs ruptures, est mis à `NULL` (seule mise à
+/// jour admise sur ces tables, migration `0505` : VP17, choix Sigma). Rend les noms des tables
+/// touchées.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn effacer_motifs_fusion(
+    tx: &mut TransactionTenant,
+    id: Uuid,
+) -> Result<Vec<&'static str>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    let ruptures = sqlx::query!(
+        "UPDATE tiers_fusion_rupture r SET motif = NULL \
+         FROM tiers_fusion f \
+         WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.motif IS NOT NULL \
+           AND f.cabinet_id = r.cabinet_id AND f.dossier_id = r.dossier_id AND f.id = r.fusion_id \
+           AND (f.source_id = $3 OR f.cible_id = $3)",
+        cabinet,
+        dossier,
+        id,
+    )
+    .execute(tx.connexion())
+    .await?
+    .rows_affected();
+    let fusions = sqlx::query!(
+        "UPDATE tiers_fusion SET motif = NULL \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND motif IS NOT NULL \
+           AND (source_id = $3 OR cible_id = $3)",
+        cabinet,
+        dossier,
+        id,
+    )
+    .execute(tx.connexion())
+    .await?
+    .rows_affected();
+    Ok([
+        ("tiers_fusion", fusions),
+        ("tiers_fusion_rupture", ruptures),
+    ]
+    .into_iter()
+    .filter_map(|(table, n)| (n > 0).then_some(table))
+    .collect())
 }
 
 /// Inscrit l'étape `etape` du tiers `id` (ajout seul, aucune donnée personnelle).

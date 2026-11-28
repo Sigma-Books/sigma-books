@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT x.tiers AS \"tiers!\" FROM (\n               SELECT t.id AS tiers FROM tiers t\n                WHERE t.cabinet_id = $1 AND t.dossier_id = $2 AND t.id = $3\n                  AND NOT EXISTS (SELECT 1 FROM tiers_fusion_active f\n                                   WHERE f.cabinet_id = $1 AND f.dossier_id = $2\n                                     AND f.source_id = $3)\n               UNION ALL\n               SELECT f.source_id FROM tiers_fusion_active f\n                WHERE f.cabinet_id = $1 AND f.dossier_id = $2 AND f.cible_id = $3\n           ) x\n           ORDER BY x.tiers",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tiers!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ccfb7c991af9024628d2a9b25088892e414a2cb383b3c19f608256195966555a"
+}

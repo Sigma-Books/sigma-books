@@ -273,11 +273,14 @@ pub enum MotifConflit {
     /// Anonymisation d'un tiers dont une échéance saisie reste ouverte (ADR 0031 point 7,
     /// amendement du 2026-11-28 ; Tryton `account_invoice/party.py:80-97`).
     TiersEcheanceOuverte,
+    /// Anonymisation d'un tiers qu'une ligne de brouillon cite encore (ADR 0031 point 7 ; Tryton
+    /// `account_invoice/party.py:80-97`, Odoo `account/models/partner.py:796-806`).
+    TiersBrouillonEnCours,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 61] = [
+    pub const TOUS: [Self; 62] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -339,6 +342,7 @@ impl MotifConflit {
         Self::AnonymisationDelaiNonEcoule,
         Self::FusionNonRompable,
         Self::TiersEcheanceOuverte,
+        Self::TiersBrouillonEnCours,
     ];
 
     /// Code du corps de la réponse.
@@ -406,6 +410,7 @@ impl MotifConflit {
             Self::AnonymisationDelaiNonEcoule => "anonymisation_delai_non_ecoule",
             Self::FusionNonRompable => "fusion_non_rompable",
             Self::TiersEcheanceOuverte => "tiers_echeance_ouverte",
+            Self::TiersBrouillonEnCours => "tiers_brouillon_en_cours",
         }
     }
 }
