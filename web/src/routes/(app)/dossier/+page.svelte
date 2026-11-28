@@ -64,6 +64,12 @@
 		<li>
 			<a href={resolve(`editions/?cabinet=${membre.id}&dossier=${dossier.id}`)}>Éditions</a>
 		</li>
+		<li>
+			<a href={resolve(`lettrage/?cabinet=${membre.id}&dossier=${dossier.id}`)}>Lettrage</a>
+		</li>
+		<li>
+			<a href={resolve(`echeancier/?cabinet=${membre.id}&dossier=${dossier.id}`)}>Échéancier</a>
+		</li>
 		{#if ROLES_INTEGRITE.includes(membre.role)}
 			<li>
 				<a href={resolve(`integrite/?cabinet=${membre.id}&dossier=${dossier.id}`)}>Intégrité</a>
