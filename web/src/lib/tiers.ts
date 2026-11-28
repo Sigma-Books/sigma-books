@@ -14,6 +14,7 @@ import { ErreurApi, messageErreur } from './api/erreurs.ts';
 import { messageMetier } from './api/messages.ts';
 import type { TypeIdentifiant, PackPays } from './api/pays.ts';
 import type { Compte } from './api/referentiel.ts';
+import type { Resultat } from './api/resultat.ts';
 import {
 	TYPES_CONTACT,
 	type AvertissementTiers,
@@ -22,6 +23,7 @@ import {
 	type CorpsCompteBancaire,
 	type CorpsContactTiers,
 	type CorpsCreationTiers,
+	type ComptesBancairesTiers,
 	type CorpsModificationTiers,
 	type EnteteTiers,
 	type EtapeAnonymisation,
@@ -415,6 +417,52 @@ export function corpsModification(
 		corps.contacts = apres.contacts.map(contactCorps);
 	}
 	return Object.keys(corps).length === 0 ? null : corps;
+}
+
+/**
+ * Les champs du formulaire diffèrent-ils entre deux versions de la fiche ? Un changement qui ne
+ * touche aucun champ du formulaire (statut archivé, avertissements) n'en est pas un.
+ */
+export function formulaireModifie(avant: FicheTiers, apres: FicheTiers): boolean {
+	return corpsModification(formulaireDepuis(avant), formulaireDepuis(apres)) !== null;
+}
+
+export type SuiteRelecture = 'identique' | 'adopter' | 'perimee';
+
+/**
+ * Que faire du formulaire quand la fiche reçue change (relecture après une action sensible) :
+ * `identique` (aucun champ du formulaire n'a changé : on garde les saisies), `adopter` (la fiche
+ * a changé et le formulaire n'a aucune saisie non enregistrée : on le recrée depuis elle), `perimee`
+ * (la fiche a changé et le formulaire a des saisies non enregistrées : on les garde, mais elles
+ * visent peut-être des lignes disparues, l'enregistrement est suspendu jusqu'à décision).
+ */
+export function suiteRelecture(e: {
+	base: FicheTiers;
+	nouvelle: FicheTiers;
+	/** Formulaire tel que `base` l'a rendu. */
+	avant: FormulaireFiche;
+	/** Formulaire tel que l'utilisateur l'a laissé. */
+	courant: FormulaireFiche;
+}): SuiteRelecture {
+	if (!formulaireModifie(e.base, e.nouvelle)) return 'identique';
+	return corpsModification(e.avant, e.courant) === null ? 'adopter' : 'perimee';
+}
+
+/**
+ * Les coordonnées bancaires relues diffèrent-elles de celles affichées ? Si oui, la section est
+ * recréée (ses lignes citent des identifiants que le serveur a peut-être effacés) ; sinon les
+ * saisies non enregistrées sont conservées.
+ */
+export function bancairesChanges(
+	avant: Resultat<ComptesBancairesTiers> | null,
+	apres: Resultat<ComptesBancairesTiers> | null
+): boolean {
+	if (avant === null || apres === null) return avant !== apres;
+	if (avant.ok && apres.ok) {
+		return comptesChanges(lignesComptes(avant.valeur.comptes), lignesComptes(apres.valeur.comptes));
+	}
+	if (!avant.ok && !apres.ok) return avant.erreur.statut !== apres.erreur.statut;
+	return true;
 }
 
 // --- Coordonnées bancaires ---------------------------------------------------------------------

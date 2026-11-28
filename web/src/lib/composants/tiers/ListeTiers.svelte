@@ -2,7 +2,7 @@
 	Liste paginée des tiers du dossier. L'API pagine par curseur et ne cherche ni ne filtre : la
 	recherche (code ou nom) et les filtres (actif ou archivé, type) portent sur les tiers déjà
 	chargés, et le bouton « Charger les tiers suivants » lit la page suivante. Jamais « tout charger ».
-	Colonnes d'après Tryton (`party_tree.xml:5-7` : code, nom) et Odoo (`res_partner_views.xml:14-30`
+	Colonnes d'après Tryton (`party_tree.xml:5-7` : code, nom) et Odoo (`res_partner_views.xml:19-30`
 	et filtre « Archivé » `:330`) ; type et compte collectif : choix Sigma. Le filtre ne va pas dans
 	l'adresse : aucune valeur personnelle dans l'URL.
 -->
@@ -43,6 +43,19 @@
 
 	let filtre = $state<FiltreTiers>({ ...FILTRE_PAR_DEFAUT });
 	const visibles = $derived(filtrerTiers(vue.tiers, filtre));
+	// Texte annoncé aux lecteurs d'écran, mis à jour 800 ms après le dernier changement (le compte
+	// visible, lui, suit chaque frappe, sans région `aria-live`).
+	let annonce = $state('');
+	let premiereAnnonce = true;
+	$effect(() => {
+		const texte = `${visibles.length} tiers affiché(s) sur ${vue.tiers.length} chargé(s).`;
+		if (premiereAnnonce) {
+			premiereAnnonce = false;
+			return;
+		}
+		const minuteur = setTimeout(() => (annonce = texte), 800);
+		return () => clearTimeout(minuteur);
+	});
 	const filtreActif = $derived(
 		filtre.recherche.trim() !== '' || filtre.statut !== 'actifs' || filtre.type !== ''
 	);
@@ -77,7 +90,9 @@
 	</div>
 </form>
 
-<p class="aide" role="status" aria-live="polite">
+<!-- Annonce différée : une phrase par pause de frappe, jamais une par touche. -->
+<p class="sr-only" role="status">{annonce}</p>
+<p class="aide">
 	{visibles.length} tiers affiché(s) sur {vue.tiers.length} chargé(s){vue.suite !== null
 		? ' ; d’autres restent à charger'
 		: ''}. L’API ne cherche pas côté serveur : la recherche et les filtres portent sur les tiers

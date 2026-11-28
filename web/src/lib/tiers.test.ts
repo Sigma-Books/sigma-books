@@ -3,12 +3,19 @@ import { beforeEach, describe, it } from 'node:test';
 import { ErreurApi, traduireReponse } from './api/erreurs.ts';
 import type { PackPays } from './api/pays.ts';
 import type { Compte } from './api/referentiel.ts';
-import type { EnteteTiers, FicheTiers } from './api/tiers.ts';
+import type { Resultat } from './api/resultat.ts';
+import {
+	TYPES_TIERS,
+	type ComptesBancairesTiers,
+	type EnteteTiers,
+	type FicheTiers
+} from './api/tiers.ts';
 import type { Uuid } from './api/types.ts';
 import { fixerLangue } from './i18n/index.ts';
 import {
 	actionPossiblementFaite,
 	adresseVide,
+	bancairesChanges,
 	candidatsFusion,
 	compteVide,
 	comptesChanges,
@@ -24,6 +31,7 @@ import {
 	filtrerTiers,
 	FILTRE_PAR_DEFAUT,
 	formulaireDepuis,
+	formulaireModifie,
 	formulaireVide,
 	libelleStatutTiers,
 	libelleTypeIdentifiant,
@@ -33,6 +41,7 @@ import {
 	messageProbleme,
 	messageTiers,
 	normaliserRecherche,
+	suiteRelecture,
 	typesIdentifiantsBancaires,
 	typesIdentifiantsLegaux,
 	typesProposes
@@ -526,5 +535,73 @@ describe('messages', () => {
 			assert.ok(!m.startsWith('tiers.') && !m.includes('{'), code);
 		}
 		assert.match(messageAvertissement({ code: 'futur' }, types), /ne sait pas expliquer/);
+	});
+});
+
+describe('types proposés', () => {
+	it('le type « autre » n’est pas proposé : aucun compte ne l’admet en L2', () => {
+		assert.deepEqual([...TYPES_TIERS], ['client', 'fournisseur', 'salarie', 'associe']);
+		// Un tiers existant de ce type reste affiché avec son libellé.
+		assert.equal(libelleTypeTiers('autre'), 'Autre');
+	});
+});
+
+describe('relecture de la fiche après une action sensible', () => {
+	const base = FICHE;
+	const efface: FicheTiers = { ...FICHE, identifiants: [], adresses: [], contacts: [] };
+
+	it('un changement hors formulaire (archivage, avertissements) ne touche pas aux saisies', () => {
+		const archivee: FicheTiers = {
+			...FICHE,
+			actif: false,
+			motif_archivage: 'x',
+			avertissements: []
+		};
+		assert.equal(formulaireModifie(base, archivee), false);
+		const avant = formulaireDepuis(base);
+		const courant = formulaireDepuis(base);
+		courant.nom = 'Saisie en cours';
+		assert.equal(suiteRelecture({ base, nouvelle: archivee, avant, courant }), 'identique');
+	});
+
+	it('données effacées et formulaire intact : il est recréé depuis la fiche relue', () => {
+		assert.equal(formulaireModifie(base, efface), true);
+		const avant = formulaireDepuis(base);
+		assert.equal(
+			suiteRelecture({ base, nouvelle: efface, avant, courant: formulaireDepuis(base) }),
+			'adopter'
+		);
+	});
+
+	it('données effacées et saisies non enregistrées : saisies gardées, fiche périmée', () => {
+		const avant = formulaireDepuis(base);
+		const courant = formulaireDepuis(base);
+		courant.contacts[0]!.valeur = 'autre@b.example';
+		assert.equal(suiteRelecture({ base, nouvelle: efface, avant, courant }), 'perimee');
+		// Des blancs seuls ne sont pas une saisie.
+		const blancs = formulaireDepuis(base);
+		blancs.nom = ` ${blancs.nom} `;
+		assert.equal(suiteRelecture({ base, nouvelle: efface, avant, courant: blancs }), 'adopter');
+	});
+
+	const ok = (comptes: ComptesBancairesTiers['comptes']): Resultat<ComptesBancairesTiers> => ({
+		ok: true,
+		valeur: { id: U(1), comptes, avertissements: [] }
+	});
+	const compte = { id: U(20), type: 'IBAN', numero: 'N-1', etablissement: null, devise: null };
+
+	it('les coordonnées effacées par le serveur font recréer la section ; sinon rien ne change', () => {
+		assert.equal(bancairesChanges(ok([compte]), ok([])), true);
+		assert.equal(bancairesChanges(ok([compte]), ok([{ ...compte }])), false);
+		assert.equal(bancairesChanges(ok([compte]), ok([{ ...compte, numero: 'N-2' }])), true);
+		assert.equal(bancairesChanges(null, null), false);
+		assert.equal(bancairesChanges(null, ok([])), true);
+		const refus = (statut: number): Resultat<ComptesBancairesTiers> => ({
+			ok: false,
+			erreur: new ErreurApi('interdit', statut)
+		});
+		assert.equal(bancairesChanges(refus(403), refus(403)), false);
+		assert.equal(bancairesChanges(refus(403), refus(404)), true);
+		assert.equal(bancairesChanges(ok([]), refus(403)), true);
 	});
 });

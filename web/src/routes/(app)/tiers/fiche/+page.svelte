@@ -24,6 +24,7 @@
 		ROLES_TIERS_FICHE
 	} from '#lib/contexte-dossier.ts';
 	import {
+		bancairesChanges,
 		libelleStatutTiers,
 		libelleTypeTiers,
 		typesIdentifiantsBancaires,
@@ -41,12 +42,15 @@
 	let bancaires = $derived<Resultat<ComptesBancairesTiers> | null>(
 		data.contenu?.ok ? data.contenu.valeur.valeur.bancaires : null
 	);
-	/** Change quand la fiche est remplacée : le formulaire est alors recréé depuis la nouvelle fiche. */
-	let revision = $state(0);
+	/**
+	 * Change quand les coordonnées relues diffèrent de celles affichées (l'anonymisation les efface) :
+	 * la section est alors recréée, jamais enregistrée avec des identifiants disparus. Le formulaire
+	 * de la fiche, lui, décide seul s'il peut être recréé sans perdre de saisies.
+	 */
+	let revisionBancaires = $state(0);
 
-	function appliquer(nouvelle: FicheTiers, remonter: boolean): void {
+	function appliquer(nouvelle: FicheTiers): void {
 		fiche = nouvelle;
-		if (remonter) revision += 1;
 	}
 
 	/** Relit la fiche et les coordonnées après une action sensible (efface des données). */
@@ -61,8 +65,8 @@
 				: null
 		]);
 		fiche = nouvelle;
+		if (bancairesChanges(bancaires, comptes)) revisionBancaires += 1;
 		bancaires = comptes;
-		revision += 1;
 	}
 </script>
 
@@ -122,7 +126,7 @@
 			/>
 		{/if}
 
-		{#key `${fiche?.id ?? 'nouveau'}:${revision}`}
+		{#key fiche?.id ?? 'nouveau'}
 			<FormulaireFiche
 				cabinet={contexte.cabinet}
 				dossier={contexte.dossier}
@@ -134,12 +138,12 @@
 				peutModifier={fiche === null
 					? ROLES_TIERS_CREATION.includes(role)
 					: ROLES_TIERS_FICHE.includes(role)}
-				onenregistre={(f) => appliquer(f, false)}
+				onenregistre={appliquer}
 			/>
 		{/key}
 
 		{#if fiche}
-			{#key fiche.id}
+			{#key `${fiche.id}:${revisionBancaires}`}
 				<ComptesBancaires
 					cabinet={contexte.cabinet}
 					dossier={contexte.dossier}
@@ -155,7 +159,7 @@
 				{fiche}
 				regional={contexte.regional}
 				peutModifier={ROLES_TIERS_FICHE.includes(role)}
-				onmaj={(f) => appliquer(f, false)}
+				onmaj={appliquer}
 			/>
 			{#if ROLES_TIERS_ADMINISTRATION.includes(role)}
 				<h2>Actions réservées à l’administrateur</h2>

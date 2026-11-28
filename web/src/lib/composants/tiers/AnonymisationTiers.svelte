@@ -67,6 +67,18 @@
 		titreConfirmation?.focus();
 	}
 
+	async function retourSaisie(): Promise<void> {
+		action.retour();
+		await tick();
+		document.getElementById('titre-anonymisation')?.focus();
+	}
+
+	async function fermer(): Promise<void> {
+		action.recommencer();
+		await tick();
+		document.getElementById('titre-anonymisation')?.focus();
+	}
+
 	async function lancer(): Promise<void> {
 		if (!valide) return;
 		await action.confirmer();
@@ -76,7 +88,7 @@
 </script>
 
 <section aria-labelledby="titre-anonymisation">
-	<h2 id="titre-anonymisation">Anonymisation</h2>
+	<h2 id="titre-anonymisation" tabindex="-1">Anonymisation</h2>
 	<div class="message message-avertissement" role="note">
 		<p><strong>Opération irréversible.</strong> {traduire('tiers.anonymisation.explication')}</p>
 	</div>
@@ -101,9 +113,7 @@
 				</p>
 			</div>
 		{/if}
-		<button type="button" class="bouton bouton-secondaire" onclick={() => action.recommencer()}>
-			Fermer
-		</button>
+		<button type="button" class="bouton bouton-secondaire" onclick={fermer}> Fermer </button>
 	{:else if vue.phase === 'confirmation'}
 		<div class="message message-erreur" role="alert">
 			<p id="titre-confirmation-anonymisation" tabindex="-1" bind:this={titreConfirmation}>
@@ -148,7 +158,7 @@
 				type="button"
 				class="bouton bouton-secondaire"
 				disabled={vue.enCours}
-				onclick={() => action.retour()}
+				onclick={retourSaisie}
 			>
 				Annuler
 			</button>

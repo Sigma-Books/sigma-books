@@ -26,7 +26,8 @@
 	} from '#lib/api/tiers.ts';
 	import type { Uuid } from '#lib/api/types.ts';
 	import { api } from '#lib/application.ts';
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
+	import { traduire } from '#lib/i18n/index.ts';
 	import {
 		adresseVide,
 		BORNES,
@@ -42,6 +43,7 @@
 		libelleTypeTiers,
 		messageProbleme,
 		messageTiers,
+		suiteRelecture,
 		typesProposes,
 		type FormulaireFiche
 	} from '#lib/tiers.ts';
@@ -83,6 +85,11 @@
 	// Baseline de la modification : la fiche telle que le serveur l'a rendue.
 	let avant = $state.raw<FormulaireFiche>(depart());
 	let formulaire = $state<FormulaireFiche>(depart());
+	// Fiche dont `avant` et `formulaire` sont partis ; une fiche reçue ensuite (relecture après une
+	// action sensible) ne remplace jamais des saisies non enregistrées.
+	const ficheInitiale = (): FicheTiers | null => fiche;
+	let base = $state.raw<FicheTiers | null>(ficheInitiale());
+	let perimee = $state(false);
 	let tente = $state(false);
 	let enCours = $state(false);
 	let erreur = $state<ErreurApi | null>(null);
@@ -90,6 +97,41 @@
 	let rienAEnregistrer = $state(false);
 	let formDom = $state<HTMLFormElement>();
 	let zoneMessage = $state<HTMLElement>();
+
+	$effect(() => {
+		const nouvelle = fiche;
+		untrack(() => {
+			if (nouvelle === null || base === null || nouvelle === base) return;
+			const suite = suiteRelecture({
+				base,
+				nouvelle,
+				avant,
+				courant: $state.snapshot(formulaire)
+			});
+			if (suite === 'perimee') {
+				perimee = true;
+				return;
+			}
+			base = nouvelle;
+			if (suite === 'adopter') recharger();
+		});
+	});
+
+	/** Repart de la fiche reçue : les saisies non enregistrées sont abandonnées. */
+	function recharger(): void {
+		if (fiche === null) return;
+		base = fiche;
+		avant = formulaireDepuis(fiche);
+		formulaire = formulaireDepuis(fiche);
+		perimee = false;
+		tente = false;
+	}
+
+	const typesOfferts = $derived<readonly string[]>(
+		formulaire.type === '' || (TYPES_TIERS as readonly string[]).includes(formulaire.type)
+			? TYPES_TIERS
+			: [...TYPES_TIERS, formulaire.type]
+	);
 
 	const problemes = $derived(tente ? diagnostiquerFiche(formulaire, creation) : []);
 	const messagesDe = (champ: string): string[] =>
@@ -135,7 +177,7 @@
 
 	async function enregistrer(evenement: SubmitEvent): Promise<void> {
 		evenement.preventDefault();
-		if (enCours || !peutModifier) return;
+		if (enCours || !peutModifier || perimee) return;
 		tente = true;
 		erreur = null;
 		succes = false;
@@ -164,6 +206,7 @@
 				const modifiee = await modifierTiers(api, cabinet, dossier, fiche.id, corps);
 				const nouveau = formulaireDepuis(modifiee);
 				avant = nouveau;
+				base = modifiee;
 				formulaire = formulaireDepuis(modifiee);
 				tente = false;
 				succes = true;
@@ -183,8 +226,9 @@
 	<h2 id="titre-fiche">{creation ? 'Nouveau tiers' : 'Fiche'}</h2>
 	{#if creation}
 		<p class="aide">
-			Le code, le type et le compte collectif sont fixés ici ; les identifiants légaux, adresses,
-			moyens de contact et coordonnées bancaires s’ajoutent sur la fiche une fois le tiers créé.
+			Le code est définitif ; le type et le compte collectif restent modifiables ensuite (ils ne
+			valent que pour les écritures futures). Les identifiants légaux, adresses, moyens de contact
+			et coordonnées bancaires s’ajoutent sur la fiche une fois le tiers créé.
 		</p>
 	{/if}
 
@@ -206,6 +250,15 @@
 			</div>
 		{/if}
 	</div>
+
+	{#if perimee}
+		<div class="message message-avertissement" role="alert">
+			<p>{traduire('tiers.fiche.perimee')}</p>
+			<button type="button" class="bouton bouton-secondaire" onclick={recharger}>
+				Recharger la fiche (abandonne mes saisies)
+			</button>
+		</div>
+	{/if}
 
 	{#if comptes === null}
 		<div class="message message-avertissement" role="alert">
@@ -274,7 +327,7 @@
 						bind:value={formulaire.type}
 					>
 						<option value="">Choisir…</option>
-						{#each TYPES_TIERS as t (t)}
+						{#each typesOfferts as t (t)}
 							<option value={t}>{libelleTypeTiers(t)}</option>
 						{/each}
 					</select>

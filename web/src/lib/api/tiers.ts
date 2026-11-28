@@ -14,8 +14,15 @@ import type { ClientApi } from './client.ts';
 import { curseurOuNul, estId, estObjet, tableauDe, type Objet } from './gardes.ts';
 import type { Garde, Uuid } from './types.ts';
 
-/** Types de tiers du serveur (`TypeTiers::nom`), dans l'ordre d'affichage. */
-export const TYPES_TIERS = ['client', 'fournisseur', 'salarie', 'associe', 'autre'] as const;
+/**
+ * Types de tiers **proposés** à la création, à la modification et au filtre, dans l'ordre
+ * d'affichage. Le type `autre` existe côté serveur (`TypeTiers::nom`) mais n'est pas offert : aucun
+ * compte ne l'admet en L2 (marques `tiers` de `crates/syscohada/data/comptes.toml` : fournisseur
+ * fiche 40, client 41, salarie 42, associe 46 ; test `crates/syscohada/src/tests.rs:556-560`, « aucun
+ * compte n'admet le type autre »), donc le serveur refuserait toute fiche de ce type. L'API exposera
+ * les types admis par compte (PR serveur à venir) : cette liste en sera alors tirée.
+ */
+export const TYPES_TIERS = ['client', 'fournisseur', 'salarie', 'associe'] as const;
 
 /** Types de moyens de contact (`TYPES_CONTACT` du serveur ; Tryton `contact_mechanism.py`). */
 export const TYPES_CONTACT = [

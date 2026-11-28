@@ -521,6 +521,12 @@ export const fr = {
 		'La fusion est un lien : les écritures déjà validées ne sont pas réécrites et gardent le tiers d’origine, qui fait partie de leur contenu protégé. Le tiers source est archivé ; les lettrages, l’échéancier et les éditions lisent désormais, pour ses lignes, le tiers cible. La fusion ne se supprime pas : elle se défait par une rupture, enregistrée à la suite. Les deux tiers doivent avoir le même type et le même compte collectif, et un tiers déjà fusionné ne peut pas être fusionné à nouveau.',
 	'tiers.fusion.rupture_explication':
 		'Défait la fusion en cours dont ce tiers est la source : ses lignes redeviennent lues sous son propre nom. La rupture est enregistrée à la suite de la fusion, qui reste dans l’historique. Le serveur la refuse si un lettrage depuis la fusion associe des lignes de la source à celles de la cible.',
+	'tiers.fusion.rupture_effets':
+		'Effets : ce tiers est de nouveau lu sous son propre nom dans les lettrages, l’échéancier et les éditions. Il reste archivé : la rupture ne le désarchive pas (désarchivez-le ensuite si besoin). Aucune écriture n’est modifiée ; la rupture est enregistrée à la suite de la fusion, qui reste dans l’historique.',
+	'tiers.fusion.rupture_faite':
+		'Fusion rompue : ce tiers est de nouveau lu sous son propre nom. Il reste archivé : désarchivez-le dans la section « Archivage » si besoin.',
+	'tiers.fiche.perimee':
+		'La fiche a changé sur le serveur (par exemple après une anonymisation) alors que vous aviez des saisies non enregistrées. Elles sont conservées, mais l’enregistrement est suspendu : elles peuvent viser des lignes disparues. Recopiez ce que vous voulez garder, puis rechargez la fiche.',
 	'tiers.fusion.reauth_annulee': 'Action annulée : la ré-authentification n’a pas eu lieu.',
 	'tiers.fusion.incertaine':
 		'Le serveur a répondu, mais sa réponse est illisible : la fusion a peut-être été faite. Rechargez la fiche avant de recommencer.',

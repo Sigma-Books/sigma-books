@@ -101,8 +101,15 @@
 	const problemeMotif = $derived(tente ? diagnostiquerMotif(motif) : null);
 	const problemeRupture = $derived(tenteRupture ? diagnostiquerMotif(motifRupture) : null);
 
+	/** Amène le focus sur un élément (après un changement d'écran, le bouton cliqué a disparu). */
+	async function focaliser(id: string): Promise<void> {
+		await tick();
+		document.getElementById(id)?.focus();
+	}
+
 	async function chercherCibles(): Promise<void> {
 		candidatsDemandes = true;
+		await focaliser('fusion-recherche');
 		await chargeur.charger();
 	}
 
@@ -126,6 +133,27 @@
 		tenteRupture = true;
 		if (diagnostiquerMotif(motifRupture) !== null) return;
 		rupture.preparer();
+		await focaliser('rupture-confirmation');
+	}
+
+	async function modifierFusion(): Promise<void> {
+		fusion.retour();
+		await focaliser('fusion-motif');
+	}
+
+	async function modifierRupture(): Promise<void> {
+		rupture.retour();
+		await focaliser('rupture-motif');
+	}
+
+	async function autreFusion(): Promise<void> {
+		fusion.recommencer();
+		await focaliser('titre-fusion');
+	}
+
+	async function fermerRupture(): Promise<void> {
+		rupture.recommencer();
+		await focaliser('titre-rupture');
 	}
 
 	async function lancerRupture(): Promise<void> {
@@ -136,7 +164,7 @@
 </script>
 
 <section aria-labelledby="titre-fusion">
-	<h2 id="titre-fusion">Fusion avec un autre tiers</h2>
+	<h2 id="titre-fusion" tabindex="-1">Fusion avec un autre tiers</h2>
 	<p class="aide">{traduire('tiers.fusion.explication')}</p>
 
 	<MessagesAction
@@ -170,7 +198,7 @@
 				{dossier}
 			/>
 		{/if}
-		<button type="button" class="bouton bouton-secondaire" onclick={() => fusion.recommencer()}>
+		<button type="button" class="bouton bouton-secondaire" onclick={autreFusion}>
 			Faire une autre fusion
 		</button>
 	{:else if vueFusion.phase === 'confirmation' && cible !== null}
@@ -205,7 +233,7 @@
 				type="button"
 				class="bouton bouton-secondaire"
 				disabled={vueFusion.enCours}
-				onclick={() => fusion.retour()}
+				onclick={modifierFusion}
 			>
 				Modifier
 			</button>
@@ -290,7 +318,7 @@
 </section>
 
 <section aria-labelledby="titre-rupture">
-	<h2 id="titre-rupture">Rompre la fusion de ce tiers</h2>
+	<h2 id="titre-rupture" tabindex="-1">Rompre la fusion de ce tiers</h2>
 	<p class="aide">{traduire('tiers.fusion.rupture_explication')}</p>
 
 	<MessagesAction
@@ -305,15 +333,16 @@
 	{#if vueRupture.phase === 'fait'}
 		{#if vueRupture.resultat}
 			<div class="message message-succes" role="status">
-				<p>Fusion rompue : ce tiers est de nouveau lu sous son propre nom.</p>
+				<p>{traduire('tiers.fusion.rupture_faite')}</p>
 			</div>
 		{/if}
-		<button type="button" class="bouton bouton-secondaire" onclick={() => rupture.recommencer()}>
-			Fermer
-		</button>
+		<button type="button" class="bouton bouton-secondaire" onclick={fermerRupture}> Fermer </button>
 	{:else if vueRupture.phase === 'confirmation'}
 		<div class="message message-avertissement" role="alert">
-			<p><strong>Confirmer la rupture de la fusion de ce tiers.</strong></p>
+			<p id="rupture-confirmation" tabindex="-1">
+				<strong>Confirmer la rupture de la fusion de ce tiers.</strong>
+			</p>
+			<p>{traduire('tiers.fusion.rupture_effets')}</p>
 			<p>Motif : <bdi>{motifRupture.trim()}</bdi></p>
 		</div>
 		<div class="barre-actions">
@@ -324,7 +353,7 @@
 				type="button"
 				class="bouton bouton-secondaire"
 				disabled={vueRupture.enCours}
-				onclick={() => rupture.retour()}
+				onclick={modifierRupture}
 			>
 				Modifier
 			</button>
