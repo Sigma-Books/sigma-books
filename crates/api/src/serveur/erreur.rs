@@ -264,14 +264,20 @@ pub enum MotifConflit {
     /// Anonymisation d'un tiers dont le solde n'est pas nul sur un compte (ADR 0031 point 7 ;
     /// Tryton `account/party.py:364-370`).
     TiersSoldeNonNul,
-    /// Anonymisation avant la fin de la rétention qui suit la dernière écriture du tiers
-    /// (ADR 0031 point 7, plan B6 ; ADR 0030 §5).
+    /// Anonymisation complète avant la fin de la rétention qui suit la dernière écriture du tiers
+    /// (ADR 0031 point 7 et amendement du 2026-11-28 ; ADR 0030 §5).
     AnonymisationDelaiNonEcoule,
+    /// Rupture d'une fusion qu'un lettrage non rompu utilise (lignes de la source lettrées avec
+    /// des lignes de la cible ; ADR 0031 point 6).
+    FusionNonRompable,
+    /// Anonymisation d'un tiers dont une échéance saisie reste ouverte (ADR 0031 point 7,
+    /// amendement du 2026-11-28 ; Tryton `account_invoice/party.py:80-97`).
+    TiersEcheanceOuverte,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 59] = [
+    pub const TOUS: [Self; 61] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -331,6 +337,8 @@ impl MotifConflit {
         Self::TiersNonArchive,
         Self::TiersSoldeNonNul,
         Self::AnonymisationDelaiNonEcoule,
+        Self::FusionNonRompable,
+        Self::TiersEcheanceOuverte,
     ];
 
     /// Code du corps de la réponse.
@@ -396,6 +404,8 @@ impl MotifConflit {
             Self::TiersNonArchive => "tiers_non_archive",
             Self::TiersSoldeNonNul => "tiers_solde_non_nul",
             Self::AnonymisationDelaiNonEcoule => "anonymisation_delai_non_ecoule",
+            Self::FusionNonRompable => "fusion_non_rompable",
+            Self::TiersEcheanceOuverte => "tiers_echeance_ouverte",
         }
     }
 }

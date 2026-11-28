@@ -28,7 +28,8 @@ pub fn corps(cas: api::serveur::routes::tiers::Cas) -> &'static str {
         // ces corps. Les cas métier sont dans `tests/tiers_fusion.rs`.
         Cas::Fusionner => r#"{"cible":"00000000-0000-4000-8000-000000000000","motif":"Doublon"}"#,
         Cas::RompreFusion => r#"{"motif":"Fusion par erreur"}"#,
-        Cas::Desarchiver | Cas::Anonymiser => "{}",
+        Cas::Desarchiver => "{}",
+        Cas::Anonymiser => r#"{"etape":"contact"}"#,
         Cas::Lister | Cas::Lire | Cas::LireComptesBancaires => "",
     }
 }

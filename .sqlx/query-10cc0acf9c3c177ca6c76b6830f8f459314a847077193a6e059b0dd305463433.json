@@ -1,15 +1,15 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT tiers_id FROM tiers_anonymisation WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = ANY($3) ORDER BY tiers_id",
+  "query": "SELECT tiers_id AS \"tiers!\" FROM tiers_resolu\n           WHERE cabinet_id = $1 AND dossier_id = $2 AND resolu_id = $3\n           ORDER BY tiers_id",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "tiers_id",
+        "name": "tiers!",
         "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "tiers_anonymisation",
+            "table": "tiers_resolu",
             "name": "tiers_id"
           }
         }
@@ -19,12 +19,12 @@
       "Left": [
         "Uuid",
         "Uuid",
-        "UuidArray"
+        "Uuid"
       ]
     },
     "nullable": [
-      false
+      true
     ]
   },
-  "hash": "e621cbdc9882790b6c8cf589f930dbbebca7fd5e2af76ed36cc61f9ea74206cc"
+  "hash": "10cc0acf9c3c177ca6c76b6830f8f459314a847077193a6e059b0dd305463433"
 }

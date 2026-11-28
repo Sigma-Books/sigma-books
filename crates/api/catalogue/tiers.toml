@@ -7,7 +7,8 @@
 # forme exacte, dossier en contexte), de régime « configuration modifiable et journalisée » (C du
 # plan) : ni ajout seul, ni fonction `SECURITY DEFINER`.
 #
-# PR 7b (`0505`, `0506`) : trois tables de dossier ordinaires (RLS forcée, politique de la forme
+# PR 7b (`0505`, `0506` ; `0595` remplace seulement la fonction `lettrage_lien_controle` de `0520`,
+# ordinaire, sans `SECURITY DEFINER`) : trois tables de dossier ordinaires (RLS forcée, politique de la forme
 # exacte) en ajout seul, ci-dessous. Les vues `tiers_fusion_active` et `tiers_resolu` sont en
 # `security_invoker` ; la fonction de déclencheur `tiers_fusion_profondeur` est ordinaire (droits de
 # l'appelant, sous RLS), sans `SECURITY DEFINER`, `EXECUTE` retiré à PUBLIC.
@@ -30,6 +31,6 @@ pour le rôle applicatif."""
 [[ajout_seul]]
 nom = "tiers_anonymisation"
 justification = """
-Trace d'anonymisation d'un tiers (ADR 0031 point 7, plan B6, migration 0506) : tiers, instant, \
-auteur, aucune donnée personnelle ; l'anonymisation est irréversible. Ni UPDATE ni DELETE pour le \
-rôle applicatif."""
+Trace d'anonymisation d'un tiers (ADR 0031 point 7 et amendement du 2026-11-28, migration 0506) : \
+tiers, étape (`contact`, `complete`), instant, auteur, aucune donnée personnelle ; chaque étape est \
+irréversible et inscrite une fois. Ni UPDATE ni DELETE pour le rôle applicatif."""

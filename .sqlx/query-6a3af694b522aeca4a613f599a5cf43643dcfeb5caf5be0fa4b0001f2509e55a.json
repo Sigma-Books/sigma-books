@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tiers SET motif_archivage = $4 WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3 AND motif_archivage IS NOT NULL AND motif_archivage <> $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6a3af694b522aeca4a613f599a5cf43643dcfeb5caf5be0fa4b0001f2509e55a"
+}

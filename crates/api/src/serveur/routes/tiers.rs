@@ -38,20 +38,30 @@
 //! `fusion_chainee` : la cible est source, ou la source est déjà source ou cible d'une fusion non
 //! rompue). Comme Tryton (`party/party.py:1191-1216`), un **avertissement** si les noms ou les
 //! identifiants légaux diffèrent. `…/fusion/rupture` `{motif}` défait la fusion non rompue de la
-//! source par une ligne de rupture (aucune : 409 `aucun_changement`). Les lettrages, l'échéancier
-//! et les éditions lisent le tiers **résolu** ([`crate::base::tiers::resoudre`], vue
-//! `tiers_resolu`).
+//! source par une ligne de rupture (aucune : 409 `aucun_changement` ; un lettrage non rompu lie
+//! des lignes de la source à des lignes de la cible : 409 `fusion_non_rompable`). Les lettrages,
+//! l'échéancier et les éditions lisent le tiers **résolu** ([`crate::base::tiers::resoudre`],
+//! `base::lettrage::tiers_resolus` et `tiers_rattaches`, vue `tiers_resolu`).
 //!
-//! # Anonymisation sous délai (ADR 0031 point 7, plan B6)
-//! `POST …/tiers/{tiers}/anonymisation` : le tiers et les sources de ses fusions non rompues
-//! (Tryton `party/party.py:1326-1334`) doivent être **archivés** (409 `tiers_non_archive` ;
-//! Tryton `:1380-1383`), de solde nul sur chaque compte (409 `tiers_solde_non_nul` ; Tryton
-//! `account/party.py:364-370`), et la date comptable de leur dernière écriture validée doit
-//! précéder la date du jour du dossier d'au moins la rétention du pack de son pays à cette date,
-//! relevée par le réglage d'instance (409 `anonymisation_delai_non_ecoule` ; ADR 0030 §5, choix
-//! Sigma de l'ADR 0031). Effet irréversible : nom et motif d'archivage remplacés par une mention
-//! fixe, identifiants, adresses, contacts et coordonnées bancaires supprimés ; la ligne du tiers,
-//! son code, son type et son compte collectif restent. Déjà fait : 409 `aucun_changement`.
+//! # Anonymisation en deux étapes (ADR 0031 point 7, amendement du 2026-11-28)
+//! `POST …/tiers/{tiers}/anonymisation` `{etape}` porte sur le tiers et les sources de ses
+//! fusions non rompues (Tryton `party/party.py:1326-1334`). Conditions des deux étapes (Tryton
+//! `Erase`) : tous **archivés** (409 `tiers_non_archive` ; `:1380-1383`), solde nul sur chaque
+//! compte (409 `tiers_solde_non_nul` ; `account/party.py:364-370`), aucune échéance saisie encore
+//! ouverte (409 `tiers_echeance_ouverte` ; `account_invoice/party.py:80-97`,
+//! `account_payment/party.py:208-222`).
+//! - `contact` (« effacement des données de contact »), disponible tout de suite : adresses,
+//!   moyens de contact, coordonnées bancaires supprimés, motif d'archivage remplacé (VP17) ; le
+//!   nom et les identifiants légaux restent (ils figurent sur les pièces justificatives conservées
+//!   dix ans, AUDCIF art. 24).
+//! - `complete` (« anonymisation complète ») : en plus, nom remplacé par une mention fixe et
+//!   identifiants légaux supprimés, seulement si la dernière écriture validée précède la date du
+//!   jour du dossier d'au moins la rétention du pack de son pays à cette date, relevée par le
+//!   réglage d'instance (409 `anonymisation_delai_non_ecoule` ; ADR 0030 §5).
+//!
+//! La ligne du tiers, son code, son type et son compte collectif restent toujours ; aucune
+//! écriture n'est touchée. Chaque étape est irréversible et inscrite une fois
+//! (`tiers_anonymisation`) ; déjà faite : 409 `aucun_changement`.
 //!
 //! Fusion, rupture et anonymisation : **administrateur** et session **fraîche** (Cedar
 //! `l3-c6-fusion-anonymisation-tiers` et `invariant-reauthentification`) ; le rôle est relu en
@@ -89,8 +99,8 @@ use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
 use crate::base::referentiel::TypeTiers;
 use crate::base::taches::{SujetNotification, notifier};
 use crate::base::tiers::{
-    self, Adresse, CompteBancaire, Contact, EnteteTiers, ErreurTiers, FicheTiers, NouveauTiers,
-    Operation,
+    self, Adresse, CompteBancaire, Contact, EnteteTiers, ErreurTiers, EtapeAnonymisation,
+    FicheTiers, NouveauTiers, Operation,
 };
 use crate::contexte_dossier::{
     IDENTIFIANTS_MAX, VALEUR_IDENTIFIANT_MAX, a_un_caractere_interdit, texte_borne,
@@ -582,6 +592,14 @@ struct CorpsFusion {
 #[serde(deny_unknown_fields)]
 struct CorpsRupture {
     motif: String,
+}
+
+/// Corps de l'anonymisation : l'étape, `contact` ou `complete` (ADR 0031 point 7, amendement du
+/// 2026-11-28) ; aucun passage en force.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpsAnonymisation {
+    etape: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1564,6 +1582,7 @@ struct VueFusion {
 #[derive(Debug, Serialize)]
 struct VueAnonymisation {
     id: String,
+    etape: &'static str,
     anonymises: Vec<String>,
 }
 
@@ -1716,6 +1735,11 @@ async fn rompre_fusion(
     let Some(fusion) = fusion_de(tiers::fusions_actives(tx, source).await?) else {
         return Err(aucun_changement());
     };
+    // Un lettrage non rompu qui associe des lignes de la source à des lignes de la cible n'a pu se
+    // faire que par la fusion : elle ne se rompt pas (ADR 0031 point 6).
+    if tiers::fusion_lettree(tx, source, fusion.cible).await? {
+        return Err(conflit(MotifConflit::FusionNonRompable));
+    }
     let id = Uuid::new_v4();
     tiers::rompre(tx, id, fusion.id, &motif, garde.utilisateur().uuid()).await?;
     let mut t = trace(dossier.id(), "tiers_fusion_rupture", id);
@@ -1759,7 +1783,8 @@ async fn anonymiser(
     dossier: &DossierAutorise,
     requete: &Requete<'_>,
 ) -> Result<Resultat, ErreurApi> {
-    corps::<CorpsVide>(requete.corps)?;
+    let c: CorpsAnonymisation = corps(requete.corps)?;
+    let etape = EtapeAnonymisation::parse(&c.etape).ok_or(ErreurApi::RequeteInvalide)?;
     let id = id_chemin(requete.chemin, "tiers")?;
     // Ensemble verrouillé (par identifiant croissant) puis relu : une fusion concurrente qui le
     // change fait recommencer.
@@ -1776,16 +1801,19 @@ async fn anonymiser(
         }
     }
     let groupe = groupe.ok_or(ErreurApi::Interne(CategorieErreur::Donnee))?;
-    let deja = tiers::anonymises(tx, &groupe).await?;
+    // Chaque étape est irréversible et faite une fois : l'étape demandée déjà faite pour tout
+    // l'ensemble ne change rien.
+    let faites = tiers::etapes_faites(tx, &groupe).await?;
+    let fait = |t: Uuid, e: EtapeAnonymisation| faites.contains(&(t, e));
     let a_traiter: Vec<Uuid> = groupe
         .iter()
         .copied()
-        .filter(|t| !deja.contains(t))
+        .filter(|t| !fait(*t, etape))
         .collect();
     if a_traiter.is_empty() {
         return Err(aucun_changement());
     }
-    // Conditions cumulées (ADR 0031 point 7), sur le tiers et ses sources : archivés, ...
+    // Conditions des deux étapes, sur le tiers et ses sources (Tryton `Erase`) : archivés, ...
     for t in &groupe {
         let entete = tiers::lire_entete(tx, *t)
             .await?
@@ -1798,8 +1826,15 @@ async fn anonymiser(
     if !tiers::comptes_non_soldes(tx, &groupe).await?.is_empty() {
         return Err(conflit(MotifConflit::TiersSoldeNonNul));
     }
-    // ... rétention écoulée depuis la dernière écriture (aucune écriture : rien à conserver).
-    if let Some(derniere) = tiers::derniere_ecriture(tx, &groupe).await? {
+    // ... aucune échéance saisie encore ouverte ; ...
+    if tiers::echeances_ouvertes(tx, &groupe).await? > 0 {
+        return Err(conflit(MotifConflit::TiersEcheanceOuverte));
+    }
+    // ... et, pour l'anonymisation complète seulement, la rétention écoulée depuis la dernière
+    // écriture (aucune écriture : rien à conserver).
+    if etape == EtapeAnonymisation::Complete
+        && let Some(derniere) = tiers::derniere_ecriture(tx, &groupe).await?
+    {
         let registre = requete
             .fiscal
             .ok_or(ErreurApi::Interne(CategorieErreur::Donnee))?;
@@ -1819,14 +1854,29 @@ async fn anonymiser(
             return Err(conflit(MotifConflit::AnonymisationDelaiNonEcoule));
         }
     }
-    // Effet : une trace par tiers anonymisé, sans valeur (noms des tables touchées).
+    // Effet : une trace par tiers, sans valeur (étape, noms des tables touchées). L'étape
+    // complète comprend l'effacement des contacts (refait : une donnée ressaisie depuis la
+    // première étape est effacée aussi) et inscrit l'étape `contact` si elle manquait.
+    let auteur = garde.utilisateur().uuid();
     let mut traces = Vec::new();
     for t in &a_traiter {
-        let tables = tiers::anonymiser(tx, *t, garde.utilisateur().uuid()).await?;
+        let mut tables = tiers::effacer_contacts(tx, *t).await?;
+        if !fait(*t, EtapeAnonymisation::Contact) {
+            tiers::inscrire_etape(tx, *t, EtapeAnonymisation::Contact, auteur).await?;
+        }
+        if etape == EtapeAnonymisation::Complete {
+            for table in tiers::effacer_identite(tx, *t).await? {
+                if !tables.contains(&table) {
+                    tables.push(table);
+                }
+            }
+            tiers::inscrire_etape(tx, *t, EtapeAnonymisation::Complete, auteur).await?;
+        }
         let mut trace_t = trace(dossier.id(), "tiers", *t);
         trace_t
             .donnees
             .push(("operation", "anonymisation".to_owned()));
+        trace_t.donnees.push(("etape", etape.nom().to_owned()));
         trace_t.donnees.push(("tables", tables.join(",")));
         if *t != id {
             trace_t.donnees.push(("cible", id.to_string()));
@@ -1836,6 +1886,7 @@ async fn anonymiser(
     Ok(Resultat {
         reponse: Json(VueAnonymisation {
             id: id.to_string(),
+            etape: etape.nom(),
             anonymises: a_traiter.iter().map(Uuid::to_string).collect(),
         })
         .into_response(),
@@ -2123,6 +2174,7 @@ mod tests {
                 soumis_retenue: false,
                 motif_archivage: None,
                 archive_le: None,
+                condition_reglement: None,
             },
             identifiants: identifiants
                 .iter()
@@ -2197,8 +2249,15 @@ mod tests {
         assert!(corps::<CorpsFusion>(br#"{"motif":"Doublon"}"#).is_err());
         assert!(corps::<CorpsFusion>(br#"{"cible":"x","motif":"m","force":true}"#).is_err());
         assert!(corps::<CorpsRupture>(br#"{"motif":"Erreur"}"#).is_ok());
-        // Anonymisation : aucun passage en force (ADR 0031 point 7).
-        assert!(corps::<CorpsVide>(br#"{"force":true}"#).is_err());
+        // Anonymisation : une étape nommée, aucun passage en force (ADR 0031 point 7).
+        assert!(corps::<CorpsAnonymisation>(br#"{"etape":"contact"}"#).is_ok());
+        assert!(corps::<CorpsAnonymisation>(b"{}").is_err());
+        assert!(corps::<CorpsAnonymisation>(br#"{"etape":"complete","force":true}"#).is_err());
+        assert_eq!(
+            EtapeAnonymisation::parse("complete"),
+            Some(EtapeAnonymisation::Complete)
+        );
+        assert_eq!(EtapeAnonymisation::parse("tout"), None);
     }
 
     #[test]
