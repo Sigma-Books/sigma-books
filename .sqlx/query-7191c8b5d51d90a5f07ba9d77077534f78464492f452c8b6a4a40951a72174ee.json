@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tiers SET actif = false, motif_archivage = $4, archive_le = now(), archive_par = $5 WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3 AND actif",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7191c8b5d51d90a5f07ba9d77077534f78464492f452c8b6a4a40951a72174ee"
+}

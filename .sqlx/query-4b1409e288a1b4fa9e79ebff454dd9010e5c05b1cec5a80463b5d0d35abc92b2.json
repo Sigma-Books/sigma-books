@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT compte_numero FROM ecriture_validee_ligne WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = ANY($3) GROUP BY compte_numero HAVING sum(CASE WHEN sens = 'debit' THEN montant ELSE -montant END) <> 0 ORDER BY compte_numero",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "compte_numero",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee_ligne",
+            "name": "compte_numero"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4b1409e288a1b4fa9e79ebff454dd9010e5c05b1cec5a80463b5d0d35abc92b2"
+}

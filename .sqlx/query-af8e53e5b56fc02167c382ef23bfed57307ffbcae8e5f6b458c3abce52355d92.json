@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tiers SET nom = $4, motif_archivage = CASE WHEN archive_le IS NULL THEN NULL ELSE $5 END WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "af8e53e5b56fc02167c382ef23bfed57307ffbcae8e5f6b458c3abce52355d92"
+}

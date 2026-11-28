@@ -1,8 +1,12 @@
-//! Fiche des tiers en base (lot L3, PR 7a, L3-15 ; ADR 0031 ; migrations `0500` à `0504`).
+//! Fiche des tiers en base (lot L3, PR 7a, L3-15 ; PR 7b, L3-16 ; ADR 0031 ; migrations `0500` à
+//! `0506`).
 //!
 //! Seul module qui écrit dans `tiers` et ses tables de fiche (`tiers_identifiant`,
-//! `tiers_adresse`, `tiers_contact`, `tiers_compte_bancaire`). Les contrôles de forme et de pays
-//! sont faits par la route (`serveur::routes::tiers`) ; ici : persistance, verrous, doublons.
+//! `tiers_adresse`, `tiers_contact`, `tiers_compte_bancaire`), de fusion (`tiers_fusion`,
+//! `tiers_fusion_rupture`) et d'anonymisation (`tiers_anonymisation`), et seul lieu de la
+//! **résolution** du tiers d'une ligne ([`resoudre`], vue `tiers_resolu`). Les contrôles de forme
+//! et de pays sont faits par la route (`serveur::routes::tiers`) ; ici : persistance, verrous,
+//! doublons.
 //!
 //! # Verrous
 //! - **Création, désarchivage, changement de type ou de compte collectif** : verrou du référentiel (ligne `dossier` en `FOR NO KEY
@@ -1021,6 +1025,364 @@ pub async fn ecrire_compte_bancaire(
         }
     }
     Ok(())
+}
+
+// --- Fusion par lien et tiers résolu (PR 7b ; ADR 0031 point 6) ------------------------------
+
+/// Motif d'archivage posé sur la source d'une fusion (texte fixe, sans donnée personnelle ; le
+/// motif de la fusion reste dans `tiers_fusion`).
+pub const MOTIF_ARCHIVAGE_FUSION: &str = "Fusionné dans un autre tiers";
+
+/// Tiers **résolu** de `id` : la cible de la fusion non rompue dont il est la source, sinon
+/// lui-même ; `None` s'il n'est pas un tiers du dossier.
+///
+/// **Seule résolution** du tiers d'une ligne (ADR 0031 point 6 : « faite en un seul endroit,
+/// jamais recalculée par une édition ») : elle lit la vue `tiers_resolu` (migration `0505`). Une
+/// requête qui regroupe des lignes par tiers (lettrage, échéancier, éditions de L3) joint cette
+/// même vue (`JOIN tiers_resolu r ON r.cabinet_id = l.cabinet_id AND r.dossier_id = l.dossier_id
+/// AND r.tiers_id = l.tiers_id`, puis `r.resolu_id`) ; elle ne relit jamais `tiers_fusion`.
+/// Profondeur 1 : une cible n'est jamais source, la résolution s'arrête à un pas.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn resoudre(tx: &mut TransactionTenant, id: Uuid) -> Result<Option<Uuid>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query_scalar!(
+        r#"SELECT resolu_id AS "resolu!" FROM tiers_resolu
+           WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = $3"#,
+        cabinet,
+        dossier,
+        id,
+    )
+    .fetch_optional(tx.connexion())
+    .await?)
+}
+
+/// Fusion non rompue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FusionActive {
+    /// Identifiant de la fusion.
+    pub id: Uuid,
+    /// Tiers source (archivé, ses lignes ne sont pas réécrites).
+    pub source: Uuid,
+    /// Tiers cible (tiers résolu des lignes de la source).
+    pub cible: Uuid,
+}
+
+/// Fusions non rompues où le tiers `id` est source ou cible, par identifiant.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn fusions_actives(
+    tx: &mut TransactionTenant,
+    id: Uuid,
+) -> Result<Vec<FusionActive>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query!(
+        r#"SELECT id AS "id!", source_id AS "source!", cible_id AS "cible!"
+           FROM tiers_fusion_active
+           WHERE cabinet_id = $1 AND dossier_id = $2 AND (source_id = $3 OR cible_id = $3)
+           ORDER BY id"#,
+        cabinet,
+        dossier,
+        id,
+    )
+    .fetch_all(tx.connexion())
+    .await?
+    .into_iter()
+    .map(|l| FusionActive {
+        id: l.id,
+        source: l.source,
+        cible: l.cible,
+    })
+    .collect())
+}
+
+/// Verrouille les tiers `ids` du dossier en `FOR UPDATE`, **par identifiant croissant** (ordre
+/// des verrous de l'ADR 0032 point 8, place des « tiers ») ; rend ceux qui existent, triés.
+/// `FOR UPDATE` (et non `FOR NO KEY UPDATE`) : une ligne qui citerait l'un d'eux (`FOR KEY SHARE`
+/// par la clé étrangère) attend la fin de la fusion ou de l'anonymisation.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn verrouiller_ensemble(
+    tx: &mut TransactionTenant,
+    ids: &[Uuid],
+) -> Result<Vec<Uuid>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query_scalar!(
+        "SELECT id FROM tiers WHERE cabinet_id = $1 AND dossier_id = $2 AND id = ANY($3) \
+         ORDER BY id FOR UPDATE",
+        cabinet,
+        dossier,
+        ids,
+    )
+    .fetch_all(tx.connexion())
+    .await?)
+}
+
+/// Nouvelle fusion de `source` dans `cible`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NouvelleFusion<'a> {
+    /// Identifiant tiré par l'appelant.
+    pub id: Uuid,
+    /// Tiers source.
+    pub source: Uuid,
+    /// Tiers cible.
+    pub cible: Uuid,
+    /// Motif (texte court contrôlé par la route).
+    pub motif: &'a str,
+    /// Auteur.
+    pub auteur: Uuid,
+}
+
+/// Inscrit la fusion (ajout seul ; aucune ligne d'écriture n'est réécrite) et archive la source
+/// si elle est active ([`MOTIF_ARCHIVAGE_FUSION`]). Les deux tiers sont déjà verrouillés et les
+/// conditions contrôlées par l'appelant ; le déclencheur `tiers_fusion_profondeur` refuse encore
+/// une profondeur supérieure à 1. Rend vrai si la source a été archivée ici.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn fusionner(
+    tx: &mut TransactionTenant,
+    f: &NouvelleFusion<'_>,
+) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    sqlx::query!(
+        "INSERT INTO tiers_fusion (cabinet_id, dossier_id, id, source_id, cible_id, motif, \
+                                   fusionne_par) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        cabinet,
+        dossier,
+        f.id,
+        f.source,
+        f.cible,
+        f.motif,
+        f.auteur,
+    )
+    .execute(tx.connexion())
+    .await?;
+    let archivee = sqlx::query!(
+        "UPDATE tiers SET actif = false, motif_archivage = $4, archive_le = now(), \
+                          archive_par = $5 \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3 AND actif",
+        cabinet,
+        dossier,
+        f.source,
+        MOTIF_ARCHIVAGE_FUSION,
+        f.auteur,
+    )
+    .execute(tx.connexion())
+    .await?
+    .rows_affected();
+    Ok(archivee == 1)
+}
+
+/// Rompt la fusion `fusion` (ligne de rupture en ajout seul ; la fusion n'est ni modifiée ni
+/// supprimée). La source reste archivée : son désarchivage est une action distincte.
+///
+/// Point d'extension de la PR 9a (lettrage, ADR 0032) : la rupture sera refusée (409
+/// `fusion_non_rompable`) si un lettrage postérieur à la fusion associe des lignes de la source
+/// à des lignes de la cible (ADR 0031 point 6) ; sans table de lettrage, aucun cas ne l'empêche.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn rompre(
+    tx: &mut TransactionTenant,
+    id: Uuid,
+    fusion: Uuid,
+    motif: &str,
+    auteur: Uuid,
+) -> Result<(), ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    sqlx::query!(
+        "INSERT INTO tiers_fusion_rupture (cabinet_id, dossier_id, id, fusion_id, motif, \
+                                           rompu_par) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+        cabinet,
+        dossier,
+        id,
+        fusion,
+        motif,
+        auteur,
+    )
+    .execute(tx.connexion())
+    .await?;
+    Ok(())
+}
+
+// --- Anonymisation sous délai (PR 7b ; ADR 0031 point 7) ------------------------------------
+
+/// Nom d'un tiers anonymisé (mention fixe, ADR 0031 point 7).
+pub const NOM_ANONYMISE: &str = "Tiers anonymisé";
+/// Motif d'archivage d'un tiers anonymisé (le motif saisi est un texte libre, VP17).
+pub const MOTIF_ANONYMISE: &str = "Anonymisé";
+
+/// Tiers de `ids` déjà anonymisés.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn anonymises(tx: &mut TransactionTenant, ids: &[Uuid]) -> Result<Vec<Uuid>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query_scalar!(
+        "SELECT tiers_id FROM tiers_anonymisation \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = ANY($3) ORDER BY tiers_id",
+        cabinet,
+        dossier,
+        ids,
+    )
+    .fetch_all(tx.connexion())
+    .await?)
+}
+
+/// Comptes sur lesquels le solde des lignes d'écritures validées des tiers `ids` n'est pas nul
+/// (équivalent du « à recevoir » et du « à payer » nuls de Tryton, `account/party.py:364-370` :
+/// solde par compte, en décimal exact). Sans lettrage (PR 9a), le résiduel ouvert d'un tiers
+/// est ce solde.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn comptes_non_soldes(
+    tx: &mut TransactionTenant,
+    ids: &[Uuid],
+) -> Result<Vec<String>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query_scalar!(
+        "SELECT compte_numero FROM ecriture_validee_ligne \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = ANY($3) \
+         GROUP BY compte_numero \
+         HAVING sum(CASE WHEN sens = 'debit' THEN montant ELSE -montant END) <> 0 \
+         ORDER BY compte_numero",
+        cabinet,
+        dossier,
+        ids,
+    )
+    .fetch_all(tx.connexion())
+    .await?)
+}
+
+/// Date comptable de la dernière écriture validée qui cite un des tiers `ids` ; `None` s'il n'y
+/// en a aucune.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn derniere_ecriture(
+    tx: &mut TransactionTenant,
+    ids: &[Uuid],
+) -> Result<Option<time::Date>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query_scalar!(
+        "SELECT max(e.date_comptable) FROM ecriture_validee e \
+         JOIN ecriture_validee_ligne l \
+           ON l.cabinet_id = e.cabinet_id AND l.dossier_id = e.dossier_id \
+          AND l.ecriture_id = e.id \
+         WHERE e.cabinet_id = $1 AND e.dossier_id = $2 AND l.tiers_id = ANY($3)",
+        cabinet,
+        dossier,
+        ids,
+    )
+    .fetch_one(tx.connexion())
+    .await?)
+}
+
+/// Anonymise le tiers `id` (déjà verrouillé, conditions contrôlées par l'appelant) : nom et motif
+/// d'archivage remplacés par une mention fixe, identifiants légaux, adresses, contacts et
+/// coordonnées bancaires **supprimés** (tables de régime C) ; la ligne du tiers, son code, son
+/// type et son compte collectif restent. Inscrit `tiers_anonymisation` (sans donnée
+/// personnelle). Rend les noms des tables touchées, pour l'audit (jamais de valeur).
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn anonymiser(
+    tx: &mut TransactionTenant,
+    id: Uuid,
+    auteur: Uuid,
+) -> Result<Vec<&'static str>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    // Un tiers désactivé en L2 n'a pas de motif (contrainte `tiers_archivage`) : il reste nul.
+    sqlx::query!(
+        "UPDATE tiers SET nom = $4, \
+                motif_archivage = CASE WHEN archive_le IS NULL THEN NULL ELSE $5 END \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3",
+        cabinet,
+        dossier,
+        id,
+        NOM_ANONYMISE,
+        MOTIF_ANONYMISE,
+    )
+    .execute(tx.connexion())
+    .await?;
+    let mut tables = vec!["tiers"];
+    let supprimees = [
+        (
+            "tiers_identifiant",
+            sqlx::query!(
+                "DELETE FROM tiers_identifiant \
+                 WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = $3",
+                cabinet,
+                dossier,
+                id,
+            )
+            .execute(tx.connexion())
+            .await?
+            .rows_affected(),
+        ),
+        (
+            "tiers_adresse",
+            sqlx::query!(
+                "DELETE FROM tiers_adresse \
+                 WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = $3",
+                cabinet,
+                dossier,
+                id,
+            )
+            .execute(tx.connexion())
+            .await?
+            .rows_affected(),
+        ),
+        (
+            "tiers_contact",
+            sqlx::query!(
+                "DELETE FROM tiers_contact \
+                 WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = $3",
+                cabinet,
+                dossier,
+                id,
+            )
+            .execute(tx.connexion())
+            .await?
+            .rows_affected(),
+        ),
+        (
+            "tiers_compte_bancaire",
+            sqlx::query!(
+                "DELETE FROM tiers_compte_bancaire \
+                 WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = $3",
+                cabinet,
+                dossier,
+                id,
+            )
+            .execute(tx.connexion())
+            .await?
+            .rows_affected(),
+        ),
+    ];
+    tables.extend(
+        supprimees
+            .into_iter()
+            .filter_map(|(table, n)| (n > 0).then_some(table)),
+    );
+    sqlx::query!(
+        "INSERT INTO tiers_anonymisation (cabinet_id, dossier_id, tiers_id, anonymise_par) \
+         VALUES ($1, $2, $3, $4)",
+        cabinet,
+        dossier,
+        id,
+        auteur,
+    )
+    .execute(tx.connexion())
+    .await?;
+    Ok(tables)
 }
 
 #[cfg(test)]
