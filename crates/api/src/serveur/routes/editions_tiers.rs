@@ -38,9 +38,11 @@
 //! # Paramètres (tout autre paramètre, un paramètre répété ou une valeur invalide : 400)
 //! - Balance âgée : `date` (`AAAA-MM-JJ` ; par défaut le jour du dossier dans son fuseau, comme
 //!   Tryton `default_date`, `account.py:2911-2912`, et OCA `date_at`, wizard `:16`), `mode`,
-//!   `bornes` (jours, croissantes, au plus quatre, `bornes=` pour aucune ; par défaut 30, 60, 90 :
-//!   Tryton `account.py:2937-2938` ; validées par `compta_core::Tranches::nouvelles`),
-//!   `comptes`, `tiers`.
+//!   `bornes` (jours ; par défaut 30, 60, 90 : Tryton `account.py:2937-2938`), `comptes`,
+//!   `tiers`. Bornes validées par `compta_core::Tranches::nouvelles` **avant toute lecture** :
+//!   une à quatre, strictement croissantes et positives (Tryton `account.py:2885-2892`, OCA
+//!   `account_age_report_configuration.py:35-41` ; ADR 0033, amendement du 2026-11-28) ; sinon
+//!   422 `bornes_invalides` (liste vide `bornes=` comprise ; une valeur non entière : 400).
 //! - Grand livre et balance auxiliaires : `exercice`, `du`, `au`, `mode`, `comptes`, `journaux`,
 //!   `tiers` (comme L2, plus le filtre de tiers de la spec §17.1) ; balance : `format` (2, 4, 6
 //!   par défaut, 8).
@@ -93,7 +95,7 @@ use crate::base::{TransactionTenant, ouvrir_transaction_lecture};
 use crate::contexte_dossier::ContexteDossier;
 use crate::parametres_fiscaux::{ParametresDuDossier, lire_propres};
 use crate::pieces::interne;
-use crate::serveur::erreur::{CategorieErreur, ErreurApi, MotifConflit};
+use crate::serveur::erreur::{CategorieErreur, ErreurApi, MotifConflit, MotifValidation};
 use crate::serveur::pipeline::{DossierAutorise, Garde, id_chemin};
 
 /// Cas d'usage du module.
@@ -313,10 +315,17 @@ fn parametres_du_cas(cas: Cas, texte: Option<&str>) -> Result<Parametres, Erreur
     const PAGE: [&str; 2] = ["apres", "limite"];
     const PERIODE: [&str; 6] = ["exercice", "du", "au", "mode", "comptes", "journaux"];
     match cas {
-        Cas::BalanceAgee => lire_parametres(
-            texte,
-            &[&PAGE[..], &["date", "mode", "bornes", "comptes", "tiers"]].concat(),
-        ),
+        Cas::BalanceAgee => {
+            let p = lire_parametres(
+                texte,
+                &[&PAGE[..], &["date", "mode", "bornes", "comptes", "tiers"]].concat(),
+            )?;
+            // Bornes refusées avant toute lecture en base (422 `bornes_invalides`).
+            if let Some(bornes) = &p.bornes {
+                Tranches::nouvelles(bornes).map_err(|e| erreur_tiers(&e))?;
+            }
+            Ok(p)
+        }
         Cas::GrandLivre => lire_parametres(texte, &[&PAGE[..], &PERIODE, &["tiers"]].concat()),
         Cas::Balance => {
             lire_parametres(texte, &[&PAGE[..], &PERIODE, &["tiers", "format"]].concat())
@@ -379,7 +388,10 @@ fn erreur_edition(e: &ErreurEdition) -> ErreurApi {
 
 fn erreur_tiers(e: &ErreurEditionTiers) -> ErreurApi {
     match e {
-        ErreurEditionTiers::BornesInvalides => ErreurApi::RequeteInvalide,
+        ErreurEditionTiers::BornesInvalides => ErreurApi::Validation {
+            motif: MotifValidation::BornesInvalides,
+            ligne: None,
+        },
         _ => donnee(),
     }
 }
@@ -1247,9 +1259,24 @@ mod tests {
             time::Date::from_calendar_date(2026, time::Month::March, 31).ok()
         );
         assert_eq!(p.bornes, Some(vec![15, 30]));
-        // `bornes=` : aucune borne (non échu et échu).
-        let p = parametres_du_cas(Cas::BalanceAgee, Some("bornes=")).unwrap();
-        assert_eq!(p.bornes, Some(Vec::new()));
+        // Bornes vides, nulles, égales, décroissantes ou trop nombreuses : 422 `bornes_invalides`
+        // (ADR 0033, amendement du 2026-11-28).
+        for refusees in [
+            "bornes=",
+            "bornes=0,30",
+            "bornes=30,30",
+            "bornes=60,30",
+            "bornes=1,2,3,4,5",
+        ] {
+            assert_eq!(
+                parametres_du_cas(Cas::BalanceAgee, Some(refusees)).err(),
+                Some(ErreurApi::Validation {
+                    motif: MotifValidation::BornesInvalides,
+                    ligne: None,
+                }),
+                "{refusees}"
+            );
+        }
         assert!(
             parametres_du_cas(Cas::BalanceAgee, None)
                 .unwrap()

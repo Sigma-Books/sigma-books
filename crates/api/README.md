@@ -799,7 +799,7 @@ de L2). Calcul : crate pur `compta_core::editions_tiers`, appelé dans `spawn_bl
 
 | Route | Cedar |
 |---|---|
-| `GET …/editions-tiers/balance-agee[?date=&mode=&bornes=&comptes=&tiers=&apres=&limite=]` (bornes par défaut 30, 60, 90 ; `bornes=` : aucune) | `ConsulterEditionsTiers` |
+| `GET …/editions-tiers/balance-agee[?date=&mode=&bornes=&comptes=&tiers=&apres=&limite=]` (bornes par défaut 30, 60, 90 ; une à quatre, strictement croissantes et positives, sinon 422 `bornes_invalides` : ADR 0033, amendement du 2026-11-28) | `ConsulterEditionsTiers` |
 | `GET …/editions-tiers/grand-livre`, `GET …/editions-tiers/balance` (`[?exercice=&du=&au=&mode=&comptes=&journaux=&tiers=&apres=&limite=]`, balance : `format=2\|4\|6\|8`) | `ConsulterEditionsTiers` |
 | `GET …/editions-tiers/releves/{tiers}[?contenu=activite\|ouvertes&…]` | `ConsulterEditionsTiers` |
 

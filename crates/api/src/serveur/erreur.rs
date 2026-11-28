@@ -676,11 +676,14 @@ pub enum MotifValidation {
     LettrageMotifInvalide,
     /// Lettrage de trop de lignes en un appel.
     LettrageTropDeLignes,
+    /// Éditions de tiers : bornes de tranches vides, nulles, non strictement croissantes ou
+    /// trop nombreuses (ADR 0033, amendement du 2026-11-28).
+    BornesInvalides,
 }
 
 impl MotifValidation {
     /// Tous les motifs.
-    pub const TOUS: [Self; 63] = [
+    pub const TOUS: [Self; 64] = [
         Self::PeriodeVerrouillee,
         Self::PeriodeCloturee,
         Self::ExerciceCloture,
@@ -744,6 +747,7 @@ impl MotifValidation {
         Self::LettrageDeviseEtrangere,
         Self::LettrageMotifInvalide,
         Self::LettrageTropDeLignes,
+        Self::BornesInvalides,
     ];
 
     /// Statut HTTP : 409 pour l'état du dossier, 422 pour l'écriture invalide.
@@ -830,6 +834,7 @@ impl MotifValidation {
             Self::LettrageDeviseEtrangere => "lettrage_devise_etrangere",
             Self::LettrageMotifInvalide => "lettrage_motif_invalide",
             Self::LettrageTropDeLignes => "lettrage_trop_de_lignes",
+            Self::BornesInvalides => "bornes_invalides",
         }
     }
 }

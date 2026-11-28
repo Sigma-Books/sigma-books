@@ -320,9 +320,11 @@ async fn balance_agee_cas_de_reference_et_oracle_du_solde_auxiliaire() {
     assert_eq!(releve["blocs"][0]["lignes"].as_array().unwrap().len(), 3);
 }
 
-/// Bornes paramétrables (ADR 0033, amendement du 2026-11-27) : une borne, aucune borne, bornes
-/// égales (tranche vide), au plus quatre et croissantes ; toutes les ventilations gardent le même
-/// solde.
+/// Bornes paramétrables (ADR 0033, amendement du 2026-11-28) : une à quatre, strictement
+/// croissantes et positives (Tryton `account.py:2885-2892`, OCA
+/// `account_age_report_configuration.py:35-41`) ; toutes les ventilations gardent le même solde.
+/// Liste vide, borne nulle, bornes égales, décroissantes ou trop nombreuses : 422
+/// `bornes_invalides` ; valeur non entière : 400.
 #[tokio::test]
 async fn bornes_parametrables() {
     let b = banc().await;
@@ -337,37 +339,40 @@ async fn bornes_parametrables() {
         colonnes(&tiers_de(&une, t)["colonnes"]),
         [paire("300", "0"), paire("0", "0"), paire("1500", "0")]
     );
-    let aucune = lu(&b, "balance-agee?date=2025-03-31&bornes=").await;
+    let quatre = lu(&b, "balance-agee?date=2025-03-31&bornes=10,30,45,60").await;
     assert_eq!(
-        colonnes(&tiers_de(&aucune, t)["colonnes"]),
-        [paire("300", "0"), paire("1500", "0")]
-    );
-    let egales = lu(&b, "balance-agee?date=2025-03-31&bornes=30,30,60,60").await;
-    assert_eq!(
-        colonnes(&tiers_de(&egales, t)["colonnes"]),
+        colonnes(&tiers_de(&quatre, t)["colonnes"]),
         [
             paire("300", "0"),
+            paire("0", "0"),
             paire("500", "0"),
             paire("0", "0"),
             paire("1000", "0"),
             paire("0", "0"),
-            paire("0", "0"),
         ]
     );
-    let nulle = lu(&b, "balance-agee?date=2025-03-31&bornes=0,30").await;
-    assert_eq!(
-        nulle["colonnes"][1],
-        json!({"nature": "retard", "de": 1, "a": 0})
-    );
-    for refusees in ["30,15", "10,20,30,40,50", "x", "-5"] {
+    for refusees in ["", "0", "0,30", "30,30", "30,15", "10,20,30,40,50"] {
+        let r = lire(
+            &b.routeur,
+            &chemin(
+                &b,
+                &format!("balance-agee?date=2025-03-31&bornes={refusees}"),
+            ),
+            Some(b.auditeur),
+        )
+        .await;
+        assert_eq!(r.statut, StatusCode::UNPROCESSABLE_ENTITY, "{refusees}");
+        assert_eq!(r.json()["erreur"], "bornes_invalides", "{refusees}");
+    }
+    for malformees in ["x", "-5", "1.5"] {
         assert_eq!(
             statut(
                 &b,
-                &format!("balance-agee?date=2025-03-31&bornes={refusees}")
+                &format!("balance-agee?date=2025-03-31&bornes={malformees}")
             )
             .await,
             StatusCode::BAD_REQUEST,
-            "{refusees}"
+            "{malformees}"
         );
     }
 }
@@ -510,7 +515,15 @@ async fn grand_livre_et_balance_auxiliaires_paginees() {
         &format!("balance?exercice=2025&limite=2&apres={suivant}"),
     )
     .await;
-    assert_eq!(encore["lignes"], seconde["lignes"]);
+    let cles = |page: &Value| -> Vec<String> {
+        page["lignes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| format!("{}_{}", l["compte"], l["tiers"]))
+            .collect()
+    };
+    assert_eq!(cles(&encore), cles(&seconde));
 
     // Grand livre filtré sur un tiers : un bloc, solde cumulé.
     let gl = lu(
@@ -722,4 +735,92 @@ async fn tiers_fusionne_lu_sous_le_tiers_resolu() {
     assert_eq!(filtree["lignes"].as_array().unwrap().len(), 1);
     assert_eq!(filtree["lignes"][0]["tiers"], t.to_string());
     assert_eq!(filtree["totaux"][4], "1200");
+}
+
+/// Mesure (ADR 0033 point 4, non bloquante, jamais lancée en CI) : balance âgée sur un jeu
+/// synthétique de 10 000 écritures validées (20 000 lignes, 2 000 tiers), insérées en bloc par le
+/// super-utilisateur. Affiche la durée de la première page ; n'affirme aucune durée (README,
+/// « Tests déterministes sous charge »). `cargo test -p api --all-features --test editions_tiers
+/// -- --ignored --nocapture mesure`.
+#[tokio::test]
+#[ignore = "mesure de performance, lancée à la main"]
+async fn mesure_balance_agee_20000_lignes() {
+    let b = banc().await;
+    let (cabinet, dossier) = (b.c.cabinet.uuid(), b.c.dossier.uuid());
+    sqlx::query(
+        "INSERT INTO tiers (cabinet_id, dossier_id, id, nom, type, compte_collectif, actif, code) \
+         SELECT $1, $2, gen_random_uuid(), 'Client ' || i, 'client', $3, true, \
+                'M' || lpad(i::text, 6, '0') \
+         FROM generate_series(1, 2000) AS i",
+    )
+    .bind(cabinet)
+    .bind(dossier)
+    .bind(comptes().collectif.to_string())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    let piece =
+        commun::pieces::doter(&b.env.admin, b.c.cabinet, b.c.dossier, b.c.administrateur).await;
+    let code = journal_de_saisie();
+    sqlx::query(
+        "WITH j AS (SELECT id FROM journal WHERE dossier_id = $2 AND code = $3), \
+              x AS (SELECT id FROM exercice WHERE dossier_id = $2 ORDER BY debut LIMIT 1), \
+              t AS (SELECT id, row_number() OVER (ORDER BY id) - 1 AS k FROM tiers \
+                    WHERE dossier_id = $2 AND code LIKE 'M%') \
+         INSERT INTO ecriture_validee (cabinet_id, dossier_id, id, journal_id, exercice_id, \
+             sequence, numero, date_comptable, libelle, format, contenu_canonique, empreinte, \
+             empreinte_precedente, rang, valide_par, date_validation, valide_le) \
+         SELECT $1, $2, gen_random_uuid(), (SELECT id FROM j), (SELECT id FROM x), i, \
+                $3 || '-2025-' || lpad(i::text, 6, '0'), \
+                DATE '2025-01-01' + (i % 330), 'Écriture synthétique', 1, 'fictif', \
+                sha256(i::text::bytea), sha256((i - 1)::text::bytea), i, $4, \
+                DATE '2025-01-01' + (i % 330), now() \
+         FROM generate_series(1, 10000) AS i",
+    )
+    .bind(cabinet)
+    .bind(dossier)
+    .bind(&code)
+    .bind(b.c.administrateur.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "WITH t AS (SELECT id, row_number() OVER (ORDER BY id) - 1 AS k FROM tiers \
+                    WHERE dossier_id = $2 AND code LIKE 'M%'), \
+              e AS (SELECT id, rang FROM ecriture_validee WHERE dossier_id = $2) \
+         INSERT INTO ecriture_validee_ligne (cabinet_id, dossier_id, ecriture_id, position, \
+             compte_numero, sens, montant, tiers_id) \
+         SELECT $1, $2, e.id, p.position, \
+                CASE p.position WHEN 1 THEN $3 ELSE $4 END, \
+                CASE WHEN (e.rang % 3 = 0) = (p.position = 1) THEN 'credit' ELSE 'debit' END, \
+                100 + e.rang % 900, \
+                CASE p.position WHEN 1 THEN (SELECT id FROM t WHERE k = e.rang % 2000) END \
+         FROM e CROSS JOIN (VALUES (1::int2), (2::int2)) AS p (position)",
+    )
+    .bind(cabinet)
+    .bind(dossier)
+    .bind(comptes().collectif.to_string())
+    .bind(caisse())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ecriture_validee_piece (cabinet_id, dossier_id, ecriture_id, piece_id, \
+             position, role) \
+         SELECT $1, $2, id, $3, 1, 'principale' FROM ecriture_validee WHERE dossier_id = $2",
+    )
+    .bind(cabinet)
+    .bind(dossier)
+    .bind(piece)
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    let debut = std::time::Instant::now();
+    let bal = lu(&b, "balance-agee?date=2025-12-31&limite=500").await;
+    let duree = debut.elapsed();
+    println!(
+        "balance âgée : 10 000 écritures, 20 000 lignes, {} tiers ouverts sur la page, {duree:?}",
+        bal["tiers"].as_array().unwrap().len()
+    );
+    assert!(bal["suivant"].is_string());
 }
