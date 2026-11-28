@@ -461,7 +461,117 @@ export const fr = {
 	'reinitialisation.facteurs_perdus': 'Moyens de connexion perdus',
 	'reinitialisation.compte_compromis': 'Compte compromis',
 	'reinitialisation.depart_reprise': 'Départ ou reprise du poste',
-	'reinitialisation.autre': 'Autre motif'
+	'reinitialisation.autre': 'Autre motif',
+
+	// Tiers (ADR 0031) : types, statuts, contrôles de forme, avertissements, erreurs.
+	'tiers.type.client': 'Client',
+	'tiers.type.fournisseur': 'Fournisseur',
+	'tiers.type.salarie': 'Salarié',
+	'tiers.type.associe': 'Associé',
+	'tiers.type.autre': 'Autre',
+	'tiers.contact.telephone': 'Téléphone',
+	'tiers.contact.mobile': 'Mobile',
+	'tiers.contact.fax': 'Télécopie',
+	'tiers.contact.courriel': 'Courriel',
+	'tiers.contact.site_web': 'Site web',
+	'tiers.contact.autre': 'Autre',
+	'tiers.statut.actif': 'Actif',
+	'tiers.statut.archive': 'Archivé',
+	'tiers.probleme.obligatoire': 'Ce champ est obligatoire.',
+	'tiers.probleme.trop_long': 'Ce texte est trop long ({max} caractères au plus).',
+	'tiers.probleme.forme_code':
+		'Le code ne peut contenir que des majuscules sans accent, des chiffres, « . », « _ » et « - » (20 caractères au plus).',
+	'tiers.probleme.forme_devise':
+		'La devise s’écrit en trois lettres (par exemple le code ISO 4217).',
+	'tiers.probleme.forme_pays': 'Le pays s’écrit en deux lettres (code ISO 3166-1).',
+	'tiers.probleme.type_en_double': 'Ce type d’identifiant est déjà saisi : un seul par type.',
+	'tiers.probleme.ligne_vide': 'Renseignez au moins un champ de cette ligne, ou supprimez-la.',
+	'tiers.probleme.trop_de_lignes': 'Trop de lignes : {max} au plus.',
+	'tiers.avertissement.identifiant_doublon':
+		'Un autre tiers du dossier porte le même identifiant ({type}). Ce n’est pas bloquant : vérifiez qu’il ne s’agit pas d’un doublon.',
+	'tiers.avertissement.courriel_forme':
+		'Un courriel de la fiche n’a pas la forme d’une adresse électronique. Ce n’est pas bloquant.',
+	'tiers.avertissement.compte_bancaire_doublon':
+		'Un autre tiers du dossier porte le même numéro bancaire. Ce n’est pas bloquant : vérifiez qu’il ne s’agit pas d’un doublon.',
+	'tiers.avertissement.noms_differents':
+		'Les noms des deux tiers sont différents : vérifiez qu’il s’agit bien de la même personne.',
+	'tiers.avertissement.identifiants_differents':
+		'Les identifiants légaux des deux tiers diffèrent (type {type}) : vérifiez qu’il s’agit bien de la même personne.',
+	'tiers.avertissement.inconnu':
+		'Le serveur signale un avertissement que cette version de l’interface ne sait pas expliquer.',
+	'tiers.erreur.interdit':
+		'Action refusée par le serveur. Elle peut être réservée à un autre rôle, ou exiger une ré-authentification récente : réessayez après vous être ré-authentifié.',
+	'tiers.erreur.introuvable':
+		'Ce tiers est introuvable dans ce dossier. Retournez à la liste et rechargez-la.',
+	'tiers.erreur.classement':
+		'Le serveur a refusé la demande. Le type du tiers n’est peut-être pas admis sur ce compte collectif, ou le compte n’est plus utilisable : choisissez un autre type ou un autre compte.',
+	'tiers.erreur.comptes':
+		'Le serveur a refusé les coordonnées bancaires : une ligne est invalide ou cite une ligne inconnue. Rechargez la fiche et recommencez.',
+	'tiers.erreur.rupture_sans_fusion':
+		'Ce tiers n’est la source d’aucune fusion en cours : il n’y a rien à rompre.',
+	'tiers.erreur.etape_deja_faite':
+		'Cette étape est déjà faite pour ce tiers et ceux fusionnés dans lui : il n’y a rien à anonymiser.',
+	'tiers.erreur.archivage_sans_changement':
+		'Le tiers est déjà dans l’état demandé. Rechargez la fiche.',
+
+	// Tiers : archivage, fusion, anonymisation (actions réservées à l'administrateur).
+	'tiers.archivage.explication':
+		'Un tiers archivé n’accepte plus de nouvelle ligne au brouillon ; ses écritures validées, ses lettrages et ses éditions restent consultables. Il n’est jamais supprimé, et peut être désarchivé.',
+	'tiers.fusion.explication':
+		'La fusion est un lien : les écritures déjà validées ne sont pas réécrites et gardent le tiers d’origine, qui fait partie de leur contenu protégé. Le tiers source est archivé ; les lettrages, l’échéancier et les éditions lisent désormais, pour ses lignes, le tiers cible. La fusion ne se supprime pas : elle se défait par une rupture, enregistrée à la suite. Les deux tiers doivent avoir le même type et le même compte collectif, et un tiers déjà fusionné ne peut pas être fusionné à nouveau.',
+	'tiers.fusion.rupture_explication':
+		'Défait la fusion en cours dont ce tiers est la source : ses lignes redeviennent lues sous son propre nom. La rupture est enregistrée à la suite de la fusion, qui reste dans l’historique. Le serveur la refuse si un lettrage depuis la fusion associe des lignes de la source à celles de la cible.',
+	'tiers.fusion.reauth_annulee': 'Action annulée : la ré-authentification n’a pas eu lieu.',
+	'tiers.fusion.incertaine':
+		'Le serveur a répondu, mais sa réponse est illisible : la fusion a peut-être été faite. Rechargez la fiche avant de recommencer.',
+	'tiers.anonymisation.explication':
+		'L’anonymisation efface des données personnelles de la fiche, en deux étapes. Chacune est irréversible : aucune donnée effacée ne peut être récupérée. Le tiers, les tiers fusionnés dans lui, leur code, leur type et leur compte collectif sont conservés, et aucune écriture validée n’est touchée ; les libellés d’écriture et les pièces justificatives restent aussi.',
+	'tiers.anonymisation.contact.effet':
+		'Étape « contact » : efface les adresses, les moyens de contact, les coordonnées bancaires et le motif d’archivage. Le nom et les identifiants légaux restent, car ils figurent sur les pièces conservées.',
+	'tiers.anonymisation.complete.effet':
+		'Étape « complète » : efface en plus le nom et les identifiants légaux, et les motifs des fusions et ruptures qui citent le tiers. Elle comprend l’étape « contact ». Le serveur ne l’accepte qu’une fois la durée de conservation écoulée depuis la dernière écriture du tiers.',
+	'tiers.anonymisation.conditions':
+		'Le serveur vérifie seul les conditions (tiers archivé, solde nul, aucune échéance ouverte, aucun brouillon qui le cite, délai écoulé pour l’étape complète) et affiche son refus ; l’interface ne les devine pas.',
+	'tiers.anonymisation.irreversible':
+		'Je comprends que cette anonymisation est irréversible et que les données effacées ne pourront pas être récupérées.',
+	'tiers.anonymisation.reauth_annulee':
+		'Anonymisation annulée : la ré-authentification n’a pas eu lieu.',
+	'tiers.anonymisation.incertaine':
+		'Le serveur a répondu, mais sa réponse est illisible : l’anonymisation a peut-être été faite. Rechargez la fiche avant de recommencer.',
+
+	// Motifs de refus des routes de tiers (409 et 422), traduits sans rien citer de la requête.
+	'saisie.motif.tiers_identifiant_type_inconnu':
+		'Un type d’identifiant n’est pas admis pour le pays du dossier, ou est saisi deux fois.',
+	'saisie.motif.tiers_compte_bancaire_type_inconnu':
+		'Le type d’une coordonnée bancaire n’est pas admis.',
+	'saisie.motif.tiers_valeur_invalide':
+		'Une valeur de la fiche est vide, trop longue ou mal formée (code, devise, pays).',
+	'saisie.motif.tiers_caractere_invalide':
+		'Une valeur de la fiche contient un caractère de contrôle ou de format invisible, refusé.',
+	'saisie.motif.tiers_trop_d_identifiants': 'Trop d’identifiants légaux sur cette fiche.',
+	'saisie.motif.tiers_trop_d_adresses': 'Trop d’adresses sur cette fiche.',
+	'saisie.motif.tiers_trop_de_contacts': 'Trop de moyens de contact sur cette fiche.',
+	'saisie.motif.tiers_trop_de_comptes_bancaires': 'Trop de coordonnées bancaires sur cette fiche.',
+	'saisie.motif.tiers_code_deja_utilise':
+		'Ce code est déjà utilisé par un autre tiers du dossier : choisissez-en un autre.',
+	'saisie.motif.tiers_code_tirage_impossible':
+		'Aucun code n’a pu être attribué automatiquement : saisissez un code.',
+	'saisie.motif.fusion_chainee':
+		'Fusion refusée : l’un des deux tiers est déjà engagé dans une fusion en cours (une cible ne peut pas être source, ni l’inverse).',
+	'saisie.motif.fusion_incompatible':
+		'Fusion refusée : les deux tiers n’ont pas le même type et le même compte collectif.',
+	'saisie.motif.fusion_non_rompable':
+		'Rupture refusée : un lettrage fait depuis la fusion associe des lignes de la source à celles de la cible.',
+	'saisie.motif.tiers_non_archive':
+		'Anonymisation refusée : le tiers, ou un tiers fusionné dans lui, n’est pas archivé.',
+	'saisie.motif.tiers_solde_non_nul':
+		'Anonymisation refusée : le solde du tiers, ou d’un tiers fusionné dans lui, n’est pas nul.',
+	'saisie.motif.tiers_echeance_ouverte':
+		'Anonymisation refusée : une échéance saisie du tiers reste ouverte.',
+	'saisie.motif.tiers_brouillon_en_cours':
+		'Anonymisation refusée : un brouillon cite encore ce tiers (ou un tiers fusionné dans lui). Validez-le ou supprimez-le d’abord.',
+	'saisie.motif.anonymisation_delai_non_ecoule':
+		'Anonymisation complète refusée : la durée de conservation depuis la dernière écriture du tiers n’est pas écoulée.'
 } as const;
 
 /** Clé d'un message du catalogue. */

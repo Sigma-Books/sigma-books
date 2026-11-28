@@ -24,6 +24,12 @@ export const ROLES_CONTEXTE: readonly string[] = ['administrateur'];
 export const ROLES_PARAMETRES_CREATION: readonly string[] = ['administrateur'];
 /** Rôles auxquels l'interface propose la saisie (simple masquage : le serveur décide, §20). */
 export const ROLES_SAISIE: readonly string[] = ['administrateur', 'valideur', 'collaborateur'];
+/** Rôles auxquels l'interface propose la création d'un tiers (Cedar `CreerTiers` ; le serveur décide). */
+export const ROLES_TIERS_CREATION: readonly string[] = ['administrateur', 'valideur'];
+/** Rôles qui tiennent la fiche d'un tiers et lisent ses coordonnées bancaires (l'auditeur n'a ni l'un ni l'autre). */
+export const ROLES_TIERS_FICHE: readonly string[] = ['administrateur', 'valideur', 'collaborateur'];
+/** Rôle auquel elle propose fusion, rupture de fusion et anonymisation (administrateur seul). */
+export const ROLES_TIERS_ADMINISTRATION: readonly string[] = ['administrateur'];
 /** Rôles auxquels elle propose la validation par lot et la contre-passation. */
 export const ROLES_VALIDATION_LOT: readonly string[] = ['administrateur', 'valideur'];
 
