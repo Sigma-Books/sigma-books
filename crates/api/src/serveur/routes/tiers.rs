@@ -1,5 +1,6 @@
 //! Tiers : fiche, identifiants, contacts, adresses, coordonnées bancaires, archivage (L3-15, PR 7a
-//! de `docs/lots/L3.md` ; ADR 0031). La fusion et l'anonymisation (L3-16) viendront avec la PR 7b.
+//! de `docs/lots/L3.md`) ; fusion par lien, rupture de fusion, anonymisation sous délai (L3-16,
+//! PR 7b) ; ADR 0031.
 //!
 //! Persistance : [`crate::base::tiers`]. Les routes de tiers de L2 (`referentiel` : liste,
 //! création, modification) sont reprises ici, aux mêmes chemins, sous les actions Cedar de L3.
@@ -27,6 +28,34 @@
 //!   `party/party.py:1061-1078`, Odoo `res_partner_bank.py:68-92`). Nom en double : toléré.
 //! - **Archivage** libre, avec motif ; désarchivage possible (contrôle croisé du référentiel :
 //!   le compte collectif doit rester utilisable). Aucune suppression (ADR 0031 point 5).
+//!
+//! # Fusion par lien (ADR 0031 point 6, plan D1)
+//! `POST …/tiers/{source}/fusion` `{cible, motif}` : la fusion est un **lien en ajout seul**
+//! (`tiers_fusion`) ; la source est archivée ; **aucune ligne d'écriture n'est réécrite** (le
+//! tiers est dans le contenu haché, règle absolue 5 ; Tryton réécrit `account.move.line.party`,
+//! Odoo contourne l'audit, Dolibarr supprime la source : écart nécessaire). Conditions : même
+//! type et même compte collectif (409 `fusion_incompatible`), tiers distincts, profondeur 1 (409
+//! `fusion_chainee` : la cible est source, ou la source est déjà source ou cible d'une fusion non
+//! rompue). Comme Tryton (`party/party.py:1191-1216`), un **avertissement** si les noms ou les
+//! identifiants légaux diffèrent. `…/fusion/rupture` `{motif}` défait la fusion non rompue de la
+//! source par une ligne de rupture (aucune : 409 `aucun_changement`). Les lettrages, l'échéancier
+//! et les éditions lisent le tiers **résolu** ([`crate::base::tiers::resoudre`], vue
+//! `tiers_resolu`).
+//!
+//! # Anonymisation sous délai (ADR 0031 point 7, plan B6)
+//! `POST …/tiers/{tiers}/anonymisation` : le tiers et les sources de ses fusions non rompues
+//! (Tryton `party/party.py:1326-1334`) doivent être **archivés** (409 `tiers_non_archive` ;
+//! Tryton `:1380-1383`), de solde nul sur chaque compte (409 `tiers_solde_non_nul` ; Tryton
+//! `account/party.py:364-370`), et la date comptable de leur dernière écriture validée doit
+//! précéder la date du jour du dossier d'au moins la rétention du pack de son pays à cette date,
+//! relevée par le réglage d'instance (409 `anonymisation_delai_non_ecoule` ; ADR 0030 §5, choix
+//! Sigma de l'ADR 0031). Effet irréversible : nom et motif d'archivage remplacés par une mention
+//! fixe, identifiants, adresses, contacts et coordonnées bancaires supprimés ; la ligne du tiers,
+//! son code, son type et son compte collectif restent. Déjà fait : 409 `aucun_changement`.
+//!
+//! Fusion, rupture et anonymisation : **administrateur** et session **fraîche** (Cedar
+//! `l3-c6-fusion-anonymisation-tiers` et `invariant-reauthentification`) ; le rôle est relu en
+//! base.
 //!
 //! Une liste fournie (`identifiants`, `adresses`, `contacts`, `comptes`) **remplace** la liste
 //! entière : une ligne citée par son `id` est conservée (modifiée si elle change), une ligne sans
@@ -89,6 +118,12 @@ pub enum Cas {
     LireComptesBancaires,
     /// Remplacer les coordonnées bancaires d'un tiers (alerte aux administrateurs).
     ModifierComptesBancaires,
+    /// Fusionner un tiers (source, dans le chemin) dans un autre (cible), par lien.
+    Fusionner,
+    /// Rompre la fusion non rompue dont le tiers du chemin est la source.
+    RompreFusion,
+    /// Anonymiser un tiers (et les sources de ses fusions) sous délai de rétention.
+    Anonymiser,
 }
 
 /// Tranche du module.
@@ -158,6 +193,24 @@ pub const ROUTES: &[Route] = &[
         Action::ModifierTiers,
         Cas::ModifierComptesBancaires,
     ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/tiers/{tiers}/fusion",
+        Action::FusionnerTiers,
+        Cas::Fusionner,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/tiers/{tiers}/fusion/rupture",
+        Action::RompreFusionTiers,
+        Cas::RompreFusion,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/tiers/{tiers}/anonymisation",
+        Action::AnonymiserTiers,
+        Cas::Anonymiser,
+    ),
 ];
 
 // --- Bornes ----------------------------------------------------------------------------------
@@ -206,6 +259,11 @@ const ROLES_LECTURE: &[Role] = &[
 const ROLES_SAISIE: &[Role] = &[Role::Administrateur, Role::Valideur, Role::Collaborateur];
 /// Rôles qui créent un tiers (Cedar `l3-c6-parametrer-tiers`).
 const ROLES_CREATION: &[Role] = &[Role::Administrateur, Role::Valideur];
+/// Rôle qui fusionne, rompt une fusion et anonymise (Cedar `l3-c6-fusion-anonymisation-tiers`).
+const ROLES_ADMINISTRATION: &[Role] = &[Role::Administrateur];
+/// Essais de verrouillage de l'ensemble « tiers et sources » de l'anonymisation : une fusion
+/// concurrente qui change l'ensemble entre la lecture et les verrous fait recommencer.
+const ESSAIS_VERROU: usize = 3;
 
 // --- Vues ------------------------------------------------------------------------------------
 
@@ -512,6 +570,19 @@ struct CorpsArchivage {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CorpsVide {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpsFusion {
+    cible: String,
+    motif: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpsRupture {
+    motif: String,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -882,6 +953,18 @@ pub(crate) async fn executer(
         Cas::ModifierComptesBancaires => {
             exiger_role(tx, ROLES_SAISIE).await?;
             modifier_comptes_bancaires(tx, garde, &dossier, requete).await
+        }
+        Cas::Fusionner => {
+            exiger_role(tx, ROLES_ADMINISTRATION).await?;
+            fusionner(tx, garde, &dossier, requete).await
+        }
+        Cas::RompreFusion => {
+            exiger_role(tx, ROLES_ADMINISTRATION).await?;
+            rompre_fusion(tx, garde, &dossier, requete).await
+        }
+        Cas::Anonymiser => {
+            exiger_role(tx, ROLES_ADMINISTRATION).await?;
+            anonymiser(tx, garde, &dossier, requete).await
         }
     }
 }
@@ -1453,6 +1536,313 @@ async fn modifier_comptes_bancaires(
     })
 }
 
+// --- Fusion, rupture, anonymisation (PR 7b) ---------------------------------------------------
+
+fn conflit(motif: MotifConflit) -> ErreurApi {
+    ErreurApi::Conflit {
+        motif,
+        nombre: None,
+    }
+}
+
+/// Réponse d'une fusion ou d'une rupture.
+#[derive(Debug, Serialize)]
+struct VueFusion {
+    /// Tiers source.
+    id: String,
+    cible: String,
+    fusion: String,
+    /// La fusion est-elle rompue (réponse d'une rupture) ?
+    rompue: bool,
+    /// La source a-t-elle été archivée par la fusion (elle l'était peut-être déjà) ?
+    source_archivee: bool,
+    avertissements: Vec<Avertissement>,
+}
+
+/// Réponse d'une anonymisation : le tiers et tous ceux anonymisés avec lui (sources de ses
+/// fusions non rompues).
+#[derive(Debug, Serialize)]
+struct VueAnonymisation {
+    id: String,
+    anonymises: Vec<String>,
+}
+
+/// Forme de comparaison d'un identifiant légal : majuscules, sans blanc.
+fn identifiant_compare(valeur: &str) -> String {
+    valeur
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// Avertissements d'une fusion, comme Tryton (`party/party.py:1191-1216`) : noms différents ;
+/// identifiants légaux différents, par type (présent chez un seul des deux, ou de valeur
+/// différente, majuscules et blancs ignorés). Jamais bloquants.
+fn avertissements_fusion(source: &FicheTiers, cible: &FicheTiers) -> Vec<Avertissement> {
+    let mut avertissements = Vec::new();
+    if source.entete.nom != cible.entete.nom {
+        avertissements.push(Avertissement {
+            code: "noms_differents",
+            genre: None,
+            ligne: None,
+            tiers: Vec::new(),
+        });
+    }
+    let valeurs = |f: &FicheTiers| -> BTreeMap<String, String> {
+        f.identifiants
+            .iter()
+            .map(|i| (i.type_identifiant.clone(), identifiant_compare(&i.valeur)))
+            .collect()
+    };
+    let (s, c) = (valeurs(source), valeurs(cible));
+    let types: BTreeSet<&String> = s.keys().chain(c.keys()).collect();
+    for genre in types {
+        if s.get(genre) != c.get(genre) {
+            avertissements.push(Avertissement {
+                code: "identifiants_differents",
+                genre: Some(genre.clone()),
+                ligne: None,
+                tiers: Vec::new(),
+            });
+        }
+    }
+    avertissements
+}
+
+/// Le délai de rétention est-il écoulé ? La date comptable de la dernière écriture plus `annees`
+/// années civiles (un 29 février sans équivalent devient le 1er mars, comme la rétention des
+/// pièces) ne dépasse pas la date du jour du dossier (ADR 0031 point 7).
+fn delai_ecoule(derniere: time::Date, annees: u16, aujourd_hui: time::Date) -> bool {
+    let fin = crate::pieces::ajouter_annees(derniere.midnight().assume_utc(), annees).date();
+    fin <= aujourd_hui
+}
+
+async fn fusionner(
+    tx: &mut TransactionTenant,
+    garde: &Garde,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    let c: CorpsFusion = corps(requete.corps)?;
+    let cible = Uuid::try_parse(&c.cible).map_err(|_| ErreurApi::RequeteInvalide)?;
+    let motif = texte(&c.motif, MOTIF_MAX)?;
+    let source = id_chemin(requete.chemin, "tiers")?;
+    if source == cible {
+        return Err(ErreurApi::RequeteInvalide);
+    }
+    // Verrous des deux tiers, par identifiant croissant (ADR 0031 point 6) ; l'un absent du
+    // dossier : 404 (il peut être celui d'un autre dossier).
+    if tiers::verrouiller_ensemble(tx, &[source, cible])
+        .await?
+        .len()
+        != 2
+    {
+        return Err(ErreurApi::Introuvable);
+    }
+    let fiche_source = tiers::lire_fiche(tx, source)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    let fiche_cible = tiers::lire_fiche(tx, cible)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    if fiche_source.entete.genre != fiche_cible.entete.genre
+        || fiche_source.entete.compte_collectif != fiche_cible.entete.compte_collectif
+    {
+        return Err(conflit(MotifConflit::FusionIncompatible));
+    }
+    // Profondeur 1 : la source n'est ni source ni cible d'une fusion non rompue ; la cible n'en
+    // est pas source (elle peut déjà être la cible d'autres sources).
+    let source_engagee = !tiers::fusions_actives(tx, source).await?.is_empty();
+    let cible_source = tiers::fusions_actives(tx, cible)
+        .await?
+        .iter()
+        .any(|f| f.source == cible);
+    if source_engagee || cible_source {
+        return Err(conflit(MotifConflit::FusionChainee));
+    }
+    let id = Uuid::new_v4();
+    let source_archivee = tiers::fusionner(
+        tx,
+        &tiers::NouvelleFusion {
+            id,
+            source,
+            cible,
+            motif: &motif,
+            auteur: garde.utilisateur().uuid(),
+        },
+    )
+    .await?;
+    // Audit : identifiants seulement ; le motif (texte libre) reste dans `tiers_fusion`.
+    let mut t = trace(dossier.id(), "tiers_fusion", id);
+    t.donnees.push(("operation", "fusion".to_owned()));
+    t.donnees.push(("source", source.to_string()));
+    t.donnees.push(("cible", cible.to_string()));
+    t.donnees
+        .push(("source_archivee", source_archivee.to_string()));
+    Ok(Resultat {
+        reponse: Json(VueFusion {
+            id: source.to_string(),
+            cible: cible.to_string(),
+            fusion: id.to_string(),
+            rompue: false,
+            source_archivee,
+            avertissements: avertissements_fusion(&fiche_source, &fiche_cible),
+        })
+        .into_response(),
+        traces: vec![t],
+    })
+}
+
+async fn rompre_fusion(
+    tx: &mut TransactionTenant,
+    garde: &Garde,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    let motif = texte(&corps::<CorpsRupture>(requete.corps)?.motif, MOTIF_MAX)?;
+    let source = id_chemin(requete.chemin, "tiers")?;
+    if tiers::lire_entete(tx, source).await?.is_none() {
+        return Err(ErreurApi::Introuvable);
+    }
+    let fusion_de =
+        |fusions: Vec<tiers::FusionActive>| fusions.into_iter().find(|f| f.source == source);
+    let Some(lue) = fusion_de(tiers::fusions_actives(tx, source).await?) else {
+        return Err(aucun_changement());
+    };
+    // Verrous de la source et de la cible, par identifiant croissant, puis relecture : la source
+    // verrouillée, sa fusion ne change plus.
+    tiers::verrouiller_ensemble(tx, &[source, lue.cible]).await?;
+    let Some(fusion) = fusion_de(tiers::fusions_actives(tx, source).await?) else {
+        return Err(aucun_changement());
+    };
+    let id = Uuid::new_v4();
+    tiers::rompre(tx, id, fusion.id, &motif, garde.utilisateur().uuid()).await?;
+    let mut t = trace(dossier.id(), "tiers_fusion_rupture", id);
+    t.donnees.push(("operation", "rupture".to_owned()));
+    t.donnees.push(("fusion", fusion.id.to_string()));
+    t.donnees.push(("source", source.to_string()));
+    t.donnees.push(("cible", fusion.cible.to_string()));
+    Ok(Resultat {
+        reponse: Json(VueFusion {
+            id: source.to_string(),
+            cible: fusion.cible.to_string(),
+            fusion: fusion.id.to_string(),
+            rompue: true,
+            source_archivee: false,
+            avertissements: Vec::new(),
+        })
+        .into_response(),
+        traces: vec![t],
+    })
+}
+
+/// Le tiers `id` et les sources de ses fusions non rompues, triés.
+async fn groupe_anonymisation(
+    tx: &mut TransactionTenant,
+    id: Uuid,
+) -> Result<Vec<Uuid>, ErreurApi> {
+    let mut groupe: Vec<Uuid> = tiers::fusions_actives(tx, id)
+        .await?
+        .into_iter()
+        .filter(|f| f.cible == id)
+        .map(|f| f.source)
+        .collect();
+    groupe.push(id);
+    groupe.sort_unstable();
+    Ok(groupe)
+}
+
+async fn anonymiser(
+    tx: &mut TransactionTenant,
+    garde: &Garde,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    corps::<CorpsVide>(requete.corps)?;
+    let id = id_chemin(requete.chemin, "tiers")?;
+    // Ensemble verrouillé (par identifiant croissant) puis relu : une fusion concurrente qui le
+    // change fait recommencer.
+    let mut groupe = None;
+    for _ in 0..ESSAIS_VERROU {
+        let lu = groupe_anonymisation(tx, id).await?;
+        let verrouilles = tiers::verrouiller_ensemble(tx, &lu).await?;
+        if !verrouilles.contains(&id) {
+            return Err(ErreurApi::Introuvable);
+        }
+        if groupe_anonymisation(tx, id).await? == lu {
+            groupe = Some(lu);
+            break;
+        }
+    }
+    let groupe = groupe.ok_or(ErreurApi::Interne(CategorieErreur::Donnee))?;
+    let deja = tiers::anonymises(tx, &groupe).await?;
+    let a_traiter: Vec<Uuid> = groupe
+        .iter()
+        .copied()
+        .filter(|t| !deja.contains(t))
+        .collect();
+    if a_traiter.is_empty() {
+        return Err(aucun_changement());
+    }
+    // Conditions cumulées (ADR 0031 point 7), sur le tiers et ses sources : archivés, ...
+    for t in &groupe {
+        let entete = tiers::lire_entete(tx, *t)
+            .await?
+            .ok_or(ErreurApi::Introuvable)?;
+        if entete.actif {
+            return Err(conflit(MotifConflit::TiersNonArchive));
+        }
+    }
+    // ... solde nul sur chaque compte, ...
+    if !tiers::comptes_non_soldes(tx, &groupe).await?.is_empty() {
+        return Err(conflit(MotifConflit::TiersSoldeNonNul));
+    }
+    // ... rétention écoulée depuis la dernière écriture (aucune écriture : rien à conserver).
+    if let Some(derniere) = tiers::derniere_ecriture(tx, &groupe).await? {
+        let registre = requete
+            .fiscal
+            .ok_or(ErreurApi::Interne(CategorieErreur::Donnee))?;
+        let propres = crate::parametres_fiscaux::lire_propres(tx, registre).await?;
+        let fiscal = crate::parametres_fiscaux::ParametresDuDossier::nouveau(
+            registre,
+            &dossier.contexte().pays,
+            &propres,
+        );
+        let du_pays = fiscal.retention_des_pieces(derniere);
+        // Le réglage d'instance ne peut que relever la rétention du pays (ADR 0030 §5).
+        let annees = requete
+            .pieces
+            .map_or(du_pays, |p| p.annees_de_retention(du_pays));
+        let aujourd_hui = dossier.contexte().date_du_jour(requete.maintenant)?;
+        if !delai_ecoule(derniere, annees, aujourd_hui) {
+            return Err(conflit(MotifConflit::AnonymisationDelaiNonEcoule));
+        }
+    }
+    // Effet : une trace par tiers anonymisé, sans valeur (noms des tables touchées).
+    let mut traces = Vec::new();
+    for t in &a_traiter {
+        let tables = tiers::anonymiser(tx, *t, garde.utilisateur().uuid()).await?;
+        let mut trace_t = trace(dossier.id(), "tiers", *t);
+        trace_t
+            .donnees
+            .push(("operation", "anonymisation".to_owned()));
+        trace_t.donnees.push(("tables", tables.join(",")));
+        if *t != id {
+            trace_t.donnees.push(("cible", id.to_string()));
+        }
+        traces.push(trace_t);
+    }
+    Ok(Resultat {
+        reponse: Json(VueAnonymisation {
+            id: id.to_string(),
+            anonymises: a_traiter.iter().map(Uuid::to_string).collect(),
+        })
+        .into_response(),
+        traces,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1717,6 +2107,98 @@ mod tests {
         let c: CorpsModification =
             corps(br#"{"type":"fournisseur","compte_collectif":"401"}"#).unwrap();
         assert!(!c.est_vide());
+    }
+
+    fn fiche_de(nom: &str, identifiants: &[(&str, &str)]) -> FicheTiers {
+        FicheTiers {
+            entete: EnteteTiers {
+                id: Uuid::new_v4(),
+                code: "T000001".to_owned(),
+                nom: nom.to_owned(),
+                genre: TypeTiers::Client,
+                compte_collectif: "411".to_owned(),
+                actif: true,
+                devise: None,
+                assujetti_tva: false,
+                soumis_retenue: false,
+                motif_archivage: None,
+                archive_le: None,
+            },
+            identifiants: identifiants
+                .iter()
+                .map(|(t, v)| tiers::Identifiant {
+                    id: Uuid::new_v4(),
+                    type_identifiant: (*t).to_owned(),
+                    valeur: (*v).to_owned(),
+                })
+                .collect(),
+            adresses: Vec::new(),
+            contacts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn avertissements_de_fusion_comme_tryton() {
+        let codes = |a: &[Avertissement]| -> Vec<(&str, Option<String>)> {
+            a.iter().map(|a| (a.code, a.genre.clone())).collect()
+        };
+        // Même nom, même NINEA (blancs et casse ignorés) : aucun avertissement.
+        let a = fiche_de("Diop SARL", &[("NINEA", "0012345 2g3")]);
+        let b = fiche_de("Diop SARL", &[("NINEA", "00123452G3")]);
+        assert_eq!(avertissements_fusion(&a, &b), Vec::<Avertissement>::new());
+        // Noms différents ; NINEA différent ; RCCM chez un seul des deux.
+        let c = fiche_de("Diop", &[("NINEA", "999"), ("RCCM", "SN-1")]);
+        assert_eq!(
+            codes(&avertissements_fusion(&a, &c)),
+            [
+                ("noms_differents", None),
+                ("identifiants_differents", Some("NINEA".to_owned())),
+                ("identifiants_differents", Some("RCCM".to_owned())),
+            ]
+        );
+    }
+
+    #[test]
+    fn delai_de_retention_apres_la_derniere_ecriture() {
+        use time::macros::date;
+        // Dix ans révolus : écoulé le jour anniversaire, pas la veille.
+        assert!(delai_ecoule(
+            date!(2016 - 03 - 15),
+            10,
+            date!(2026 - 03 - 15)
+        ));
+        assert!(!delai_ecoule(
+            date!(2016 - 03 - 15),
+            10,
+            date!(2026 - 03 - 14)
+        ));
+        // 29 février sans équivalent : le 1er mars (convention de la rétention des pièces).
+        assert!(!delai_ecoule(
+            date!(2016 - 02 - 29),
+            10,
+            date!(2026 - 02 - 28)
+        ));
+        assert!(delai_ecoule(
+            date!(2016 - 02 - 29),
+            10,
+            date!(2026 - 03 - 01)
+        ));
+        // Une rétention relevée (réglage d'instance) allonge le délai.
+        assert!(!delai_ecoule(
+            date!(2016 - 03 - 15),
+            12,
+            date!(2026 - 03 - 15)
+        ));
+    }
+
+    #[test]
+    fn corps_de_fusion_et_de_rupture() {
+        assert!(corps::<CorpsFusion>(br#"{"cible":"x","motif":"Doublon"}"#).is_ok());
+        assert!(corps::<CorpsFusion>(br#"{"motif":"Doublon"}"#).is_err());
+        assert!(corps::<CorpsFusion>(br#"{"cible":"x","motif":"m","force":true}"#).is_err());
+        assert!(corps::<CorpsRupture>(br#"{"motif":"Erreur"}"#).is_ok());
+        // Anonymisation : aucun passage en force (ADR 0031 point 7).
+        assert!(corps::<CorpsVide>(br#"{"force":true}"#).is_err());
     }
 
     #[test]
