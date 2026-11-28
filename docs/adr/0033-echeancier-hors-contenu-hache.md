@@ -58,6 +58,11 @@ Migrations **`0510` à `0519`** : conditions de règlement, `brouillon_ligne.dat
 - **Bornes** : croissantes (égalités admises), au plus quatre. Une borne nulle ou répétée donne une tranche vide (Tryton et OCA ne contrôlent pas les bornes). **Liste vide** : deux colonnes, non échu (retard ≤ 0) et échu.
 - **Contrat de l'appelant** : les à-nouveaux de N+1 détaillés par tiers reprennent les soldes de N ; fournir à la fois les lignes de N et ces à-nouveaux compte deux fois (à respecter par la PR 10).
 
+### Amendement du 2026-11-28 (point 4, bornes ; décision du mainteneur, PR 10)
+- **Bornes strictement croissantes et positives**, une au moins, au plus quatre (maximum : choix Sigma du plan). Les deux moteurs convergent : Tryton impose `term2 > term1` et `term3 > term2` (`account/account.py:2885-2892`) et rend ses trois bornes obligatoires (`:2884-2892`) ; OCA refuse une borne nulle ou négative (`account_financial_report/models/account_age_report_configuration.py:35-41`) et une configuration sans ligne (`:20-24`). Une borne nulle, deux bornes égales ou décroissantes, ou une liste vide sont **refusées** (`compta_core::Tranches::nouvelles`, API : 422 `bornes_invalides`).
+- Annule, dans l'amendement du 2026-11-27, la phrase « croissantes (égalités admises) […] Une borne nulle ou répétée donne une tranche vide (Tryton et OCA ne contrôlent pas les bornes). **Liste vide** : deux colonnes », fondée sur une lecture erronée des moteurs.
+- **Périmètre par exercice** (PR 10, choix Sigma) : une édition à une date `D` lit les lignes depuis le premier jour de l'exercice qui porte les derniers à-nouveaux validés au plus tard `D`, à défaut depuis le premier exercice. Lettrage d'une ligne de N avec une ligne de N+1 repris par les à-nouveaux : à traiter en L6 avec les à-nouveaux détaillés par tiers (spec §15.3).
+
 ## Conséquences
 - Formats canoniques v1 à v5 **inchangés** ; vecteurs et empreintes existants intacts ; aucun nouveau document dans `docs/integrite/` pour cet ADR.
 - Une édition à date passée est **reproductible** ; en contrepartie, un règlement lettré après D reste visible comme crédit non lettré à D.

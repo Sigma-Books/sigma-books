@@ -147,7 +147,7 @@ pub const LIGNES_LUES_DEFAUT: usize = 1_000;
 /// Rôles admis à lettrer et dé-lettrer (spec §20 « Lettrer / délettrer »).
 const ROLES_LETTRAGE: &[Role] = &[Role::Administrateur, Role::Valideur, Role::Collaborateur];
 /// Rôles admis à lire (comme « Consulter éditions et états »).
-const ROLES_LECTURE: &[Role] = &[
+pub(crate) const ROLES_LECTURE: &[Role] = &[
     Role::Administrateur,
     Role::Valideur,
     Role::Collaborateur,
@@ -185,7 +185,7 @@ pub(crate) async fn executer(
 // --- Socle ------------------------------------------------------------------------------------
 
 /// Le dossier du chemin, **visible** par l'utilisateur (relu en base) et décidé par le pipeline.
-async fn dossier_visible(
+pub(crate) async fn dossier_visible(
     tx: &mut TransactionTenant,
     garde: &Garde,
 ) -> Result<DossierAutorise, ErreurApi> {
@@ -198,7 +198,10 @@ async fn dossier_visible(
 
 /// Appartenance **active** lue en base, d'un des rôles admis : sinon 404 (absente ou suspendue)
 /// ou 403.
-async fn exiger_role(tx: &mut TransactionTenant, admis: &[Role]) -> Result<(), ErreurApi> {
+pub(crate) async fn exiger_role(
+    tx: &mut TransactionTenant,
+    admis: &[Role],
+) -> Result<(), ErreurApi> {
     let appartenance = lire_appartenance(tx)
         .await?
         .filter(|a| a.actif)
@@ -239,7 +242,7 @@ fn sans_parametres(requete: &Requete<'_>) -> Result<(), ErreurApi> {
 }
 
 /// Référentiel officiel embarqué (`syscohada`), chargé une fois : marque `lettrable`.
-fn officiel() -> Result<&'static syscohada::Referentiel, ErreurApi> {
+pub(crate) fn officiel() -> Result<&'static syscohada::Referentiel, ErreurApi> {
     static REFERENTIEL: OnceLock<Option<syscohada::Referentiel>> = OnceLock::new();
     REFERENTIEL
         .get_or_init(|| syscohada::Referentiel::officiel().ok())
@@ -309,8 +312,9 @@ fn sens_stocke(texte: &str) -> Result<&'static str, ErreurApi> {
 /// Registre d'un compte rebâti de la base : les lignes demandées, les lettrages (rompus compris)
 /// qui les citent et toutes les lignes de ces lettrages. Les résiduels des lignes demandées y sont
 /// exacts : tout lien qui les cite est chargé.
-struct Charge {
-    registre: RegistreLettrage,
+pub(crate) struct Charge {
+    /// Registre rebâti (relu aussi par les éditions de tiers, PR 10).
+    pub(crate) registre: RegistreLettrage,
     ids: BTreeMap<RefLigne, IdLigne>,
     refs: BTreeMap<IdLigne, RefLigne>,
     lignes: BTreeMap<RefLigne, LigneLue>,
@@ -342,9 +346,20 @@ fn id_ligne(l: &LigneLue) -> Result<IdLigne, ErreurApi> {
     IdLigne::nouveau(rang, position).map_err(|_| donnee())
 }
 
+/// Données d'un registre de compte relues de la base, avant reconstruction
+/// ([`lire_charge`] puis [`rebatir`]) : la reconstruction, purement calculatoire, peut ainsi
+/// s'exécuter hors de la boucle asynchrone (éditions de tiers, F2.16).
+pub(crate) struct ChargeLue {
+    /// Lignes demandées et lignes liées par leurs lettrages.
+    pub(crate) lignes: BTreeMap<RefLigne, LigneLue>,
+    /// Lettrages (rompus compris) qui citent les lignes demandées.
+    pub(crate) lettrages: Vec<LettrageLu>,
+    /// Tiers résolu de chaque tiers des lignes.
+    resolus: BTreeMap<Uuid, Uuid>,
+}
+
 /// Rebâtit le registre du compte `numero` à partir des lignes `initiales` (toutes sur ce compte).
-#[allow(clippy::too_many_lines)]
-async fn charger(
+pub(crate) async fn charger(
     tx: &mut TransactionTenant,
     tenue: &DeviseTenue,
     numero: &NumeroCompte,
@@ -352,9 +367,17 @@ async fn charger(
     initiales: Vec<LigneLue>,
     echeances: &BTreeMap<RefLigne, Date>,
 ) -> Result<Charge, ErreurApi> {
-    let lettrable = officiel()?.est_lettrable(numero);
-    let mut registre =
-        RegistreLettrage::ouvrir(numero.clone(), lettrable).map_err(|e| refus(&e))?;
+    let lue = lire_charge(tx, compte_id, initiales).await?;
+    rebatir(lue, *tenue, numero, echeances)
+}
+
+/// Relit les lettrages (rompus compris) qui citent les lignes `initiales` du compte `compte_id`,
+/// toutes leurs lignes et les tiers résolus.
+pub(crate) async fn lire_charge(
+    tx: &mut TransactionTenant,
+    compte_id: Uuid,
+    initiales: Vec<LigneLue>,
+) -> Result<ChargeLue, ErreurApi> {
     let refs_initiales: Vec<RefLigne> = initiales.iter().map(LigneLue::reference).collect();
     let ids_lettrages = base::lettrages_citant(tx, &refs_initiales).await?;
     let lettrages = base::lettrages(tx, &ids_lettrages).await?;
@@ -384,7 +407,30 @@ async fn charger(
         .into_iter()
         .collect();
     let resolus = base::tiers_resolus(tx, &tiers).await?;
+    Ok(ChargeLue {
+        lignes,
+        lettrages,
+        resolus,
+    })
+}
 
+/// Reconstruit le registre du compte `numero` des données relues (calcul pur, sans base) :
+/// lignes, puis opérations rejouées par rang d'opération.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn rebatir(
+    lue: ChargeLue,
+    tenue: DeviseTenue,
+    numero: &NumeroCompte,
+    echeances: &BTreeMap<RefLigne, Date>,
+) -> Result<Charge, ErreurApi> {
+    let ChargeLue {
+        lignes,
+        lettrages,
+        resolus,
+    } = lue;
+    let lettrable = officiel()?.est_lettrable(numero);
+    let mut registre =
+        RegistreLettrage::ouvrir(numero.clone(), lettrable).map_err(|e| refus(&e))?;
     let mut ids = BTreeMap::new();
     let mut refs = BTreeMap::new();
     for l in lignes.values() {
@@ -400,7 +446,7 @@ async fn charger(
             // (l'ordre d'imputation par échéance sera branché avec l'échéancier, PR 8).
             date_echeance: None,
         };
-        let ligne = ligne_depuis_stockee(&stockee, None, tenue)?;
+        let ligne = ligne_depuis_stockee(&stockee, None, &tenue)?;
         let resolu = l
             .tiers
             .map(|t| {

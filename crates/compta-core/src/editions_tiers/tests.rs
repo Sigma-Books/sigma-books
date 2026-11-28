@@ -243,20 +243,24 @@ fn bornes_exactes_des_tranches_par_defaut() {
 
 #[test]
 fn bornes_parametrables_validees() {
-    assert!(Tranches::nouvelles(&[]).is_ok());
-    assert_eq!(Tranches::nouvelles(&[]).unwrap().colonnes().len(), 2);
+    let une = Tranches::nouvelles(&[15]).unwrap();
+    assert_eq!(une.colonnes().len(), 3);
     let quatre = Tranches::nouvelles(&[15, 30, 60, 120]).unwrap();
     assert_eq!(quatre.colonnes().len(), 6);
     assert_eq!(quatre.indice(120), 4);
     assert_eq!(quatre.indice(121), 5);
-    // Borne nulle ou répétée : tranche vide, admise (Tryton et OCA ne contrôlent pas).
-    let vides = Tranches::nouvelles(&[0, 30, 30]).unwrap();
-    assert_eq!(vides.colonnes().len(), 5);
-    assert_eq!(vides.colonnes()[1], Tranche::Retard { de: 1, a: Some(0) });
-    for (retard, indice) in [(0, 0), (1, 2), (30, 2), (31, 4)] {
-        assert_eq!(vides.indice(retard), indice, "retard {retard}");
-    }
-    for invalides in [&[1, 2, 3, 4, 5][..], &[60, 30]] {
+    // Strictement croissantes et positives (Tryton `account.py:2885-2892`, OCA
+    // `account_age_report_configuration.py:35-41`), une au moins (Tryton `:2884-2892`, OCA
+    // `:20-24`), au plus quatre (choix Sigma).
+    for invalides in [
+        &[][..],
+        &[1, 2, 3, 4, 5],
+        &[60, 30],
+        &[30, 30],
+        &[0],
+        &[0, 30],
+        &[30, 60, 60, 90],
+    ] {
         assert_eq!(
             Tranches::nouvelles(invalides),
             Err(ErreurEditionTiers::BornesInvalides),
@@ -994,12 +998,9 @@ fn tranche_naive(retard: i64, bornes: &[u32]) -> usize {
     bornes.len() + 1
 }
 
-/// Bornes engendrées : zéro à quatre, croissantes, nulles ou répétées admises.
+/// Bornes engendrées valides : une à quatre, strictement croissantes et positives.
 fn bornes_generees() -> impl Strategy<Value = Vec<u32>> {
-    prop::collection::vec(0u32..120, 0..=4).prop_map(|mut b| {
-        b.sort_unstable();
-        b
-    })
+    prop::collection::btree_set(1u32..120, 1..=4).prop_map(|b| b.into_iter().collect())
 }
 
 /// Balance âgée naïve : (compte, tiers) → colonnes (débit, crédit).
@@ -1169,6 +1170,21 @@ proptest! {
                 .unwrap(),
             reference.0
         );
+    }
+
+    /// Le validateur admet exactement les listes de une à quatre bornes strictement croissantes
+    /// et positives (ADR 0033, amendement du 2026-11-28).
+    #[test]
+    fn bornes_admises_exactement_si_strictement_croissantes_et_positives(
+        bornes in prop::collection::vec(0u32..20, 0..=6)
+    ) {
+        let attendu = (1..=BORNES_MAX).contains(&bornes.len())
+            && bornes.iter().all(|b| *b > 0)
+            && bornes.windows(2).all(|p| p[0] < p[1]);
+        prop_assert_eq!(Tranches::nouvelles(&bornes).is_ok(), attendu);
+        if !attendu {
+            prop_assert_eq!(Tranches::nouvelles(&bornes), Err(ErreurEditionTiers::BornesInvalides));
+        }
     }
 
     #[test]

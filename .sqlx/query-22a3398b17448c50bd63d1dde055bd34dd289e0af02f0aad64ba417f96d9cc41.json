@@ -1,0 +1,114 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT ecriture_id, position, rang, nouvelle_echeance, date_operation, motif, auteur, cree_le FROM echeance_report WHERE cabinet_id = $1 AND dossier_id = $2 AND ecriture_id = ANY($3) ORDER BY ecriture_id, position, rang",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ecriture_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "echeance_report",
+            "name": "ecriture_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "position",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "echeance_report",
+            "name": "position"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "rang",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "echeance_report",
+            "name": "rang"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "nouvelle_echeance",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "echeance_report",
+            "name": "nouvelle_echeance"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "date_operation",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "echeance_report",
+            "name": "date_operation"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "motif",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "echeance_report",
+            "name": "motif"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "auteur",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "echeance_report",
+            "name": "auteur"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "cree_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "echeance_report",
+            "name": "cree_le"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "22a3398b17448c50bd63d1dde055bd34dd289e0af02f0aad64ba417f96d9cc41"
+}

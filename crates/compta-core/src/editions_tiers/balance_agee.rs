@@ -11,10 +11,13 @@
 //!   `Coalesce(maturity_date, move.date)`, `account.py:3020`). Non échu : retard nul ou
 //!   négatif ; puis une tranche par borne, `1 à b1`, `b1+1 à b2`… et « plus de » la dernière
 //!   borne (OCA `aged_partner_balance.py:55-74` : `today <= due_date + 30 jours`).
-//! - **Bornes** paramétrables, dans l'ordre croissant (égalités admises), au plus
-//!   [`BORNES_MAX`] ; par défaut [`BORNES_PAR_DEFAUT`] (Tryton `account.py:2937-2938`). Une
-//!   borne nulle ou répétée donne une tranche vide, comme chez Tryton et OCA, qui ne contrôlent
-//!   pas les bornes ; sans borne, deux colonnes : non échu et échu.
+//! - **Bornes** paramétrables, **strictement croissantes et positives**, une au moins et au plus
+//!   [`BORNES_MAX`] ; par défaut [`BORNES_PAR_DEFAUT`] (Tryton `account.py:2937-2938`). Les deux
+//!   moteurs convergent (ADR 0033, amendement du 2026-11-28) : Tryton impose `term2 > term1` et
+//!   `term3 > term2` (`account.py:2885-2892`), OCA refuse une borne nulle ou négative
+//!   (`models/account_age_report_configuration.py:35-41`) ; une liste vide est refusée (Tryton :
+//!   trois bornes obligatoires, `account.py:2884-2892` ; OCA : « Must complete Configuration
+//!   Lines », `:20-24`). Le maximum de quatre est un choix Sigma (plan L3, ADR 0033 point 4).
 //! - **Aucune compensation** (A'1) : dans chaque tranche, débits (créances) et crédits (avoirs,
 //!   acomptes) restent séparés ; le solde d'un tiers est net, mais les totaux séparent les
 //!   soldes débiteurs et créditeurs des tiers.
@@ -51,9 +54,9 @@ pub enum Tranche {
     },
 }
 
-/// Bornes des tranches de retard, en jours : dans l'ordre croissant (égalités admises), au plus
-/// [`BORNES_MAX`]. `n` bornes donnent `n + 2` colonnes (non échu, `n` tranches bornées, plus
-/// de la dernière borne) ; aucune borne : non échu et échu.
+/// Bornes des tranches de retard, en jours : strictement croissantes et positives, de une à
+/// [`BORNES_MAX`]. `n` bornes donnent `n + 2` colonnes (non échu, `n` tranches bornées, plus de
+/// la dernière borne).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Tranches {
     bornes: Vec<u32>,
@@ -68,15 +71,18 @@ impl Default for Tranches {
 }
 
 impl Tranches {
-    /// Valide des bornes (ADR 0033, point 4 : croissantes, au plus quatre). Une borne nulle ou
-    /// répétée est admise et donne une tranche vide.
+    /// Valide des bornes (ADR 0033, point 4 et amendement du 2026-11-28) : strictement
+    /// croissantes et positives (Tryton `account.py:2885-2892`, OCA
+    /// `account_age_report_configuration.py:35-41`), une au moins, au plus [`BORNES_MAX`].
     ///
     /// # Errors
-    /// [`ErreurEditionTiers::BornesInvalides`] : plus de [`BORNES_MAX`] bornes, ou bornes
-    /// décroissantes.
+    /// [`ErreurEditionTiers::BornesInvalides`] : liste vide, plus de [`BORNES_MAX`] bornes,
+    /// borne nulle, bornes égales ou décroissantes.
     pub fn nouvelles(bornes: &[u32]) -> Result<Self, ErreurEditionTiers> {
-        let croissantes = bornes.windows(2).all(|p| matches!(p, [a, b] if a <= b));
-        if bornes.len() > BORNES_MAX || !croissantes {
+        let strictement_croissantes = bornes.windows(2).all(|p| matches!(p, [a, b] if a < b));
+        let positives = bornes.iter().all(|b| *b > 0);
+        if bornes.is_empty() || bornes.len() > BORNES_MAX || !positives || !strictement_croissantes
+        {
             return Err(ErreurEditionTiers::BornesInvalides);
         }
         Ok(Self {
