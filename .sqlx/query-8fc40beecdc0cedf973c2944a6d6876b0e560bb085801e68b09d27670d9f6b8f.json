@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT imports FROM compteur_pointage WHERE cabinet_id = $1 AND dossier_id = $2 AND compte_tresorerie_id = $3 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "imports",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "compteur_pointage",
+            "name": "imports"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8fc40beecdc0cedf973c2944a6d6876b0e560bb085801e68b09d27670d9f6b8f"
+}

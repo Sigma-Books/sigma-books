@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.version, d.compte_id, c.numero, d.cree_par, d.cree_le FROM compte_role_dossier d JOIN compte c ON c.cabinet_id = d.cabinet_id AND c.dossier_id = d.dossier_id AND c.id = d.compte_id WHERE d.cabinet_id = $1 AND d.dossier_id = $2 AND d.role = $3 ORDER BY d.version DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "compte_role_dossier",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "compte_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "compte_role_dossier",
+            "name": "compte_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "numero",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "compte",
+            "name": "numero"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "cree_par",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "compte_role_dossier",
+            "name": "cree_par"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "cree_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "compte_role_dossier",
+            "name": "cree_le"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "30a93c330502fc21dad134085b9df144887c2e167059b095612e3072a8f565bd"
+}

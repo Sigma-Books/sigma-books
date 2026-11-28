@@ -836,6 +836,11 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
     // Relevés (L3, PR 12a) : `{profil}` est celui que crée la route de création, qui précède
     // celle de la nouvelle version.
     let mut profil = uuid::Uuid::nil();
+    // PR 12b : `{depot}` est celui que crée la route de dépôt, `{regle}` celle que crée la route
+    // de création, `{import}` celui que crée la route d'import (qui précède les propositions).
+    let mut depot = uuid::Uuid::nil();
+    let mut regle = uuid::Uuid::nil();
+    let mut import = uuid::Uuid::nil();
     // Échéancier (L3, PR 8) : `{condition}` est une condition fixe.
     let condition = commun::echeancier::doter(&env.admin, c.cabinet, c.dossier).await;
     // Lettrage (L3, PR 9a) : `{lettrage}` est celui que crée la route de lettrage, rompu ensuite.
@@ -866,6 +871,9 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 "ecriture" => validee,
                 "compte_tresorerie" => caisse,
                 "profil" => profil,
+                "depot" => depot,
+                "regle" => regle,
+                "import" => import,
                 "condition" => condition,
                 "lettrage" => lettrage,
                 autre => fixtures.sous_ressource(autre),
@@ -1118,6 +1126,20 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             == CasUsage::Releves(api::serveur::routes::releves::Cas::CreerProfil)
         {
             profil = reponse.json()["id"].as_str().unwrap().parse().unwrap();
+        } else if route.cas_usage == CasUsage::Releves(api::serveur::routes::releves::Cas::Deposer)
+        {
+            depot = reponse.json()["id"].as_str().unwrap().parse().unwrap();
+        } else if route.cas_usage
+            == CasUsage::Releves(api::serveur::routes::releves::Cas::CreerRegle)
+        {
+            regle = reponse.json()["id"].as_str().unwrap().parse().unwrap();
+        } else if route.cas_usage == CasUsage::Releves(api::serveur::routes::releves::Cas::Importer)
+        {
+            import = reponse.json()["import"]["id"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
         } else if route.cas_usage
             == CasUsage::Lettrage(api::serveur::routes::lettrage::Cas::Lettrer)
         {

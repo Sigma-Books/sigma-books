@@ -1,0 +1,1074 @@
+//! Import des lignes d'un relevé déposé (L3-22, PR 12b ; ADR 0034 points 5 et 7 ; spec §8.4,
+//! §9.3).
+//!
+//! # Import
+//! `POST …/releves/depots/{depot}/imports/{profil}[?version=]`, corps facultatif
+//! `{"solde_debut","solde_fin","confirmer":[lignes physiques]}`. Le fichier est relu (empreinte
+//! recalculée, F3.1) et analysé par `formats` **hors de la boucle asynchrone** ; les lignes sont
+//! inscrites **brutes** (`ligne_releve`, ajout seul) : **aucune écriture** n'est créée (règle
+//! absolue 6). Dépôt dont la pièce est écartée : 409 `piece_ecartee` (ADR 0034, précision du
+//! 2026-11-27), relu sous le verrou de la pièce. Compte de trésorerie archivé : l'import est
+//! **admis**, comme le dépôt et l'analyse (amendement du 2026-11-28 de l'ADR 0034) : il n'écrit
+//! aucune écriture ; chez Tryton, le journal de relevé est désactivable (`DeactivableMixin`,
+//! `account_statement/journal.py:19`) et le domaine du journal d'un relevé ne filtre que la
+//! société (`statement.py:85-89`). Seule la proposition de brouillon est refusée sur un compte
+//! archivé ([`super::propositions`]).
+//!
+//! # Doublons (ADR 0034 point 7)
+//! - **Ligne** : empreinte `releve-ligne-v1` de `formats` et rang d'occurrence, par compte de
+//!   trésorerie du dossier. Une ligne dont (empreinte, rang) existe déjà est **ignorée et
+//!   signalée** (identifiant de la ligne déjà importée), les autres sont importées, comme OCA
+//!   filtre les transactions déjà importées et le dit dans un message
+//!   (`account_statement_import_file/wizard/account_statement_import.py:313-370`). OCA ne
+//!   dédoublonne que si le format fournit un `unique_import_id` (unicité globale,
+//!   `account_statement_import_base/models/account_bank_statement_line.py:16-19`) et **ajoute le
+//!   montant des lignes ignorées au solde de début** (`:337-338`) ; Sigma garde les soldes du
+//!   fichier entier (contrôlés sur toutes ses lignes) et n'ajuste rien.
+//! - **Rien de nouveau** : 409 `releve_deja_importe`, comme l'erreur d'OCA quand aucune ligne
+//!   n'est créée (`:36-40` : conséquence de « toutes les lignes en doublon », OCA n'ayant aucune
+//!   empreinte de fichier). Le refus **en bloc** d'un fichier identique à l'octet déjà importé
+//!   sur le compte, même lu avec une autre version du profil, vient de l'ADR 0034 point 7
+//!   (couche 1) : *choix Sigma* (une autre lecture du même fichier compterait deux fois les mêmes
+//!   mouvements, F11.5) ; réponse avec renvoi aux imports précédents.
+//! - **Confirmation** (spec §9.3, plan C3) : `confirmer` cite des lignes physiques **en doublon**
+//!   que l'utilisateur juge distinctes ; chacune est importée avec le rang suivant
+//!   (`confirmee = true`) et une trace d'audit propre. C'est une possibilité en plus, jamais un
+//!   contrôle : sans confirmation, rien n'est ajouté deux fois. Une confirmation lève aussi le
+//!   refus en bloc du fichier identique.
+//!
+//! # Soldes (ADR 0034 point 7, A17 ; spec §8.2, §8.4)
+//! Début + mouvements = fin est **bloquant** (422 `releve_soldes_incoherents`) **seulement quand
+//! les soldes sont connus** : déclarés dans le corps (tous deux), ou lus dans la colonne de solde
+//! du profil sur **toutes** les lignes (chaque solde suit le précédent, le fichier étant dans
+//! l'ordre chronologique ou inverse). Choix suivant l'ADR 0034 et la spec §8.4 (« bloquant ») et
+//! Tryton, qui refuse la validation d'un relevé aux soldes incohérents (`statement.py:405-420`) ;
+//! Sigma n'ayant pas d'étape de validation du relevé, le contrôle s'exerce à l'import. Odoo et
+//! OCA divergent : Odoo n'a qu'un indicateur calculé (`_compute_is_complete`,
+//! `account_bank_statement.py:190-194`), OCA ajuste le solde de début. L'ADR ne prévoit aucune
+//! confirmation qui forcerait l'import. La rupture avec le relevé précédent du compte (solde de
+//! début ≠ solde de fin du dernier import antérieur) est un **avertissement**
+//! (`releve_rupture_solde`) ; Odoo compare au relevé précédent par l'indice de sa première ligne
+//! (`first_line_index`, `:228-240`), Sigma par la date de la dernière opération.
+//!
+//! # Concurrence et verrous (ADR 0032 point 8)
+//! Compte de trésorerie `FOR SHARE` (rang 3), pièce `FOR SHARE` (rang 4), compteur de pointage
+//! du compte `FOR UPDATE` (rang 8) avant la recherche des doublons : deux imports concurrents du
+//! même fichier se suivent, le second n'ajoute rien (409). La clé `UNIQUE (compte, empreinte,
+//! rang)` est la seconde barrière.
+//!
+//! # Audit
+//! Identifiants, empreintes, nombres de lignes, source des soldes : jamais un libellé, un montant
+//! ni un solde (ADR 0034 point 11, F2.11).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::str::FromStr;
+
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use formats::releve::{EmpreinteRangee, Mouvement, Releve};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{
+    STATUT_PROBANT, decimal, donnee, empreinte_lue, entier, profil_stocke, refus, refus_fichier,
+};
+use crate::base::TransactionTenant;
+use crate::base::audit::PorteeAudit;
+use crate::base::brouillard::{PieceALier, verrouiller_piece};
+use crate::base::releves::import::{
+    self as base, ImportLu, LigneLue, NouvelImport, NouvellesLignes,
+};
+use crate::base::releves::lire_profil;
+use crate::base::tresorerie;
+use crate::pieces::base::lire_piece;
+use crate::pieces::interne;
+use crate::serveur::audit::Trace;
+use crate::serveur::erreur::{
+    CategorieErreur, CorpsUniforme, ErreurApi, MotifConflit, MotifReleve,
+};
+use crate::serveur::pipeline::{DossierAutorise, id_chemin};
+use crate::serveur::routes::pieces::{parametres, relire, valeur};
+use crate::serveur::routes::{Requete, Resultat};
+
+/// Lignes ignorées détaillées dans la réponse, au plus (leur nombre est toujours donné).
+const IGNOREES_MAX: usize = 1000;
+/// Page de la liste des imports, par défaut et au plus.
+const IMPORTS_PAR_DEFAUT: i64 = 50;
+const IMPORTS_MAX: u64 = 100;
+/// Page des lignes d'un import, par défaut et au plus (F2.16 : pagination imposée).
+const LIGNES_PAR_DEFAUT: i64 = 100;
+const LIGNES_MAX: u64 = 500;
+
+// --- Contrôle des soldes (pur) ----------------------------------------------------------------
+
+/// Soldes connus d'un relevé : début, fin, source (`declares` ou `lus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Soldes {
+    pub(super) debut: Decimal,
+    pub(super) fin: Decimal,
+    pub(super) source: &'static str,
+}
+
+/// Rang (dans l'ordre du fichier, à partir de 0) de la première ligne dont le solde ne suit pas
+/// le précédent, l'ordre étant chronologique (`inverse = false`) ou inverse ; `None` si tous se
+/// suivent. Un dépassement de capacité compte comme une rupture.
+fn premiere_rupture(soldes: &[Decimal], montants: &[Decimal], inverse: bool) -> Option<usize> {
+    (1..soldes.len()).find(|&i| {
+        let attendu = if inverse {
+            // Ligne i antérieure à la ligne i - 1 : solde(i) + montant(i - 1) = solde(i - 1).
+            soldes[i]
+                .checked_add(montants[i - 1])
+                .map(|s| s == soldes[i - 1])
+        } else {
+            soldes[i - 1]
+                .checked_add(montants[i])
+                .map(|s| s == soldes[i])
+        };
+        attendu != Some(true)
+    })
+}
+
+/// Contrôle des soldes connus (ADR 0034 point 7) : déclarés (début + Σ mouvements = fin), et lus
+/// sur toutes les lignes (chaque solde suit le précédent, dans l'ordre du fichier ou l'ordre
+/// inverse). Rend les soldes retenus (déclarés d'abord), ou l'indice de la ligne fautive
+/// (`Some(i)`) ou un refus global (`None`).
+pub(super) fn controler_soldes(
+    mouvements: &[&Mouvement],
+    declares: Option<(Decimal, Decimal)>,
+) -> Result<Option<Soldes>, Option<usize>> {
+    let montants: Vec<Decimal> = mouvements.iter().map(|m| m.montant).collect();
+    let lus: Option<Vec<Decimal>> = mouvements.iter().map(|m| m.solde).collect();
+    let mut retenus = None;
+    if let Some(soldes) = lus.filter(|s| !s.is_empty()) {
+        let n = soldes.len();
+        let croissant = premiere_rupture(&soldes, &montants, false);
+        let inverse = premiere_rupture(&soldes, &montants, true);
+        let (debut, fin) = match (croissant, inverse) {
+            (None, _) => (soldes[0].checked_sub(montants[0]), soldes[n - 1]),
+            (Some(_), None) => (soldes[n - 1].checked_sub(montants[n - 1]), soldes[0]),
+            // L'ordre qui va le plus loin désigne la ligne fautive.
+            (Some(a), Some(b)) => return Err(Some(a.max(b))),
+        };
+        retenus = Some(Soldes {
+            debut: debut.ok_or(None)?,
+            fin,
+            source: "lus",
+        });
+    }
+    if let Some((debut, fin)) = declares {
+        let somme = montants
+            .iter()
+            .try_fold(debut, |s, m| s.checked_add(*m))
+            .ok_or(None)?;
+        if somme != fin {
+            return Err(None);
+        }
+        retenus = Some(Soldes {
+            debut,
+            fin,
+            source: "declares",
+        });
+    }
+    Ok(retenus)
+}
+
+/// Décimal strict d'un solde déclaré : `-?chiffres(.chiffres)?`, 20 chiffres entiers et 10
+/// décimales au plus.
+pub(super) fn decimal_strict(texte: &str) -> Option<Decimal> {
+    let corps = texte.strip_prefix('-').unwrap_or(texte);
+    let (entiers, decimales) = corps.split_once('.').unwrap_or((corps, ""));
+    let chiffres = |s: &str| s.bytes().all(|o| o.is_ascii_digit());
+    let forme = (1..=20).contains(&entiers.len())
+        && chiffres(entiers)
+        && (!corps.contains('.') || (1..=10).contains(&decimales.len()))
+        && chiffres(decimales);
+    forme.then(|| Decimal::from_str(texte).ok()).flatten()
+}
+
+// --- Partage des lignes (pur) -----------------------------------------------------------------
+
+/// Sort d'une ligne du fichier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sort {
+    /// Ligne nouvelle, importée avec ce rang.
+    Nouvelle(i32),
+    /// Doublon de la ligne déjà importée `id`, ignoré.
+    Ignoree(Uuid),
+    /// Doublon de `id` confirmé distinct, importé avec ce rang.
+    Confirmee(Uuid, i32),
+}
+
+/// Partage des lignes d'un fichier (empreintes et rangs dans l'ordre du fichier) : une ligne est
+/// un doublon si (empreinte, rang) existe déjà ; un doublon cité par `confirmer` (indices dans le
+/// fichier) prend le rang suivant le plus grand rang de son empreinte, lignes de ce fichier
+/// comprises. Rend le sort de chaque ligne, ou l'indice d'une confirmation qui ne vise pas un
+/// doublon.
+pub(super) fn partager(
+    empreintes: &[EmpreinteRangee],
+    existantes: &HashMap<(Vec<u8>, i32), Uuid>,
+    confirmer: &BTreeSet<usize>,
+) -> Result<Vec<Sort>, usize> {
+    let mut sorts = Vec::with_capacity(empreintes.len());
+    let mut plus_grand: HashMap<Vec<u8>, i32> = HashMap::new();
+    for (e, r) in existantes.keys() {
+        let m = plus_grand.entry(e.clone()).or_insert(0);
+        *m = (*m).max(*r);
+    }
+    for e in empreintes {
+        let cle = e.empreinte.octets().to_vec();
+        let rang = i32::try_from(e.rang).unwrap_or(i32::MAX);
+        if let Some(id) = existantes.get(&(cle.clone(), rang)) {
+            sorts.push(Sort::Ignoree(*id));
+        } else {
+            let m = plus_grand.entry(cle).or_insert(0);
+            *m = (*m).max(rang);
+            sorts.push(Sort::Nouvelle(rang));
+        }
+    }
+    for &i in confirmer {
+        let Some(Sort::Ignoree(id)) = sorts.get(i).copied() else {
+            return Err(i);
+        };
+        let m = plus_grand
+            .entry(empreintes[i].empreinte.octets().to_vec())
+            .or_insert(0);
+        *m = m.saturating_add(1);
+        sorts[i] = Sort::Confirmee(id, *m);
+    }
+    Ok(sorts)
+}
+
+// --- Vues -------------------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub(super) struct VueImport {
+    id: String,
+    compte_tresorerie: String,
+    depot: String,
+    profil: String,
+    profil_version: i32,
+    empreinte: String,
+    rang: i64,
+    solde_debut: Option<String>,
+    solde_fin: Option<String>,
+    source_soldes: Option<String>,
+    premiere_date: Option<String>,
+    derniere_date: Option<String>,
+    lignes_lues: i32,
+    lignes_importees: i32,
+    lignes_ignorees: i32,
+    lignes_confirmees: i32,
+    statut_probant: &'static str,
+    importe_par: String,
+    importe_le: String,
+}
+
+fn texte_decimal(t: &str) -> String {
+    Decimal::from_str(t).map_or_else(|_| t.to_owned(), decimal)
+}
+
+pub(super) fn vue_import(i: &ImportLu) -> Result<VueImport, ErreurApi> {
+    Ok(VueImport {
+        id: i.id.to_string(),
+        compte_tresorerie: i.compte_tresorerie_id.to_string(),
+        depot: i.depot_id.to_string(),
+        profil: i.profil_id.to_string(),
+        profil_version: i.profil_version,
+        empreinte: empreinte_lue(&i.empreinte_fichier)?.to_string(),
+        rang: i.rang,
+        solde_debut: i.solde_debut.as_deref().map(texte_decimal),
+        solde_fin: i.solde_fin.as_deref().map(texte_decimal),
+        source_soldes: i.source_soldes.clone(),
+        premiere_date: i.premiere_date.map(interne::date),
+        derniere_date: i.derniere_date.map(interne::date),
+        lignes_lues: i.lignes_lues,
+        lignes_importees: i.lignes_importees,
+        lignes_ignorees: i.lignes_ignorees,
+        lignes_confirmees: i.lignes_confirmees,
+        statut_probant: STATUT_PROBANT,
+        importe_par: i.importe_par.to_string(),
+        importe_le: interne::instant(i.importe_le),
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct VueAlerte {
+    pub(super) champ: String,
+    pub(super) code: String,
+}
+
+/// Alertes stockées (`champ:code,…`).
+pub(super) fn alertes(texte: &str) -> Vec<VueAlerte> {
+    texte
+        .split(',')
+        .filter_map(|a| a.split_once(':'))
+        .map(|(champ, code)| VueAlerte {
+            champ: champ.to_owned(),
+            code: code.to_owned(),
+        })
+        .collect()
+}
+
+#[derive(Debug, Serialize)]
+struct VueProposition {
+    brouillon: String,
+    nature: String,
+    etat: String,
+}
+
+/// Ligne de relevé. Chaque texte tiré du fichier est accompagné de ses alertes (`alertes`) : il
+/// n'est jamais rendu sans elles (F7.6, F11.8).
+#[derive(Debug, Serialize)]
+struct VueLigne {
+    id: String,
+    import: String,
+    ligne: i32,
+    date: String,
+    date_valeur: Option<String>,
+    libelle: String,
+    reference: Option<String>,
+    montant: String,
+    solde: Option<String>,
+    devise: Option<String>,
+    identifiant_transaction: Option<String>,
+    alertes: Vec<VueAlerte>,
+    empreinte: String,
+    rang: i32,
+    confirmee: bool,
+    /// `a_proposer`, `proposee`, `comptabilisee` ou `a_justifier` (proposition sur le compte
+    /// d'attente, spec §9.6).
+    statut: &'static str,
+    proposition: Option<VueProposition>,
+}
+
+/// Statut d'une ligne d'après sa dernière proposition.
+pub(super) fn statut(l: &LigneLue) -> &'static str {
+    match (l.etat.as_deref(), l.nature.as_deref()) {
+        (Some("brouillon" | "validee"), Some("attente")) => "a_justifier",
+        (Some("brouillon"), _) => "proposee",
+        (Some("validee"), _) => "comptabilisee",
+        _ => "a_proposer",
+    }
+}
+
+fn vue_ligne(l: &LigneLue) -> Result<VueLigne, ErreurApi> {
+    Ok(VueLigne {
+        id: l.id.to_string(),
+        import: l.import_id.to_string(),
+        ligne: l.ligne,
+        date: interne::date(l.date),
+        date_valeur: l.date_valeur.map(interne::date),
+        libelle: l.libelle.clone(),
+        reference: l.reference.clone(),
+        montant: texte_decimal(&l.montant),
+        solde: l.solde.as_deref().map(texte_decimal),
+        devise: l.devise.clone(),
+        identifiant_transaction: l.identifiant_transaction.clone(),
+        alertes: alertes(&l.alertes),
+        empreinte: empreinte_lue(&l.empreinte)?.to_string(),
+        rang: l.rang,
+        confirmee: l.confirmee,
+        statut: statut(l),
+        proposition: l.brouillon.zip(l.nature.clone()).zip(l.etat.clone()).map(
+            |((b, nature), etat)| VueProposition {
+                brouillon: b.to_string(),
+                nature,
+                etat,
+            },
+        ),
+    })
+}
+
+// --- Lectures ---------------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+struct VuePageImports {
+    imports: Vec<VueImport>,
+    suivant: Option<String>,
+}
+
+fn uuid_parametre(v: &str) -> Result<Uuid, ErreurApi> {
+    Uuid::try_parse(v).map_err(|_| ErreurApi::RequeteInvalide)
+}
+
+/// `GET …/releves/imports[?compte=&depot=&apres=&limite=]` : plus récents d'abord.
+pub(super) async fn lister(
+    tx: &mut TransactionTenant,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    let lus = parametres(requete.parametres, &["compte", "depot", "apres", "limite"])?;
+    let compte = valeur(&lus, "compte").map(uuid_parametre).transpose()?;
+    let depot = valeur(&lus, "depot").map(uuid_parametre).transpose()?;
+    let apres = valeur(&lus, "apres").map(uuid_parametre).transpose()?;
+    let limite = valeur(&lus, "limite")
+        .map(|v| entier::<i64>(v, 1..=IMPORTS_MAX))
+        .transpose()?
+        .unwrap_or(IMPORTS_PAR_DEFAUT);
+    let imports = base::lister_imports(tx, compte, depot, apres, limite).await?;
+    let suivant = (imports.len() == usize::try_from(limite).unwrap_or(usize::MAX))
+        .then(|| imports.last().map(|i| i.id.to_string()))
+        .flatten();
+    let vue = VuePageImports {
+        imports: imports.iter().map(vue_import).collect::<Result<_, _>>()?,
+        suivant,
+    };
+    Ok(Resultat::lecture(Json(vue).into_response()))
+}
+
+/// `GET …/releves/imports/{import}`.
+pub(super) async fn lire(
+    tx: &mut TransactionTenant,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    parametres(requete.parametres, &[])?;
+    let import = base::lire_import(tx, id_chemin(requete.chemin, "import")?)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    Ok(Resultat::lecture(
+        Json(vue_import(&import)?).into_response(),
+    ))
+}
+
+#[derive(Debug, Serialize)]
+struct VuePageLignes {
+    lignes: Vec<VueLigne>,
+    /// Curseur de la page suivante (`apres=`, ligne physique), absent à la dernière page.
+    suivant: Option<i32>,
+}
+
+/// `GET …/releves/imports/{import}/lignes[?apres=<ligne>&limite=<1…500>]` : dans l'ordre du
+/// fichier, 100 par défaut (pagination imposée, F2.16).
+pub(super) async fn lignes(
+    tx: &mut TransactionTenant,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    let lus = parametres(requete.parametres, &["apres", "limite"])?;
+    let apres = valeur(&lus, "apres")
+        .map(|v| entier::<i32>(v, 0..=u64::from(i32::MAX.unsigned_abs())))
+        .transpose()?
+        .unwrap_or(0);
+    let limite = valeur(&lus, "limite")
+        .map(|v| entier::<i64>(v, 1..=LIGNES_MAX))
+        .transpose()?
+        .unwrap_or(LIGNES_PAR_DEFAUT);
+    let import = base::lire_import(tx, id_chemin(requete.chemin, "import")?)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    let lignes = base::lignes_de_l_import(tx, import.id, apres, limite).await?;
+    let suivant = (lignes.len() == usize::try_from(limite).unwrap_or(usize::MAX))
+        .then(|| lignes.last().map(|l| l.ligne))
+        .flatten();
+    let vue = VuePageLignes {
+        lignes: lignes.iter().map(vue_ligne).collect::<Result<_, _>>()?,
+        suivant,
+    };
+    Ok(Resultat::lecture(Json(vue).into_response()))
+}
+
+// --- Import -----------------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpsImport {
+    solde_debut: Option<String>,
+    solde_fin: Option<String>,
+    #[serde(default)]
+    confirmer: Vec<u32>,
+}
+
+/// Résultat de l'analyse (hors de la boucle asynchrone) : relevé, empreintes de ligne, soldes.
+struct Analyse {
+    releve: Releve,
+    empreintes: Vec<EmpreinteRangee>,
+    soldes: Option<Soldes>,
+}
+
+#[derive(Debug, Serialize)]
+struct VueIgnoree {
+    ligne: usize,
+    ligne_releve: String,
+}
+
+#[derive(Debug, Serialize)]
+struct VueIgnorees {
+    nombre: usize,
+    lignes: Vec<VueIgnoree>,
+}
+
+#[derive(Debug, Serialize)]
+struct VueConfirmee {
+    ligne: usize,
+    ligne_releve: String,
+    doublon_de: String,
+    rang: i32,
+}
+
+#[derive(Debug, Serialize)]
+struct VueAvertissement {
+    code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nombre: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    import: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct VueResultatImport {
+    import: VueImport,
+    ignorees: VueIgnorees,
+    confirmees: Vec<VueConfirmee>,
+    avertissements: Vec<VueAvertissement>,
+    nombre_alertes: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct CorpsDejaImporte {
+    erreur: &'static str,
+    /// Imports précédents du même fichier dans le dossier (renvoi, ADR 0034 point 7).
+    imports: Vec<String>,
+    /// Lignes déjà importées (toutes celles du fichier).
+    lignes_deja_importees: usize,
+}
+
+/// 409 `releve_deja_importe` avec renvoi aux imports précédents (rien n'est écrit : le pipeline
+/// annule la transaction de toute réponse d'erreur).
+fn deja_importe(imports: &[Uuid], lignes: usize) -> Resultat {
+    let mut reponse: Response = (
+        StatusCode::CONFLICT,
+        Json(CorpsDejaImporte {
+            erreur: MotifConflit::ReleveDejaImporte.code(),
+            imports: imports.iter().map(Uuid::to_string).collect(),
+            lignes_deja_importees: lignes,
+        }),
+    )
+        .into_response();
+    reponse.extensions_mut().insert(CorpsUniforme);
+    Resultat {
+        reponse,
+        traces: Vec::new(),
+    }
+}
+
+fn corps_import(octets: &[u8]) -> Result<CorpsImport, ErreurApi> {
+    if octets.iter().all(u8::is_ascii_whitespace) {
+        return Ok(CorpsImport::default());
+    }
+    let Json(c) =
+        Json::<CorpsImport>::from_bytes(octets).map_err(|_| ErreurApi::RequeteInvalide)?;
+    Ok(c)
+}
+
+/// Alertes de `formats` d'une ligne physique, sous la forme stockée `champ:code,…`.
+fn alertes_de(releve: &Releve) -> BTreeMap<usize, String> {
+    let mut par_ligne: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for a in releve.alertes() {
+        par_ligne.entry(a.ligne).or_default().push(format!(
+            "{}:{}",
+            a.champ.nom(),
+            a.nature.code()
+        ));
+    }
+    par_ligne
+        .into_iter()
+        .map(|(l, v)| (l, v.join(",")))
+        .collect()
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) async fn importer(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    let lus = parametres(requete.parametres, &["version"])?;
+    let version = valeur(&lus, "version")
+        .map(|v| entier::<i32>(v, 1..=u64::from(i32::MAX.unsigned_abs())))
+        .transpose()?;
+    let corps = corps_import(requete.corps)?;
+    let declares = match (&corps.solde_debut, &corps.solde_fin) {
+        (None, None) => None,
+        (Some(d), Some(f)) => Some((
+            decimal_strict(d).ok_or(ErreurApi::RequeteInvalide)?,
+            decimal_strict(f).ok_or(ErreurApi::RequeteInvalide)?,
+        )),
+        _ => return Err(ErreurApi::RequeteInvalide),
+    };
+    let depot = crate::base::releves::lire_depot(tx, id_chemin(requete.chemin, "depot")?)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    // Verrous dans l'ordre de l'ADR 0032 point 8 : compte de trésorerie (rang 3, `FOR SHARE`),
+    // pièce (rang 4, `FOR SHARE` : un écart concurrent attend, ou est vu), puis le compteur
+    // (rang 8) plus bas. Un compte archivé s'importe (amendement du 2026-11-28).
+    base::verrouiller_compte_tresorerie(tx, depot.compte_tresorerie_id)
+        .await?
+        .ok_or_else(donnee)?;
+    // Pièce écartée (dépôt erroné, ADR 0015) : elle ne justifie plus rien, elle ne s'importe pas.
+    match verrouiller_piece(tx, depot.piece_id).await? {
+        PieceALier::Liable => {}
+        PieceALier::Ecartee => {
+            return Err(ErreurApi::Conflit {
+                motif: MotifConflit::PieceEcartee,
+                nombre: None,
+            });
+        }
+        PieceALier::Absente => return Err(donnee()),
+    }
+    let compte = tresorerie::lire(tx, depot.compte_tresorerie_id, false)
+        .await?
+        .ok_or_else(donnee)?;
+    let profil_lu = lire_profil(tx, id_chemin(requete.chemin, "profil")?, version)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    let profil = profil_stocke(&profil_lu)?;
+    let piece = lire_piece(tx, depot.piece_id).await?.ok_or_else(donnee)?;
+    let octets = match relire(dossier, requete, &piece).await? {
+        Ok(octets) => octets,
+        Err(alerte) => return Ok(alerte),
+    };
+
+    // Analyse, empreintes et soldes : calcul borné, hors de la boucle asynchrone.
+    let limites = requete.releves.limites;
+    let cle_compte = compte.id.to_string();
+    let analyse = tokio::task::spawn_blocking(move || {
+        let releve =
+            formats::releve::analyser(&octets, &profil, &limites).map_err(|e| refus_fichier(&e))?;
+        let mouvements: Vec<&Mouvement> = releve.mouvements().collect();
+        let soldes = controler_soldes(&mouvements, declares).map_err(|i| {
+            refus(
+                MotifReleve::SoldesIncoherents,
+                i.and_then(|i| releve.lignes().get(i))
+                    .map(formats::releve::LigneReleve::ligne),
+            )
+        })?;
+        let empreintes = releve.empreintes_rangees(&cle_compte);
+        Ok::<_, ErreurApi>(Analyse {
+            releve,
+            empreintes,
+            soldes,
+        })
+    })
+    .await
+    .map_err(|_| ErreurApi::Interne(CategorieErreur::Panique))??;
+    let Analyse {
+        releve,
+        empreintes,
+        soldes,
+    } = analyse;
+    let lignes = releve.lignes();
+
+    // Confirmations : lignes physiques du fichier, chacune une fois.
+    let mut a_confirmer = BTreeSet::new();
+    for physique in &corps.confirmer {
+        let i = lignes
+            .iter()
+            .position(|l| u32::try_from(l.ligne()).ok() == Some(*physique))
+            .ok_or_else(|| refus(MotifReleve::ConfirmationInvalide, Some(*physique as usize)))?;
+        if !a_confirmer.insert(i) {
+            return Err(ErreurApi::RequeteInvalide);
+        }
+    }
+
+    // Verrou du compte (rang 8), puis doublons relus sous ce verrou.
+    let imports = base::verrouiller_compteur(tx, compte.id).await?;
+    let precedents = base::imports_du_fichier(tx, compte.id, releve.empreinte().octets()).await?;
+    let cles: Vec<Vec<u8>> = empreintes
+        .iter()
+        .map(|e| e.empreinte.octets().to_vec())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let existantes: HashMap<(Vec<u8>, i32), Uuid> = base::lignes_existantes(tx, compte.id, &cles)
+        .await?
+        .into_iter()
+        .map(|e| ((e.empreinte, e.rang), e.id))
+        .collect();
+    let sorts = partager(&empreintes, &existantes, &a_confirmer).map_err(|i| {
+        refus(
+            MotifReleve::ConfirmationInvalide,
+            lignes.get(i).map(formats::releve::LigneReleve::ligne),
+        )
+    })?;
+    let nouvelles = sorts
+        .iter()
+        .filter(|s| matches!(s, Sort::Nouvelle(_)))
+        .count();
+    let confirmees = a_confirmer.len();
+    let ignorees = sorts.len() - nouvelles;
+    // Couche 1 : fichier identique déjà importé dans le dossier, sans confirmation ; ou rien de
+    // nouveau (OCA `:36-40`).
+    if (!precedents.is_empty() && confirmees == 0) || nouvelles + confirmees == 0 {
+        return Ok(deja_importe(&precedents, ignorees));
+    }
+
+    let premiere_date = releve.mouvements().map(|m| m.date).min();
+    let derniere_date = releve.mouvements().map(|m| m.date).max();
+    // Rupture avec le relevé précédent du compte (avant l'inscription de celui-ci).
+    let mut rupture = None;
+    if let (Some(s), Some(debut)) = (soldes, premiere_date)
+        && let Some((precedent, fin)) = base::solde_precedent(tx, compte.id, debut).await?
+        && Decimal::from_str(&fin).map_err(|_| donnee())? != s.debut
+    {
+        rupture = Some(VueAvertissement {
+            code: "releve_rupture_solde",
+            nombre: None,
+            import: Some(precedent.to_string()),
+        });
+    }
+
+    // Inscriptions : l'import, puis ses lignes (nouvelles et confirmées), en ajout seul.
+    let id = Uuid::new_v4();
+    let rang = imports.checked_add(1).ok_or_else(donnee)?;
+    let nombre = |n: usize| i32::try_from(n).map_err(|_| donnee());
+    base::inserer_import(
+        tx,
+        &NouvelImport {
+            id,
+            compte_tresorerie_id: compte.id,
+            depot_id: depot.id,
+            profil_id: profil_lu.id,
+            profil_version: profil_lu.version,
+            empreinte_fichier: releve.empreinte().octets(),
+            rang,
+            soldes: soldes.map(|s| (s.debut.to_string(), s.fin.to_string(), s.source)),
+            premiere_date,
+            derniere_date,
+            lignes: (
+                nombre(lignes.len())?,
+                nombre(nouvelles)?,
+                nombre(ignorees)?,
+                nombre(confirmees)?,
+            ),
+            importe_le: super::instant(requete),
+        },
+    )
+    .await?;
+    let alertes = alertes_de(&releve);
+    let mut nouvelles_lignes = NouvellesLignes::default();
+    let mut vues_ignorees = Vec::new();
+    let mut vues_confirmees = Vec::new();
+    let mut traces = Vec::new();
+    for ((l, e), sort) in lignes.iter().zip(&empreintes).zip(&sorts) {
+        let (rang, confirmee) = match *sort {
+            Sort::Nouvelle(r) => (r, false),
+            Sort::Confirmee(_, r) => (r, true),
+            Sort::Ignoree(existante) => {
+                if vues_ignorees.len() < IGNOREES_MAX {
+                    vues_ignorees.push(VueIgnoree {
+                        ligne: l.ligne(),
+                        ligne_releve: existante.to_string(),
+                    });
+                }
+                continue;
+            }
+        };
+        let ligne_id = Uuid::new_v4();
+        let m = l.mouvement();
+        let n = &mut nouvelles_lignes;
+        n.id.push(ligne_id);
+        n.ligne.push(nombre(l.ligne())?);
+        n.date.push(m.date);
+        n.date_valeur.push(m.date_valeur);
+        n.libelle.push(m.libelle.clone());
+        n.reference.push(m.reference.clone());
+        n.montant.push(m.montant.to_string());
+        n.solde.push(m.solde.map(|s| s.to_string()));
+        n.devise.push(m.devise.clone());
+        n.identifiant_transaction
+            .push(m.identifiant_transaction.clone());
+        n.brut.push(l.brut().to_owned());
+        n.alertes
+            .push(alertes.get(&l.ligne()).cloned().unwrap_or_default());
+        n.empreinte.push(e.empreinte.octets().to_vec());
+        n.rang.push(rang);
+        n.confirmee.push(confirmee);
+        if let Sort::Confirmee(doublon_de, r) = *sort {
+            // Confirmation journalisée (spec §9.3) : identifiants, empreinte et rang seulement.
+            let mut t = Trace::new(PorteeAudit::Dossier(dossier.id()), "ligne_releve", ligne_id);
+            t.donnees.push(("issue", "confirmation_doublon".to_owned()));
+            t.donnees.push(("import", id.to_string()));
+            t.donnees.push(("doublon_de", doublon_de.to_string()));
+            t.donnees.push(("empreinte", e.empreinte.to_string()));
+            t.donnees.push(("rang", r.to_string()));
+            traces.push(t);
+            vues_confirmees.push(VueConfirmee {
+                ligne: l.ligne(),
+                ligne_releve: ligne_id.to_string(),
+                doublon_de: doublon_de.to_string(),
+                rang: r,
+            });
+        }
+    }
+    base::inserer_lignes(tx, id, compte.id, &nouvelles_lignes).await?;
+    base::avancer_compteur(tx, compte.id, rang).await?;
+
+    // Avertissements, jamais des refus.
+    let mut avertissements = Vec::new();
+    if ignorees > confirmees {
+        avertissements.push(VueAvertissement {
+            code: "lignes_deja_importees",
+            nombre: Some(ignorees - confirmees),
+            import: None,
+        });
+    }
+    avertissements.extend(rupture);
+
+    let import = base::lire_import(tx, id).await?.ok_or_else(donnee)?;
+    let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "releve_import", id);
+    let mut champ = |nom: &'static str, v: String| trace.champs.push((nom, None, Some(v)));
+    champ("compte_tresorerie", compte.id.to_string());
+    champ("depot", depot.id.to_string());
+    champ("profil", profil_lu.id.to_string());
+    champ("profil_version", profil_lu.version.to_string());
+    champ("empreinte", releve.empreinte().to_string());
+    champ("lignes_lues", lignes.len().to_string());
+    champ("lignes_importees", nouvelles.to_string());
+    champ("lignes_ignorees", ignorees.to_string());
+    champ("lignes_confirmees", confirmees.to_string());
+    if let Some(s) = soldes {
+        champ("source_soldes", s.source.to_owned());
+    }
+    traces.insert(0, trace);
+    let vue = VueResultatImport {
+        import: vue_import(&import)?,
+        ignorees: VueIgnorees {
+            nombre: ignorees - confirmees,
+            lignes: vues_ignorees,
+        },
+        confirmees: vues_confirmees,
+        avertissements,
+        nombre_alertes: releve.alertes().len(),
+    };
+    Ok(Resultat {
+        reponse: (StatusCode::CREATED, Json(vue)).into_response(),
+        traces,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use formats::releve::empreintes_rangees;
+    use proptest::prelude::*;
+    use time::macros::date;
+
+    fn mouvement(montant: i64, solde: Option<i64>) -> Mouvement {
+        Mouvement {
+            date: date!(2026 - 01 - 02),
+            date_valeur: None,
+            libelle: format!("op {montant}"),
+            reference: None,
+            montant: Decimal::from(montant),
+            solde: solde.map(Decimal::from),
+            devise: None,
+            identifiant_transaction: None,
+        }
+    }
+
+    fn soldes(
+        m: &[Mouvement],
+        declares: Option<(i64, i64)>,
+    ) -> Result<Option<Soldes>, Option<usize>> {
+        let refs: Vec<&Mouvement> = m.iter().collect();
+        controler_soldes(
+            &refs,
+            declares.map(|(d, f)| (Decimal::from(d), Decimal::from(f))),
+        )
+    }
+
+    #[test]
+    fn soldes_lus_dans_les_deux_ordres() {
+        let croissant = [
+            mouvement(100, Some(100)),
+            mouvement(-30, Some(70)),
+            mouvement(5, Some(75)),
+        ];
+        let s = soldes(&croissant, None).unwrap().unwrap();
+        assert_eq!(
+            (s.debut, s.fin, s.source),
+            (Decimal::ZERO, Decimal::from(75), "lus")
+        );
+        let inverse = [
+            mouvement(5, Some(75)),
+            mouvement(-30, Some(70)),
+            mouvement(100, Some(100)),
+        ];
+        let s = soldes(&inverse, None).unwrap().unwrap();
+        assert_eq!((s.debut, s.fin), (Decimal::ZERO, Decimal::from(75)));
+        // Solde lu qui ne suit pas : ligne fautive (indice 2 dans les deux ordres).
+        let faux = [
+            mouvement(100, Some(100)),
+            mouvement(-30, Some(70)),
+            mouvement(5, Some(76)),
+        ];
+        assert_eq!(soldes(&faux, None), Err(Some(2)));
+    }
+
+    #[test]
+    fn soldes_declares_bloquants_et_soldes_inconnus_sans_controle() {
+        let m = [mouvement(100, None), mouvement(-30, None)];
+        assert_eq!(soldes(&m, None), Ok(None));
+        let s = soldes(&m, Some((10, 80))).unwrap().unwrap();
+        assert_eq!(
+            (s.debut, s.fin, s.source),
+            (Decimal::from(10), Decimal::from(80), "declares")
+        );
+        assert_eq!(soldes(&m, Some((10, 81))), Err(None));
+        // Solde partiel : aucun contrôle sur les soldes lus.
+        let partiel = [mouvement(100, Some(100)), mouvement(-30, None)];
+        assert_eq!(soldes(&partiel, None), Ok(None));
+        // Échelles différentes, même valeur.
+        let r: Vec<&Mouvement> = m.iter().collect();
+        assert!(
+            controler_soldes(&r, Some((Decimal::new(1000, 2), Decimal::new(800_000, 4)))).is_ok()
+        );
+    }
+
+    #[test]
+    fn decimal_strict_refuse_les_formes_libres() {
+        assert_eq!(decimal_strict("-12.50"), Some(Decimal::new(-1250, 2)));
+        assert_eq!(decimal_strict("0"), Some(Decimal::ZERO));
+        for refuse in [
+            "",
+            "-",
+            "1.",
+            ".5",
+            "1e3",
+            "+1",
+            "1,5",
+            " 1",
+            "123456789012345678901",
+        ] {
+            assert_eq!(decimal_strict(refuse), None, "{refuse}");
+        }
+    }
+
+    fn existantes(e: &[EmpreinteRangee], rangs: &[usize]) -> HashMap<(Vec<u8>, i32), Uuid> {
+        rangs
+            .iter()
+            .map(|&i| {
+                (
+                    (
+                        e[i].empreinte.octets().to_vec(),
+                        i32::try_from(e[i].rang).unwrap(),
+                    ),
+                    Uuid::new_v4(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn doublons_ignores_et_confirmation_au_rang_suivant() {
+        // Deux paiements identiques le même jour, puis une autre opération.
+        let m = [
+            mouvement(10, None),
+            mouvement(10, None),
+            mouvement(-3, None),
+        ];
+        let e = empreintes_rangees("compte", &m);
+        assert_eq!(
+            (e[0].empreinte, e[0].rang, e[1].rang),
+            (e[1].empreinte, 1, 2)
+        );
+        // Déjà importée : la première occurrence seulement.
+        let deja = existantes(&e, &[0]);
+        let id = deja.values().next().copied().unwrap();
+        let sorts = partager(&e, &deja, &BTreeSet::new()).unwrap();
+        assert_eq!(
+            sorts,
+            [Sort::Ignoree(id), Sort::Nouvelle(2), Sort::Nouvelle(1)]
+        );
+        // Confirmée distincte : rang suivant le plus grand du fichier (2), donc 3.
+        let sorts = partager(&e, &deja, &BTreeSet::from([0])).unwrap();
+        assert_eq!(sorts[0], Sort::Confirmee(id, 3));
+        // Confirmer une ligne qui n'est pas un doublon : refusé.
+        assert_eq!(partager(&e, &deja, &BTreeSet::from([2])), Err(2));
+    }
+
+    proptest! {
+        /// Importer deux fois n'ajoute rien (plan C3, F11.5) : après un import, toutes les lignes
+        /// du même fichier sont des doublons ; avec confirmations, chaque rang reste unique.
+        #[test]
+        fn importer_deux_fois_n_ajoute_rien(
+            montants in proptest::collection::vec(-5i64..5, 1..40),
+            confirmes in proptest::collection::btree_set(0usize..40, 0..5),
+        ) {
+            let m: Vec<Mouvement> = montants.iter().map(|&x| mouvement(x, None)).collect();
+            let e = empreintes_rangees("compte", &m);
+            let premier = partager(&e, &HashMap::new(), &BTreeSet::new()).unwrap();
+            let mut base: HashMap<(Vec<u8>, i32), Uuid> = HashMap::new();
+            for (x, s) in e.iter().zip(&premier) {
+                let Sort::Nouvelle(r) = s else { panic!("première fois : tout est nouveau") };
+                base.insert((x.empreinte.octets().to_vec(), *r), Uuid::new_v4());
+            }
+            let second = partager(&e, &base, &BTreeSet::new()).unwrap();
+            prop_assert!(second.iter().all(|s| matches!(s, Sort::Ignoree(_))));
+            let confirmes: BTreeSet<usize> = confirmes.into_iter().filter(|&i| i < e.len()).collect();
+            let troisieme = partager(&e, &base, &confirmes).unwrap();
+            for (x, s) in e.iter().zip(&troisieme) {
+                if let Sort::Confirmee(_, r) = s {
+                    prop_assert!(base.insert((x.empreinte.octets().to_vec(), *r), Uuid::new_v4()).is_none());
+                }
+            }
+        }
+
+        /// Soldes lus cohérents : début + Σ montants = fin, dans l'ordre du fichier ou inverse.
+        #[test]
+        fn soldes_lus_coherents(debut in -1000i64..1000, montants in proptest::collection::vec(-500i64..500, 1..30)) {
+            let mut solde = debut;
+            let mut m = Vec::new();
+            for x in &montants {
+                solde += x;
+                m.push(mouvement(*x, Some(solde)));
+            }
+            let s = soldes(&m, None).unwrap().unwrap();
+            prop_assert_eq!(s.debut + montants.iter().map(|x| Decimal::from(*x)).sum::<Decimal>(), s.fin);
+            m.reverse();
+            let r = soldes(&m, None).unwrap().unwrap();
+            prop_assert_eq!(r.fin, Decimal::from(solde));
+        }
+    }
+
+    #[test]
+    fn statut_d_une_ligne() {
+        let mut l = LigneLue {
+            id: Uuid::nil(),
+            import_id: Uuid::nil(),
+            compte_tresorerie_id: Uuid::nil(),
+            ligne: 2,
+            date: date!(2026 - 01 - 02),
+            date_valeur: None,
+            libelle: String::new(),
+            reference: None,
+            montant: "1".into(),
+            solde: None,
+            devise: None,
+            identifiant_transaction: None,
+            alertes: String::new(),
+            empreinte: vec![0; 32],
+            rang: 1,
+            confirmee: false,
+            brouillon: None,
+            nature: None,
+            etat: None,
+        };
+        assert_eq!(statut(&l), "a_proposer");
+        l.brouillon = Some(Uuid::nil());
+        l.nature = Some("regle".into());
+        l.etat = Some("brouillon".into());
+        assert_eq!(statut(&l), "proposee");
+        l.etat = Some("validee".into());
+        assert_eq!(statut(&l), "comptabilisee");
+        l.nature = Some("attente".into());
+        assert_eq!(statut(&l), "a_justifier");
+        l.etat = Some("abandonnee".into());
+        assert_eq!(statut(&l), "a_proposer");
+        assert_eq!(
+            alertes("libelle:libelle_formule,reference:caractere_bidirectionnel").len(),
+            2
+        );
+        assert!(alertes("").is_empty());
+    }
+}

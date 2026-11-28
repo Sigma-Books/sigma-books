@@ -1,0 +1,231 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT l.id, l.import_id, l.compte_tresorerie_id, l.ligne, l.date, l.date_valeur,\n                   l.libelle, l.reference, l.montant::text AS \"montant!\", l.solde::text AS solde,\n                   l.devise, l.identifiant_transaction, l.alertes, l.empreinte, l.rang,\n                   l.confirmee, p.brouillon_id AS \"brouillon?\", p.nature AS \"nature?\",\n                   (CASE WHEN p.brouillon_id IS NULL THEN NULL\n                         WHEN EXISTS (SELECT 1 FROM ecriture_validee e\n                                       WHERE e.cabinet_id = l.cabinet_id\n                                         AND e.dossier_id = l.dossier_id\n                                         AND e.id = p.brouillon_id) THEN 'validee'\n                         WHEN EXISTS (SELECT 1 FROM brouillon b\n                                       WHERE b.cabinet_id = l.cabinet_id\n                                         AND b.dossier_id = l.dossier_id\n                                         AND b.id = p.brouillon_id) THEN 'brouillon'\n                         ELSE 'abandonnee' END) AS \"etat?\"\n            FROM ligne_releve l\n            LEFT JOIN LATERAL (\n                SELECT q.brouillon_id, q.nature FROM proposition_releve q\n                WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id\n                  AND q.ligne_releve_id = l.id\n                ORDER BY q.cree_le DESC, q.id DESC LIMIT 1\n            ) p ON true\n            WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.id = ANY($3::uuid[]) ORDER BY l.import_id, l.ligne",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "import_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "import_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "compte_tresorerie_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "compte_tresorerie_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "ligne",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "ligne"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "date",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "date"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "date_valeur",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "date_valeur"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "libelle",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "libelle"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "reference",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "reference"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "montant!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "solde",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "devise",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "devise"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "identifiant_transaction",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "identifiant_transaction"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "alertes",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "alertes"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "empreinte",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "empreinte"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "rang",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "rang"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "confirmee",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "confirmee"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "brouillon?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_releve",
+            "name": "brouillon_id"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "nature?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "proposition_releve",
+            "name": "nature"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "etat?",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      null,
+      null,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "e3cc3c78d1d9b5247556ef2255f51227d833c989450625ad728c9384d4ee334e"
+}

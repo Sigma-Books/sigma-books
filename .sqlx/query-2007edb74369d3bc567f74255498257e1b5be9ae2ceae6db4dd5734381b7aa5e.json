@@ -1,0 +1,127 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, version, rang, actif, nom, definition, empreinte, cree_par, cree_le FROM regle_releve WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3 AND ($4::integer IS NULL OR version = $4) ORDER BY version DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "regle_releve",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "regle_releve",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "rang",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "regle_releve",
+            "name": "rang"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "actif",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "regle_releve",
+            "name": "actif"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "nom",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "regle_releve",
+            "name": "nom"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "definition",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "regle_releve",
+            "name": "definition"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "empreinte",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "regle_releve",
+            "name": "empreinte"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "cree_par",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "regle_releve",
+            "name": "cree_par"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "cree_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "regle_releve",
+            "name": "cree_le"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "2007edb74369d3bc567f74255498257e1b5be9ae2ceae6db4dd5734381b7aa5e"
+}

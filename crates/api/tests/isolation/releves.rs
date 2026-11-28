@@ -10,6 +10,13 @@
 //!
 //! Le dépôt envoie toujours le même fichier : créé au premier dépôt d'un dossier (201), signalé
 //! en doublon ensuite (200, rien de stocké), créé sans avertissement dans un autre dossier (F3.5).
+//!
+//! PR 12b : chaque dossier a aussi un import réel (`{import}`) et une règle sans critère
+//! (`{regle}`). L'import du dépôt fixe crée l'import au premier appel du dossier (201), puis 409
+//! `releve_deja_importe` ; les propositions de l'import fixe créent les brouillons au premier
+//! appel (201), puis 409 `releve_aucune_proposition` (lignes déjà proposées) ; la désignation du
+//! compte d'attente (`ParametrerTresorerie` : administrateur, valideur) crée la version 1, puis
+//! 409 `aucun_changement` ; ces trois réponses 201 n'ont pas d'identifiant de premier niveau. Un import, une règle ou un dépôt d'un autre dossier est absent (404).
 
 use api::serveur::routes::releves::Cas;
 use api::serveur::routes::{CasUsage, Route};
@@ -39,14 +46,26 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
     let interdit = || Statut(StatusCode::FORBIDDEN);
     let absent = || Statut(StatusCode::NOT_FOUND);
     let ok = || Statut(StatusCode::OK);
+    let conflit = || Statut(StatusCode::CONFLICT);
+    // 201 sans identifiant de premier niveau (import, propositions, désignation).
+    let cree = || Statut(StatusCode::CREATED);
     let CasUsage::Releves(cas) = route.cas_usage else {
         return None;
     };
     Some(match cas {
-        Cas::ListerProfils | Cas::ListerDepots | Cas::LireProfil | Cas::LireDepot => {
+        Cas::ListerProfils
+        | Cas::ListerDepots
+        | Cas::LireProfil
+        | Cas::LireDepot
+        | Cas::ListerImports
+        | Cas::LireImport
+        | Cas::LignesImport
+        | Cas::ListerRegles
+        | Cas::LireCompteAttente => {
             let lu = |d| match cas {
                 Cas::LireProfil => Ressource(sous_ressource(d, "profil")),
                 Cas::LireDepot => Ressource(sous_ressource(d, "depot")),
+                Cas::LireImport => Ressource(sous_ressource(d, "import")),
                 _ => ok(),
             };
             let mut v = vec![
@@ -65,7 +84,10 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
                 attendu(m.multi, b.cabinet, b.dossier, lu(b.dossier)),
                 attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
             ];
-            if matches!(cas, Cas::LireProfil | Cas::LireDepot) {
+            if matches!(
+                cas,
+                Cas::LireProfil | Cas::LireDepot | Cas::LireImport | Cas::LignesImport
+            ) {
                 v.push(attendu_croise(
                     a.administrateur,
                     a.cabinet,
@@ -76,7 +98,7 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             }
             v
         }
-        Cas::CreerProfil | Cas::VersionnerProfil => {
+        Cas::CreerProfil | Cas::VersionnerProfil | Cas::CreerRegle | Cas::VersionnerRegle => {
             let mut v = vec![
                 attendu(a.administrateur, a.cabinet, a.dossier, Cree),
                 attendu(m.valideur, a.cabinet, a.dossier, Cree),
@@ -88,8 +110,8 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
                 attendu(m.multi, b.cabinet, b.dossier, interdit()),
                 attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
             ];
-            if cas == Cas::VersionnerProfil {
-                // Profil du second dossier de A, sous le premier : absent.
+            if matches!(cas, Cas::VersionnerProfil | Cas::VersionnerRegle) {
+                // Profil ou règle du second dossier de A, sous le premier : absent.
                 v.push(attendu_croise(
                     a.administrateur,
                     a.cabinet,
@@ -130,6 +152,37 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             attendu(m.multi, b.cabinet, b.dossier, ok()),
             attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
             // Dépôt et profil du second dossier de A, sous le premier : absents.
+            attendu_croise(
+                a.administrateur,
+                a.cabinet,
+                a.dossier,
+                a.autre_dossier,
+                absent(),
+            ),
+        ],
+        Cas::DesignerCompteAttente => vec![
+            attendu(a.administrateur, a.cabinet, a.dossier, cree()),
+            // Même compte, déjà désigné : aucun changement.
+            attendu(m.valideur, a.cabinet, a.dossier, conflit()),
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(m.multi, a.cabinet, a.autre_dossier, cree()),
+            attendu(m.multi, b.cabinet, b.dossier, interdit()),
+            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+        ],
+        Cas::Importer | Cas::Proposer => vec![
+            attendu(a.administrateur, a.cabinet, a.dossier, cree()),
+            // Déjà importé, ou lignes déjà proposées : 409, rien n'est ajouté.
+            attendu(m.valideur, a.cabinet, a.dossier, conflit()),
+            attendu(a.collaborateur, a.cabinet, a.dossier, conflit()),
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(m.multi, a.cabinet, a.autre_dossier, cree()),
+            // Collaborateur affecté dans B : l'import et les propositions lui sont permis.
+            attendu(m.multi, b.cabinet, b.dossier, cree()),
+            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+            // Dépôt, profil ou import du second dossier de A, sous le premier : absents.
             attendu_croise(
                 a.administrateur,
                 a.cabinet,

@@ -276,11 +276,23 @@ pub enum MotifConflit {
     /// Anonymisation d'un tiers qu'une ligne de brouillon cite encore (ADR 0031 point 7 ; Tryton
     /// `account_invoice/party.py:80-97`, Odoo `account/models/partner.py:796-806`).
     TiersBrouillonEnCours,
+    /// Import de relevé sans aucune ligne nouvelle (fichier déjà importé ou lignes toutes déjà
+    /// importées) : rien n'est ajouté (ADR 0034 point 7 ; OCA, `account_statement_import.py:36-
+    /// 40`).
+    ReleveDejaImporte,
+    /// Nombre maximal de règles de suggestion du dossier atteint (PR 12b).
+    RegleReleveMax,
+    /// Nombre maximal de versions d'une règle de suggestion atteint (PR 12b).
+    RegleReleveVersionsMax,
+    /// Proposition sans règle avant la désignation du compte d'attente (ADR 0034 point 8, B4).
+    CompteAttenteNonDesigne,
+    /// Aucune ligne n'a pu être proposée en brouillon (toutes déjà proposées ou refusées).
+    AucunePropositionReleve,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 62] = [
+    pub const TOUS: [Self; 67] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -343,6 +355,11 @@ impl MotifConflit {
         Self::FusionNonRompable,
         Self::TiersEcheanceOuverte,
         Self::TiersBrouillonEnCours,
+        Self::ReleveDejaImporte,
+        Self::RegleReleveMax,
+        Self::RegleReleveVersionsMax,
+        Self::CompteAttenteNonDesigne,
+        Self::AucunePropositionReleve,
     ];
 
     /// Code du corps de la réponse.
@@ -411,6 +428,11 @@ impl MotifConflit {
             Self::FusionNonRompable => "fusion_non_rompable",
             Self::TiersEcheanceOuverte => "tiers_echeance_ouverte",
             Self::TiersBrouillonEnCours => "tiers_brouillon_en_cours",
+            Self::ReleveDejaImporte => "releve_deja_importe",
+            Self::RegleReleveMax => "releve_regles_max",
+            Self::RegleReleveVersionsMax => "releve_regle_versions_max",
+            Self::CompteAttenteNonDesigne => "releve_compte_attente_non_designe",
+            Self::AucunePropositionReleve => "releve_aucune_proposition",
         }
     }
 }
@@ -470,11 +492,23 @@ pub enum MotifReleve {
     ProfilTropGrand,
     /// Nom de profil vide, trop long ou avec un caractère interdit.
     ProfilNom,
+    /// Soldes connus du relevé incohérents : début + mouvements ≠ fin (ADR 0034 point 7, spec
+    /// §8.4), ou solde lu d'une ligne qui ne suit pas le précédent.
+    SoldesIncoherents,
+    /// Confirmation d'une ligne qui n'est pas un doublon, ou ligne inconnue du fichier.
+    ConfirmationInvalide,
+    /// Règle de suggestion invalide (nom, rang, montants, libellé, compte de trésorerie, tiers).
+    RegleInvalide,
+    /// Expression régulière d'une règle trop longue, trop complexe ou invalide (F11.4).
+    RegleMotif,
+    /// Compte d'attente collectif ou admis en journal de trésorerie (les lignes d'attente n'ont
+    /// pas de tiers : `syscohada`, `roles-comptes.toml`).
+    CompteAttenteInvalide,
 }
 
 impl MotifReleve {
     /// Tous les motifs.
-    pub const TOUS: [Self; 25] = [
+    pub const TOUS: [Self; 30] = [
         Self::FichierTropGrand,
         Self::OctetNul,
         Self::EncodageInvalide,
@@ -500,6 +534,11 @@ impl MotifReleve {
         Self::ProfilTitre,
         Self::ProfilTropGrand,
         Self::ProfilNom,
+        Self::SoldesIncoherents,
+        Self::ConfirmationInvalide,
+        Self::RegleInvalide,
+        Self::RegleMotif,
+        Self::CompteAttenteInvalide,
     ];
 
     /// Code du corps de la réponse.
@@ -531,6 +570,11 @@ impl MotifReleve {
             Self::ProfilTitre => "releve_profil_titre",
             Self::ProfilTropGrand => "releve_profil_trop_grand",
             Self::ProfilNom => "releve_profil_nom",
+            Self::SoldesIncoherents => "releve_soldes_incoherents",
+            Self::ConfirmationInvalide => "releve_confirmation_invalide",
+            Self::RegleInvalide => "releve_regle_invalide",
+            Self::RegleMotif => "releve_regle_motif",
+            Self::CompteAttenteInvalide => "releve_compte_attente_invalide",
         }
     }
 }
