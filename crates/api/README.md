@@ -791,8 +791,15 @@ de L2). Calcul : crate pur `compta_core::editions_tiers`, appelé dans `spawn_bl
   (`routes::echeancier::echeance_de`), lettrages rebâtis par `routes::lettrage::charger`.
 - **Périmètre** : grand livre, balance et relevé d'activité suivent la règle de L2 (un exercice,
   ouverture) ; balance âgée et relevé des lignes ouvertes à une date `D` lisent depuis le premier
-  jour de l'exercice des derniers à-nouveaux validés au plus tard `D`, sinon depuis le premier
-  exercice (jamais à la fois les lignes de N et les à-nouveaux de N+1).
+  jour de l'exercice des derniers à-nouveaux validés au plus tard `D` **détaillés par tiers**
+  (ligne de tiers sur un compte collectif ; des à-nouveaux agrégés ne comptent pas), sinon depuis
+  le premier exercice (jamais à la fois les lignes de N et les à-nouveaux de N+1).
+- **Signaux** : `avertissements` (`lettrage_hors_perimetre` : lien entre une ligne lue et une
+  ligne antérieure au premier jour lu, écart possible entre tranches et solde auxiliaire, résolu
+  en L6) ; `lignes_collectives_sans_tiers` (écartées comme chez Tryton).
+- **Calcul** : lectures dans l'instantané, puis reconstitution des écritures, reconstruction des
+  registres de lettrage (`routes::lettrage::rebatir`) et calcul dans `spawn_blocking`. Mesure
+  locale (build de débogage) : 10 000 écritures, 20 000 lignes, 2 000 tiers : 0,67 s par page.
 - **Pagination imposée** (F2.16) : `limite` (1 à 500, 100 par défaut) blocs (compte, tiers) par
   page, curseur `apres=<compte>_<tiers>` rendu dans `suivant` ; totaux toujours complets ; plus de
   `editions_ecritures_max` écritures lues : 409 `edition_trop_volumineuse`.

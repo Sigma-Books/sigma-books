@@ -343,14 +343,17 @@ pub async fn brouillons_de_tiers(
 }
 
 /// Date comptable de la dernière écriture validée d'un journal d'à-nouveaux du dossier du
-/// contexte datée au plus tard `au`, s'il en existe une : l'exercice qui la contient reprend par
-/// ses à-nouveaux les soldes des exercices antérieurs (spec §15.3).
+/// contexte datée au plus tard `au` qui porte une **ligne de tiers** sur l'un des comptes
+/// collectifs `comptes` : seuls des à-nouveaux « détaillés par tiers » (spec §15.3) reprennent
+/// les soldes de tiers des exercices antérieurs. Des à-nouveaux sans ligne de tiers (reprise
+/// agrégée) ne comptent pas.
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
 pub async fn dernier_a_nouveaux(
     tx: &mut TransactionTenant,
     au: Date,
+    comptes: &[String],
 ) -> Result<Option<Date>, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
     Ok(sqlx::query_scalar!(
@@ -358,11 +361,79 @@ pub async fn dernier_a_nouveaux(
          JOIN journal j ON j.cabinet_id = e.cabinet_id AND j.dossier_id = e.dossier_id \
                        AND j.id = e.journal_id \
          WHERE e.cabinet_id = $1 AND e.dossier_id = $2 AND j.type = 'a_nouveaux' \
-           AND e.date_comptable <= $3",
+           AND e.date_comptable <= $3 \
+           AND EXISTS ( \
+             SELECT 1 FROM ecriture_validee_ligne l \
+             WHERE l.cabinet_id = e.cabinet_id AND l.dossier_id = e.dossier_id \
+               AND l.ecriture_id = e.id AND l.tiers_id IS NOT NULL \
+               AND l.compte_numero = ANY($4))",
         cabinet.uuid(),
         dossier.uuid(),
         au,
+        comptes,
     )
     .fetch_one(tx.connexion())
     .await?)
+}
+
+/// Nombre de lignes **sans tiers** sur les comptes collectifs `comptes`, datées dans
+/// `[du, au]` : validées, plus celles du brouillard si `provisoire`. Elles n'entrent dans aucune
+/// édition de tiers (comme Tryton, qui n'âge que les lignes portant un tiers,
+/// `account.py:3043`) ; leur nombre est signalé.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn lignes_collectives_sans_tiers(
+    tx: &mut TransactionTenant,
+    du: Date,
+    au: Date,
+    comptes: &[String],
+    provisoire: bool,
+) -> Result<i64, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query_scalar!(
+        r#"SELECT (
+             SELECT count(*) FROM ecriture_validee_ligne l
+             JOIN ecriture_validee e ON e.cabinet_id = l.cabinet_id
+                                    AND e.dossier_id = l.dossier_id AND e.id = l.ecriture_id
+             WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.tiers_id IS NULL
+               AND l.compte_numero = ANY($5) AND e.date_comptable BETWEEN $3 AND $4)
+           + (SELECT count(*) FROM brouillon_ligne l
+             JOIN brouillon b ON b.cabinet_id = l.cabinet_id
+                             AND b.dossier_id = l.dossier_id AND b.id = l.brouillon_id
+             WHERE $6 AND l.cabinet_id = $1 AND l.dossier_id = $2 AND l.tiers_id IS NULL
+               AND l.compte_numero = ANY($5) AND b.date_comptable BETWEEN $3 AND $4)
+           AS "nombre!""#,
+        cabinet.uuid(),
+        dossier.uuid(),
+        du,
+        au,
+        comptes,
+        provisoire,
+    )
+    .fetch_one(tx.connexion())
+    .await?)
+}
+
+/// Identifiants des comptes `numeros` du dossier du contexte, par numéro.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn ids_des_comptes(
+    tx: &mut TransactionTenant,
+    numeros: &[String],
+) -> Result<HashMap<String, Uuid>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query!(
+        "SELECT numero, id FROM compte \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND numero = ANY($3)",
+        cabinet.uuid(),
+        dossier.uuid(),
+        numeros,
+    )
+    .fetch_all(tx.connexion())
+    .await?
+    .into_iter()
+    .map(|c| (c.numero, c.id))
+    .collect())
 }

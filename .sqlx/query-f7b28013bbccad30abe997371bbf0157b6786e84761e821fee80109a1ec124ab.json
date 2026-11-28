@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (\n             SELECT count(*) FROM ecriture_validee_ligne l\n             JOIN ecriture_validee e ON e.cabinet_id = l.cabinet_id\n                                    AND e.dossier_id = l.dossier_id AND e.id = l.ecriture_id\n             WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.tiers_id IS NULL\n               AND l.compte_numero = ANY($5) AND e.date_comptable BETWEEN $3 AND $4)\n           + (SELECT count(*) FROM brouillon_ligne l\n             JOIN brouillon b ON b.cabinet_id = l.cabinet_id\n                             AND b.dossier_id = l.dossier_id AND b.id = l.brouillon_id\n             WHERE $6 AND l.cabinet_id = $1 AND l.dossier_id = $2 AND l.tiers_id IS NULL\n               AND l.compte_numero = ANY($5) AND b.date_comptable BETWEEN $3 AND $4)\n           AS \"nombre!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "nombre!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Date",
+        "Date",
+        "TextArray",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f7b28013bbccad30abe997371bbf0157b6786e84761e821fee80109a1ec124ab"
+}

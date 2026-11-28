@@ -47,7 +47,18 @@
 //!   `tiers` (comme L2, plus le filtre de tiers de la spec §17.1) ; balance : `format` (2, 4, 6
 //!   par défaut, 8).
 //! - Relevé : `contenu` (`activite`, par défaut : les paramètres du grand livre sans `tiers` ;
-//!   `ouvertes` : `date`, `mode`, `comptes`).
+//!   `ouvertes` : `date`, `mode`, `comptes`). Précédence (choix Sigma) : la date sert aux lignes
+//!   ouvertes, la période à l'activité ; le paramètre inutilisé est ignoré.
+//! - Réponse : `lignes_collectives_sans_tiers` (lignes sans tiers des comptes collectifs,
+//!   écartées comme chez Tryton, `account.py:3043` ; OCA les range sous un tiers 0,
+//!   `aged_partner_balance.py:206`) et `avertissements` (`lettrage_hors_perimetre` : lien entre
+//!   une ligne lue et une ligne antérieure au premier jour lu ; résolution en L6).
+//! - Tranches : bornes par défaut de Tryton (`account.py:2937-2938`) ; sémantique d'OCA
+//!   (`aged_partner_balance.py:55-74`, `today <= due_date + 30 jours`) avec une colonne « non
+//!   échu » (retard ≤ 0), que Tryton n'a pas.
+//! - Limitation de débit (F1.9) : le limiteur par utilisateur du pipeline
+//!   (`serveur::pipeline`, `limiteur_utilisateur`) s'applique à ces routes comme aux éditions de
+//!   L2 ; aucun limiteur propre aux éditions n'existe.
 //! - Pagination imposée (F2.16) : `limite` (1 à [`BLOCS_MAX`], [`BLOCS_DEFAUT`] par défaut)
 //!   blocs (compte collectif, tiers résolu) par page, `apres=<compte>_<tiers>` : clé du dernier
 //!   bloc de la page précédente, rendue dans `suivant` (curseur **stable** : ordre de
@@ -82,14 +93,18 @@ use super::brouillard::date_lue;
 use super::brouillard::validation::{
     ColonnesValidee, equilibree_du_brouillon, reconstituer_colonnes,
 };
-use super::lettrage::{ROLES_LECTURE, charger, dossier_visible, exiger_role, officiel};
+use super::lettrage::{
+    ChargeLue, ROLES_LECTURE, dossier_visible, exiger_role, lire_charge, officiel, rebatir,
+};
 use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, Route};
+use crate::base::brouillard::LigneStockee;
 use crate::base::brouillard::decimal_canonique;
 use crate::base::echeancier::LigneTiersValidee;
 use crate::base::editions_tiers::{
-    Echeances, brouillons_de_tiers, dernier_a_nouveaux, echeances, validees_de_tiers,
+    BrouillonTiers, Echeances, ValideeTiers, brouillons_de_tiers, dernier_a_nouveaux, echeances,
+    ids_des_comptes, lignes_collectives_sans_tiers, validees_de_tiers,
 };
-use crate::base::lettrage::{lignes as lignes_lettrage, tiers_rattaches, tiers_resolus};
+use crate::base::lettrage::{LigneLue, tiers_rattaches, tiers_resolus};
 use crate::base::referentiel::charger as charger_referentiel;
 use crate::base::{TransactionTenant, ouvrir_transaction_lecture};
 use crate::contexte_dossier::ContexteDossier;
@@ -330,16 +345,10 @@ fn parametres_du_cas(cas: Cas, texte: Option<&str>) -> Result<Parametres, Erreur
         Cas::Balance => {
             lire_parametres(texte, &[&PAGE[..], &PERIODE, &["tiers", "format"]].concat())
         }
+        // Précédence (choix Sigma, aucun moteur n'a ces deux contenus dans un même appel) : la
+        // date sert aux lignes ouvertes, la période à l'activité ; l'autre est ignorée.
         Cas::Releve => {
-            let p = lire_parametres(texte, &[&PAGE[..], &PERIODE, &["contenu", "date"]].concat())?;
-            // `date` n'a de sens que pour les lignes ouvertes ; la période, que pour l'activité.
-            let periode =
-                p.exercice.is_some() || p.du.is_some() || p.au.is_some() || !p.journaux.is_empty();
-            match p.contenu {
-                Contenu::Activite if p.date.is_some() => Err(ErreurApi::RequeteInvalide),
-                Contenu::Ouvertes if periode => Err(ErreurApi::RequeteInvalide),
-                _ => Ok(p),
-            }
+            lire_parametres(texte, &[&PAGE[..], &PERIODE, &["contenu", "date"]].concat())
         }
     }
 }
@@ -368,6 +377,11 @@ struct Donnees {
     ecritures: HashMap<u64, Uuid>,
     /// Tiers résolu du relevé.
     tiers_releve: Option<IdTiers>,
+    /// Liens de lettrage non rompus entre une ligne lue et une ligne antérieure au premier jour
+    /// lu (avertissement `lettrage_hors_perimetre`).
+    liens_hors_perimetre: usize,
+    /// Lignes sans tiers des comptes collectifs de la plage, écartées (information).
+    lignes_collectives_sans_tiers: i64,
 }
 
 fn trop_volumineuse(borne: i64) -> ErreurApi {
@@ -446,7 +460,17 @@ async fn lire_donnees(
     )
     .await;
     instantane.annuler().await?;
-    lu
+    let (lu, a_calculer) = lu?;
+    // Reconstitution des écritures et des registres de lettrage : calcul pur, hors de la boucle
+    // asynchrone (F2.16).
+    let (lignes, lettrages, exclus, ecritures) = calculer(move || a_calculer.construire()).await?;
+    Ok(Donnees {
+        lignes,
+        lettrages,
+        exclus,
+        ecritures,
+        ..lu
+    })
 }
 
 /// Tiers demandés (filtre ou relevé), **résolus** (ADR 0031 point 4), et tous les tiers de lignes
@@ -479,6 +503,145 @@ fn id_tiers(id: Uuid) -> Result<IdTiers, ErreurApi> {
     IdTiers::parse(&id.to_string()).map_err(|_| donnee())
 }
 
+/// Premier jour lu par une édition à la date `date` : celui de l'exercice qui porte les derniers
+/// à-nouveaux **détaillés par tiers** (date `an`), sinon celui du premier exercice. *Choix
+/// Sigma* (les moteurs n'ont pas d'à-nouveaux de tiers) : remonter au premier exercice quand
+/// aucun à-nouveau détaillé n'existe ne compte jamais deux fois un solde ; seule la durée en
+/// pâtit.
+fn debut_du_perimetre(exercices: &Exercices, an: Option<Date>, date: Date) -> Date {
+    let debut = match an {
+        Some(an) => exercices.exercice_contenant(an).map_or(an, Exercice::debut),
+        None => exercices.exercices().first().map_or(date, Exercice::debut),
+    };
+    debut.min(date)
+}
+
+/// Données relues, à reconstituer hors de la boucle asynchrone.
+struct ACalculer {
+    registre: fiscal::Registre,
+    pays: String,
+    propres: Vec<fiscal::ParametresFiscaux>,
+    tenue: DeviseTenue,
+    validees: Vec<ValideeTiers>,
+    /// Pour chaque écriture validée : les indices des lignes retenues et leur tiers résolu.
+    retenues_validees: Vec<Vec<(usize, Uuid)>>,
+    initiales: HashMap<(Uuid, i16), Date>,
+    revisions: HashMap<Uuid, Vec<crate::base::echeancier::RevisionLue>>,
+    brouillons: Vec<BrouillonTiers>,
+    /// Pour chaque brouillon : les indices des lignes retenues et leur tiers résolu.
+    retenues_brouillons: Vec<Vec<(usize, Uuid)>>,
+    /// Registres des comptes lettrables, relus.
+    charges: Vec<(NumeroCompte, ChargeLue)>,
+}
+
+type Construites = (Vec<LigneTiers>, Lettrages, Exclus, HashMap<u64, Uuid>);
+
+impl ACalculer {
+    /// Reconstitue les écritures (contenu canonique identique à celui qui a été haché), construit
+    /// les lignes de tiers de `compta-core` et rebâtit les registres de lettrage.
+    fn construire(self) -> Result<Construites, ErreurApi> {
+        let fiscal = ParametresDuDossier::nouveau(&self.registre, &self.pays, &self.propres);
+        let tenue = self.tenue;
+        let mut lignes = Vec::new();
+        let mut ecritures = HashMap::new();
+        let sans_revision = Vec::new();
+        for (v, retenues) in self.validees.iter().zip(&self.retenues_validees) {
+            let e = &v.ecriture;
+            let ecriture = reconstituer_colonnes(
+                &ColonnesValidee {
+                    numero: &e.numero,
+                    journal: &e.journal,
+                    date: e.date,
+                    date_valeur_comptable: e.date_valeur_comptable,
+                    libelle: &e.libelle,
+                    version_parametres: e.version_parametres.as_deref(),
+                    date_validation: e.date_validation,
+                    origine_numero: e.origine_numero.as_deref(),
+                    lignes: &e.lignes,
+                },
+                &e.empreintes,
+                &fiscal,
+                &tenue,
+            )
+            .map_err(|_| donnee())?;
+            let rang = u64::try_from(v.rang).map_err(|_| donnee())?;
+            ecritures.insert(rang, v.id);
+            let revisions = self.revisions.get(&v.id).unwrap_or(&sans_revision);
+            for (indice, resolu) in retenues {
+                let l = e.lignes.get(*indice).ok_or_else(donnee)?;
+                let tiers = l.tiers.ok_or_else(donnee)?;
+                let position = u16::try_from(indice + 1).map_err(|_| donnee())?;
+                let stockee = i16::try_from(position).map_err(|_| donnee())?;
+                let echeance = super::echeancier::echeance_de(
+                    e.date,
+                    &LigneTiersValidee {
+                        position: stockee,
+                        compte: l.compte.clone(),
+                        sens: l.sens.to_owned(),
+                        montant: Decimal::from_str_exact(&l.montant).map_err(|_| donnee())?,
+                        tiers,
+                        initiale: self.initiales.get(&(v.id, stockee)).copied(),
+                    },
+                    revisions,
+                )?;
+                let id = IdLigne::nouveau(rang, position).map_err(|_| donnee())?;
+                lignes.push(
+                    LigneTiers::validee(&ecriture, id, id_tiers(*resolu)?, echeance)
+                        .map_err(|e| erreur_tiers(&e))?,
+                );
+            }
+        }
+        let mut registres = Vec::with_capacity(self.charges.len());
+        for (numero, lue) in self.charges {
+            registres.push(rebatir(lue, tenue, &numero, &BTreeMap::new())?.registre);
+        }
+        let lettrages =
+            Lettrages::depuis_registres(registres.iter()).map_err(|e| erreur_tiers(&e))?;
+        let mut exclus = Exclus::default();
+        for (b, retenues) in self.brouillons.iter().zip(&self.retenues_brouillons) {
+            // Comme L2 : un brouillon déséquilibré ou illisible est compté et signalé, jamais
+            // cause d'échec.
+            match equilibree_du_brouillon(&b.contenu, &fiscal, &tenue) {
+                Ok(Some(e)) => {
+                    for (indice, resolu) in retenues {
+                        let position = u16::try_from(indice + 1).map_err(|_| donnee())?;
+                        let echeance = b.echeances.get(*indice).copied().flatten();
+                        lignes.push(
+                            LigneTiers::provisoire(&e, position, id_tiers(*resolu)?, echeance)
+                                .map_err(|e| erreur_tiers(&e))?,
+                        );
+                    }
+                }
+                Ok(None) => exclus.desequilibres += 1,
+                Err(_) => exclus.illisibles += 1,
+            }
+        }
+        Ok((lignes, lettrages, exclus, ecritures))
+    }
+}
+
+/// Liens non rompus qui relient une ligne lue à une ligne antérieure au premier jour lu `du` :
+/// par exemple un règlement de N+1 lettré avec une facture de N reprise par les à-nouveaux de
+/// N+1. La ligne lue y est soldée alors que la reprise reste ouverte : écart possible entre les
+/// tranches et le solde auxiliaire, signalé (`lettrage_hors_perimetre`) ; la résolution relève
+/// des à-nouveaux détaillés par tiers (L6).
+fn liens_hors_perimetre(charges: &[(NumeroCompte, ChargeLue)], du: Date) -> usize {
+    charges
+        .iter()
+        .flat_map(|(_, c)| {
+            c.lettrages
+                .iter()
+                .filter(|l| l.rupture.is_none())
+                .flat_map(|l| &l.liens)
+                .filter(|k| {
+                    [k.debit, k.credit]
+                        .iter()
+                        .any(|r| c.lignes.get(r).is_some_and(|l| l.date < du))
+                })
+        })
+        .count()
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn lire_dans_instantane(
     cas: Cas,
@@ -488,7 +651,7 @@ async fn lire_dans_instantane(
     borne: i64,
     aujourdhui: Date,
     releve: Option<Uuid>,
-) -> Result<Donnees, ErreurApi> {
+) -> Result<(Donnees, ACalculer), ErreurApi> {
     let referentiel = charger_referentiel(instantane)
         .await?
         .ok_or(ErreurApi::Introuvable)?;
@@ -496,7 +659,6 @@ async fn lire_dans_instantane(
         crate::base::organisation::lire_contexte_du_dossier(instantane).await?;
     let tenue = contexte.tenue()?;
     let propres = lire_propres(instantane, registre).await?;
-    let fiscal = ParametresDuDossier::nouveau(registre, &contexte.pays, &propres);
 
     // Tiers du relevé ou du filtre : résolus, puis tous les tiers qui s'y rattachent.
     let demandes: Vec<Uuid> = releve.map_or_else(|| p.tiers.clone(), |t| vec![t]);
@@ -512,16 +674,23 @@ async fn lire_dans_instantane(
         (None, _) => None,
     };
 
+    // Comptes collectifs du plan (marque de données), restreints aux comptes demandés.
+    let plan = &referentiel.etat().plan;
+    let demande = |numero: &NumeroCompte| {
+        p.comptes.is_empty() || p.comptes.iter().any(|c| c.est_ascendant_ou_egal(numero))
+    };
+    let collectifs: Vec<String> = plan
+        .comptes()
+        .filter(|c| c.est_collectif() && demande(c.numero()))
+        .map(|c| c.numero().as_str().to_owned())
+        .collect();
+
     // Plage lue.
     let exercices = referentiel.exercices();
     let (exercice, du, au, filtre) = if a_une_date(cas, p) {
         let date = p.date.unwrap_or(aujourdhui);
-        let premier = exercices.exercices().first().map(Exercice::debut);
-        let debut = match dernier_a_nouveaux(instantane, date).await? {
-            Some(an) => exercices.exercice_contenant(an).map_or(an, Exercice::debut),
-            None => premier.unwrap_or(date),
-        };
-        (None, debut.min(date), date, None)
+        let an = dernier_a_nouveaux(instantane, date, &collectifs).await?;
+        (None, debut_du_perimetre(exercices, an, date), date, None)
     } else {
         let exercice = choisir_exercice(exercices, p)?;
         let du = p.du.unwrap_or_else(|| exercice.debut());
@@ -553,6 +722,7 @@ async fn lire_dans_instantane(
     if validees.depasse {
         return Err(trop_volumineuse(borne));
     }
+    let validees = validees.elements;
     let brouillons = if p.provisoire {
         let lus = brouillons_de_tiers(instantane, du, au, rattaches.as_deref(), borne).await?;
         if lus.depasse {
@@ -562,164 +732,129 @@ async fn lire_dans_instantane(
     } else {
         Vec::new()
     };
-    let ids: Vec<Uuid> = validees.elements.iter().map(|v| v.id).collect();
+    let ids: Vec<Uuid> = validees.iter().map(|v| v.id).collect();
     let Echeances {
         initiales,
         revisions,
     } = echeances(instantane, &ids).await?;
+    let sans_tiers =
+        lignes_collectives_sans_tiers(instantane, du, au, &collectifs, p.provisoire).await?;
 
-    // Ligne retenue : de tiers (rattaché au filtre s'il y en a un), sur un compte collectif du
-    // plan, dans les comptes demandés.
-    let plan = &referentiel.etat().plan;
-    let retenue = |compte: &str, tiers: Option<Uuid>| -> Result<Option<NumeroCompte>, ErreurApi> {
-        let Some(t) = tiers else { return Ok(None) };
+    // Ligne retenue : de tiers (rattaché au filtre s'il y en a un), sur un compte collectif
+    // demandé. Rend son numéro de compte.
+    let retenue = |l: &LigneStockee| -> Result<Option<(NumeroCompte, Uuid)>, ErreurApi> {
+        let Some(t) = l.tiers else { return Ok(None) };
         if rattaches.as_ref().is_some_and(|r| !r.contains(&t)) {
             return Ok(None);
         }
-        let numero = NumeroCompte::parse(compte).map_err(|_| donnee())?;
+        let numero = NumeroCompte::parse(&l.compte).map_err(|_| donnee())?;
         let collectif = plan
             .compte(&numero)
             .is_some_and(compta_core::Compte::est_collectif);
-        let demande =
-            p.comptes.is_empty() || p.comptes.iter().any(|c| c.est_ascendant_ou_egal(&numero));
-        Ok((collectif && demande).then_some(numero))
+        Ok((collectif && demande(&numero)).then_some((numero, t)))
     };
-
-    // Tiers résolus de toutes les lignes retenues, en un appel (ADR 0031 point 4).
+    let mut retenues_validees = Vec::with_capacity(validees.len());
     let mut bruts = BTreeSet::new();
-    for l in validees
-        .elements
-        .iter()
-        .flat_map(|v| &v.ecriture.lignes)
-        .chain(brouillons.iter().flat_map(|b| &b.contenu.lignes))
-    {
-        if retenue(&l.compte, l.tiers)?.is_some() {
-            bruts.extend(l.tiers);
-        }
-    }
-    let bruts: Vec<Uuid> = bruts.into_iter().collect();
-    let resolus = tiers_resolus(instantane, &bruts).await?;
-    let resolu =
-        |t: Uuid| -> Result<IdTiers, ErreurApi> { id_tiers(*resolus.get(&t).ok_or_else(donnee)?) };
-
-    let mut lignes = Vec::new();
-    let mut ecritures = HashMap::new();
-    // Lignes validées des comptes lettrables, par compte : registres à rebâtir.
-    let mut lettrables: BTreeMap<NumeroCompte, Vec<(Uuid, i16)>> = BTreeMap::new();
-    for v in &validees.elements {
-        let e = &v.ecriture;
-        let ecriture = reconstituer_colonnes(
-            &ColonnesValidee {
-                numero: &e.numero,
-                journal: &e.journal,
-                date: e.date,
-                date_valeur_comptable: e.date_valeur_comptable,
-                libelle: &e.libelle,
-                version_parametres: e.version_parametres.as_deref(),
-                date_validation: e.date_validation,
-                origine_numero: e.origine_numero.as_deref(),
-                lignes: &e.lignes,
-            },
-            &e.empreintes,
-            &fiscal,
-            &tenue,
-        )
-        .map_err(|_| donnee())?;
-        let rang = u64::try_from(v.rang).map_err(|_| donnee())?;
-        ecritures.insert(rang, v.id);
-        let sans_revision = Vec::new();
-        let revisions_ecriture = revisions.get(&v.id).unwrap_or(&sans_revision);
-        for (indice, l) in e.lignes.iter().enumerate() {
-            let Some(numero) = retenue(&l.compte, l.tiers)? else {
-                continue;
-            };
-            let tiers = l.tiers.ok_or_else(donnee)?;
-            let position = u16::try_from(indice + 1).map_err(|_| donnee())?;
-            let stockee = i16::try_from(position).map_err(|_| donnee())?;
-            let echeance = super::echeancier::echeance_de(
-                e.date,
-                &LigneTiersValidee {
-                    position: stockee,
-                    compte: l.compte.clone(),
-                    sens: l.sens.to_owned(),
-                    montant: Decimal::from_str_exact(&l.montant).map_err(|_| donnee())?,
-                    tiers,
-                    initiale: initiales.get(&(v.id, stockee)).copied(),
-                },
-                revisions_ecriture,
-            )?;
-            let id = IdLigne::nouveau(rang, position).map_err(|_| donnee())?;
-            lignes.push(
-                LigneTiers::validee(&ecriture, id, resolu(tiers)?, echeance)
-                    .map_err(|e| erreur_tiers(&e))?,
-            );
-            if officiel()?.est_lettrable(&numero) {
-                lettrables.entry(numero).or_default().push((v.id, stockee));
-            }
-        }
-    }
-
-    let lettrages = lettrages_des_comptes(instantane, &tenue, lettrables).await?;
-
-    let mut exclus = Exclus::default();
-    for b in &brouillons {
-        // Comme L2 : un brouillon déséquilibré ou illisible est compté et signalé, jamais cause
-        // d'échec.
-        match equilibree_du_brouillon(&b.contenu, &fiscal, &tenue) {
-            Ok(Some(e)) => {
-                for (indice, l) in b.contenu.lignes.iter().enumerate() {
-                    if retenue(&l.compte, l.tiers)?.is_none() {
-                        continue;
-                    }
-                    let tiers = l.tiers.ok_or_else(donnee)?;
-                    let position = u16::try_from(indice + 1).map_err(|_| donnee())?;
-                    let echeance = b.echeances.get(indice).copied().flatten();
-                    lignes.push(
-                        LigneTiers::provisoire(&e, position, resolu(tiers)?, echeance)
-                            .map_err(|e| erreur_tiers(&e))?,
-                    );
+    // Lignes validées des comptes lettrables, par compte : registres à relire. Elles sont
+    // construites des écritures déjà lues (aucune relecture ligne à ligne).
+    let mut lettrables: BTreeMap<NumeroCompte, Vec<LigneLue>> = BTreeMap::new();
+    for v in &validees {
+        let mut retenues = Vec::new();
+        for (indice, l) in v.ecriture.lignes.iter().enumerate() {
+            if let Some((numero, t)) = retenue(l)? {
+                bruts.insert(t);
+                retenues.push((indice, t));
+                if officiel()?.est_lettrable(&numero) {
+                    let position = i16::try_from(indice + 1).map_err(|_| donnee())?;
+                    lettrables.entry(numero).or_default().push(LigneLue {
+                        ecriture_id: v.id,
+                        position,
+                        rang: v.rang,
+                        numero: v.ecriture.numero.clone(),
+                        date: v.ecriture.date,
+                        // Complété ci-dessous par l'identifiant du compte.
+                        compte_id: Uuid::nil(),
+                        compte: l.compte.clone(),
+                        sens: l.sens.to_owned(),
+                        montant: l.montant.clone(),
+                        devise: l.devise.clone(),
+                        tiers: l.tiers,
+                    });
                 }
             }
-            Ok(None) => exclus.desequilibres += 1,
-            Err(_) => exclus.illisibles += 1,
         }
+        retenues_validees.push(retenues);
     }
+    let mut retenues_brouillons = Vec::with_capacity(brouillons.len());
+    for b in &brouillons {
+        let mut retenues = Vec::new();
+        for (indice, l) in b.contenu.lignes.iter().enumerate() {
+            if let Some((_, t)) = retenue(l)? {
+                bruts.insert(t);
+                retenues.push((indice, t));
+            }
+        }
+        retenues_brouillons.push(retenues);
+    }
+    // Tiers résolus de toutes les lignes retenues, en un appel (ADR 0031 point 4).
+    let bruts: Vec<Uuid> = bruts.into_iter().collect();
+    let resolus = tiers_resolus(instantane, &bruts).await?;
+    let resoudre = |retenues: Vec<Vec<(usize, Uuid)>>| -> Result<_, ErreurApi> {
+        retenues
+            .into_iter()
+            .map(|r| {
+                r.into_iter()
+                    .map(|(i, t)| Ok((i, *resolus.get(&t).ok_or_else(donnee)?)))
+                    .collect::<Result<Vec<_>, ErreurApi>>()
+            })
+            .collect::<Result<Vec<_>, ErreurApi>>()
+    };
+    let retenues_validees = resoudre(retenues_validees)?;
+    let retenues_brouillons = resoudre(retenues_brouillons)?;
 
-    Ok(Donnees {
+    // Registres des comptes lettrables : lignes, lettrages (rompus compris), lignes liées.
+    let numeros: Vec<String> = lettrables.keys().map(|n| n.as_str().to_owned()).collect();
+    let ids_comptes = ids_des_comptes(instantane, &numeros).await?;
+    let mut charges = Vec::with_capacity(lettrables.len());
+    for (numero, mut lues) in lettrables {
+        let compte_id = *ids_comptes.get(numero.as_str()).ok_or_else(donnee)?;
+        for l in &mut lues {
+            l.compte_id = compte_id;
+        }
+        charges.push((numero, lire_charge(instantane, compte_id, lues).await?));
+    }
+    let liens_hors_perimetre = liens_hors_perimetre(&charges, du);
+
+    let donnees = Donnees {
         exercice,
         du,
         au,
         mode,
         filtre,
-        lignes,
-        lettrages,
-        exclus,
-        ecritures,
+        lignes: Vec::new(),
+        lettrages: Lettrages::aucun(),
+        exclus: Exclus::default(),
+        ecritures: HashMap::new(),
         tiers_releve,
-    })
-}
-
-/// Lettrages des comptes lettrables : un registre par compte, rebâti par le module du lettrage
-/// (`super::lettrage::charger` : lignes, lettrages rompus compris, lignes liées, rejeu par rang
-/// d'opération), puis indexé par `compta-core` ([`Lettrages::depuis_registres`]).
-async fn lettrages_des_comptes(
-    tx: &mut TransactionTenant,
-    tenue: &DeviseTenue,
-    lettrables: BTreeMap<NumeroCompte, Vec<(Uuid, i16)>>,
-) -> Result<Lettrages, ErreurApi> {
-    let mut registres = Vec::with_capacity(lettrables.len());
-    for (numero, refs) in lettrables {
-        let lues = lignes_lettrage(tx, &refs).await?;
-        if lues.len() != refs.len() {
-            return Err(donnee());
-        }
-        let Some(compte_id) = lues.first().map(|l| l.compte_id) else {
-            continue;
-        };
-        let charge = charger(tx, tenue, &numero, compte_id, lues, &BTreeMap::new()).await?;
-        registres.push(charge.registre);
-    }
-    Lettrages::depuis_registres(registres.iter()).map_err(|e| erreur_tiers(&e))
+        liens_hors_perimetre,
+        lignes_collectives_sans_tiers: sans_tiers,
+    };
+    Ok((
+        donnees,
+        ACalculer {
+            registre: registre.clone(),
+            pays: contexte.pays.clone(),
+            propres,
+            tenue,
+            validees,
+            retenues_validees,
+            initiales,
+            revisions,
+            brouillons,
+            retenues_brouillons,
+            charges,
+        },
+    ))
 }
 
 /// Calcul pur hors de la boucle asynchrone (F2.16 : un calcul long ne bloque pas le serveur).
@@ -766,15 +901,39 @@ struct Entete {
     mode: &'static str,
     /// Brouillons que le mode provisoire n'a pas pu prendre en compte (zéros en définitif).
     brouillons_exclus: Exclus,
+    /// Lignes sans tiers des comptes collectifs de la plage, écartées comme chez Tryton
+    /// (`account.py:3043`, `line.party != Null` ; OCA les range sous un tiers 0,
+    /// `aged_partner_balance.py:206`). Information.
+    lignes_collectives_sans_tiers: i64,
+    /// Avertissements typés (jamais bloquants).
+    avertissements: Vec<VueAvertissement>,
+}
+
+/// Avertissement d'une édition.
+#[derive(Debug, Serialize)]
+struct VueAvertissement {
+    /// `lettrage_hors_perimetre` : liens de lettrage entre une ligne lue et une ligne antérieure
+    /// au premier jour lu (écart possible entre tranches et solde auxiliaire ; L6).
+    code: &'static str,
+    nombre: usize,
 }
 
 fn entete(d: &Donnees) -> Entete {
+    let mut avertissements = Vec::new();
+    if d.liens_hors_perimetre > 0 {
+        avertissements.push(VueAvertissement {
+            code: "lettrage_hors_perimetre",
+            nombre: d.liens_hors_perimetre,
+        });
+    }
     Entete {
         exercice: d.exercice.as_ref().map(|e| e.as_str().to_owned()),
         du: jour(d.du),
         au: jour(d.au),
         mode: nom_mode(d.mode),
         brouillons_exclus: d.exclus,
+        lignes_collectives_sans_tiers: d.lignes_collectives_sans_tiers,
+        avertissements,
     }
 }
 
@@ -1313,10 +1472,10 @@ mod tests {
             .is_ok()
         );
         assert!(parametres_du_cas(Cas::Balance, Some("bornes=30")).is_err());
-        // Relevé : la date ne va qu'avec les lignes ouvertes, la période qu'avec l'activité.
+        // Relevé : la date sert aux lignes ouvertes, la période à l'activité ; l'autre est ignorée.
         assert!(parametres_du_cas(Cas::Releve, Some("contenu=ouvertes&date=2026-03-31")).is_ok());
-        assert!(parametres_du_cas(Cas::Releve, Some("date=2026-03-31")).is_err());
-        assert!(parametres_du_cas(Cas::Releve, Some("contenu=ouvertes&au=2026-03-31")).is_err());
+        assert!(parametres_du_cas(Cas::Releve, Some("date=2026-03-31")).is_ok());
+        assert!(parametres_du_cas(Cas::Releve, Some("contenu=ouvertes&au=2026-03-31")).is_ok());
         assert!(
             parametres_du_cas(
                 Cas::Releve,
