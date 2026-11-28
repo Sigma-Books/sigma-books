@@ -664,3 +664,62 @@ async fn rls_sans_contexte_ne_voit_rien() {
     assert_eq!(echeances.initiales.len(), 0);
     tx.annuler().await.unwrap();
 }
+
+/// Tiers fusionné (ADR 0031 point 4) : les lignes de la source sont lues sous le tiers résolu
+/// (la cible), en un seul bloc ; somme des tranches = solde auxiliaire des deux tiers (oracle SQL)
+/// ; le relevé et le filtre demandés sur la source rendent la cible.
+#[tokio::test]
+async fn tiers_fusionne_lu_sous_le_tiers_resolu() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    let s = autre_tiers(&b, "Doublon du client").await;
+    facture(&b, "2025-01-10", "1000", t, Some("2025-02-09")).await;
+    facture(&b, "2025-03-01", "500", s, None).await;
+    reglement(&b, "2025-03-10", "300", s).await;
+    let r = envoyer(
+        &b.routeur,
+        &format!(
+            "/api/cabinets/{}/dossiers/{}/tiers/{s}/fusion",
+            b.c.cabinet, b.c.dossier
+        ),
+        Some(b.c.administrateur),
+        &format!(r#"{{"cible":"{t}","motif":"Doublon constaté"}}"#),
+        None,
+    )
+    .await;
+    assert!(r.statut.is_success(), "{}", r.texte());
+
+    let bal = lu(&b, "balance-agee?date=2025-03-31").await;
+    let blocs = bal["tiers"].as_array().unwrap();
+    assert_eq!(blocs.len(), 1, "{bal}");
+    let bt = tiers_de(&bal, t);
+    assert_eq!(bt["solde"], "1200");
+    assert_eq!(
+        colonnes(&bt["colonnes"]),
+        [
+            paire("0", "0"),
+            paire("500", "300"),
+            paire("1000", "0"),
+            paire("0", "0"),
+            paire("0", "0"),
+        ]
+    );
+    let oracle: i64 = solde_auxiliaire(&b, t, "2025-03-31")
+        .await
+        .parse::<i64>()
+        .unwrap()
+        + solde_auxiliaire(&b, s, "2025-03-31")
+            .await
+            .parse::<i64>()
+            .unwrap();
+    assert_eq!(somme_colonnes(&colonnes(&bt["colonnes"])), oracle);
+    // Le relevé demandé sur la source est celui de la cible.
+    let releve = lu(&b, &format!("releves/{s}?contenu=ouvertes&date=2025-03-31")).await;
+    assert_eq!(releve["id"], t.to_string());
+    assert_eq!(releve["blocs"][0]["solde_final"], "1200");
+    // Filtre de tiers sur la source : le bloc de la cible, toutes ses lignes.
+    let filtree = lu(&b, &format!("balance?exercice=2025&tiers={s}")).await;
+    assert_eq!(filtree["lignes"].as_array().unwrap().len(), 1);
+    assert_eq!(filtree["lignes"][0]["tiers"], t.to_string());
+    assert_eq!(filtree["totaux"][4], "1200");
+}
