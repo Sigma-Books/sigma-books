@@ -42,6 +42,7 @@ pub mod brouillard;
 pub mod config;
 pub mod echeancier;
 pub mod editions;
+pub mod editions_tiers;
 pub mod evenement;
 pub mod facteurs;
 pub mod integrite;

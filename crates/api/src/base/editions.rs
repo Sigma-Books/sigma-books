@@ -67,7 +67,7 @@ pub struct Lecture<T> {
     pub depasse: bool,
 }
 
-fn tenant(tx: &TransactionTenant) -> Result<(IdCabinet, IdDossier), ErreurBase> {
+pub(super) fn tenant(tx: &TransactionTenant) -> Result<(IdCabinet, IdDossier), ErreurBase> {
     let contexte = tx.contexte();
     let dossier = contexte
         .id_dossier()
@@ -75,24 +75,25 @@ fn tenant(tx: &TransactionTenant) -> Result<(IdCabinet, IdDossier), ErreurBase> 
     Ok((contexte.id_cabinet(), dossier))
 }
 
-/// Colonnes d'une ligne telle que lue (validée ou brouillon).
-struct Colonnes {
-    compte: String,
-    sens: String,
-    montant: String,
-    devise: Option<String>,
-    montant_devise: Option<String>,
-    cours: Option<String>,
-    tiers: Option<Uuid>,
-    nature: Option<String>,
-    sens_fiscal: Option<String>,
-    regime: Option<String>,
-    taux: Option<String>,
-    exigibilite: Option<String>,
-    motif: Option<String>,
+/// Colonnes d'une ligne telle que lue (validée ou brouillon) ; relue aussi par les éditions de
+/// tiers (`super::editions_tiers`).
+pub(super) struct Colonnes {
+    pub(super) compte: String,
+    pub(super) sens: String,
+    pub(super) montant: String,
+    pub(super) devise: Option<String>,
+    pub(super) montant_devise: Option<String>,
+    pub(super) cours: Option<String>,
+    pub(super) tiers: Option<Uuid>,
+    pub(super) nature: Option<String>,
+    pub(super) sens_fiscal: Option<String>,
+    pub(super) regime: Option<String>,
+    pub(super) taux: Option<String>,
+    pub(super) exigibilite: Option<String>,
+    pub(super) motif: Option<String>,
 }
 
-fn ligne_lue(c: Colonnes) -> Result<LigneStockee, ErreurBase> {
+pub(super) fn ligne_lue(c: Colonnes) -> Result<LigneStockee, ErreurBase> {
     let incoherent = ErreurBase::Donnee("ligne lue pour une édition incohérente");
     let devise = match (c.devise, c.montant_devise, c.cours) {
         (None, None, None) => None,
