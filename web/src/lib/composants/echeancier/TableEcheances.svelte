@@ -21,7 +21,12 @@
 	import MessageMetier from '#lib/composants/MessageMetier.svelte';
 	import { afficherDate } from '#lib/dates.ts';
 	import { afficherMontant } from '#lib/editions-affichage.ts';
-	import { libelleSituation, libelleStatut, revisionDeSaisie } from '#lib/echeancier.ts';
+	import {
+		libelleSituation,
+		libelleStatut,
+		remplacerLignes,
+		revisionDeSaisie
+	} from '#lib/echeancier.ts';
 	import { tick } from 'svelte';
 	import type { Regional } from '#lib/regional.ts';
 	import '#lib/styles/editions.css';
@@ -117,8 +122,10 @@
 		erreur = null;
 		const { ecriture } = cible;
 		try {
-			await reviserEcheance(api, cabinet, dossier, ecriture, lu.corps);
-			await relire(ecriture);
+			// La réponse du serveur porte la ligne révisée : aucune relecture n'est nécessaire, une
+			// relecture échouée ne peut donc pas faire passer une révision réussie pour un échec.
+			const rendue = await reviserEcheance(api, cabinet, dossier, ecriture, lu.corps);
+			ecritures = remplacerLignes(ecritures, rendue);
 			information = 'Échéance révisée : la révision est ajoutée à l’historique de la ligne.';
 			cible = null;
 		} catch (e) {
@@ -216,6 +223,7 @@
 						</td>
 						{#if peutReviser}
 							<td>
+								<!-- Présentation seulement : ne remplace pas le contrôle du serveur (409 `echeance_soldee`). -->
 								{#if ligne.situation !== 'soldee'}
 									<button
 										type="button"

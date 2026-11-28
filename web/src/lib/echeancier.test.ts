@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import type { Condition } from './api/echeancier.ts';
+import type { Condition, EcheancesEcriture, LigneEcheance } from './api/echeancier.ts';
 import type { Uuid } from './api/types.ts';
 import {
 	conditionVide,
@@ -12,6 +12,7 @@ import {
 	lirePourcentage,
 	messageProbleme,
 	revisionDeSaisie,
+	remplacerLignes,
 	ROLES_CONDITIONS,
 	termeVide,
 	type ConditionSaisie,
@@ -149,5 +150,45 @@ describe('révision', () => {
 		});
 		assert.equal(revisionDeSaisie(2, '2026-05-15', 'é'.repeat(201)).ok, false);
 		assert.equal(revisionDeSaisie(2, '2026-05-15', 'é'.repeat(200)).ok, true);
+	});
+});
+
+describe('mise à jour après une révision réussie', () => {
+	const ligne = (position: number, echeance: string): LigneEcheance => ({
+		position,
+		compte: '411000',
+		tiers: '22222222-2222-4222-8222-222222222222' as Uuid,
+		sens: 'debit',
+		montant: '100',
+		echeance_initiale: null,
+		echeance,
+		residuel: '100',
+		statut: 'ouverte',
+		situation: 'a_echoir',
+		retard_jours: null,
+		revisions: []
+	});
+	const ecriture = (id: string, lignes: LigneEcheance[]): EcheancesEcriture => ({
+		id: id as Uuid,
+		date_comptable: '2026-03-01',
+		au: '2026-03-02',
+		lignes
+	});
+
+	it('remplace la ligne rendue par le serveur sans relecture, et garde le reste', () => {
+		const a = ecriture('33333333-3333-4333-8333-333333333333', [
+			ligne(1, '2026-04-01'),
+			ligne(2, '2026-05-01')
+		]);
+		const b = ecriture('44444444-4444-4444-8444-444444444444', [ligne(1, '2026-06-01')]);
+		const rendue = ecriture(a.id, [ligne(2, '2026-07-01')]);
+		const suite = remplacerLignes([a, b], rendue);
+		assert.deepEqual(
+			suite[0]?.lignes.map((l) => l.echeance),
+			['2026-04-01', '2026-07-01']
+		);
+		assert.equal(suite[1], b);
+		// Les entrées reçues ne sont pas modifiées.
+		assert.equal(a.lignes[1]?.echeance, '2026-05-01');
 	});
 });

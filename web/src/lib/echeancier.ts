@@ -8,6 +8,7 @@
 
 import type {
 	Condition,
+	EcheancesEcriture,
 	CorpsCondition,
 	CorpsRevision,
 	DelaiTerme,
@@ -200,4 +201,22 @@ export function revisionDeSaisie(
 	return problemes.length === 0
 		? { ok: true, corps: corpsRevision(position, nouvelle, motif) }
 		: { ok: false, problemes };
+}
+
+/**
+ * Remplace, dans l'écriture que la réponse cite, les lignes que le serveur vient de rendre (la
+ * ligne révisée, avec son échéance effective et sa révision) ; les autres lignes sont gardées.
+ */
+export function remplacerLignes(
+	ecritures: readonly EcheancesEcriture[],
+	rendue: EcheancesEcriture
+): EcheancesEcriture[] {
+	return ecritures.map((e) =>
+		e.id === rendue.id
+			? {
+					...e,
+					lignes: e.lignes.map((l) => rendue.lignes.find((r) => r.position === l.position) ?? l)
+				}
+			: e
+	);
 }

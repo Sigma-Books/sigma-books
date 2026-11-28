@@ -233,6 +233,7 @@
 			</p>
 		</div>
 		<div class="barre-actions">
+			<!-- Désactivation par présentation seulement : elle ne remplace pas le contrôle du serveur (422 `lettrage_sens_manquant`). -->
 			<button
 				type="button"
 				class="bouton"
