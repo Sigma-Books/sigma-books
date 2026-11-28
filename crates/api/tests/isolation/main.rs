@@ -156,6 +156,19 @@ async fn monde(admin: &PgPool) -> Monde {
                 commun::releves::doter(admin, c.cabinet, dossier, c.administrateur, caisse).await;
             inscrire_sous_ressource(dossier, "profil", profil);
             inscrire_sous_ressource(dossier, "depot", depot);
+            // Un import de relevé et une règle de suggestion réels (L3, PR 12b), `{import}` et
+            // `{regle}`.
+            let (import, regle) = commun::releves::doter_import(
+                admin,
+                c.cabinet,
+                dossier,
+                c.administrateur,
+                caisse,
+                profil,
+            )
+            .await;
+            inscrire_sous_ressource(dossier, "import", import);
+            inscrire_sous_ressource(dossier, "regle", regle);
             // Une condition de règlement (L3, PR 8), sous-ressource `{condition}`.
             let condition = commun::echeancier::doter(admin, c.cabinet, dossier).await;
             inscrire_sous_ressource(dossier, "condition", condition);
