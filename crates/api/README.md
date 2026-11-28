@@ -779,6 +779,30 @@ d'opération** persisté, `imputer`, `rompre`).
 | `POST …/lettrage/lettrages/{lettrage}/rupture` : `{"motif":…}` | `Delettrer` |
 | `GET …/lettrage/tiers/{tiers}`, `GET …/lettrage/comptes/{compte}` `[?apres=<rang>-<position>&limite=<1…5000>]` : lignes (page de 1 000 par défaut, curseur `suivant`), résiduels, lettres, lettrages et ruptures | `ConsulterEditionsTiers` |
 
+## Éditions de tiers (L3-20, PR 10 ; ADR 0033 points 4 et 5)
+
+Code : `src/serveur/routes/editions_tiers.rs` (cas d'usage), `src/base/editions_tiers.rs`
+(lectures en bloc). **Lecture seule**, aucune migration, aucune trace d'audit (comme les éditions
+de L2). Calcul : crate pur `compta_core::editions_tiers`, appelé dans `spawn_blocking`.
+
+- **Lignes** : lignes de tiers des comptes collectifs, mode `definitif` (validées) ou `provisoire`
+  (avec le brouillard équilibré ; brouillons écartés comptés dans `brouillons_exclus`), tiers
+  **résolu** par `base::lettrage::tiers_resolus`/`tiers_rattaches`, échéance effective
+  (`routes::echeancier::echeance_de`), lettrages rebâtis par `routes::lettrage::charger`.
+- **Périmètre** : grand livre, balance et relevé d'activité suivent la règle de L2 (un exercice,
+  ouverture) ; balance âgée et relevé des lignes ouvertes à une date `D` lisent depuis le premier
+  jour de l'exercice des derniers à-nouveaux validés au plus tard `D`, sinon depuis le premier
+  exercice (jamais à la fois les lignes de N et les à-nouveaux de N+1).
+- **Pagination imposée** (F2.16) : `limite` (1 à 500, 100 par défaut) blocs (compte, tiers) par
+  page, curseur `apres=<compte>_<tiers>` rendu dans `suivant` ; totaux toujours complets ; plus de
+  `editions_ecritures_max` écritures lues : 409 `edition_trop_volumineuse`.
+
+| Route | Cedar |
+|---|---|
+| `GET …/editions-tiers/balance-agee[?date=&mode=&bornes=&comptes=&tiers=&apres=&limite=]` (bornes par défaut 30, 60, 90 ; `bornes=` : aucune) | `ConsulterEditionsTiers` |
+| `GET …/editions-tiers/grand-livre`, `GET …/editions-tiers/balance` (`[?exercice=&du=&au=&mode=&comptes=&journaux=&tiers=&apres=&limite=]`, balance : `format=2\|4\|6\|8`) | `ConsulterEditionsTiers` |
+| `GET …/editions-tiers/releves/{tiers}[?contenu=activite\|ouvertes&…]` | `ConsulterEditionsTiers` |
+
 ## Travailler en voies parallèles
 
 Trois voies avancent en parallèle sur le lot L2 : **authentification** (PR 8b, 8c, 9),

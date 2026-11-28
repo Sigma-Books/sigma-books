@@ -147,7 +147,7 @@ pub const LIGNES_LUES_DEFAUT: usize = 1_000;
 /// Rôles admis à lettrer et dé-lettrer (spec §20 « Lettrer / délettrer »).
 const ROLES_LETTRAGE: &[Role] = &[Role::Administrateur, Role::Valideur, Role::Collaborateur];
 /// Rôles admis à lire (comme « Consulter éditions et états »).
-const ROLES_LECTURE: &[Role] = &[
+pub(crate) const ROLES_LECTURE: &[Role] = &[
     Role::Administrateur,
     Role::Valideur,
     Role::Collaborateur,
@@ -185,7 +185,7 @@ pub(crate) async fn executer(
 // --- Socle ------------------------------------------------------------------------------------
 
 /// Le dossier du chemin, **visible** par l'utilisateur (relu en base) et décidé par le pipeline.
-async fn dossier_visible(
+pub(crate) async fn dossier_visible(
     tx: &mut TransactionTenant,
     garde: &Garde,
 ) -> Result<DossierAutorise, ErreurApi> {
@@ -198,7 +198,10 @@ async fn dossier_visible(
 
 /// Appartenance **active** lue en base, d'un des rôles admis : sinon 404 (absente ou suspendue)
 /// ou 403.
-async fn exiger_role(tx: &mut TransactionTenant, admis: &[Role]) -> Result<(), ErreurApi> {
+pub(crate) async fn exiger_role(
+    tx: &mut TransactionTenant,
+    admis: &[Role],
+) -> Result<(), ErreurApi> {
     let appartenance = lire_appartenance(tx)
         .await?
         .filter(|a| a.actif)
@@ -239,7 +242,7 @@ fn sans_parametres(requete: &Requete<'_>) -> Result<(), ErreurApi> {
 }
 
 /// Référentiel officiel embarqué (`syscohada`), chargé une fois : marque `lettrable`.
-fn officiel() -> Result<&'static syscohada::Referentiel, ErreurApi> {
+pub(crate) fn officiel() -> Result<&'static syscohada::Referentiel, ErreurApi> {
     static REFERENTIEL: OnceLock<Option<syscohada::Referentiel>> = OnceLock::new();
     REFERENTIEL
         .get_or_init(|| syscohada::Referentiel::officiel().ok())
@@ -309,8 +312,9 @@ fn sens_stocke(texte: &str) -> Result<&'static str, ErreurApi> {
 /// Registre d'un compte rebâti de la base : les lignes demandées, les lettrages (rompus compris)
 /// qui les citent et toutes les lignes de ces lettrages. Les résiduels des lignes demandées y sont
 /// exacts : tout lien qui les cite est chargé.
-struct Charge {
-    registre: RegistreLettrage,
+pub(crate) struct Charge {
+    /// Registre rebâti (relu aussi par les éditions de tiers, PR 10).
+    pub(crate) registre: RegistreLettrage,
     ids: BTreeMap<RefLigne, IdLigne>,
     refs: BTreeMap<IdLigne, RefLigne>,
     lignes: BTreeMap<RefLigne, LigneLue>,
@@ -344,7 +348,7 @@ fn id_ligne(l: &LigneLue) -> Result<IdLigne, ErreurApi> {
 
 /// Rebâtit le registre du compte `numero` à partir des lignes `initiales` (toutes sur ce compte).
 #[allow(clippy::too_many_lines)]
-async fn charger(
+pub(crate) async fn charger(
     tx: &mut TransactionTenant,
     tenue: &DeviseTenue,
     numero: &NumeroCompte,

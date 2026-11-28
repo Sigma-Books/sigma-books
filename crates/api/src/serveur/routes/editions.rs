@@ -423,7 +423,7 @@ fn reponse<T: Serialize>(vue: T) -> Result<Resultat, ErreurApi> {
     Ok(Resultat::lecture(Json(vue).into_response()))
 }
 
-const fn noms_colonnes(format: FormatBalance) -> &'static [&'static str] {
+pub(super) const fn noms_colonnes(format: FormatBalance) -> &'static [&'static str] {
     match format {
         FormatBalance::Deux => &["solde_debiteur", "solde_crediteur"],
         FormatBalance::Quatre => &[
