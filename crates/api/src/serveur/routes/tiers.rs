@@ -5,9 +5,11 @@
 //! création, modification) sont reprises ici, aux mêmes chemins, sous les actions Cedar de L3.
 //!
 //! # Fiche
-//! - **En-tête** : nom ; type et compte collectif **modifiables tant qu'aucune ligne ne cite le
-//!   tiers**, figés ensuite (ADR 0031 point 1, amendement du 2026-11-27 : Tryton et Odoo laissent
-//!   changer le compte du tiers ; contrôle croisé du référentiel comme à la création) ;
+//! - **En-tête** : nom ; type et compte collectif **modifiables, même après le premier
+//!   mouvement** (ADR 0031 point 1, amendements du 2026-11-27 et du 2026-11-28 : Tryton et Odoo
+//!   laissent changer le compte du tiers, qui ne vaut que pour les écritures futures ; chaque
+//!   ligne porte son compte et aucune n'est touchée ; contrôle croisé du référentiel comme à la
+//!   création) ;
 //!   code auxiliaire unique dans le dossier et immuable (tiré d'office s'il n'est pas fourni),
 //!   devise par défaut, indicateurs `assujetti_tva` et `soumis_retenue` sans effet comptable,
 //!   condition de règlement par défaut (`condition_reglement`, PR 8 ; ADR 0033) : une condition
@@ -1012,10 +1014,6 @@ fn erreur_tiers(e: ErreurTiers) -> ErreurApi {
             motif: MotifConflit::TiersCodeTirageImpossible,
             nombre: None,
         },
-        ErreurTiers::DejaMouvemente => ErreurApi::Conflit {
-            motif: MotifConflit::TiersDejaMouvemente,
-            nombre: None,
-        },
         ErreurTiers::Base(e) => ErreurApi::from(e),
     }
 }
@@ -1158,7 +1156,7 @@ async fn modifier(
     let id = avant.entete.id;
     let mut traces = Vec::new();
 
-    // Type et compte collectif : changés seulement avant le premier mouvement.
+    // Type et compte collectif : modifiables même après le premier mouvement (écritures futures).
     let genre = genre_demande.unwrap_or(avant.entete.genre);
     let compte =
         compte_demande.map_or_else(|| avant.entete.compte_collectif.clone(), |n| n.to_string());
@@ -1714,7 +1712,7 @@ mod tests {
         // L'archivage passe par sa route : `actif` n'est plus un champ de la modification.
         assert!(corps::<CorpsModification>(br#"{"actif":false}"#).is_err());
         // Code immuable : refusé (champ inconnu). Type et compte collectif : admis par le corps,
-        // contrôlés ensuite (premier mouvement, contrôle croisé du référentiel).
+        // contrôlés ensuite (contrôle croisé du référentiel).
         assert!(corps::<CorpsModification>(br#"{"code":"X"}"#).is_err());
         let c: CorpsModification =
             corps(br#"{"type":"fournisseur","compte_collectif":"401"}"#).unwrap();

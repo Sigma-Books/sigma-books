@@ -234,9 +234,6 @@ pub enum MotifConflit {
     /// Aucun code ne peut être tiré d'office (suite épuisée par un code saisi) : le code est à
     /// saisir.
     TiersCodeTirageImpossible,
-    /// Type ou compte collectif d'un tiers déjà cité par une ligne (brouillon ou écriture
-    /// validée) : figés dès le premier mouvement (ADR 0031 point 1, amendement du 2026-11-27).
-    TiersDejaMouvemente,
     /// Nombre maximal de profils d'import de relevé du dossier atteint (ADR 0034 point 6 : 20,
     /// réglage d'instance).
     ProfilsReleveMax,
@@ -260,7 +257,7 @@ pub enum MotifConflit {
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 55] = [
+    pub const TOUS: [Self; 54] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -307,7 +304,6 @@ impl MotifConflit {
         Self::TresorerieTypeIncoherent,
         Self::TiersCodeDejaUtilise,
         Self::TiersCodeTirageImpossible,
-        Self::TiersDejaMouvemente,
         Self::ProfilsReleveMax,
         Self::ProfilVersionsMax,
         Self::ConditionReglementCodeDejaUtilise,
@@ -368,7 +364,6 @@ impl MotifConflit {
             Self::TresorerieTypeIncoherent => "tresorerie_type_incoherent",
             Self::TiersCodeDejaUtilise => "tiers_code_deja_utilise",
             Self::TiersCodeTirageImpossible => "tiers_code_tirage_impossible",
-            Self::TiersDejaMouvemente => "tiers_deja_mouvemente",
             Self::ProfilsReleveMax => "releve_profils_max",
             Self::ProfilVersionsMax => "releve_profil_versions_max",
             Self::ConditionReglementCodeDejaUtilise => "condition_reglement_code_deja_utilise",

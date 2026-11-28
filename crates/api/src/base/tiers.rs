@@ -164,9 +164,6 @@ pub enum ErreurTiers {
     /// Aucun code ne peut être tiré d'office : le code est à saisir.
     #[error("aucun code de tiers ne peut être tiré d'office")]
     TirageImpossible,
-    /// Type ou compte collectif demandé pour un tiers déjà cité par une ligne.
-    #[error("tiers déjà mouvementé")]
-    DejaMouvemente,
     /// Erreur d'accès à la base.
     #[error(transparent)]
     Base(#[from] ErreurBase),
@@ -694,35 +691,13 @@ pub async fn desarchiver(tx: &mut TransactionTenant, e: &EnteteTiers) -> Result<
     Ok(())
 }
 
-/// Vrai si une ligne cite le tiers : ligne de brouillon ou ligne d'écriture validée (les seules
-/// tables qui le référencent, migrations `0202` et `0203`). **Seul contrôle** du figement du type
-/// et du compte collectif (ADR 0031 point 1, amendement du 2026-11-27) : une table de L3 qui
-/// citerait un tiers dans une ligne comptable s'ajoute ici, dans la même requête.
-///
-/// # Errors
-/// Contexte sans dossier, erreur de PostgreSQL.
-pub async fn est_mouvemente(tx: &mut TransactionTenant, id: Uuid) -> Result<bool, ErreurBase> {
-    let (cabinet, dossier) = contexte(tx)?;
-    Ok(sqlx::query_scalar!(
-        r#"SELECT (EXISTS (SELECT 1 FROM brouillon_ligne
-                           WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = $3)
-                OR EXISTS (SELECT 1 FROM ecriture_validee_ligne
-                           WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = $3))
-           AS "mouvemente!""#,
-        cabinet,
-        dossier,
-        id,
-    )
-    .fetch_one(tx.connexion())
-    .await?)
-}
-
-/// Change le type ou le compte collectif du tiers `e` (Tryton et Odoo laissent changer le compte
-/// du tiers ; ADR 0031 point 1, amendement du 2026-11-27) : seulement tant qu'aucune ligne ne le
-/// cite ([`est_mouvemente`] ; sinon [`ErreurTiers::DejaMouvemente`]), et sous le contrôle croisé
-/// du référentiel (le nouveau compte admet le type). Verrous : référentiel (qui attend les saisies
-/// en cours, `FOR SHARE` sur le dossier), puis ligne du tiers en `FOR UPDATE` (qui attend toute
-/// insertion d'une ligne qui le cite, `FOR KEY SHARE`).
+/// Change le type ou le compte collectif du tiers `e`, **même s'il est déjà mouvementé** (ADR 0031
+/// point 1, amendements du 2026-11-27 et du 2026-11-28 : Tryton `account/party.py:33-55` et Odoo
+/// `account/models/partner.py:545-554` laissent changer le compte du tiers sans contrôle ; il ne
+/// sert qu'aux écritures futures), sous le contrôle croisé du référentiel (le nouveau compte admet
+/// le type). Aucune ligne existante n'est touchée : chaque ligne, de brouillon ou validée, porte
+/// son propre compte. Verrous : référentiel (qui attend les saisies en cours, `FOR SHARE` sur le
+/// dossier), puis ligne du tiers en `FOR UPDATE`.
 ///
 /// # Errors
 /// [`ErreurTiers`].
@@ -747,9 +722,6 @@ pub async fn changer_classement(
     .is_some();
     if !present {
         return Err(ErreurTiers::Absent);
-    }
-    if est_mouvemente(tx, e.id).await? {
-        return Err(ErreurTiers::DejaMouvemente);
     }
     let nom =
         compta_core::TexteCourt::parse(&e.nom).map_err(|_| ErreurBase::Donnee("nom d'un tiers"))?;

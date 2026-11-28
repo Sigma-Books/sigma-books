@@ -482,7 +482,7 @@ async fn depots_refuses() {
     )
     .await;
     assert_eq!(r.statut, StatusCode::BAD_REQUEST);
-    // Compte inexistant (ou d'un autre dossier) : 404 ; compte archivé : 409.
+    // Compte inexistant (ou d'un autre dossier) : 404.
     let r = deposer(
         b,
         b.c.administrateur,
@@ -491,15 +491,44 @@ async fn depots_refuses() {
     )
     .await;
     assert_eq!(r.statut, StatusCode::NOT_FOUND);
+    assert_eq!(etat_de_la_base(b).await, avant, "aucun refus n'écrit");
+}
+
+/// Compte de trésorerie archivé : dépôt et analyse admis, rien n'est comptabilisé (ADR 0034,
+/// amendement du 2026-11-28 : Odoo `account_move.py:5702` ne refuse que la comptabilisation dans
+/// un journal archivé ; Tryton valide sous `inactive_records()`, `modelstorage.py:1675`).
+/// L'arrêté de caisse, qui comptabilise, reste refusé (`tests/tresorerie.rs`).
+#[tokio::test]
+async fn depot_et_analyse_admis_sur_un_compte_archive() {
+    let banc_de_test = banc().await;
+    let b = &banc_de_test;
+    let compte = caisse(b).await;
+    let profil = creer_profil(b, &corps_profil("Banque archivée")).await;
     sqlx::query("UPDATE compte_tresorerie SET archive = true WHERE id = $1")
         .bind(compte)
         .execute(&b.env.admin)
         .await
         .unwrap();
-    let r = deposer(b, b.c.administrateur, compte, releve("d").as_bytes()).await;
-    assert_eq!(r.statut, StatusCode::CONFLICT);
-    assert_eq!(code(&r), "compte_tresorerie_archive");
-    assert_eq!(etat_de_la_base(b).await, avant, "aucun refus n'écrit");
+    let brouillons = compter(b, "brouillon").await;
+    let r = deposer(b, b.c.collaborateur, compte, releve("archivé").as_bytes()).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let depot = r.json();
+    assert_eq!(depot["compte_tresorerie"], compte.to_string());
+    let r = analyser(
+        b,
+        b.c.collaborateur,
+        depot["id"].as_str().unwrap(),
+        profil["id"].as_str().unwrap(),
+        "",
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["nombre_lignes"], 3);
+    assert_eq!(
+        compter(b, "brouillon").await,
+        brouillons,
+        "rien n'est comptabilisé"
+    );
 }
 
 #[tokio::test]
