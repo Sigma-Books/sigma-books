@@ -1,0 +1,666 @@
+//! Éditions de tiers par l'API (L3-20, PR 10 de `docs/lots/L3.md` ; ADR 0033, points 4 et 5) :
+//! balance âgée à une date (cas de référence chiffré, oracle indépendant « somme des tranches =
+//! solde du compte auxiliaire », lettrage dont une ligne est postérieure à la date, bornes
+//! paramétrables), modes définitif et provisoire, grand livre et balance auxiliaires, relevé de
+//! compte, pagination par curseur stable, borne de volume, lecture sans écriture, RLS.
+//!
+//! Écritures validées par les routes (chaîne réelle), sur un dossier repris en 2025 (dates fixes).
+//! Aucun numéro de compte écrit en dur : compte collectif des tiers et caisse tirés des données de
+//! `syscohada` (`commun::referentiel::comptes`). Isolation de chaque route :
+//! `tests/isolation/editions_tiers.rs`.
+#![cfg(feature = "tests-postgres")]
+// Fichier de test : les `expect`/`unwrap` y sont voulus.
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::many_single_char_names
+)]
+
+mod commun;
+
+use std::sync::Arc;
+
+use api::base::referentiel::TypeTiers;
+use api::base::{ContexteTenant, IdDossier, ouvrir_transaction};
+use api::serveur::{Application, routeur};
+use authz::Autorisation;
+use axum::http::StatusCode;
+use commun::banc::{Banc, banc_repris, caisse, contenu};
+use commun::brouillard::journal_de_saisie;
+use commun::referentiel::comptes;
+use commun::serveur::{AuthentificationTest, HorlogeTest, envoyer, lire};
+use compta_core::TexteCourt;
+use serde_json::{Value, json};
+use time::{Date, Month};
+use uuid::Uuid;
+
+fn jour(annee: i32, mois: u8, j: u8) -> Date {
+    Date::from_calendar_date(annee, Month::try_from(mois).unwrap(), j).unwrap()
+}
+
+/// Banc d'un dossier repris sur 2025 : toutes les dates des tests sont passées.
+async fn banc() -> Banc {
+    banc_repris(jour(2025, 12, 1)).await
+}
+
+fn ligne_tiers(sens: &str, montant: &str, tiers: Uuid, echeance: Option<&str>) -> String {
+    let echeance = echeance.map_or(String::new(), |e| format!(r#","date_echeance":"{e}""#));
+    format!(
+        r#"{{"compte":"{}","sens":"{sens}","montant":"{montant}","tiers":"{tiers}"{echeance}}}"#,
+        comptes().collectif
+    )
+}
+
+fn ligne_caisse(sens: &str, montant: &str) -> String {
+    format!(
+        r#"{{"compte":"{}","sens":"{sens}","montant":"{montant}"}}"#,
+        caisse()
+    )
+}
+
+/// Valide une écriture datée `date` (ligne 1 au compte collectif pour le tiers) ; rend son id.
+async fn valider(
+    b: &Banc,
+    date: &str,
+    sens: &str,
+    montant: &str,
+    tiers: Uuid,
+    echeance: Option<&str>,
+) -> Uuid {
+    let oppose = if sens == "debit" { "credit" } else { "debit" };
+    let corps = contenu(
+        &journal_de_saisie(),
+        date,
+        &[
+            ligne_tiers(sens, montant, tiers, echeance),
+            ligne_caisse(oppose, montant),
+        ],
+        "",
+    );
+    let (id, version) = b.pret_avec(&corps).await;
+    let r = b.valider(id, version).await;
+    assert!(r.statut.is_success(), "{}", r.texte());
+    r.json()["id"].as_str().unwrap().parse().unwrap()
+}
+
+async fn facture(b: &Banc, date: &str, montant: &str, t: Uuid, echeance: Option<&str>) -> Uuid {
+    valider(b, date, "debit", montant, t, echeance).await
+}
+
+async fn reglement(b: &Banc, date: &str, montant: &str, t: Uuid) -> Uuid {
+    valider(b, date, "credit", montant, t, None).await
+}
+
+/// Lettre les lignes 1 des écritures données (route du lettrage, collaborateur).
+async fn lettrer(b: &Banc, ecritures: &[Uuid]) {
+    let corps = json!({"lignes": ecritures
+        .iter()
+        .map(|e| json!({"ecriture": e.to_string(), "position": 1}))
+        .collect::<Vec<_>>()})
+    .to_string();
+    let r = envoyer(
+        &b.routeur,
+        &format!(
+            "/api/cabinets/{}/dossiers/{}/lettrage/lettrages",
+            b.c.cabinet, b.c.dossier
+        ),
+        Some(b.c.collaborateur),
+        &corps,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+}
+
+fn chemin(b: &Banc, suffixe: &str) -> String {
+    format!(
+        "/api/cabinets/{}/dossiers/{}/editions-tiers/{suffixe}",
+        b.c.cabinet, b.c.dossier
+    )
+}
+
+/// Lecture par l'auditeur (rôle de lecture seule) ; 200 attendu.
+async fn lu(b: &Banc, suffixe: &str) -> Value {
+    let r = lire(&b.routeur, &chemin(b, suffixe), Some(b.auditeur)).await;
+    assert_eq!(r.statut, StatusCode::OK, "{suffixe} : {}", r.texte());
+    r.json()
+}
+
+async fn statut(b: &Banc, suffixe: &str) -> StatusCode {
+    lire(&b.routeur, &chemin(b, suffixe), Some(b.auditeur))
+        .await
+        .statut
+}
+
+/// Second tiers client du dossier (code de la production, sans l'API).
+async fn autre_tiers(b: &Banc, nom: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let mut tx = ouvrir_transaction(
+        &b.env.application,
+        ContexteTenant::dossier(b.c.cabinet, b.c.dossier, b.c.administrateur),
+    )
+    .await
+    .unwrap();
+    api::base::tiers::creer(
+        &mut tx,
+        &api::base::tiers::NouveauTiers {
+            id,
+            code: None,
+            nom: TexteCourt::parse(nom).unwrap(),
+            genre: TypeTiers::Client,
+            compte_collectif: comptes().collectif.clone(),
+            devise: None,
+            assujetti_tva: false,
+            soumis_retenue: false,
+        },
+    )
+    .await
+    .unwrap();
+    tx.confirmer().await.unwrap();
+    id
+}
+
+/// Oracle indépendant : solde (débit − crédit) des lignes validées du tiers au compte collectif
+/// datées au plus tard `au`, sommé par PostgreSQL sans passer par l'API ni `compta-core`.
+async fn solde_auxiliaire(b: &Banc, tiers: Uuid, au: &str) -> String {
+    sqlx::query_scalar::<_, String>(
+        "SELECT COALESCE(sum(CASE l.sens WHEN 'debit' THEN l.montant ELSE -l.montant END), 0) \
+                ::numeric(20, 0)::text \
+         FROM ecriture_validee_ligne l \
+         JOIN ecriture_validee e ON e.dossier_id = l.dossier_id AND e.id = l.ecriture_id \
+         WHERE l.dossier_id = $1 AND l.tiers_id = $2 AND l.compte_numero = $3 \
+           AND e.date_comptable <= $4::date",
+    )
+    .bind(b.c.dossier.uuid())
+    .bind(tiers)
+    .bind(comptes().collectif.to_string())
+    .bind(au)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap()
+}
+
+fn colonnes(v: &Value) -> Vec<(String, String)> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["debit"].as_str().unwrap().to_owned(),
+                c["credit"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn paire(d: &str, c: &str) -> (String, String) {
+    (d.to_owned(), c.to_owned())
+}
+
+fn tiers_de(balance: &Value, tiers: Uuid) -> &Value {
+    balance["tiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tiers"] == tiers.to_string())
+        .unwrap_or_else(|| panic!("tiers {tiers} absent : {balance}"))
+}
+
+/// Somme des soldes (débit − crédit) des colonnes, en entier (XOF, sans décimale).
+fn somme_colonnes(colonnes: &[(String, String)]) -> i64 {
+    colonnes
+        .iter()
+        .map(|(d, c)| d.parse::<i64>().unwrap() - c.parse::<i64>().unwrap())
+        .sum()
+}
+
+/// Cas de référence chiffré (tranches par défaut 30, 60, 90 ; Tryton `account.py:2937-2938`) :
+/// - client T : F1 1 000 du 10/01, échéance 09/02 (retard 50 j au 31/03 : 31-60), réglée
+///   partiellement de 400 le 25/03 (lettrage fait aujourd'hui : sa date d'opération, postérieure,
+///   n'intervient pas, amendement ADR 0032) ; F2 500 du 01/03 sans échéance (repli sur la date
+///   comptable, Tryton `account.py:3020` : 30 j, 1-30) ; F3 300 du 20/03, échéance 30/04 (non
+///   échu) ;
+/// - client U : facture 200 du 05/01 sans échéance (85 j : 61-90) et règlement de 50 du 01/02 non
+///   lettré (58 j : 31-60, **au crédit**, jamais compensé avec les débits).
+#[tokio::test]
+async fn balance_agee_cas_de_reference_et_oracle_du_solde_auxiliaire() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    let u = autre_tiers(&b, "Second client").await;
+    let f1 = facture(&b, "2025-01-10", "1000", t, Some("2025-02-09")).await;
+    facture(&b, "2025-03-01", "500", t, None).await;
+    facture(&b, "2025-03-20", "300", t, Some("2025-04-30")).await;
+    let r1 = reglement(&b, "2025-03-25", "400", t).await;
+    lettrer(&b, &[f1, r1]).await;
+    facture(&b, "2025-01-05", "200", u, None).await;
+    reglement(&b, "2025-02-01", "50", u).await;
+    // Hors date : une facture d'avril n'entre pas dans la balance au 31 mars.
+    facture(&b, "2025-04-02", "9999", t, None).await;
+
+    let bal = lu(&b, "balance-agee?date=2025-03-31").await;
+    assert_eq!(bal["au"], "2025-03-31");
+    assert_eq!(bal["mode"], "definitif");
+    assert_eq!(bal["bornes"], json!([30, 60, 90]));
+    assert_eq!(
+        bal["colonnes"],
+        json!([
+            {"nature": "non_echu", "de": null, "a": null},
+            {"nature": "retard", "de": 1, "a": 30},
+            {"nature": "retard", "de": 31, "a": 60},
+            {"nature": "retard", "de": 61, "a": 90},
+            {"nature": "retard", "de": 91, "a": null},
+        ])
+    );
+    let bt = tiers_de(&bal, t);
+    assert_eq!(
+        colonnes(&bt["colonnes"]),
+        [
+            paire("300", "0"),
+            paire("500", "0"),
+            paire("600", "0"),
+            paire("0", "0"),
+            paire("0", "0"),
+        ]
+    );
+    assert_eq!(bt["solde"], "1400");
+    // Le règlement entièrement imputé n'apparaît pas ; F1 a son résiduel et son retard.
+    let lignes = bt["lignes"].as_array().unwrap();
+    assert_eq!(lignes.len(), 3);
+    let l1 = lignes
+        .iter()
+        .find(|l| l["ecriture"] == f1.to_string())
+        .unwrap();
+    assert_eq!(l1["residuel"], "600");
+    assert_eq!(l1["montant"], "1000");
+    assert_eq!(l1["retard_jours"], 50);
+    assert_eq!(l1["echeance"], "2025-02-09");
+    let bu = tiers_de(&bal, u);
+    assert_eq!(
+        colonnes(&bu["colonnes"]),
+        [
+            paire("0", "0"),
+            paire("0", "0"),
+            paire("0", "50"),
+            paire("200", "0"),
+            paire("0", "0"),
+        ]
+    );
+    assert_eq!(bu["solde"], "150");
+    // Aucune compensation : débits et crédits séparés dans les totaux.
+    assert_eq!(
+        colonnes(&bal["totaux"]["colonnes"]),
+        [
+            paire("300", "0"),
+            paire("500", "0"),
+            paire("600", "50"),
+            paire("200", "0"),
+            paire("0", "0"),
+        ]
+    );
+    assert_eq!(bal["totaux"]["soldes_debiteurs"], "1550");
+    assert_eq!(bal["totaux"]["soldes_crediteurs"], "0");
+    assert_eq!(bal["comptes"][0]["compte"], comptes().collectif.to_string());
+    // Oracle indépendant : somme des tranches = solde du compte auxiliaire (SQL direct).
+    for (tiers, vue) in [(t, bt), (u, bu)] {
+        let oracle: i64 = solde_auxiliaire(&b, tiers, "2025-03-31")
+            .await
+            .parse()
+            .unwrap();
+        assert_eq!(somme_colonnes(&colonnes(&vue["colonnes"])), oracle);
+        assert_eq!(
+            vue["solde"].as_str().unwrap().parse::<i64>().unwrap(),
+            oracle
+        );
+    }
+    // Le relevé des lignes ouvertes à la même date donne le même solde ouvert.
+    let releve = lu(&b, &format!("releves/{t}?contenu=ouvertes&date=2025-03-31")).await;
+    assert_eq!(releve["id"], t.to_string());
+    assert_eq!(releve["blocs"][0]["solde_final"], "1400");
+    assert_eq!(releve["blocs"][0]["lignes"].as_array().unwrap().len(), 3);
+}
+
+/// Bornes paramétrables (ADR 0033, amendement du 2026-11-27) : une borne, aucune borne, bornes
+/// égales (tranche vide), au plus quatre et croissantes ; toutes les ventilations gardent le même
+/// solde.
+#[tokio::test]
+async fn bornes_parametrables() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    facture(&b, "2025-03-01", "500", t, None).await; // 30 j
+    facture(&b, "2025-03-20", "300", t, Some("2025-04-30")).await; // non échu
+    facture(&b, "2025-01-10", "1000", t, Some("2025-02-09")).await; // 50 j
+
+    let une = lu(&b, "balance-agee?date=2025-03-31&bornes=15").await;
+    assert_eq!(une["bornes"], json!([15]));
+    assert_eq!(
+        colonnes(&tiers_de(&une, t)["colonnes"]),
+        [paire("300", "0"), paire("0", "0"), paire("1500", "0")]
+    );
+    let aucune = lu(&b, "balance-agee?date=2025-03-31&bornes=").await;
+    assert_eq!(
+        colonnes(&tiers_de(&aucune, t)["colonnes"]),
+        [paire("300", "0"), paire("1500", "0")]
+    );
+    let egales = lu(&b, "balance-agee?date=2025-03-31&bornes=30,30,60,60").await;
+    assert_eq!(
+        colonnes(&tiers_de(&egales, t)["colonnes"]),
+        [
+            paire("300", "0"),
+            paire("500", "0"),
+            paire("0", "0"),
+            paire("1000", "0"),
+            paire("0", "0"),
+            paire("0", "0"),
+        ]
+    );
+    let nulle = lu(&b, "balance-agee?date=2025-03-31&bornes=0,30").await;
+    assert_eq!(
+        nulle["colonnes"][1],
+        json!({"nature": "retard", "de": 1, "a": 0})
+    );
+    for refusees in ["30,15", "10,20,30,40,50", "x", "-5"] {
+        assert_eq!(
+            statut(
+                &b,
+                &format!("balance-agee?date=2025-03-31&bornes={refusees}")
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+            "{refusees}"
+        );
+    }
+}
+
+/// Un lettrage dont une ligne est postérieure à la date ne solde pas la ligne à cette date ; il
+/// est marqué dans les éditions (ADR 0032 et 0033, amendements du 2026-11-27).
+#[tokio::test]
+async fn lettrage_posterieur_a_la_date_ignore_et_marque() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    let f = facture(&b, "2025-03-10", "1000", t, None).await;
+    let r = reglement(&b, "2025-04-05", "1000", t).await;
+    lettrer(&b, &[f, r]).await;
+
+    let mars = lu(&b, "balance-agee?date=2025-03-31").await;
+    let bt = tiers_de(&mars, t);
+    assert_eq!(bt["solde"], "1000");
+    assert_eq!(bt["lignes"][0]["residuel"], "1000");
+    let avril = lu(&b, "balance-agee?date=2025-04-30").await;
+    assert_eq!(avril["tiers"], json!([]));
+    assert_eq!(avril["totaux"]["soldes_debiteurs"], "0");
+
+    // Grand livre auxiliaire au 31 mars : lettre marquée postérieure, résiduel entier.
+    let gl = lu(&b, "grand-livre?exercice=2025&au=2025-03-31").await;
+    let ligne = &gl["blocs"][0]["lignes"][0];
+    assert_eq!(
+        ligne["lettres"],
+        json!([{"lettre": "A", "posterieure": true}])
+    );
+    assert_eq!(ligne["residuel"], "1000");
+    assert_eq!(ligne["statut"], "ouverte");
+    // Au 30 avril : lettre non marquée, ligne soldée.
+    let gl = lu(&b, "grand-livre?exercice=2025&au=2025-04-30").await;
+    let ligne = &gl["blocs"][0]["lignes"][0];
+    assert_eq!(
+        ligne["lettres"],
+        json!([{"lettre": "A", "posterieure": false}])
+    );
+    assert_eq!(ligne["statut"], "soldee");
+}
+
+/// Mode provisoire : le brouillard équilibré entre dans l'édition (comme L2), pas en définitif.
+#[tokio::test]
+async fn mode_provisoire_avec_le_brouillard() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    facture(&b, "2025-03-01", "500", t, None).await;
+    let corps = contenu(
+        &journal_de_saisie(),
+        "2025-03-15",
+        &[
+            ligne_tiers("debit", "700", t, Some("2025-04-15")),
+            ligne_caisse("credit", "700"),
+        ],
+        "",
+    );
+    b.pret_avec(&corps).await;
+
+    let definitif = lu(&b, "balance-agee?date=2025-03-31").await;
+    assert_eq!(tiers_de(&definitif, t)["solde"], "500");
+    let provisoire = lu(&b, "balance-agee?date=2025-03-31&mode=provisoire").await;
+    assert_eq!(provisoire["mode"], "provisoire");
+    let bt = tiers_de(&provisoire, t);
+    assert_eq!(bt["solde"], "1200");
+    assert_eq!(colonnes(&bt["colonnes"])[0], paire("700", "0"));
+    let brouillon = bt["lignes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["provisoire"] == true)
+        .unwrap();
+    assert_eq!(brouillon["echeance"], "2025-04-15");
+    assert_eq!(brouillon["numero"], Value::Null);
+    assert_eq!(provisoire["brouillons_exclus"]["desequilibres"], 0);
+    let gl = lu(&b, "grand-livre?exercice=2025&mode=provisoire").await;
+    assert_eq!(gl["blocs"][0]["lignes"].as_array().unwrap().len(), 2);
+}
+
+/// Grand livre et balance auxiliaires : filtres de L2 (période, ouverture), totaux par compte et
+/// généraux, filtre de tiers ; pagination par curseur stable sur (compte, tiers).
+#[tokio::test]
+async fn grand_livre_et_balance_auxiliaires_paginees() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    let u = autre_tiers(&b, "Second client").await;
+    let v = autre_tiers(&b, "Troisième client").await;
+    facture(&b, "2025-01-10", "1000", t, None).await;
+    reglement(&b, "2025-02-10", "400", t).await;
+    facture(&b, "2025-02-15", "200", u, None).await;
+    facture(&b, "2025-03-15", "50", v, None).await;
+
+    // Période de février : janvier en ouverture.
+    let bal = lu(&b, "balance?exercice=2025&du=2025-02-01&au=2025-02-28").await;
+    assert_eq!(bal["format"], 6);
+    let ligne_t = bal["lignes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["tiers"] == t.to_string())
+        .unwrap();
+    assert_eq!(
+        ligne_t["valeurs"],
+        json!(["1000", "0", "0", "400", "600", "0"])
+    );
+    assert_eq!(
+        bal["totaux"],
+        json!(["1000", "0", "200", "400", "800", "0"])
+    );
+    assert_eq!(bal["totaux_comptes"][0]["totaux"], bal["totaux"]);
+    // Trois tiers : pages de deux puis d'un, dans l'ordre (compte, tiers), sans doublon.
+    let premiere = lu(&b, "balance?exercice=2025&limite=2").await;
+    assert_eq!(premiere["lignes"].as_array().unwrap().len(), 2);
+    let suivant = premiere["suivant"].as_str().unwrap().to_owned();
+    let seconde = lu(
+        &b,
+        &format!("balance?exercice=2025&limite=2&apres={suivant}"),
+    )
+    .await;
+    assert_eq!(seconde["lignes"].as_array().unwrap().len(), 1);
+    assert_eq!(seconde["suivant"], Value::Null);
+    // Les totaux portent sur toute la balance, quelle que soit la page.
+    assert_eq!(seconde["totaux"], premiere["totaux"]);
+    let mut vus: Vec<String> = premiere["lignes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(seconde["lignes"].as_array().unwrap())
+        .map(|l| l["tiers"].as_str().unwrap().to_owned())
+        .collect();
+    let ordre = vus.clone();
+    vus.sort();
+    assert_eq!(ordre, vus);
+    let mut attendus = vec![t.to_string(), u.to_string(), v.to_string()];
+    attendus.sort();
+    assert_eq!(vus, attendus);
+    // Une écriture ajoutée entre deux pages ne déplace pas le curseur.
+    facture(&b, "2025-03-16", "10", t, None).await;
+    let encore = lu(
+        &b,
+        &format!("balance?exercice=2025&limite=2&apres={suivant}"),
+    )
+    .await;
+    assert_eq!(encore["lignes"], seconde["lignes"]);
+
+    // Grand livre filtré sur un tiers : un bloc, solde cumulé.
+    let gl = lu(
+        &b,
+        &format!("grand-livre?exercice=2025&tiers={t}&au=2025-02-28"),
+    )
+    .await;
+    let blocs = gl["blocs"].as_array().unwrap();
+    assert_eq!(blocs.len(), 1);
+    assert_eq!(blocs[0]["tiers"], t.to_string());
+    let soldes: Vec<&str> = blocs[0]["lignes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["solde"].as_str().unwrap())
+        .collect();
+    assert_eq!(soldes, ["1000", "600"]);
+    assert_eq!(blocs[0]["solde_final"], "600");
+    // Relevé d'activité du tiers : mêmes lignes.
+    let releve = lu(&b, &format!("releves/{t}?au=2025-02-28")).await;
+    assert_eq!(releve["contenu"], "activite");
+    assert_eq!(releve["blocs"][0]["lignes"], blocs[0]["lignes"]);
+}
+
+/// Paramètres et ressources refusés : tiers inconnu (404), paramètre inconnu ou mal formé (400).
+#[tokio::test]
+async fn refus_des_parametres_et_tiers_inconnu() {
+    let b = banc().await;
+    let inconnu = Uuid::new_v4();
+    assert_eq!(
+        statut(&b, &format!("releves/{inconnu}")).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        statut(&b, &format!("balance-agee?tiers={inconnu}")).await,
+        StatusCode::NOT_FOUND
+    );
+    for suffixe in [
+        "balance-agee?inconnu=1",
+        "balance-agee?exercice=2025",
+        "grand-livre?bornes=30",
+        "balance?format=3",
+        "grand-livre?exercice=2025&du=2025-03-01&au=2025-02-01",
+        "grand-livre?exercice=2025&au=2026-01-15",
+        "balance?limite=0",
+    ] {
+        assert_eq!(
+            statut(&b, suffixe).await,
+            StatusCode::BAD_REQUEST,
+            "{suffixe}"
+        );
+    }
+}
+
+/// Plus d'écritures que la borne de l'instance : 409 `edition_trop_volumineuse` (comme L2).
+#[tokio::test]
+async fn edition_trop_volumineuse() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    facture(&b, "2025-01-10", "100", t, None).await;
+    facture(&b, "2025-01-11", "100", t, None).await;
+    let mut reglages = commun::serveur::reglages_de_test();
+    reglages.facteurs.cle_instance = Some(commun::serveur::cle_de_test());
+    reglages.editions_ecritures_max = 1;
+    let etat = Application::avec_horloge(
+        b.env.application.clone(),
+        b.env.lecture_audit.clone(),
+        Arc::new(Autorisation::charger().unwrap()),
+        Arc::new(AuthentificationTest::default()),
+        reglages,
+        Arc::new(HorlogeTest::default()),
+    );
+    let borne = routeur(&etat);
+    let r = lire(
+        &borne,
+        &chemin(&b, "balance-agee?date=2025-03-31"),
+        Some(b.auditeur),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    assert_eq!(r.json()["erreur"], "edition_trop_volumineuse");
+}
+
+/// Lecture seule : aucune ligne ajoutée ni modifiée, ni au journal d'audit ni ailleurs.
+#[tokio::test]
+async fn lecture_sans_aucune_ecriture() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    let f = facture(&b, "2025-01-10", "1000", t, None).await;
+    let r = reglement(&b, "2025-01-20", "1000", t).await;
+    lettrer(&b, &[f, r]).await;
+    let audit = b.compter("audit_dossier").await;
+    let lettrages = b.compter("lettrage").await;
+    for suffixe in [
+        "balance-agee?date=2025-03-31".to_owned(),
+        "grand-livre?exercice=2025".to_owned(),
+        "balance?exercice=2025".to_owned(),
+        format!("releves/{t}"),
+        format!("releves/{t}?contenu=ouvertes"),
+    ] {
+        lu(&b, &suffixe).await;
+    }
+    assert_eq!(b.compter("audit_dossier").await, audit);
+    assert_eq!(b.compter("lettrage").await, lettrages);
+}
+
+/// RLS : sans contexte de tenant, le rôle applicatif ne voit aucune ligne lue par ces éditions ;
+/// au contexte d'un autre dossier, les lectures de `base::editions_tiers` ne rendent rien.
+#[tokio::test]
+async fn rls_sans_contexte_ne_voit_rien() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    let f = facture(&b, "2025-01-10", "1000", t, Some("2025-02-10")).await;
+    // Transaction ouverte sans `ouvrir_transaction` : aucun contexte de tenant.
+    let mut nue = b.env.application.begin().await.unwrap();
+    for (table, requete) in [
+        ("ecriture_validee", "SELECT count(*) FROM ecriture_validee"),
+        (
+            "ecriture_validee_ligne",
+            "SELECT count(*) FROM ecriture_validee_ligne",
+        ),
+        ("echeance_ligne", "SELECT count(*) FROM echeance_ligne"),
+        ("lettrage", "SELECT count(*) FROM lettrage"),
+    ] {
+        let n: i64 = sqlx::query_scalar(requete)
+            .fetch_one(&mut *nue)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "{table}");
+    }
+    nue.rollback().await.unwrap();
+    let mut tx = ouvrir_transaction(
+        &b.env.application,
+        ContexteTenant::dossier(b.c.cabinet, IdDossier::nouveau(), b.c.administrateur),
+    )
+    .await
+    .unwrap();
+    let lues = api::base::editions_tiers::validees_de_tiers(
+        &mut tx,
+        jour(2025, 1, 1),
+        jour(2025, 12, 31),
+        None,
+        100,
+    )
+    .await
+    .unwrap();
+    assert_eq!(lues.elements, Vec::new());
+    let echeances = api::base::editions_tiers::echeances(&mut tx, &[f])
+        .await
+        .unwrap();
+    assert_eq!(echeances.initiales.len(), 0);
+    tx.annuler().await.unwrap();
+}
