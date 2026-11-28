@@ -1,0 +1,183 @@
+<script lang="ts">
+	import { resolve } from '$app/paths';
+	import type { Resultat } from '#lib/api/resultat.ts';
+	import { tenter } from '#lib/api/resultat.ts';
+	import {
+		lireComptesBancaires,
+		lireFicheTiers,
+		type ComptesBancairesTiers,
+		type FicheTiers
+	} from '#lib/api/tiers.ts';
+	import { api } from '#lib/application.ts';
+	import AdresseInvalide from '#lib/composants/AdresseInvalide.svelte';
+	import AnonymisationTiers from '#lib/composants/tiers/AnonymisationTiers.svelte';
+	import ArchivageTiers from '#lib/composants/tiers/ArchivageTiers.svelte';
+	import AvertissementsTiers from '#lib/composants/tiers/AvertissementsTiers.svelte';
+	import ComptesBancaires from '#lib/composants/tiers/ComptesBancaires.svelte';
+	import FormulaireFiche from '#lib/composants/tiers/FormulaireFiche.svelte';
+	import FusionTiers from '#lib/composants/tiers/FusionTiers.svelte';
+	import MessageErreur from '#lib/composants/MessageErreur.svelte';
+	import NavigationDossier from '#lib/composants/NavigationDossier.svelte';
+	import {
+		ROLES_TIERS_ADMINISTRATION,
+		ROLES_TIERS_CREATION,
+		ROLES_TIERS_FICHE
+	} from '#lib/contexte-dossier.ts';
+	import {
+		libelleStatutTiers,
+		libelleTypeTiers,
+		typesIdentifiantsBancaires,
+		typesIdentifiantsLegaux
+	} from '#lib/tiers.ts';
+	import '#lib/styles/editions.css';
+	import type { PageProps } from './$types';
+
+	let { data }: PageProps = $props();
+
+	// La fiche et les coordonnées suivent les données de la page, puis les réponses des actions.
+	let fiche = $derived<FicheTiers | null>(
+		data.contenu?.ok ? data.contenu.valeur.valeur.fiche : null
+	);
+	let bancaires = $derived<Resultat<ComptesBancairesTiers> | null>(
+		data.contenu?.ok ? data.contenu.valeur.valeur.bancaires : null
+	);
+	/** Change quand la fiche est remplacée : le formulaire est alors recréé depuis la nouvelle fiche. */
+	let revision = $state(0);
+
+	function appliquer(nouvelle: FicheTiers, remonter: boolean): void {
+		fiche = nouvelle;
+		if (remonter) revision += 1;
+	}
+
+	/** Relit la fiche et les coordonnées après une action sensible (efface des données). */
+	async function relire(): Promise<void> {
+		if (!data.contenu?.ok || fiche === null) return;
+		const { cabinet, dossier, membre } = data.contenu.valeur.contexte;
+		const id = fiche.id;
+		const [nouvelle, comptes] = await Promise.all([
+			lireFicheTiers(api, cabinet, dossier, id),
+			ROLES_TIERS_FICHE.includes(membre.role)
+				? tenter(() => lireComptesBancaires(api, cabinet, dossier, id))
+				: null
+		]);
+		fiche = nouvelle;
+		bancaires = comptes;
+		revision += 1;
+	}
+</script>
+
+<svelte:head>
+	<title>Fiche de tiers — Sigma Books</title>
+</svelte:head>
+
+{#if data.contenu === null}
+	<AdresseInvalide />
+{:else if !data.contenu.ok}
+	<h1>Tiers</h1>
+	<MessageErreur erreur={data.contenu.erreur} contexte="La fiche n’a pas pu être chargée." />
+{:else}
+	{@const { contexte, valeur } = data.contenu.valeur}
+	{@const role = contexte.membre.role}
+	{@const pack = valeur.pack?.ok ? valeur.pack.valeur : null}
+	{@const typesLegaux = typesIdentifiantsLegaux(pack, contexte.regional.pays)}
+	{@const nomPays =
+		pack?.pays.find((p) => p.code === contexte.regional.pays)?.nom ?? contexte.regional.pays}
+	<h1>
+		{#if fiche}
+			Tiers — <bdi>{fiche.nom}</bdi>
+			{#if !fiche.actif}<span class="badge">{libelleStatutTiers(false)}</span>{/if}
+		{:else}
+			Nouveau tiers — {contexte.nomDossier.nom}
+		{/if}
+	</h1>
+	<NavigationDossier cabinet={contexte.cabinet} dossier={contexte.dossier} actif="tiers" {role} />
+	<p>
+		<a href={resolve(`tiers/?cabinet=${contexte.cabinet}&dossier=${contexte.dossier}`)}>
+			← Retour à la liste des tiers
+		</a>
+	</p>
+
+	{#if fiche === null && !ROLES_TIERS_CREATION.includes(role)}
+		<div class="message message-avertissement" role="alert">
+			<p>Votre rôle ne permet pas de créer un tiers.</p>
+		</div>
+	{:else}
+		{#if fiche}
+			<p class="aide">
+				Code <span class="mono">{fiche.code}</span> · {libelleTypeTiers(fiche.type)} · compte collectif
+				<span class="mono">{fiche.compte_collectif}</span> · {libelleStatutTiers(fiche.actif)}
+			</p>
+			<AvertissementsTiers
+				avertissements={fiche.avertissements}
+				typesIdentifiants={typesLegaux}
+				cabinet={contexte.cabinet}
+				dossier={contexte.dossier}
+			/>
+		{/if}
+
+		{#if valeur.comptes.ok === false}
+			<MessageErreur
+				erreur={valeur.comptes.erreur}
+				contexte="Le plan de comptes n’a pas pu être chargé."
+			/>
+		{/if}
+
+		{#key `${fiche?.id ?? 'nouveau'}:${revision}`}
+			<FormulaireFiche
+				cabinet={contexte.cabinet}
+				dossier={contexte.dossier}
+				{fiche}
+				comptes={valeur.comptes.ok ? valeur.comptes.valeur : null}
+				typesIdentifiants={typesLegaux}
+				{nomPays}
+				devises={pack?.devises.map((d) => d.code) ?? []}
+				peutModifier={fiche === null
+					? ROLES_TIERS_CREATION.includes(role)
+					: ROLES_TIERS_FICHE.includes(role)}
+				onenregistre={(f) => appliquer(f, false)}
+			/>
+		{/key}
+
+		{#if fiche}
+			{#key fiche.id}
+				<ComptesBancaires
+					cabinet={contexte.cabinet}
+					dossier={contexte.dossier}
+					tiers={fiche.id}
+					initial={bancaires}
+					typesBancaires={typesIdentifiantsBancaires(pack)}
+					peutModifier={ROLES_TIERS_FICHE.includes(role)}
+				/>
+			{/key}
+			<ArchivageTiers
+				cabinet={contexte.cabinet}
+				dossier={contexte.dossier}
+				{fiche}
+				regional={contexte.regional}
+				peutModifier={ROLES_TIERS_FICHE.includes(role)}
+				onmaj={(f) => appliquer(f, false)}
+			/>
+			{#if ROLES_TIERS_ADMINISTRATION.includes(role)}
+				<h2>Actions réservées à l’administrateur</h2>
+				<p class="aide">
+					Ces actions exigent une session récemment authentifiée : une ré-authentification vous est
+					demandée si besoin. Le serveur décide et affiche son refus.
+				</p>
+				{#key fiche.id}
+					<FusionTiers
+						cabinet={contexte.cabinet}
+						dossier={contexte.dossier}
+						{fiche}
+						onrelire={relire}
+					/>
+					<AnonymisationTiers
+						cabinet={contexte.cabinet}
+						dossier={contexte.dossier}
+						{fiche}
+						onrelire={relire}
+					/>
+				{/key}
+			{/if}
+		{/if}
+	{/if}
+{/if}

@@ -12,6 +12,7 @@
 			| 'brouillard'
 			| 'ecritures'
 			| 'editions'
+			| 'tiers'
 			| 'lettrage'
 			| 'echeancier'
 			| 'integrite'
@@ -57,6 +58,14 @@
 				aria-current={actif === 'editions' ? 'page' : undefined}
 			>
 				Éditions
+			</a>
+		</li>
+		<li>
+			<a
+				href={resolve(`tiers/?cabinet=${cabinet}&dossier=${dossier}`)}
+				aria-current={actif === 'tiers' ? 'page' : undefined}
+			>
+				Tiers
 			</a>
 		</li>
 		<li>
