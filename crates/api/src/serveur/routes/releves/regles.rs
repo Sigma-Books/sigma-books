@@ -11,13 +11,16 @@
 //! - **montant** min et max, **signés**, bornes comprises, min ≤ max (Tryton `amount_low` et
 //!   `amount_high`, `:79-94`, `:122-125` ; OCA compare aussi le montant signé, `:116-122`) ;
 //! - **libellé** : `contient` et `ne_contient_pas` sans tenir compte de la casse, sur le libellé
-//!   **ou** la référence de la ligne (OCA : `ILIKE` sur `payment_ref` ou `transaction_details`,
-//!   `account_reconcile_oca/models/account_reconcile_model.py:134-147` ; Odoo : « case insensitive »,
-//!   `account/models/account_reconcile_model.py:138-146`) ; `expression` : expression régulière
+//!   **ou** la référence de la ligne (OCA : `ILIKE` sur `payment_ref`, `transaction_details` et
+//!   la `narration` de l'écriture, `account_reconcile_oca/models/account_reconcile_model.py:134-
+//!   147` ; Odoo : « case insensitive », `account/models/account_reconcile_model.py:138-146` ;
+//!   Sigma n'a pas de narration : libellé et référence) ; `expression` : expression régulière
 //!   **linéaire et bornée** (`formats::motif`, F11.4), refusée à la création si elle dépasse la
-//!   borne ou ne compile pas (Odoo et Tryton ne contrôlent que la syntaxe, `re.compile`,
-//!   Odoo `:153-157`). *Choix Sigma* : l'expression tient compte de la casse, comme Tryton
-//!   (`re.search`, `account.py:134`) ; OCA l'ignore (`~*`, `:148-154`) ; `(?i)` la rend insensible.
+//!   borne ou ne compile pas (Odoo ne contrôle que la syntaxe, `re.compile`, `:153-157`).
+//!   *Choix Sigma* : l'expression tient compte de la casse, comme Tryton, qui la cherche dans la
+//!   seule `description` de l'origine (`re.search`, `account.py:134`) ; OCA l'ignore (`~*`, sur
+//!   les trois textes, `:148-154`) ; Sigma la cherche dans le libellé ou la référence ; `(?i)` la
+//!   rend insensible.
 //!
 //! Effet : une **proposition de brouillon** (compte de contrepartie, tiers facultatif, libellé
 //! facultatif) ; le journal est celui du compte de trésorerie (Tryton : journal du relevé).

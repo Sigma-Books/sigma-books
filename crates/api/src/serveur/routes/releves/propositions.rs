@@ -36,9 +36,21 @@
 //! (espaces réduits, caractères de contrôle et de format retirés, 200 caractères) ; les alertes de
 //! `formats` de la ligne (formule, caractère bidirectionnel) accompagnent la proposition.
 //!
-//! Verrous : pièce du relevé `FOR SHARE` (rang 4), puis compteur de pointage du compte `FOR
-//! UPDATE` (rang 8) : deux appels concurrents sur le même import se suivent et ne proposent pas
-//! deux fois la même ligne.
+//! Verrous, dans l'ordre unique de l'ADR 0032 point 8 et avant toute écriture : calendrier des
+//! dates visées (rang 1, `FOR SHARE`), compte de trésorerie (rang 3, `FOR SHARE` : un archivage
+//! concurrent attend ou est vu), pièce du relevé (rang 4, `FOR SHARE` : un écart concurrent
+//! attend ou est vu), compteur de pointage du compte (rang 8, `FOR UPDATE` : deux appels
+//! concurrents ne proposent pas deux fois la même ligne). La saisie reprend ensuite des verrous
+//! déjà tenus, et le brouillon qu'elle crée est neuf.
+//!
+//! Sélection par défaut : les lignes sans proposition en cours et sans motif de refus permanent
+//! (montant nul, devise lue différente, échelle de la devise de tenue dépassée, date hors d'une
+//! période ouverte ou verrouillée), filtrées en SQL **avant** la limite : elles n'occupent pas
+//! les places d'un appel. Citées explicitement, elles sont ignorées avec leur code.
+//!
+//! Avertissements : un libellé de brouillon tiré d'une ligne qui porte une alerte de `formats`
+//! (`libelle_formule`, `caractere_bidirectionnel`) est rendu avec cette alerte ; la donnée n'est
+//! pas modifiée, l'export (L7, F7.6) doit la neutraliser.
 
 use std::collections::BTreeSet;
 
@@ -55,7 +67,7 @@ use super::regles::{LigneRegardee, montant, premiere, regles_actives, texte_mont
 use super::{donnee, instant};
 use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
-use crate::base::brouillard::{PieceALier, verrouiller_piece};
+use crate::base::brouillard::{PieceALier, verrouiller_date, verrouiller_piece};
 use crate::base::releves::import::{self as base, LigneLue, NouvelleProposition};
 use crate::base::releves::lire_depot;
 use crate::base::tresorerie::{self, CompteTresorerieLu};
@@ -66,8 +78,6 @@ use crate::serveur::pipeline::{DossierAutorise, id_chemin};
 use crate::serveur::routes::pieces::parametres;
 use crate::serveur::routes::{Requete, Resultat};
 
-/// Lignes d'un import relues pour le choix par défaut, au plus (limite d'un fichier).
-const LIGNES_LUES_MAX: i64 = 20_000;
 /// Libellé d'un brouillon dont la ligne n'a aucun texte utilisable.
 const LIBELLE_PAR_DEFAUT: &str = "Ligne de relevé";
 
@@ -96,10 +106,22 @@ struct VueIgnoree {
     code: &'static str,
 }
 
+/// Avertissement d'une proposition : texte du fichier repris dans le brouillon avec une alerte
+/// de `formats` (formule de tableur, caractère bidirectionnel). La donnée n'est pas modifiée ;
+/// la neutralisation relève de l'export (L7, F7.6).
+#[derive(Debug, Serialize)]
+struct VueAvertissement {
+    ligne_releve: String,
+    brouillon: String,
+    champ: String,
+    code: String,
+}
+
 #[derive(Debug, Serialize)]
 struct VuePropositions {
     propositions: Vec<VueProposee>,
     ignorees: Vec<VueIgnoree>,
+    avertissements: Vec<VueAvertissement>,
 }
 
 #[derive(Debug, Serialize)]
@@ -222,7 +244,41 @@ pub(super) async fn proposer(
         .await?
         .ok_or(ErreurApi::Introuvable)?;
     let depot = lire_depot(tx, import.depot_id).await?.ok_or_else(donnee)?;
-    // Pièce du relevé (rang 4) : écartée, elle ne justifie plus rien.
+    let compte = tresorerie::lire(tx, import.compte_tresorerie_id, false)
+        .await?
+        .ok_or_else(donnee)?;
+    // Lignes visées (lues sans verrou : leurs dates fixent les verrous du calendrier).
+    let visees: Vec<LigneLue> = if let Some(ids) = &corps.lignes {
+        let lues = base::lignes_par_id(tx, ids).await?;
+        if lues.len() != ids.len() || lues.iter().any(|l| l.import_id != import.id) {
+            return Err(ErreurApi::Introuvable);
+        }
+        lues
+    } else {
+        let limite = i64::try_from(max).map_err(|_| donnee())?;
+        base::lignes_a_proposer(tx, import.id, &compte.devise.to_ascii_uppercase(), limite).await?
+    };
+
+    // Verrous dans l'ordre unique de l'ADR 0032 point 8, avant toute écriture : calendrier des
+    // dates visées (rang 1, `FOR SHARE`, par date croissante, comme la saisie le reprendra),
+    // compte de trésorerie (rang 3, `FOR SHARE` : un archivage concurrent attend ou est vu),
+    // pièce du relevé (rang 4, `FOR SHARE` : un écart concurrent attend ou est vu), compteur de
+    // pointage du compte (rang 8, `FOR UPDATE` : deux appels concurrents se suivent). La saisie
+    // (`brouillard::proposer`) ne prend ensuite que des verrous déjà tenus ou de rang plus
+    // élevé sur ses propres lignes neuves (brouillon créé dans cette transaction).
+    let dates: BTreeSet<time::Date> = visees.iter().map(|l| l.date).collect();
+    for date in dates {
+        verrouiller_date(tx, date).await?;
+    }
+    if base::verrouiller_compte_tresorerie(tx, compte.id)
+        .await?
+        .ok_or_else(donnee)?
+    {
+        return Err(ErreurApi::Conflit {
+            motif: MotifConflit::CompteTresorerieArchive,
+            nombre: None,
+        });
+    }
     match verrouiller_piece(tx, depot.piece_id).await? {
         PieceALier::Liable => {}
         PieceALier::Ecartee => {
@@ -233,32 +289,10 @@ pub(super) async fn proposer(
         }
         PieceALier::Absente => return Err(donnee()),
     }
-    let compte = tresorerie::lire(tx, import.compte_tresorerie_id, false)
-        .await?
-        .ok_or_else(donnee)?;
-    if compte.archive {
-        return Err(ErreurApi::Conflit {
-            motif: MotifConflit::CompteTresorerieArchive,
-            nombre: None,
-        });
-    }
-    // Compteur du compte (rang 8) : les propositions concurrentes se suivent.
     base::verrouiller_compteur(tx, compte.id).await?;
-    let lignes: Vec<LigneLue> = match &corps.lignes {
-        Some(ids) => {
-            let lues = base::lignes_par_id(tx, ids).await?;
-            if lues.len() != ids.len() || lues.iter().any(|l| l.import_id != import.id) {
-                return Err(ErreurApi::Introuvable);
-            }
-            lues
-        }
-        None => base::lignes_de_l_import(tx, import.id, 0, LIGNES_LUES_MAX)
-            .await?
-            .into_iter()
-            .filter(|l| !en_cours(l))
-            .take(max)
-            .collect(),
-    };
+    // Relecture sous le compteur : l'état des propositions est celui de cet instant.
+    let ids: Vec<Uuid> = visees.iter().map(|l| l.id).collect();
+    let lignes = base::lignes_par_id(tx, &ids).await?;
     let regles = regles_actives(tx, requete).await?;
 
     // Choix des contreparties, avant toute écriture.
@@ -305,6 +339,7 @@ pub(super) async fn proposer(
     let mut propositions = Vec::new();
     let mut ignorees = Vec::new();
     let mut traces = Vec::new();
+    let mut avertissements = Vec::new();
     for (l, (m, c)) in lignes.iter().zip(choix) {
         let ignorer = |code| VueIgnoree {
             ligne_releve: l.id.to_string(),
@@ -326,6 +361,10 @@ pub(super) async fn proposer(
             ignorees.push(ignorer("devise_differente"));
             continue;
         }
+        let libelle_de_la_ligne = match &c {
+            Contrepartie::Regle { libelle, .. } => libelle.is_none(),
+            Contrepartie::Attente => true,
+        };
         let (nature, regle, contrepartie, tiers, libelle) = match c {
             Contrepartie::Regle {
                 id,
@@ -401,6 +440,21 @@ pub(super) async fn proposer(
             t.donnees.push(("regle_version", v.to_string()));
         }
         traces.push(t);
+        // Le libellé du brouillon vient de la ligne (sans libellé de règle) : ses alertes de
+        // texte sont rendues en avertissement (la référence n'entre pas dans le brouillon).
+        if libelle_de_la_ligne {
+            for a in alertes(&l.alertes)
+                .into_iter()
+                .filter(|a| a.champ == "libelle")
+            {
+                avertissements.push(VueAvertissement {
+                    ligne_releve: l.id.to_string(),
+                    brouillon: brouillon.to_string(),
+                    champ: a.champ,
+                    code: a.code,
+                });
+            }
+        }
         propositions.push(VueProposee {
             ligne_releve: l.id.to_string(),
             ligne: l.ligne,
@@ -421,6 +475,7 @@ pub(super) async fn proposer(
             Json(VuePropositions {
                 propositions,
                 ignorees,
+                avertissements,
             }),
         )
             .into_response(),

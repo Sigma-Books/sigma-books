@@ -59,8 +59,9 @@ CREATE TABLE releve_import (
     CHECK (lignes_confirmees <= lignes_ignorees),
     CHECK (lignes_importees + lignes_confirmees >= 1)
 );
--- Couche 1 : imports du dossier qui ont lu le même fichier.
-CREATE INDEX releve_import_empreinte ON releve_import (cabinet_id, dossier_id, empreinte_fichier);
+-- Couche 1 : imports du compte (dans le dossier) qui ont lu le même fichier.
+CREATE INDEX releve_import_empreinte
+    ON releve_import (cabinet_id, dossier_id, compte_tresorerie_id, empreinte_fichier);
 CREATE INDEX releve_import_depot ON releve_import (cabinet_id, dossier_id, depot_id);
 
 ALTER TABLE releve_import ENABLE ROW LEVEL SECURITY;

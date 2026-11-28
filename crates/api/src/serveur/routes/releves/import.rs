@@ -7,24 +7,29 @@
 //! recalculée, F3.1) et analysé par `formats` **hors de la boucle asynchrone** ; les lignes sont
 //! inscrites **brutes** (`ligne_releve`, ajout seul) : **aucune écriture** n'est créée (règle
 //! absolue 6). Dépôt dont la pièce est écartée : 409 `piece_ecartee` (ADR 0034, précision du
-//! 2026-11-27). Compte de trésorerie archivé : l'import est **admis**, comme le dépôt et
-//! l'analyse (amendement du 2026-11-28 de l'ADR 0034) : il n'écrit aucune écriture, comme les
-//! `account.statement.origin` de Tryton, qui n'empêche pas un relevé sur un journal inactif
-//! (`account_statement/journal.py:19`, `statement.py:85-89`) ; seule la proposition de brouillon
-//! est refusée sur un compte archivé ([`super::propositions`]).
+//! 2026-11-27), relu sous le verrou de la pièce. Compte de trésorerie archivé : l'import est
+//! **admis**, comme le dépôt et l'analyse (amendement du 2026-11-28 de l'ADR 0034) : il n'écrit
+//! aucune écriture ; chez Tryton, le journal de relevé est désactivable (`DeactivableMixin`,
+//! `account_statement/journal.py:19`) et le domaine du journal d'un relevé ne filtre que la
+//! société (`statement.py:85-89`). Seule la proposition de brouillon est refusée sur un compte
+//! archivé ([`super::propositions`]).
 //!
 //! # Doublons (ADR 0034 point 7)
 //! - **Ligne** : empreinte `releve-ligne-v1` de `formats` et rang d'occurrence, par compte de
 //!   trésorerie du dossier. Une ligne dont (empreinte, rang) existe déjà est **ignorée et
-//!   signalée** (identifiant de la ligne déjà importée), les autres sont importées : comme OCA,
-//!   qui filtre les transactions déjà importées et le dit dans un message
-//!   (`account_statement_import_file/wizard/account_statement_import.py:313-370`).
-//! - **Fichier** : rien de nouveau (toutes les lignes déjà importées) : 409 `releve_deja_importe`
-//!   avec renvoi aux imports précédents du même fichier, comme OCA (`:36-40` : « already
-//!   imported this file, or this file only contains already imported transactions »). Un fichier
-//!   identique à l'octet déjà importé dans le dossier est refusé **en bloc**, même lu avec une autre
-//!   version du profil (ADR 0034 point 7, couche 1 : sinon une autre lecture du même fichier
-//!   compterait deux fois les mêmes mouvements, F11.5).
+//!   signalée** (identifiant de la ligne déjà importée), les autres sont importées, comme OCA
+//!   filtre les transactions déjà importées et le dit dans un message
+//!   (`account_statement_import_file/wizard/account_statement_import.py:313-370`). OCA ne
+//!   dédoublonne que si le format fournit un `unique_import_id` (unicité globale,
+//!   `account_statement_import_base/models/account_bank_statement_line.py:16-19`) et **ajoute le
+//!   montant des lignes ignorées au solde de début** (`:337-338`) ; Sigma garde les soldes du
+//!   fichier entier (contrôlés sur toutes ses lignes) et n'ajuste rien.
+//! - **Rien de nouveau** : 409 `releve_deja_importe`, comme l'erreur d'OCA quand aucune ligne
+//!   n'est créée (`:36-40` : conséquence de « toutes les lignes en doublon », OCA n'ayant aucune
+//!   empreinte de fichier). Le refus **en bloc** d'un fichier identique à l'octet déjà importé
+//!   sur le compte, même lu avec une autre version du profil, vient de l'ADR 0034 point 7
+//!   (couche 1) : *choix Sigma* (une autre lecture du même fichier compterait deux fois les mêmes
+//!   mouvements, F11.5) ; réponse avec renvoi aux imports précédents.
 //! - **Confirmation** (spec §9.3, plan C3) : `confirmer` cite des lignes physiques **en doublon**
 //!   que l'utilisateur juge distinctes ; chacune est importée avec le rang suivant
 //!   (`confirmee = true`) et une trace d'audit propre. C'est une possibilité en plus, jamais un
@@ -35,17 +40,21 @@
 //! Début + mouvements = fin est **bloquant** (422 `releve_soldes_incoherents`) **seulement quand
 //! les soldes sont connus** : déclarés dans le corps (tous deux), ou lus dans la colonne de solde
 //! du profil sur **toutes** les lignes (chaque solde suit le précédent, le fichier étant dans
-//! l'ordre chronologique ou inverse). La spec §8.4 et l'ADR disent « bloquant » ; Tryton bloque à
-//! la validation du relevé (`statement.py:405-420`), Odoo signale seulement
-//! (`account_bank_statement.py:190-194`) : Sigma n'a pas d'étape de validation du relevé, le
-//! contrôle s'exerce donc à l'import. La rupture avec le relevé précédent du compte (solde de
+//! l'ordre chronologique ou inverse). Choix suivant l'ADR 0034 et la spec §8.4 (« bloquant ») et
+//! Tryton, qui refuse la validation d'un relevé aux soldes incohérents (`statement.py:405-420`) ;
+//! Sigma n'ayant pas d'étape de validation du relevé, le contrôle s'exerce à l'import. Odoo et
+//! OCA divergent : Odoo n'a qu'un indicateur calculé (`_compute_is_complete`,
+//! `account_bank_statement.py:190-194`), OCA ajuste le solde de début. L'ADR ne prévoit aucune
+//! confirmation qui forcerait l'import. La rupture avec le relevé précédent du compte (solde de
 //! début ≠ solde de fin du dernier import antérieur) est un **avertissement**
-//! (`releve_rupture_solde`, Odoo `:228-240`).
+//! (`releve_rupture_solde`) ; Odoo compare au relevé précédent par l'indice de sa première ligne
+//! (`first_line_index`, `:228-240`), Sigma par la date de la dernière opération.
 //!
-//! # Concurrence
-//! Le compteur de pointage du compte est pris `FOR UPDATE` (rang 8, ADR 0032 point 8) avant la
-//! recherche des doublons : deux imports concurrents du même fichier se suivent, le second
-//! n'ajoute rien (409). La clé `UNIQUE (compte, empreinte, rang)` est la seconde barrière.
+//! # Concurrence et verrous (ADR 0032 point 8)
+//! Compte de trésorerie `FOR SHARE` (rang 3), pièce `FOR SHARE` (rang 4), compteur de pointage
+//! du compte `FOR UPDATE` (rang 8) avant la recherche des doublons : deux imports concurrents du
+//! même fichier se suivent, le second n'ajoute rien (409). La clé `UNIQUE (compte, empreinte,
+//! rang)` est la seconde barrière.
 //!
 //! # Audit
 //! Identifiants, empreintes, nombres de lignes, source des soldes : jamais un libellé, un montant
@@ -67,6 +76,7 @@ use super::{
 };
 use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
+use crate::base::brouillard::{PieceALier, verrouiller_piece};
 use crate::base::releves::import::{
     self as base, ImportLu, LigneLue, NouvelImport, NouvellesLignes,
 };
@@ -588,12 +598,22 @@ pub(super) async fn importer(
     let depot = crate::base::releves::lire_depot(tx, id_chemin(requete.chemin, "depot")?)
         .await?
         .ok_or(ErreurApi::Introuvable)?;
+    // Verrous dans l'ordre de l'ADR 0032 point 8 : compte de trésorerie (rang 3, `FOR SHARE`),
+    // pièce (rang 4, `FOR SHARE` : un écart concurrent attend, ou est vu), puis le compteur
+    // (rang 8) plus bas. Un compte archivé s'importe (amendement du 2026-11-28).
+    base::verrouiller_compte_tresorerie(tx, depot.compte_tresorerie_id)
+        .await?
+        .ok_or_else(donnee)?;
     // Pièce écartée (dépôt erroné, ADR 0015) : elle ne justifie plus rien, elle ne s'importe pas.
-    if depot.ecartee {
-        return Err(ErreurApi::Conflit {
-            motif: MotifConflit::PieceEcartee,
-            nombre: None,
-        });
+    match verrouiller_piece(tx, depot.piece_id).await? {
+        PieceALier::Liable => {}
+        PieceALier::Ecartee => {
+            return Err(ErreurApi::Conflit {
+                motif: MotifConflit::PieceEcartee,
+                nombre: None,
+            });
+        }
+        PieceALier::Absente => return Err(donnee()),
     }
     let compte = tresorerie::lire(tx, depot.compte_tresorerie_id, false)
         .await?
@@ -652,7 +672,7 @@ pub(super) async fn importer(
 
     // Verrou du compte (rang 8), puis doublons relus sous ce verrou.
     let imports = base::verrouiller_compteur(tx, compte.id).await?;
-    let precedents = base::imports_du_fichier(tx, releve.empreinte().octets()).await?;
+    let precedents = base::imports_du_fichier(tx, compte.id, releve.empreinte().octets()).await?;
     let cles: Vec<Vec<u8>> = empreintes
         .iter()
         .map(|e| e.empreinte.octets().to_vec())

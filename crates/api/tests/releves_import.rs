@@ -471,6 +471,19 @@ async fn piece_ecartee_refusee_et_compte_archive_importable_sans_proposition() {
     .await;
     assert_eq!(r.statut, StatusCode::CONFLICT);
     assert_eq!(code(&r), "piece_ecartee");
+    // Compte désarchivé : la proposition reste refusée, la pièce étant écartée.
+    let r = envoyer(
+        &b.routeur,
+        &format!(
+            "/api/cabinets/{}/dossiers/{}/tresorerie/comptes/{compte}/modification",
+            b.c.cabinet, b.c.dossier
+        ),
+        Some(b.c.administrateur),
+        r#"{"archive":false}"#,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
     let r = proposer(b, b.c.collaborateur, &import, "").await;
     assert_eq!(code(&r), "piece_ecartee");
 }
@@ -538,8 +551,9 @@ async fn propositions_au_brouillard_seulement() {
         commun::releves::compte_contrepartie()
     );
 
-    // Propositions : deux brouillons (règle, attente) ; la ligne à décimales est refusée par la
-    // saisie (échelle de la devise de tenue) sans bloquer les autres. Aucune écriture validée.
+    // Propositions : deux brouillons (règle, attente) ; la ligne à décimales (échelle de la devise
+    // de tenue dépassée, refus permanent) n'est pas sélectionnée par défaut. Aucune écriture
+    // validée.
     let validees = compter(b, "ecriture_validee").await;
     let r = proposer(b, b.c.collaborateur, &import, "").await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
@@ -553,12 +567,16 @@ async fn propositions_au_brouillard_seulement() {
         propositions[1]["alertes"],
         json!([{"champ": "libelle", "code": "libelle_formule"}])
     );
-    assert!(
-        p["ignorees"][0]["code"]
-            .as_str()
-            .unwrap()
-            .contains("echelle"),
-        "{p}"
+    assert_eq!(p["ignorees"], json!([]), "{p}");
+    // Le libellé à formule repris dans le brouillon d'attente est rendu avec son alerte.
+    assert_eq!(
+        p["avertissements"],
+        json!([{
+            "ligne_releve": propositions[1]["ligne_releve"],
+            "brouillon": propositions[1]["brouillon"],
+            "champ": "libelle",
+            "code": "libelle_formule"
+        }])
     );
     assert_eq!(compter(b, "ecriture_validee").await, validees);
     // Chaque brouillon : journal et compte de la caisse, relevé en pièce principale.
@@ -596,15 +614,28 @@ async fn propositions_au_brouillard_seulement() {
         verifier_sans_valeur_metier(&e, &["Versement", "FRAIS"], &["150000", "2500"]);
     }
 
-    // Second appel : rien à proposer (deux lignes en cours, la troisième refusée par la saisie).
+    // Second appel : rien à proposer (deux lignes en cours, la troisième vouée au refus).
     let r = proposer(b, b.c.collaborateur, &import, "").await;
     assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
     assert_eq!(code(&r), "releve_aucune_proposition");
+    assert_eq!(r.json()["ignorees"], json!([]));
+    // Citée explicitement, la ligne à décimales est ignorée avec le code de la saisie.
+    let virement = lignes["lignes"][2]["id"].as_str().unwrap();
+    let r = proposer(
+        b,
+        b.c.collaborateur,
+        &import,
+        &format!(r#"{{"lignes":["{virement}"]}}"#),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
     assert!(
         r.json()["ignorees"][0]["code"]
             .as_str()
             .unwrap()
-            .contains("echelle")
+            .contains("echelle"),
+        "{}",
+        r.texte()
     );
     // Un brouillon supprimé rend sa ligne de nouveau proposable.
     let version = lire(
@@ -754,6 +785,197 @@ async fn deux_imports_concurrents_du_meme_fichier() {
     assert_eq!(statuts, [StatusCode::CREATED, StatusCode::CONFLICT]);
     assert_eq!(compter(b, "releve_import").await, 1);
     assert_eq!(compter(b, "ligne_releve").await, 3);
+    // Seconde barrière : la clé UNIQUE (compte, empreinte, rang) refuse une ligne de même rang,
+    // même insérée hors de l'API par le rôle applicatif (sans le verrou du compteur).
+    let mut tx = ouvrir_transaction(
+        &b.env.application,
+        ContexteTenant::cabinet(b.c.cabinet, b.c.administrateur),
+    )
+    .await
+    .unwrap();
+    tx.restreindre_au_dossier(b.c.dossier).await.unwrap();
+    let e = sqlx::query(
+        "INSERT INTO ligne_releve (cabinet_id, dossier_id, id, import_id, compte_tresorerie_id, \
+         ligne, date, libelle, montant, brut, empreinte, rang, confirmee) \
+         SELECT cabinet_id, dossier_id, gen_random_uuid(), import_id, compte_tresorerie_id, \
+         ligne + 100, date, libelle, montant, brut, empreinte, rang, false FROM ligne_releve \
+         WHERE cabinet_id = $1 LIMIT 1",
+    )
+    .bind(b.c.cabinet.uuid())
+    .execute(tx.connexion())
+    .await
+    .unwrap_err();
+    assert_eq!(code_sql(&e).as_deref(), Some("23505"), "{e}");
+}
+
+/// Attend qu'une requête soit bloquée par le processus `bloqueur` (`pg_blocking_pids`).
+async fn attendre_bloquee(b: &Banc, bloqueur: i32) {
+    for _ in 0..400 {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(bloqueur)
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap();
+        if n > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("aucune requête bloquée par {bloqueur}");
+}
+
+/// Appel en tâche de fond (la requête attendra un verrou).
+fn en_fond(b: &Banc, chemin: String, u: IdUtilisateur) -> tokio::task::JoinHandle<Reponse> {
+    let routeur = b.routeur.clone();
+    tokio::spawn(async move { envoyer(&routeur, &chemin, Some(u), "", None).await })
+}
+
+#[tokio::test]
+async fn ordre_des_verrous_de_la_proposition_sans_interblocage() {
+    let banc_de_test = banc().await;
+    let b = &banc_de_test;
+    let (compte, profil, depot) = pret(b, "verrous").await;
+    let r = importer(b, b.c.collaborateur, &depot, &profil, "").await;
+    let import = r.json()["import"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        poster(b, b.valideur, "/compte-attente", &corps_compte_attente())
+            .await
+            .statut,
+        StatusCode::CREATED
+    );
+    let piece: Uuid = sqlx::query_scalar("SELECT piece_id FROM depot_releve WHERE id = $1")
+        .bind(Uuid::parse_str(&depot).unwrap())
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap();
+    // Clôture simulée de la période des lignes (rang 1, `FOR UPDATE`), tenue par une autre
+    // transaction.
+    let annee = time::OffsetDateTime::now_utc().year();
+    let date = time::Date::from_calendar_date(annee, time::Month::December, 2).unwrap();
+    let mut cloture = b.env.admin.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *cloture)
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT id FROM periode WHERE cabinet_id = $1 AND dossier_id = $2 \
+         AND debut <= $3 AND fin >= $3 FOR UPDATE",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(date)
+    .execute(&mut *cloture)
+    .await
+    .unwrap();
+    let appel = en_fond(
+        b,
+        format!("{}/imports/{import}/propositions", base(b)),
+        b.c.collaborateur,
+    );
+    attendre_bloquee(b, pid).await;
+    // La proposition attend au rang 1 sans tenir les rangs 3, 4 et 8 : une rupture de pointage
+    // (rang 1 puis 8) ou un archivage ne peut pas l'interbloquer.
+    let mut autre = b.env.admin.begin().await.unwrap();
+    for (requete, id) in [
+        (
+            "SELECT 1 FROM compteur_pointage WHERE compte_tresorerie_id = $1 FOR UPDATE NOWAIT",
+            compte,
+        ),
+        (
+            "SELECT 1 FROM compte_tresorerie WHERE id = $1 FOR UPDATE NOWAIT",
+            compte,
+        ),
+        ("SELECT 1 FROM piece WHERE id = $1 FOR UPDATE NOWAIT", piece),
+    ] {
+        sqlx::query(requete)
+            .bind(id)
+            .execute(&mut *autre)
+            .await
+            .unwrap_or_else(|e| panic!("{requete} : {e}"));
+    }
+    autre.rollback().await.unwrap();
+    cloture.rollback().await.unwrap();
+    let r = appel.await.unwrap();
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+}
+
+#[tokio::test]
+async fn ecart_et_archivage_concurrents_vus_sous_verrou() {
+    let banc_de_test = banc().await;
+    let b = &banc_de_test;
+    let (compte, profil, depot) = pret(b, "concurrents").await;
+    let piece: Uuid = sqlx::query_scalar("SELECT piece_id FROM depot_releve WHERE id = $1")
+        .bind(Uuid::parse_str(&depot).unwrap())
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap();
+    // Un second dépôt importé, pour la proposition.
+    let depot2 = deposer(b, compte, releve_annee("concurrents bis").as_bytes()).await;
+    let r = importer(b, b.c.collaborateur, &depot2, &profil, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let import = r.json()["import"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        poster(b, b.valideur, "/compte-attente", &corps_compte_attente())
+            .await
+            .statut,
+        StatusCode::CREATED
+    );
+
+    // Écart de la pièce en cours (non validé) : l'import attend le verrou de la pièce, puis voit
+    // l'écart (409), sans rien écrire.
+    let mut ecart = b.env.admin.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *ecart)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE piece SET ecartee_le = now(), ecartee_par = $2, motif_ecart = 'Erreur' \
+         WHERE id = $1",
+    )
+    .bind(piece)
+    .bind(b.c.administrateur.uuid())
+    .execute(&mut *ecart)
+    .await
+    .unwrap();
+    let lignes = compter(b, "ligne_releve").await;
+    let appel = en_fond(
+        b,
+        format!("{}/depots/{depot}/imports/{profil}", base(b)),
+        b.c.collaborateur,
+    );
+    attendre_bloquee(b, pid).await;
+    ecart.commit().await.unwrap();
+    let r = appel.await.unwrap();
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    assert_eq!(code(&r), "piece_ecartee");
+    assert_eq!(compter(b, "ligne_releve").await, lignes);
+
+    // Archivage du compte en cours : la proposition attend le verrou du compte (rang 3), puis
+    // voit l'archivage (409), sans créer de brouillon.
+    let mut archivage = b.env.admin.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *archivage)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE compte_tresorerie SET archive = true WHERE id = $1")
+        .bind(compte)
+        .execute(&mut *archivage)
+        .await
+        .unwrap();
+    let brouillons = compter(b, "brouillon").await;
+    let appel = en_fond(
+        b,
+        format!("{}/imports/{import}/propositions", base(b)),
+        b.c.collaborateur,
+    );
+    attendre_bloquee(b, pid).await;
+    archivage.commit().await.unwrap();
+    let r = appel.await.unwrap();
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    assert_eq!(code(&r), "compte_tresorerie_archive");
+    assert_eq!(compter(b, "brouillon").await, brouillons);
 }
 
 #[tokio::test]
@@ -871,6 +1093,37 @@ async fn rls_ajout_seul_et_cles_composites() {
             .to_owned(),
         "DELETE FROM releve_import WHERE cabinet_id = $1 AND $2::uuid IS NOT NULL".to_owned(),
         "DELETE FROM compteur_pointage WHERE cabinet_id = $1 AND $2::uuid IS NOT NULL".to_owned(),
+        // Insertions croisées (`WITH CHECK`) : import, ligne et désignation d'un autre dossier.
+        format!(
+            "INSERT INTO releve_import (cabinet_id, dossier_id, id, compte_tresorerie_id, \
+             depot_id, profil_id, profil_version, empreinte_fichier, rang, lignes_lues, \
+             lignes_importees, lignes_ignorees, lignes_confirmees, importe_par, importe_le) \
+             VALUES ($1, '{autre}', gen_random_uuid(), '{compte}', '{depot}', '{profil}', 1, \
+             sha256('x'), 9, 1, 1, 0, 0, $2, now())"
+        ),
+        format!(
+            "INSERT INTO ligne_releve (cabinet_id, dossier_id, id, import_id, \
+             compte_tresorerie_id, ligne, date, libelle, montant, brut, empreinte, rang, \
+             confirmee) SELECT $1, '{autre}', gen_random_uuid(), import_id, \
+             compte_tresorerie_id, 999, date, libelle, montant, brut, empreinte, 9, false \
+             FROM ligne_releve WHERE id = '{ligne}' AND $2::uuid IS NOT NULL"
+        ),
+        format!(
+            "INSERT INTO compte_role_dossier (cabinet_id, dossier_id, role, version, compte_id, \
+             cree_par, cree_le) SELECT $1, '{autre}', 'attente_releve', 1, id, $2, now() \
+             FROM compte WHERE cabinet_id = $1 LIMIT 1"
+        ),
+        // Ajout seul : ni UPDATE ni DELETE sur les règles, désignations et propositions.
+        "UPDATE regle_releve SET actif = false WHERE cabinet_id = $1 AND $2::uuid IS NOT NULL"
+            .to_owned(),
+        "DELETE FROM regle_releve WHERE cabinet_id = $1 AND $2::uuid IS NOT NULL".to_owned(),
+        "UPDATE compte_role_dossier SET version = 9 WHERE cabinet_id = $1 AND $2::uuid IS NOT NULL"
+            .to_owned(),
+        "DELETE FROM compte_role_dossier WHERE cabinet_id = $1 AND $2::uuid IS NOT NULL"
+            .to_owned(),
+        "UPDATE proposition_releve SET nature = 'regle' WHERE cabinet_id = $1 AND $2::uuid IS NOT NULL"
+            .to_owned(),
+        "DELETE FROM proposition_releve WHERE cabinet_id = $1 AND $2::uuid IS NOT NULL".to_owned(),
     ];
     for requete in &cas {
         let mut tx = ouvrir_transaction(

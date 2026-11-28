@@ -756,15 +756,17 @@ Code : `src/serveur/routes/releves/{import,regles,propositions}.rs` (cas d'usage
   409 `piece_ecartee` ; compte de trésorerie archivé : import **admis** (aucune écriture).
 - **Doublons** : une ligne dont (empreinte, rang) existe sur le compte est **ignorée et
   signalée** (`ignorees`, avertissement `lignes_deja_importees`, comme OCA) ; rien de nouveau, ou
-  fichier identique déjà importé dans le dossier : 409 `releve_deja_importe` avec `imports` (renvoi)
+  fichier identique déjà importé sur le compte (couche 1, ADR 0034) : 409 `releve_deja_importe` avec `imports` (renvoi)
   et `lignes_deja_importees`. `confirmer` importe des doublons jugés distincts au rang suivant
   (`confirmee`), chacun avec sa trace d'audit (`issue=confirmation_doublon`) ; une ligne non en
   doublon : 422 `releve_confirmation_invalide`.
 - **Soldes** : déclarés (les deux) ou lus sur toutes les lignes, contrôlés (422
   `releve_soldes_incoherents`, avec la ligne pour un solde lu) ; inconnus : aucun contrôle.
   Rupture avec le relevé précédent du compte : avertissement `releve_rupture_solde`.
-- **Concurrence** : `compteur_pointage` du compte `FOR UPDATE` (rang 8, ADR 0032) avant la
-  recherche des doublons ; seconde barrière `UNIQUE (compte, empreinte, rang)`.
+- **Verrous** (ordre de l'ADR 0032 point 8) : import : compte de trésorerie `FOR SHARE` (rang 3),
+  pièce `FOR SHARE` (rang 4 : écart concurrent vu), `compteur_pointage` `FOR UPDATE` (rang 8)
+  avant la recherche des doublons ; propositions : calendrier des dates visées (rang 1), puis 3, 4
+  et 8, avant la saisie. Seconde barrière `UNIQUE (compte, empreinte, rang)`.
 - **Règles** (`ParametrerReleves`) : ordonnées par `rang`, la première qui correspond l'emporte ;
   critères compte de trésorerie, sens, montant signé min et max, libellé (`contient`,
   `ne_contient_pas` sans casse, sur libellé ou référence ; `expression` linéaire bornée par
@@ -774,12 +776,14 @@ Code : `src/serveur/routes/releves/{import,regles,propositions}.rs` (cas d'usage
   par numéro (compte de mouvement actif, ni collectif ni de trésorerie), versionné en ajout seul ;
   la lecture rend aussi les suggestions des données (4711, 4712, à confirmer).
 - **Propositions** (`ImporterReleve`) : `{"lignes":[…]}` facultatif (sinon lignes sans
-  proposition en cours, `propositions_max` = 100 par appel) ; un **brouillon** par ligne par
+  proposition en cours ni refus permanent — montant nul, devise différente, échelle, période
+  close —, filtrées en SQL avant la limite `propositions_max` = 100 par appel) ; un **brouillon** par ligne par
   `routes::brouillard::proposer` (mêmes contrôles que la saisie), relevé en pièce principale ;
   contrepartie : règle, sinon compte d'attente (409 `releve_compte_attente_non_designe` s'il manque).
   Compte de trésorerie archivé : 409 `compte_tresorerie_archive`. Ligne ignorée avec un code :
   `deja_proposee`, `montant_nul`, `devise_differente`, refus de la saisie ; aucune proposée : 409
-  `releve_aucune_proposition`. Statut des lignes : `a_proposer`, `proposee`, `comptabilisee`,
+  `releve_aucune_proposition`. Un libellé repris d'une ligne à alerte (`libelle_formule`…) est rendu
+  dans `avertissements`, sans modification (neutralisation à l'export, L7). Statut des lignes : `a_proposer`, `proposee`, `comptabilisee`,
   `a_justifier` (proposition sur le compte d'attente).
 - **Audit** : identifiants, empreintes, nombres, versions ; jamais un libellé, un montant ni un
   solde.

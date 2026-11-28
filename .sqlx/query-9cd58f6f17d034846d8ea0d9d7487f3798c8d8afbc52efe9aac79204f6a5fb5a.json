@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id FROM releve_import WHERE cabinet_id = $1 AND dossier_id = $2 AND empreinte_fichier = $3 ORDER BY importe_le, id",
+  "query": "SELECT id FROM releve_import WHERE cabinet_id = $1 AND dossier_id = $2 AND compte_tresorerie_id = $3 AND empreinte_fichier = $4 ORDER BY rang",
   "describe": {
     "columns": [
       {
@@ -19,6 +19,7 @@
       "Left": [
         "Uuid",
         "Uuid",
+        "Uuid",
         "Bytea"
       ]
     },
@@ -26,5 +27,5 @@
       false
     ]
   },
-  "hash": "a8efb05597cf9ab679125ac91daa6017a252503d3d73814a4513211ecca60e1e"
+  "hash": "9cd58f6f17d034846d8ea0d9d7487f3798c8d8afbc52efe9aac79204f6a5fb5a"
 }

@@ -68,6 +68,28 @@ pub async fn avancer_compteur(
     Ok(())
 }
 
+/// Verrouille `FOR SHARE` le compte de trésorerie `id` (rang 3 de l'ordre des verrous, ADR 0032
+/// point 8) et rend son état d'archivage relu sous ce verrou (un archivage concurrent attend, ou
+/// est vu) ; `None` s'il est absent du dossier.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn verrouiller_compte_tresorerie(
+    tx: &mut TransactionTenant,
+    id: Uuid,
+) -> Result<Option<bool>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query_scalar!(
+        "SELECT archive FROM compte_tresorerie \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3 FOR SHARE",
+        cabinet,
+        dossier,
+        id,
+    )
+    .fetch_optional(tx.connexion())
+    .await?)
+}
+
 // --- Imports ----------------------------------------------------------------------------------
 
 /// Import de relevé relu.
@@ -250,22 +272,25 @@ pub async fn lister_imports(
     .await?)
 }
 
-/// Imports antérieurs **du dossier** qui ont lu le même fichier (couche 1 des doublons, ADR 0034
-/// point 7), les plus anciens d'abord. Jamais d'un autre dossier ni cabinet (F3.5).
+/// Imports antérieurs **du compte de trésorerie** (dans le dossier) qui ont lu le même fichier
+/// (couche 1 des doublons, ADR 0034 point 7), les plus anciens d'abord : même portée que le
+/// verrou du compteur de pointage. Jamais d'un autre dossier ni cabinet (F3.5).
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
 pub async fn imports_du_fichier(
     tx: &mut TransactionTenant,
+    compte: Uuid,
     empreinte: &[u8; 32],
 ) -> Result<Vec<Uuid>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
     Ok(sqlx::query_scalar!(
         "SELECT id FROM releve_import \
-         WHERE cabinet_id = $1 AND dossier_id = $2 AND empreinte_fichier = $3 \
-         ORDER BY importe_le, id",
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND compte_tresorerie_id = $3 \
+           AND empreinte_fichier = $4 ORDER BY rang",
         cabinet,
         dossier,
+        compte,
         empreinte.as_slice(),
     )
     .fetch_all(tx.connexion())
@@ -514,6 +539,50 @@ pub async fn lignes_de_l_import(
         dossier,
         import,
         apres,
+        limite,
+    )
+    .fetch_all(tx.connexion())
+    .await?)
+}
+
+/// Lignes de l'import `import` à proposer par défaut, dans l'ordre du fichier, `limite` au plus :
+/// sans proposition en cours (brouillon existant ou écriture validée), et sans motif de refus
+/// **permanent** (filtré avant la limite) : montant non nul, devise lue absente ou égale à
+/// `devise`, montant à l'échelle de la devise de tenue du dossier, date dans une période non
+/// clôturée d'un exercice non clos.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn lignes_a_proposer(
+    tx: &mut TransactionTenant,
+    import: Uuid,
+    devise: &str,
+    limite: i64,
+) -> Result<Vec<LigneLue>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(lignes!(
+        "AND l.import_id = $3
+           AND NOT (p.brouillon_id IS NOT NULL AND (
+               EXISTS (SELECT 1 FROM ecriture_validee e WHERE e.cabinet_id = l.cabinet_id
+                         AND e.dossier_id = l.dossier_id AND e.id = p.brouillon_id)
+               OR EXISTS (SELECT 1 FROM brouillon b WHERE b.cabinet_id = l.cabinet_id
+                         AND b.dossier_id = l.dossier_id AND b.id = p.brouillon_id)))
+           AND l.montant <> 0
+           AND (l.devise IS NULL OR upper(btrim(l.devise)) = $4)
+           AND EXISTS (SELECT 1 FROM dossier d WHERE d.cabinet_id = l.cabinet_id
+                         AND d.id = l.dossier_id
+                         AND scale(trim_scale(l.montant)) <= d.decimales_tenue)
+           AND EXISTS (SELECT 1 FROM periode q
+                         JOIN exercice x ON x.cabinet_id = q.cabinet_id
+                                        AND x.dossier_id = q.dossier_id AND x.id = q.exercice_id
+                       WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id
+                         AND q.debut <= l.date AND q.fin >= l.date
+                         AND q.statut <> 'cloturee' AND x.statut <> 'cloture')
+         ORDER BY l.ligne LIMIT $5",
+        cabinet,
+        dossier,
+        import,
+        devise,
         limite,
     )
     .fetch_all(tx.connexion())
