@@ -346,8 +346,19 @@ fn id_ligne(l: &LigneLue) -> Result<IdLigne, ErreurApi> {
     IdLigne::nouveau(rang, position).map_err(|_| donnee())
 }
 
+/// Données d'un registre de compte relues de la base, avant reconstruction
+/// ([`lire_charge`] puis [`rebatir`]) : la reconstruction, purement calculatoire, peut ainsi
+/// s'exécuter hors de la boucle asynchrone (éditions de tiers, F2.16).
+pub(crate) struct ChargeLue {
+    /// Lignes demandées et lignes liées par leurs lettrages.
+    pub(crate) lignes: BTreeMap<RefLigne, LigneLue>,
+    /// Lettrages (rompus compris) qui citent les lignes demandées.
+    pub(crate) lettrages: Vec<LettrageLu>,
+    /// Tiers résolu de chaque tiers des lignes.
+    resolus: BTreeMap<Uuid, Uuid>,
+}
+
 /// Rebâtit le registre du compte `numero` à partir des lignes `initiales` (toutes sur ce compte).
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn charger(
     tx: &mut TransactionTenant,
     tenue: &DeviseTenue,
@@ -356,9 +367,17 @@ pub(crate) async fn charger(
     initiales: Vec<LigneLue>,
     echeances: &BTreeMap<RefLigne, Date>,
 ) -> Result<Charge, ErreurApi> {
-    let lettrable = officiel()?.est_lettrable(numero);
-    let mut registre =
-        RegistreLettrage::ouvrir(numero.clone(), lettrable).map_err(|e| refus(&e))?;
+    let lue = lire_charge(tx, compte_id, initiales).await?;
+    rebatir(lue, *tenue, numero, echeances)
+}
+
+/// Relit les lettrages (rompus compris) qui citent les lignes `initiales` du compte `compte_id`,
+/// toutes leurs lignes et les tiers résolus.
+pub(crate) async fn lire_charge(
+    tx: &mut TransactionTenant,
+    compte_id: Uuid,
+    initiales: Vec<LigneLue>,
+) -> Result<ChargeLue, ErreurApi> {
     let refs_initiales: Vec<RefLigne> = initiales.iter().map(LigneLue::reference).collect();
     let ids_lettrages = base::lettrages_citant(tx, &refs_initiales).await?;
     let lettrages = base::lettrages(tx, &ids_lettrages).await?;
@@ -388,7 +407,30 @@ pub(crate) async fn charger(
         .into_iter()
         .collect();
     let resolus = base::tiers_resolus(tx, &tiers).await?;
+    Ok(ChargeLue {
+        lignes,
+        lettrages,
+        resolus,
+    })
+}
 
+/// Reconstruit le registre du compte `numero` des données relues (calcul pur, sans base) :
+/// lignes, puis opérations rejouées par rang d'opération.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn rebatir(
+    lue: ChargeLue,
+    tenue: DeviseTenue,
+    numero: &NumeroCompte,
+    echeances: &BTreeMap<RefLigne, Date>,
+) -> Result<Charge, ErreurApi> {
+    let ChargeLue {
+        lignes,
+        lettrages,
+        resolus,
+    } = lue;
+    let lettrable = officiel()?.est_lettrable(numero);
+    let mut registre =
+        RegistreLettrage::ouvrir(numero.clone(), lettrable).map_err(|e| refus(&e))?;
     let mut ids = BTreeMap::new();
     let mut refs = BTreeMap::new();
     for l in lignes.values() {
@@ -404,7 +446,7 @@ pub(crate) async fn charger(
             // (l'ordre d'imputation par échéance sera branché avec l'échéancier, PR 8).
             date_echeance: None,
         };
-        let ligne = ligne_depuis_stockee(&stockee, None, tenue)?;
+        let ligne = ligne_depuis_stockee(&stockee, None, &tenue)?;
         let resolu = l
             .tiers
             .map(|t| {
