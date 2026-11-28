@@ -77,7 +77,7 @@ Sous-plages de la voie L3 (réservées par la PR 2 du lot ; une PR n'écrit que 
 
 | Sous-plage | Contenu |
 |---|---|
-| `0500`–`0509` | Tiers : fiche, identifiants, contacts, adresses, banques, fusion, anonymisation (PR 7a : `0500`–`0504`) |
+| `0500`–`0509` | Tiers : fiche, identifiants, contacts, adresses, banques, fusion, anonymisation (PR 7a : `0500`–`0504` ; PR 7b : `0505` fusion, rupture, vue `tiers_resolu` ; `0506` anonymisation) |
 | `0510`–`0519` | Conditions de règlement, `brouillon_ligne.date_echeance`, `echeance_ligne`, `echeance_report` (PR 8 : `0510`–`0514`) |
 | `0520`–`0539` | Lettrage : `lettrage`, `lettrage_lien`, `lettrage_rupture`, `compteur_lettrage`, règles (PR 9a : `0520`–`0529`, dont `0520` `lettrage` ; PR 9b : `0530`–`0539`) |
 | `0540`–`0559` | Comptes de trésorerie (PR 11 : `0540` `compte_tresorerie`, `0541` `arrete_caisse` ; `0542`–`0549` libres) |
@@ -874,6 +874,37 @@ profondeur).
 - Bornes (limites de sécurité, F2.16, ordres de grandeur) : 10 identifiants, 20 adresses,
   50 contacts, 20 coordonnées bancaires ; dépassement : 422 `tiers_trop_d_identifiants`,
   `tiers_trop_d_adresses`, `tiers_trop_de_contacts`, `tiers_trop_de_comptes_bancaires`.
+
+### Fusion, rupture, anonymisation (PR 7b, L3-16 ; ADR 0031 points 6 et 7)
+
+Migrations `0505` (`tiers_fusion`, `tiers_fusion_rupture`, vues `tiers_fusion_active` et
+`tiers_resolu` en `security_invoker`, déclencheur `tiers_fusion_profondeur`) et `0506`
+(`tiers_anonymisation`) : trois tables **en ajout seul** (catalogue `tiers.toml`). Actions
+`FusionnerTiers`, `RompreFusionTiers`, `AnonymiserTiers` : **administrateur** et session
+**fraîche** (403 sinon) ; le rôle est relu en base.
+
+- `POST …/tiers/{source}/fusion` `{cible, motif}` : lien en ajout seul, **aucune ligne d'écriture
+  réécrite** (chaîne inchangée) ; la source est archivée (motif fixe). Même type et même compte
+  collectif (409 `fusion_incompatible`), tiers distincts (400), profondeur 1 (409 `fusion_chainee`
+  : cible déjà source, ou source déjà source ou cible d'une fusion non rompue ; seconde barrière en
+  base). Avertissements non bloquants, comme Tryton : `noms_differents`,
+  `identifiants_differents` (par type). Verrous `FOR UPDATE` des deux tiers par identifiant
+  croissant.
+- `POST …/tiers/{source}/fusion/rupture` `{motif}` : ligne de rupture ; aucune fusion non rompue :
+  409 `aucun_changement`. La source reste archivée. (Le refus `fusion_non_rompable` dépend du
+  lettrage : PR 9a.)
+- **Tiers résolu** : `base::tiers::resoudre` (un tiers) ou jointure sur la vue `tiers_resolu`
+  (`resolu_id`) pour toute requête qui regroupe des lignes par tiers (lettrage, échéancier,
+  éditions) ; jamais une lecture directe de `tiers_fusion`.
+- `POST …/tiers/{tiers}/anonymisation` `{}` : le tiers et les sources de ses fusions non rompues,
+  tous **archivés** (409 `tiers_non_archive`), de **solde nul** par compte sur leurs lignes
+  validées (409 `tiers_solde_non_nul`), et dont la dernière écriture validée précède la date du
+  jour du dossier d'au moins la rétention du pack de son pays à cette date, relevée par le réglage
+  d'instance (409 `anonymisation_delai_non_ecoule`) ; sans écriture, rien à conserver. Effet : nom
+  et motif d'archivage remplacés par une mention fixe, identifiants, adresses, contacts et
+  coordonnées bancaires supprimés, ligne `tiers_anonymisation` ; code, type et compte collectif
+  conservés. Déjà fait : 409 `aucun_changement`. Audit : identifiants et noms de tables, jamais de
+  valeur ni de motif.
 
 ## Échéancier (lot L3, PR 8 ; ADR 0033)
 

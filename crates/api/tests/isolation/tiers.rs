@@ -8,6 +8,13 @@
 //! l'administrateur et le valideur, tenue de la fiche par les rôles de saisie. Les cas génériques
 //! du harnais ajoutent, pour chaque route, le tiers d'un autre dossier placé dans le chemin d'un
 //! dossier de A (404 identique), l'autre cabinet, le dossier non affecté et l'absence de session.
+//!
+//! Fusion, rupture de fusion et anonymisation (PR 7b) : **administrateur seul** ; tout autre rôle
+//! est refusé (403), le dossier non affecté reste absent (404). L'administrateur passe Cedar et le
+//! rôle relu en base, puis le corps d'exemple est refusé par le cas d'usage sans rien changer
+//! (cible absente : 404 ; aucune fusion à rompre, tiers fixe actif : 409) ; les réussites sont
+//! éprouvées dans `tests/tiers_fusion.rs` et `tests/audit.rs`. Le tiers d'un autre dossier placé
+//! dans le chemin est absent (404), même pour un administrateur.
 
 use api::base::IdDossier;
 use api::serveur::routes::tiers::Cas;
@@ -40,6 +47,7 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
     let (a, b) = (&m.a, &m.b);
     let interdit = || Statut(StatusCode::FORBIDDEN);
     let absent = || Statut(StatusCode::NOT_FOUND);
+    let conflit = || Statut(StatusCode::CONFLICT);
     let CasUsage::Tiers(cas) = route.cas_usage else {
         return None;
     };
@@ -109,6 +117,32 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
         ],
         Cas::Modifier | Cas::Archiver | Cas::Desarchiver | Cas::ModifierComptesBancaires => {
             saisie()
+        }
+        Cas::Fusionner | Cas::RompreFusion | Cas::Anonymiser => {
+            let admis = match cas {
+                Cas::Fusionner => absent,
+                _ => conflit,
+            };
+            vec![
+                attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+                attendu(a.collaborateur, a.cabinet, a.dossier, interdit()),
+                attendu(m.valideur, a.cabinet, a.dossier, interdit()),
+                attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+                attendu(m.multi, b.cabinet, b.dossier, interdit()),
+                attendu(a.administrateur, a.cabinet, a.dossier, admis()),
+                attendu(m.multi, a.cabinet, a.autre_dossier, admis()),
+                attendu(b.administrateur, b.cabinet, b.dossier, admis()),
+                // Tiers d'un autre dossier dans le chemin : absent, même pour l'administrateur.
+                attendu_croise(a.administrateur, a.cabinet, a.dossier, b.dossier, absent()),
+                attendu_croise(
+                    a.administrateur,
+                    a.cabinet,
+                    a.dossier,
+                    a.autre_dossier,
+                    absent(),
+                ),
+                attendu_croise(m.multi, a.cabinet, a.autre_dossier, a.dossier, absent()),
+            ]
         }
     })
 }

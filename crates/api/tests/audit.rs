@@ -828,6 +828,8 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
     let mut invitation = uuid::Uuid::nil();
     // `{reinitialisation}` : celle que crée la route de demande, contestée ensuite par le membre.
     let mut reinitialisation = uuid::Uuid::nil();
+    // Tiers (L3, PR 7b) : cible de la fusion, le tiers créé par la route de création.
+    let mut tiers_cree = uuid::Uuid::nil();
     // Trésorerie (L3, PR 11) : `{compte_tresorerie}` est une caisse fixe.
     let caisse =
         commun::tresorerie::doter(&env.admin, c.cabinet, c.dossier, c.administrateur).await;
@@ -1020,6 +1022,12 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 None,
             )
             .await
+        } else if route.cas_usage == CasUsage::Tiers(api::serveur::routes::tiers::Cas::Fusionner) {
+            // Tiers (PR 7b) : le tiers fixe est fusionné dans le client créé par la route de
+            // création (même type, même compte collectif) ; la rupture et l'anonymisation qui
+            // suivent portent sur ce même tiers fixe, archivé par la fusion, sans écriture.
+            let corps = format!(r#"{{"cible":"{tiers_cree}","motif":"Doublon"}}"#);
+            commun::serveur::envoyer(&routeur, &chemin, Some(c.administrateur), &corps, None).await
         } else if route.cas_usage
             == CasUsage::Echeancier(api::serveur::routes::echeancier::Cas::ReviserEcheance)
         {
@@ -1114,6 +1122,8 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             == CasUsage::Lettrage(api::serveur::routes::lettrage::Cas::Lettrer)
         {
             lettrage = reponse.json()["id"].as_str().unwrap().parse().unwrap();
+        } else if route.cas_usage == CasUsage::Tiers(api::serveur::routes::tiers::Cas::Creer) {
+            tiers_cree = reponse.json()["id"].as_str().unwrap().parse().unwrap();
         } else if route.chemin.contains("/pieces") && reponse.statut == StatusCode::CREATED {
             piece = reponse.json()["id"].as_str().unwrap().parse().unwrap();
         }
