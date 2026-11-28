@@ -23,3 +23,40 @@ justification = """
 Dépôt de relevé (ADR 0034 points 4 et 5, migration 0562) : rattache une pièce externe WORM au \
 compte de trésorerie visé, avec l'auteur et l'instant ; statut probant « importé, non certifié » \
 (D3). La pièce est conservée dix ans au moins : le dépôt ne se modifie ni ne se supprime."""
+
+# PR 12b (migrations `0570` à `0574`) : `compteur_pointage` est un état dérivé (régime « D ») :
+# `UPDATE` de sa seule colonne de compteur, que PostgreSQL exige pour `SELECT … FOR UPDATE`, jamais
+# `DELETE` (comme `compteur_lettrage`) ; table ordinaire, absente des listes d'exception.
+
+[[ajout_seul]]
+nom = "releve_import"
+justification = """
+Relevé importé (ADR 0034 points 5 et 7, migration 0571) : fichier lu (empreinte), profil et \
+version, soldes connus, nombre de lignes importées, ignorées et confirmées. Un import est un fait \
+daté : il ne se modifie ni ne se supprime."""
+
+[[ajout_seul]]
+nom = "ligne_releve"
+justification = """
+Ligne brute de relevé (ADR 0034 point 5, migration 0571) : donnée immuable, séparée de la \
+comptabilité (modèle Origin de Tryton, raw_data d'OCA), empreinte et rang d'occurrence sous la \
+clé UNIQUE (compte, empreinte, rang) : la modifier ou la supprimer rouvrirait le doublon (F11.5)."""
+
+[[ajout_seul]]
+nom = "regle_releve"
+justification = """
+Règle de suggestion de relevé (ADR 0034 point 8, migration 0572) : versionnée en ajout seul \
+comme les profils ; une proposition cite la règle et sa version ; désactiver publie une version."""
+
+[[ajout_seul]]
+nom = "compte_role_dossier"
+justification = """
+Compte désigné par le dossier pour un rôle de syscohada (ADR 0034 point 8, B4 ; migration 0573) : \
+versionné en ajout seul, la dernière version vaut ; l'historique des désignations est conservé."""
+
+[[ajout_seul]]
+nom = "proposition_releve"
+justification = """
+Proposition de brouillon tirée d'une ligne de relevé (ADR 0034 point 8, migration 0574) : trace \
+de l'origine du brouillon (règle et version, ou compte d'attente) ; le sort du brouillon se lit \
+dans le brouillard et les écritures validées."""
