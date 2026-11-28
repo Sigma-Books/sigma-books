@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id!\", source_id AS \"source!\", cible_id AS \"cible!\"\n           FROM tiers_fusion_active\n           WHERE cabinet_id = $1 AND dossier_id = $2 AND (source_id = $3 OR cible_id = $3)\n           ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tiers_fusion_active",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "source!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tiers_fusion_active",
+            "name": "source_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "cible!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tiers_fusion_active",
+            "name": "cible_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "67d6e4f6a104049c6d5cc9cfd780b9400047d1f7cfa7cd9e03280e5f02272ce7"
+}

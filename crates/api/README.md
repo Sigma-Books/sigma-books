@@ -77,7 +77,7 @@ Sous-plages de la voie L3 (réservées par la PR 2 du lot ; une PR n'écrit que 
 
 | Sous-plage | Contenu |
 |---|---|
-| `0500`–`0509` | Tiers : fiche, identifiants, contacts, adresses, banques, fusion, anonymisation (PR 7a : `0500`–`0504`) |
+| `0500`–`0509` | Tiers : fiche, identifiants, contacts, adresses, banques, fusion, anonymisation (PR 7a : `0500`–`0504` ; PR 7b : `0505` fusion, rupture, vue `tiers_resolu` ; `0506` anonymisation ; `0595` lettrage d'un tiers fusionné) |
 | `0510`–`0519` | Conditions de règlement, `brouillon_ligne.date_echeance`, `echeance_ligne`, `echeance_report` (PR 8 : `0510`–`0514`) |
 | `0520`–`0539` | Lettrage : `lettrage`, `lettrage_lien`, `lettrage_rupture`, `compteur_lettrage`, règles (PR 9a : `0520`–`0529`, dont `0520` `lettrage` ; PR 9b : `0530`–`0539`) |
 | `0540`–`0559` | Comptes de trésorerie (PR 11 : `0540` `compte_tresorerie`, `0541` `arrete_caisse` ; `0542`–`0549` libres) |
@@ -93,6 +93,7 @@ supérieur à celui de la voie dont elle dépend, hors de sa plage. Même cas po
 `0351_ecriture_validee_pieces.sql` (PR 13b), qui lie les écritures validées (`0203_validation.sql`,
 dans la plage) aux pièces ; `0352_piece_liee_non_ecartee.sql` (déclencheur sur `piece`) en dépend aussi.
 `0206_dossier_contexte.sql` (ADR 0027) ajoute au dossier pays, devise de tenue, échelle, fuseau, langue, forme juridique (`UPDATE` accordé, pays et devise figés par déclencheur dès la première écriture ou le premier brouillon), la table des identifiants légaux (`dossier_identifiant_legal`, ajout seul), remplace `CHECK devise <> 'XOF'` des lignes par un déclencheur qui compare à `dossier.devise_tenue`, et admet le format canonique 4. `0207_version_parametres_fiscaux.sql` (ADR 0030) ajoute `brouillon.version_parametres` et contrôle la forme de `ecriture_validee.version_parametres` (`sn-2025.1`, `sn-2025.1+d2`). `0209_pays_fige_pieces.sql` (ADR 0030) refuse aussi le changement de pays d'un dossier qui a des pièces. `0208_parametres_fiscaux_dossier.sql` (ADR 0030) ajoute la table `parametres_fiscaux_dossier` (versions propres à un dossier, ajout seul, RLS) et étend `dossier_contexte_fige` : le pays d'un dossier qui a une version propre ne change plus. `0204_contre_passation.sql` (PR 13c) ne dépend que de `0203` : contraintes d'une contre-passation (et, à l'origine, un index unique sur l'origine). `0205_contre_passations_multiples.sql` lève cette unicité (ADR 0021 point 4, révisé le 2026-11-25) : une écriture validée peut être contre-passée plusieurs fois ; l'index sur l'origine devient non unique.
+`0595_lettrage_tiers_resolu.sql` (PR 7b de L3) remplace la fonction du déclencheur de `0520_lettrage.sql` (voie lettrage) pour comparer le tiers résolu de la fusion (`0505`) : numéro supérieur à `0520`, dans la sous-plage des correctifs de L3.
 `0450_taches_courriel.sql` (PR 9b) ajoute la nature `courriel` à la table `tache` de `0400`, `0451_alertes.sql` (PR 9c) ses sujets d'alerte : numéros supérieurs à celui de la voie dont elles dépendent, hors de sa plage.
 
 `sqlx migrate` accepte des versions non contiguës et les applique dans l'ordre croissant sur une
@@ -765,7 +766,7 @@ d'opération** persisté, `imputer`, `rompre`).
   `lettrage_lien_controle` prend lui-même le compteur `FOR UPDATE`, puis contrôle sens, compte,
   même tiers et résiduel jamais négatif.
 - **Tiers résolu** : `base::lettrage::tiers_resolus` et `tiers_rattaches`, seul point de lecture
-  (identité tant que la fusion de la PR 7b n'est pas fusionnée).
+  (vue `tiers_resolu` de la fusion, PR 7b ; le déclencheur la lit aussi, migration `0595`).
 - **Raccord avec l'échéancier** (ADR 0033 point 2) : `base::echeancier::residuel` lit le résiduel
   réel (`base::lettrage::residuels`, agrégat des liens non rompus) ; la révision d'une échéance
   prend d'abord le compteur du compte de la ligne (`verrouiller_compte_de_ligne`), la lecture de
@@ -874,6 +875,48 @@ profondeur).
 - Bornes (limites de sécurité, F2.16, ordres de grandeur) : 10 identifiants, 20 adresses,
   50 contacts, 20 coordonnées bancaires ; dépassement : 422 `tiers_trop_d_identifiants`,
   `tiers_trop_d_adresses`, `tiers_trop_de_contacts`, `tiers_trop_de_comptes_bancaires`.
+
+### Fusion, rupture, anonymisation (PR 7b, L3-16 ; ADR 0031 points 6 et 7)
+
+Migrations `0505` (`tiers_fusion`, `tiers_fusion_rupture`, vues `tiers_fusion_active` et
+`tiers_resolu` en `security_invoker`, déclencheur `tiers_fusion_profondeur`), `0506`
+(`tiers_anonymisation`, une ligne par tiers et par étape) et `0595` (le déclencheur
+`lettrage_lien_controle` de `0520` compare le tiers **résolu**) : trois tables **en ajout seul**,
+à une exception près : le `motif` des fusions et ruptures peut être mis à `NULL` (`UPDATE (motif)`
+et déclencheur `tiers_fusion_motif_efface` ; anonymisation complète, VP17). Actions `FusionnerTiers`, `RompreFusionTiers`, `AnonymiserTiers` :
+**administrateur** et session **fraîche** (403 sinon) ; le rôle est relu en base.
+
+- `POST …/tiers/{source}/fusion` `{cible, motif}` : lien en ajout seul, **aucune ligne d'écriture
+  réécrite** (chaîne inchangée) ; la source est archivée (motif fixe). Même type et même compte
+  collectif (409 `fusion_incompatible`), tiers distincts (400), profondeur 1 (409 `fusion_chainee`
+  : cible déjà source, ou source déjà source ou cible d'une fusion non rompue ; seconde barrière en
+  base). Avertissements non bloquants, comme Tryton : `noms_differents`,
+  `identifiants_differents` (par type). Verrous `FOR UPDATE` des deux tiers par identifiant
+  croissant (un lettrage prend leur ligne `FOR SHARE`).
+- `POST …/tiers/{source}/fusion/rupture` `{motif}` : ligne de rupture ; aucune fusion non rompue :
+  409 `aucun_changement` ; un lettrage non rompu lie des lignes de la source à celles d'un autre
+  tiers (la cible ou une autre source de la même cible) : 409 `fusion_non_rompable`. La source
+  reste archivée.
+- **Tiers résolu** : vue `tiers_resolu` (`resolu_id`), lue par `base::tiers::resoudre`,
+  `base::lettrage::tiers_resolus` et `tiers_rattaches`, et par le déclencheur du lettrage ; toute
+  requête qui regroupe des lignes par tiers (éditions) la joint ; jamais une lecture directe de
+  `tiers_fusion`.
+- `POST …/tiers/{tiers}/anonymisation` `{etape}` (`contact` ou `complete`), sur le tiers et les
+  sources de ses fusions non rompues. Conditions des deux étapes : tous **archivés** (409
+  `tiers_non_archive`), **solde nul** par compte sur leurs lignes validées (409
+  `tiers_solde_non_nul`), aucune **échéance saisie** encore ouverte (409
+  `tiers_echeance_ouverte`), aucun **brouillon** qui les cite (409 `tiers_brouillon_en_cours`).
+  - `contact` : adresses, moyens de contact et coordonnées bancaires supprimés, motif d'archivage
+    remplacé par une mention fixe ; nom et identifiants légaux conservés.
+  - `complete` : en plus, nom remplacé par une mention fixe, identifiants légaux supprimés et
+    motifs des fusions et ruptures qui citent le tiers mis à `NULL`,
+    seulement si la dernière écriture validée précède la date du jour du dossier d'au moins la
+    rétention du pack de son pays à cette date, relevée par le réglage d'instance (409
+    `anonymisation_delai_non_ecoule`) ; sans écriture, rien à conserver. Inscrit aussi l'étape
+    `contact` si elle manquait.
+  Code, type, compte collectif et ligne du tiers toujours conservés. Étape déjà faite : 409
+  `aucun_changement` (une donnée ressaisie après l'étape `contact` s'efface par l'étape
+  `complete`, qui refait l'effacement des contacts). Audit : étape et noms de tables, jamais de valeur ni de motif.
 
 ## Échéancier (lot L3, PR 8 ; ADR 0033)
 

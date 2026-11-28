@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM tiers_identifiant WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "caefe5654cd496c8e2988ef10d6eccaa297012a27846a7a7d583fb825c9e4829"
+}

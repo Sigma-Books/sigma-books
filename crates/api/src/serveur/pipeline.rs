@@ -1018,9 +1018,9 @@ mod tests {
             .collect();
         // 38 en L2 et à la PR 6 de L3, plus les 3 de la trésorerie (PR 11), les 3 des tiers
         // 38 en L2 et à la PR 6 de L3, plus les 3 de la trésorerie (PR 11), les 3 des tiers
-        // (PR 7a), les 3 des relevés (PR 12a), les 3 de l'échéancier (PR 8) et les 2 du lettrage
-        // (PR 9a).
-        assert_eq!(mutations.len(), 52);
+        // (PR 7a), les 3 des relevés (PR 12a), les 3 de l'échéancier (PR 8), les 2 du lettrage
+        // (PR 9a) et les 3 de la fusion et de l'anonymisation des tiers (PR 7b).
+        assert_eq!(mutations.len(), 55);
         for route in mutations {
             assert_eq!(
                 exiger_traces(route, &[]),

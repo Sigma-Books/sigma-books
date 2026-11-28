@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tiers SET nom = $4 WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3 AND nom <> $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "db385fe29b1d91af2671bced050e80e10de33cfb3cb73d5af8ba0a41c112541a"
+}

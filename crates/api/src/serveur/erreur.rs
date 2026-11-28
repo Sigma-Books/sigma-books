@@ -253,11 +253,34 @@ pub enum MotifConflit {
     LettrageDejaRompu,
     /// Ligne déjà entièrement lettrée (résiduel nul).
     LettrageLigneSoldee,
+    /// Fusion de tiers qui dépasserait la profondeur 1 : la cible est source d'une fusion non
+    /// rompue, ou la source en est déjà source ou cible (ADR 0031 point 6).
+    FusionChainee,
+    /// Fusion de deux tiers de type ou de compte collectif différents (ADR 0031 point 6).
+    FusionIncompatible,
+    /// Anonymisation d'un tiers (ou d'une de ses sources de fusion) non archivé (ADR 0031
+    /// point 7 ; Tryton `party/party.py:1380-1383`).
+    TiersNonArchive,
+    /// Anonymisation d'un tiers dont le solde n'est pas nul sur un compte (ADR 0031 point 7 ;
+    /// Tryton `account/party.py:364-370`).
+    TiersSoldeNonNul,
+    /// Anonymisation complète avant la fin de la rétention qui suit la dernière écriture du tiers
+    /// (ADR 0031 point 7 et amendement du 2026-11-28 ; ADR 0030 §5).
+    AnonymisationDelaiNonEcoule,
+    /// Rupture d'une fusion qu'un lettrage non rompu utilise (lignes de la source lettrées avec
+    /// des lignes de la cible ; ADR 0031 point 6).
+    FusionNonRompable,
+    /// Anonymisation d'un tiers dont une échéance saisie reste ouverte (ADR 0031 point 7,
+    /// amendement du 2026-11-28 ; Tryton `account_invoice/party.py:80-97`).
+    TiersEcheanceOuverte,
+    /// Anonymisation d'un tiers qu'une ligne de brouillon cite encore (ADR 0031 point 7 ; Tryton
+    /// `account_invoice/party.py:80-97`, Odoo `account/models/partner.py:796-806`).
+    TiersBrouillonEnCours,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 54] = [
+    pub const TOUS: [Self; 62] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -312,6 +335,14 @@ impl MotifConflit {
         Self::LettrageExerciceClos,
         Self::LettrageDejaRompu,
         Self::LettrageLigneSoldee,
+        Self::FusionChainee,
+        Self::FusionIncompatible,
+        Self::TiersNonArchive,
+        Self::TiersSoldeNonNul,
+        Self::AnonymisationDelaiNonEcoule,
+        Self::FusionNonRompable,
+        Self::TiersEcheanceOuverte,
+        Self::TiersBrouillonEnCours,
     ];
 
     /// Code du corps de la réponse.
@@ -372,6 +403,14 @@ impl MotifConflit {
             Self::LettrageExerciceClos => "lettrage_exercice_clos",
             Self::LettrageDejaRompu => "lettrage_deja_rompu",
             Self::LettrageLigneSoldee => "lettrage_ligne_soldee",
+            Self::FusionChainee => "fusion_chainee",
+            Self::FusionIncompatible => "fusion_incompatible",
+            Self::TiersNonArchive => "tiers_non_archive",
+            Self::TiersSoldeNonNul => "tiers_solde_non_nul",
+            Self::AnonymisationDelaiNonEcoule => "anonymisation_delai_non_ecoule",
+            Self::FusionNonRompable => "fusion_non_rompable",
+            Self::TiersEcheanceOuverte => "tiers_echeance_ouverte",
+            Self::TiersBrouillonEnCours => "tiers_brouillon_en_cours",
         }
     }
 }

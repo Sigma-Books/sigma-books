@@ -61,3 +61,18 @@ Tryton est publié sous GPL-3.0-or-later (fichiers `LICENSE` et `COPYRIGHT` à l
 | Destination | `crates/compta-core/src/echeance/condition.rs`, `crates/compta-core/src/echeance/tests.rs` |
 | Modifications | Pourcentage du total seulement (pas de « pourcentage du reste » : ADR 0033) ; premier terme du test exprimé en pourcentage du total (même montant) et délais `relativedelta` exprimés en jours (mêmes dates) ; arrondi demi éloigné de zéro (Tryton : au pair) ; résultat trié par date ; solde non arrondi (comme Odoo) : la somme des termes est exactement le total, même plus précis que la devise (Tryton arrondit le reste et perd l’écart sous l’unité) |
 | PR | PR 3b du lot L3 (L3-08) |
+
+## party-replace-erase — avertissements de fusion et conditions d'anonymisation d'un tiers
+
+| Champ | Valeur |
+|---|---|
+| Projet | Tryton (modules `party` et `account`) |
+| Dépôt | https://github.com/tryton/tryton |
+| Fichier(s) d'origine | `modules/party/party.py` (`Replace.check_similarity`, l. 1191-1216 ; `Erase.transition_erase`, `check_erase`, `to_erase`, l. 1311-1417) ; `modules/account/party.py` (`PartyErase.check_erase_company`, l. 364-370) ; `modules/account_invoice/party.py` (l. 80-97) et `modules/account_payment/party.py` (l. 208-222) (factures et paiements en cours) |
+| Commit ou version | `f5354ccd9231703470611d7ebf1c9cdc65e952bc` |
+| Licence | GPL-3.0-or-later (en-tête des fichiers : « This file is part of Tryton », renvoi au fichier COPYRIGHT, vérifié) |
+| Auteurs / titulaires | © 2008-2026 Cédric Krier, © 2008-2013 Bertrand Chenal, © 2008-2026 B2CK SRL, © 2008-2025 Udo Spallek, © 2008-2026 Korbinian Preisler, © 2008-2011 virtual things, © 2004-2008 Tiny SPRL (fichier `modules/party/COPYRIGHT`) |
+| Nature de la reprise | Règles reprises, réécrites en Rust et en SQL (aucun code copié) : avertissement non bloquant si les noms ou les identifiants légaux de la source et de la cible d'une fusion diffèrent ; anonymisation d'un tiers inactif, de solde nul, sans facture ni paiement en cours, étendue aux tiers qu'il remplace, qui vide nom, identifiants, adresses et moyens de contact |
+| Destination | `crates/api/src/serveur/routes/tiers.rs` (`avertissements_fusion`, `anonymiser`), `crates/api/src/base/tiers.rs` (`effacer_contacts`, `effacer_identite`, `comptes_non_soldes`, `echeances_ouvertes`) |
+| Modifications | Fusion par **lien** sans réécriture des lignes (Tryton réécrit `account.move.line.party` : écart nécessaire, règle absolue 5) ; tous les identifiants légaux comparés par type (Tryton : l'identifiant fiscal seul) ; solde nul apprécié par compte sur l'ensemble « tiers et sources » ; identifiants, adresses, contacts et coordonnées bancaires **supprimés** (Tryton masque les identifiants `****`) ; deux étapes (ADR 0031 point 7, amendement du 2026-11-28) : contacts tout de suite, nom et identifiants légaux après la rétention du pack du pays ; « facture en cours » lue comme une échéance saisie encore ouverte |
+| PR | PR 7b du lot L3 (L3-16) |

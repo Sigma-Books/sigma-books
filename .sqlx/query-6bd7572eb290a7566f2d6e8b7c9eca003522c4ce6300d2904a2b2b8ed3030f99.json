@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tiers_anonymisation (cabinet_id, dossier_id, tiers_id, etape, anonymise_par) VALUES ($1, $2, $3, $4, $5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6bd7572eb290a7566f2d6e8b7c9eca003522c4ce6300d2904a2b2b8ed3030f99"
+}

@@ -231,38 +231,68 @@ pub async fn numero_du_compte(
     .await?)
 }
 
-// --- Tiers résolu (ADR 0031 point 4) ---------------------------------------------------------------
+// --- Tiers résolu (ADR 0031 point 6 ; vue `tiers_resolu`, PR 7b) -----------------------------------
 
 /// Tiers **résolu** de chaque tiers de `tiers` : la cible d'une fusion non rompue dont il est la
-/// source, sinon lui-même (ADR 0031 point 4 : la résolution est faite **en un seul endroit**).
-///
-/// Aucune fusion n'existe encore (`tiers_fusion` arrive avec la PR 7b) : chaque tiers est son
-/// propre tiers résolu. La PR 7b branche ici sa table, et [`tiers_rattaches`] avec elle ; aucun
-/// autre code du lettrage ne lit le tiers d'une ligne sans passer par ces deux fonctions.
+/// source, sinon lui-même (ADR 0031 point 6 : la résolution est faite **en un seul endroit**, la
+/// vue `tiers_resolu` de la migration `0505`, aussi lue par `tiers::resoudre`). Aucun autre code
+/// du lettrage ne lit le tiers d'une ligne sans passer par ces deux fonctions. Un tiers absent du
+/// dossier (impossible : la ligne le cite par clé étrangère) reste son propre tiers résolu.
 ///
 /// # Errors
-/// Contexte sans dossier.
-#[allow(clippy::unused_async)] // La PR 7b y lit `tiers_fusion` : signature asynchrone d'avance.
+/// Contexte sans dossier, erreur de PostgreSQL.
 pub async fn tiers_resolus(
     tx: &mut TransactionTenant,
     tiers: &[Uuid],
 ) -> Result<BTreeMap<Uuid, Uuid>, ErreurBase> {
-    contexte(tx)?;
-    Ok(tiers.iter().map(|t| (*t, *t)).collect())
+    let (cabinet, dossier) = contexte(tx)?;
+    let mut resolus: BTreeMap<Uuid, Uuid> = tiers.iter().map(|t| (*t, *t)).collect();
+    for l in sqlx::query!(
+        r#"SELECT tiers_id AS "tiers!", resolu_id AS "resolu!" FROM tiers_resolu
+           WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = ANY($3)"#,
+        cabinet,
+        dossier,
+        tiers,
+    )
+    .fetch_all(tx.connexion())
+    .await?
+    {
+        resolus.insert(l.tiers, l.resolu);
+    }
+    Ok(resolus)
 }
 
-/// Tiers dont le tiers résolu est `tiers` : lui-même et les sources des fusions non rompues
-/// vers lui (aucune avant la PR 7b ; voir [`tiers_resolus`]).
+/// Tiers dont le tiers résolu est `tiers` : lui-même s'il n'est la source d'aucune fusion non
+/// rompue, et les sources des fusions non rompues vers lui (vue `tiers_resolu`), triés.
 ///
 /// # Errors
-/// Contexte sans dossier.
-#[allow(clippy::unused_async)] // La PR 7b y lit `tiers_fusion` : signature asynchrone d'avance.
+/// Contexte sans dossier, erreur de PostgreSQL.
 pub async fn tiers_rattaches(
     tx: &mut TransactionTenant,
     tiers: Uuid,
 ) -> Result<Vec<Uuid>, ErreurBase> {
-    contexte(tx)?;
-    Ok(vec![tiers])
+    let (cabinet, dossier) = contexte(tx)?;
+    // Même règle que la vue `tiers_resolu`, sans la parcourir pour tout le dossier : lui-même
+    // s'il n'est la source d'aucune fusion non rompue, plus les sources des fusions vers lui
+    // (index `tiers_fusion_source` et `tiers_fusion_cible`).
+    Ok(sqlx::query_scalar!(
+        r#"SELECT x.tiers AS "tiers!" FROM (
+               SELECT t.id AS tiers FROM tiers t
+                WHERE t.cabinet_id = $1 AND t.dossier_id = $2 AND t.id = $3
+                  AND NOT EXISTS (SELECT 1 FROM tiers_fusion_active f
+                                   WHERE f.cabinet_id = $1 AND f.dossier_id = $2
+                                     AND f.source_id = $3)
+               UNION ALL
+               SELECT f.source_id FROM tiers_fusion_active f
+                WHERE f.cabinet_id = $1 AND f.dossier_id = $2 AND f.cible_id = $3
+           ) x
+           ORDER BY x.tiers"#,
+        cabinet,
+        dossier,
+        tiers,
+    )
+    .fetch_all(tx.connexion())
+    .await?)
 }
 
 // --- Lettrages ----------------------------------------------------------------------------------

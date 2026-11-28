@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT resolu_id AS \"resolu!\" FROM tiers_resolu\n           WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "resolu!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tiers_resolu",
+            "name": "resolu_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "3b4ccbd163ef33af429a7bfe82d04dbb456095371818dc4fee7aaef0758e16cd"
+}
