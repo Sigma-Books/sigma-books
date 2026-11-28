@@ -743,7 +743,7 @@ async fn rls_des_tables_de_la_fiche() {
             .unwrap();
     assert_eq!(n, 0);
     // Le rôle applicatif ne supprime jamais un tiers ni ne change son code (le type et le compte
-    // collectif changent avant le premier mouvement : contrôle de l'API).
+    // collectif restent modifiables : contrôle croisé du référentiel par l'API).
     for (droit, colonne) in [("DELETE", None), ("UPDATE", Some("code"))] {
         let a_le_droit: bool = match colonne {
             None => {
@@ -793,11 +793,12 @@ async fn le_code_tire_d_office_suit_les_codes_existants() {
     assert_eq!(r.json()["code"], "T000001");
 }
 
-/// Type et compte collectif : modifiables tant qu'aucune ligne ne cite le tiers, sous le contrôle
-/// croisé du référentiel ; figés dès la première ligne (ADR 0031 point 1, amendement du
-/// 2026-11-27) ; changement journalisé par les noms de champs.
+/// Type et compte collectif : modifiables sous le contrôle croisé du référentiel, **même après le
+/// premier mouvement** (ADR 0031 point 1, amendement du 2026-11-28 : Tryton et Odoo) ; le
+/// nouveau compte ne vaut que pour les écritures futures : une ligne validée garde le sien ;
+/// changement journalisé par les noms de champs.
 #[tokio::test]
-async fn classement_modifiable_jusqu_au_premier_mouvement() {
+async fn classement_modifiable_meme_apres_le_premier_mouvement() {
     let b = banc().await;
     let id = b.f.tiers;
     let k = comptes();
@@ -824,35 +825,83 @@ async fn classement_modifiable_jusqu_au_premier_mouvement() {
             && tout.contains("donnee=champs\nvaleur=type,compte_collectif\n"),
         "{tout}"
     );
-    // Une ligne de brouillon cite le tiers : le classement est figé (409), le nom reste libre.
-    b.creer(&contenu(
-        &journal_de_saisie(),
-        &texte_date(aujourd_hui()),
-        &[
-            ligne(commun::banc::caisse(), "debit", "1000"),
-            format!(
-                r#"{{"compte":"{}","sens":"credit","montant":"1000","tiers":"{id}"}}"#,
-                k.fournisseur
-            ),
-        ],
-        "",
-    ))
-    .await;
+    // Une écriture validée cite le tiers : le classement reste modifiable (Tryton
+    // `account/party.py:33-54`, Odoo `account/models/partner.py:545-554`), le nom aussi.
+    let (brouillon, version) = b
+        .pret_avec(&contenu(
+            &journal_de_saisie(),
+            &texte_date(aujourd_hui()),
+            &[
+                ligne(commun::banc::caisse(), "debit", "1000"),
+                format!(
+                    r#"{{"compte":"{}","sens":"credit","montant":"1000","tiers":"{id}"}}"#,
+                    k.fournisseur
+                ),
+            ],
+            "",
+        ))
+        .await;
+    let r = b.valider(brouillon, version).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let validees = || {
+        let b = &b;
+        async move {
+            let lignes: Vec<String> = sqlx::query_scalar(
+                "SELECT row_to_json(l)::text FROM ecriture_validee_ligne l \
+             WHERE dossier_id = $1 ORDER BY ecriture_id, position",
+            )
+            .bind(b.c.dossier.uuid())
+            .fetch_all(&b.env.admin)
+            .await
+            .unwrap();
+            let ecritures: Vec<String> = sqlx::query_scalar(
+            "SELECT row_to_json(e)::text FROM ecriture_validee e WHERE dossier_id = $1 ORDER BY id",
+        )
+        .bind(b.c.dossier.uuid())
+        .fetch_all(&b.env.admin)
+        .await
+        .unwrap();
+            (lignes, ecritures)
+        }
+    };
+    let avant = validees().await;
+    assert!(
+        avant.0.iter().any(|l| l.contains(&id.to_string())),
+        "{:?}",
+        avant.0
+    );
+    let rang = rang_audit(&b).await;
     let r = modifier(format!(
         r#"{{"type":"client","compte_collectif":"{}"}}"#,
         k.collectif
     ))
     .await;
-    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
-    assert_eq!(code(&r), "tiers_deja_mouvemente");
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["type"], "client");
+    assert_eq!(r.json()["compte_collectif"], k.collectif.to_string());
+    let tout = audit_depuis(&b, rang).await.join("\n");
+    assert!(
+        tout.contains("donnee=operation\nvaleur=classement\n")
+            && tout.contains("donnee=champs\nvaleur=type,compte_collectif\n"),
+        "{tout}"
+    );
+    // Aucune écriture validée n'est touchée : la ligne garde son compte (règle absolue 5).
+    assert_eq!(validees().await, avant);
+    let compte_ligne: String =
+        sqlx::query_scalar("SELECT compte_numero FROM ecriture_validee_ligne WHERE tiers_id = $1")
+            .bind(id)
+            .fetch_one(&b.env.admin)
+            .await
+            .unwrap();
+    assert_eq!(compte_ligne, k.fournisseur.to_string());
     assert_eq!(
         modifier(r#"{"nom":"Fournisseur renommé"}"#.to_owned())
             .await
             .statut,
         StatusCode::OK
     );
-    // Demande identique à l'état : aucun changement, même figé.
-    let r = modifier(format!(r#"{{"compte_collectif":"{}"}}"#, k.fournisseur)).await;
+    // Demande identique à l'état : aucun changement.
+    let r = modifier(format!(r#"{{"compte_collectif":"{}"}}"#, k.collectif)).await;
     assert_eq!(code(&r), "aucun_changement");
 }
 

@@ -718,8 +718,9 @@ les propositions de brouillon sont de la PR 12b.
   caractère de contrôle, décodable dans un encodage de la liste fermée : 415 `type_non_admis` ;
   ligne trop longue : 422 `releve_ligne_trop_longue` avec `ligne`). Pièce **externe** `text/csv`
   (WORM, empreinte, rétention du pays), servie en `application/octet-stream` en pièce jointe ;
-  statut probant `importe_non_certifie` (D3). Compte de trésorerie archivé : 409
-  `compte_tresorerie_archive`. Fichier identique déjà déposé dans le dossier : 200
+  statut probant `importe_non_certifie` (D3). Compte de trésorerie archivé : dépôt et analyse
+  **admis** (rien n'est comptabilisé ; ADR 0034, amendement du 2026-11-28). Fichier identique
+  déjà déposé dans le dossier : 200
   `{"doublon":true,"depots":[…]}`, rien de stocké. Audit : identifiants, empreinte, taille ; ni le
   nom du fichier, ni un libellé, ni un identifiant bancaire.
 - **Analyse** (aperçu) : relecture de la pièce (empreinte recalculée), `formats::releve::analyser`
@@ -848,9 +849,10 @@ profondeur).
   (contrôle croisé du référentiel, comme en L2 : 400), `code` facultatif (`A-Z 0-9 . _ -`, 1 à 20 ;
   tiré d'office `T` et six chiffres ; unique : 409 `tiers_code_deja_utilise` ; suite épuisée par un
   code saisi : 409 `tiers_code_tirage_impossible`), `devise`, `assujetti_tva`, `soumis_retenue`.
-  Le code ne change jamais ; `type` et `compte_collectif` se modifient tant qu'aucune ligne
-  (brouillon ou écriture validée) ne cite le tiers (409 `tiers_deja_mouvemente` ensuite ; ADR 0031
-  point 1, amendement du 2026-11-27).
+  Le code ne change jamais ; `type` et `compte_collectif` se modifient, **même après le premier
+  mouvement** (contrôle croisé du référentiel : 400) : le nouveau compte ne vaut que pour les
+  écritures futures, chaque ligne existante garde le sien (ADR 0031 point 1, amendement du
+  2026-11-28, comme Tryton et Odoo).
 - `POST …/tiers/{tiers}/modification` (`ModifierTiers` : rôles de saisie) : `nom`, `devise` (`null`
   l'efface), indicateurs, `condition_reglement` (condition du dossier, sinon 404 ; `null` l'efface ;
   PR 8) ; `identifiants`, `adresses`, `contacts` : une liste présente **remplace**
