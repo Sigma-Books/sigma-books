@@ -454,7 +454,7 @@ Tableau par dossier et par période ; demande groupée au client via le portail 
 - Sur les comptes lettrables (tiers ; 585 ; comptes d'attente).
 - Code de lettrage par compte ; lettrage **total** (solde nul) ou **partiel** (acompte, règlement partiel).
 - Lettrage automatique **proposé** : même référence > même montant exact > combinaison de montants (somme de factures = règlement). Validé par l'utilisateur ou appliqué automatiquement selon un paramètre du dossier (désactivé par défaut).
-- Délettrage possible tant que l'exercice n'est pas clôturé ; journalisé.
+- Délettrage possible tant qu'**aucune des lignes lettrées n'appartient à un exercice clôturé** ; journalisé. Le délettrage est une **rupture en ajout seul**, jamais une suppression. Une erreur de lettrage qui touche un exercice clôturé se corrige par un nouveau lettrage dans l'exercice ouvert.
 
 ### 10.2 Échéancier
 - Échéance créée à la validation d'une facture (date de la pièce + conditions de paiement du tiers, ou date lue sur la facture).
@@ -746,6 +746,13 @@ Politiques Cedar, refus par défaut. Rôles par défaut (un cabinet peut créer 
 | Validation par lot | ✅ | ✅ | ❌ | ❌ | ❌ |
 | Contre-passer | ✅ | ✅ | ❌ | ❌ | ❌ |
 | Lettrer / délettrer | ✅ | ✅ | ✅ | ❌ | ❌ |
+| Consulter les tiers, la trésorerie et leurs éditions (balance âgée, grand livre et balance auxiliaires) | ✅ | ✅ | ✅ | ✅ | ❌ |
+| Consulter les coordonnées bancaires des tiers | ✅ | ✅ | ✅ | ❌ | ❌ |
+| Créer, modifier, archiver un tiers ; réviser une échéance | ✅ | ✅ | ✅ | ❌ | ❌ |
+| Paramétrer les conditions de règlement, les comptes de trésorerie, les profils d'import de relevés, les règles de lettrage | ✅ | ✅ | ❌ | ❌ | ❌ |
+| Déposer ou importer un relevé, arrêter la caisse, pointer ou rompre un pointage, proposer un prélèvement | ✅ | ✅ | ✅ | ❌ | ❌ |
+| Figer un état de rapprochement | ✅ | ✅ | ❌ | ❌ | ❌ |
+| Fusionner des tiers, rompre une fusion, anonymiser un tiers (ré-authentification) | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Activer une règle apprise | ✅ | ✅ | ❌ | ❌ | ❌ |
 | Liquider la TVA, verrouiller une période | ✅ | ✅ | ❌ | ❌ | ❌ |
 | Déverrouiller une période | ✅ | ❌ | ❌ | ❌ | ❌ |
@@ -763,7 +770,7 @@ Séparation des tâches paramétrable : interdire qu'un utilisateur valide une �
 ## 21. Exigences de sécurité produit
 
 Le détail est dans les Fondations (§3). Exigences visibles côté produit :
-- Passkeys ou TOTP obligatoires pour tous les rôles cabinet ; ré-authentification pour validation par lot, clôture, déverrouillage, export complet, modification des droits.
+- Passkeys ou TOTP obligatoires pour tous les rôles cabinet ; ré-authentification pour validation par lot, clôture, déverrouillage, export complet, modification des droits, fusion de tiers, rupture de fusion et anonymisation d'un tiers.
 - Journal d'audit consultable (qui, quoi, quand, avant/après), exportable, chaîné.
 - Écran Intégrité (§6.4).
 - Sessions actives visibles et révocables par l'utilisateur et l'administrateur.
