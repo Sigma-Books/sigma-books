@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO pointage_ecriture (cabinet_id, dossier_id, pointage_id, compte_tresorerie_id, ecriture_id, position, montant) VALUES ($1, $2, $3, $4, $5, $6, $7::text::numeric)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int2",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "920b4205069597549ab1df852ddd47409e4b78467f3dca82660ce97ace4fd35b"
+}

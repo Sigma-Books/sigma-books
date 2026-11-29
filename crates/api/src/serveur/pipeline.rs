@@ -1018,9 +1018,8 @@ mod tests {
             .filter(|r| r.methode == Methode::Post && r.portee.du_cabinet())
             .collect();
         // 38 en L2 et à la PR 6 de L3, plus celles de L3 (trésorerie, tiers, relevés, échéancier,
-        // 38 en L2 et à la PR 6 de L3, plus celles de L3 (trésorerie, tiers, relevés, échéancier,
-        // lettrage, fusion et anonymisation des tiers, import des relevés).
-        assert_eq!(mutations.len(), 65);
+        // lettrage, fusion et anonymisation des tiers, import des relevés, prélèvements, pointage).
+        assert_eq!(mutations.len(), 68);
         for route in mutations {
             assert_eq!(
                 exiger_traces(route, &[]),

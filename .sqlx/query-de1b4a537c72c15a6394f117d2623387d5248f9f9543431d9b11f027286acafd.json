@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT x.id AS \"id!\", x.brouillon_id AS \"brouillon_id?\", x.validee AS \"validee!\"\n             FROM (SELECT l.id, l.date, p.brouillon_id,\n                          EXISTS (SELECT 1 FROM ecriture_validee e\n                                   WHERE e.cabinet_id = l.cabinet_id\n                                     AND e.dossier_id = l.dossier_id\n                                     AND e.id = p.brouillon_id) AS validee,\n                          l.montant - COALESCE((\n                              SELECT sum(k.montant) FROM pointage_releve k\n                               WHERE k.cabinet_id = l.cabinet_id AND k.dossier_id = l.dossier_id\n                                 AND k.ligne_releve_id = l.id\n                                 AND NOT EXISTS (SELECT 1 FROM pointage_rupture r\n                                                  WHERE r.cabinet_id = k.cabinet_id\n                                                    AND r.dossier_id = k.dossier_id\n                                                    AND r.pointage_id = k.pointage_id)), 0)\n                              AS residuel\n                     FROM ligne_releve l\n                     LEFT JOIN LATERAL (\n                         SELECT q.brouillon_id FROM proposition_releve q\n                          WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id\n                            AND q.ligne_releve_id = l.id\n                          ORDER BY q.cree_le DESC, q.id DESC LIMIT 1\n                     ) p ON true\n                    WHERE l.cabinet_id = $1 AND l.dossier_id = $2\n                      AND l.compte_tresorerie_id = $3\n                      AND (NOT $4 OR l.id = ANY($5::uuid[]))) x\n            WHERE $4 OR (x.validee AND x.residuel <> 0)\n            ORDER BY x.date, x.id\n            LIMIT $6",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "brouillon_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_releve",
+            "name": "brouillon_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "validee!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "UuidArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "de1b4a537c72c15a6394f117d2623387d5248f9f9543431d9b11f027286acafd"
+}

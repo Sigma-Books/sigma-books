@@ -305,11 +305,20 @@ pub enum MotifConflit {
     /// Trop de lignes ouvertes à examiner pour une page de propositions (F2.16) : réduire la
     /// page (`limite`) ou filtrer par tiers.
     LettrageTropVolumineux,
+    /// Pointage d'une ligne déjà entièrement pointée (résiduel nul ; ADR 0034 point 9).
+    PointageLigneDejaPointee,
+    /// Lien de pointage au-delà du résiduel d'une ligne (pointage partiel, ADR 0034,
+    /// amendement du 2026-11-28).
+    PointageResiduelDepasse,
+    /// Pointage déjà rompu (au plus une rupture par pointage ; repointer crée un pointage).
+    PointageDejaRompu,
+    /// Aucune proposition validée n'a pu être pointée (PR 13a).
+    AucunPointageProposition,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 73] = [
+    pub const TOUS: [Self; 77] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -383,6 +392,10 @@ impl MotifConflit {
         Self::LettrageAutomatiqueDesactive,
         Self::LettragePropositionPerimee,
         Self::LettrageTropVolumineux,
+        Self::PointageLigneDejaPointee,
+        Self::PointageResiduelDepasse,
+        Self::PointageDejaRompu,
+        Self::AucunPointageProposition,
     ];
 
     /// Code du corps de la réponse.
@@ -462,6 +475,10 @@ impl MotifConflit {
             Self::LettrageAutomatiqueDesactive => "lettrage_automatique_desactive",
             Self::LettragePropositionPerimee => "lettrage_proposition_perimee",
             Self::LettrageTropVolumineux => "lettrage_trop_volumineux",
+            Self::PointageLigneDejaPointee => "pointage_ligne_deja_pointee",
+            Self::PointageResiduelDepasse => "pointage_residuel_depasse",
+            Self::PointageDejaRompu => "pointage_deja_rompu",
+            Self::AucunPointageProposition => "pointage_aucune_proposition",
         }
     }
 }
@@ -769,11 +786,29 @@ pub enum MotifValidation {
     /// Éditions de tiers : bornes de tranches vides, nulles, non strictement croissantes ou
     /// trop nombreuses (ADR 0033, amendement du 2026-11-28).
     BornesInvalides,
+    /// Pointage : ligne de relevé du compte ou ligne d'écriture validée inconnue du dossier.
+    PointageLigneInconnue,
+    /// Pointage : ligne d'écriture hors du compte du compte de trésorerie.
+    PointageAutreCompte,
+    /// Pointage : ligne citée deux fois.
+    PointageLigneEnDouble,
+    /// Pointage sans ligne de relevé ou sans ligne d'écriture.
+    PointageSelectionVide,
+    /// Pointage : montant de lien nul, négatif, illisible, ou ligne de montant nul.
+    PointageMontantInvalide,
+    /// Pointage : sommes des liens des deux côtés différentes (sans tolérance).
+    PointageDesequilibre,
+    /// Pointage de trop de lignes en un appel.
+    PointageTropDeLignes,
+    /// Rupture de pointage : motif vide, trop long ou avec un caractère de contrôle.
+    PointageMotifInvalide,
+    /// Pointage d'une ligne de relevé dont la devise lue diffère de celle du compte (L6).
+    PointageDeviseDifferente,
 }
 
 impl MotifValidation {
     /// Tous les motifs.
-    pub const TOUS: [Self; 65] = [
+    pub const TOUS: [Self; 74] = [
         Self::PeriodeVerrouillee,
         Self::PeriodeCloturee,
         Self::ExerciceCloture,
@@ -839,6 +874,15 @@ impl MotifValidation {
         Self::LettrageTropDeLignes,
         Self::LettrageReglesInvalides,
         Self::BornesInvalides,
+        Self::PointageLigneInconnue,
+        Self::PointageAutreCompte,
+        Self::PointageLigneEnDouble,
+        Self::PointageSelectionVide,
+        Self::PointageMontantInvalide,
+        Self::PointageDesequilibre,
+        Self::PointageTropDeLignes,
+        Self::PointageMotifInvalide,
+        Self::PointageDeviseDifferente,
     ];
 
     /// Statut HTTP : 409 pour l'état du dossier, 422 pour l'écriture invalide.
@@ -927,6 +971,15 @@ impl MotifValidation {
             Self::LettrageTropDeLignes => "lettrage_trop_de_lignes",
             Self::LettrageReglesInvalides => "lettrage_regles_invalides",
             Self::BornesInvalides => "bornes_invalides",
+            Self::PointageLigneInconnue => "pointage_ligne_inconnue",
+            Self::PointageAutreCompte => "pointage_autre_compte",
+            Self::PointageLigneEnDouble => "pointage_ligne_en_double",
+            Self::PointageSelectionVide => "pointage_selection_vide",
+            Self::PointageMontantInvalide => "pointage_montant_invalide",
+            Self::PointageDesequilibre => "pointage_desequilibre",
+            Self::PointageTropDeLignes => "pointage_trop_de_lignes",
+            Self::PointageMotifInvalide => "pointage_motif_invalide",
+            Self::PointageDeviseDifferente => "pointage_devise_differente",
         }
     }
 }
