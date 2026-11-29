@@ -56,7 +56,8 @@
 //! comme OCA, qui trie les lignes par date avant de lire le solde de début (première ligne : solde
 //! − montant) et de fin (dernière ligne) (`account_statement_import_sheet_file/wizard/
 //! account_statement_import_sheet_parser.py:93-107`), et Odoo, dont l'ordre des lignes est la date
-//! puis la séquence (`internal_index`, `account_bank_statement_line.py:257-279`). À dates égales ou
+//! puis le complément `MAXINT − séquence` (`internal_index`, `account_bank_statement_line.py:257-279`).
+//! À dates égales ou
 //! non monotones, OCA garde l'ordre du fichier (tri stable) : Sigma ne devine pas, n'en retient
 //! aucun solde et rend l'avertissement `releve_soldes_ambigus` (*choix Sigma*, aucun solde faux
 //! inscrit ; les soldes déclarés lèvent l'ambiguïté). Le profil d'import n'a pas de sens déclaré.
@@ -904,6 +905,10 @@ pub(super) async fn importer(
     if let Some(s) = soldes {
         champ("source_soldes", s.source.to_owned());
     }
+    // Ambiguïté du sens tracée : un booléen, aucune valeur du relevé.
+    if soldes_ambigus {
+        champ("soldes_ambigus", "true".to_owned());
+    }
     traces.insert(0, trace);
     let vue = VueResultatImport {
         import: vue_import(&import)?,
@@ -1181,14 +1186,16 @@ mod tests {
 
         /// Soldes lus cohérents, fichier dans l'ordre chronologique puis inverse : les soldes
         /// retenus sont toujours les vrais (début, Σ, fin), jamais devinés ; ils ne manquent
-        /// (`ambigus`) que si les dates sont toutes égales et les montants alternés m, −m… en
-        /// nombre pair. Montants nuls, retours au même solde, une ligne et dates égales compris.
+        /// (`ambigus`) que si les dates sont égales ou en zigzag et les montants alternés m, −m…
+        /// en nombre pair. Montants nuls, retours au même solde, une ligne, dates égales ou en
+        /// zigzag, soldes absents sur certaines lignes compris.
         #[test]
         fn soldes_lus_coherents(
             debut in -1000i64..1000,
             lignes in proptest::collection::vec((0u8..4, -500i64..500, 0i64..2), 1..30),
             alternes in proptest::option::of((1usize..8, -500i64..500)),
-            memes_dates in any::<bool>(),
+            dates in 0u8..3,
+            absents in proptest::collection::btree_set(0usize..30, 0..3),
         ) {
             // Montant : nouveau, nul, ou opposé du précédent (retour au même solde).
             let mut montants: Vec<i64> = Vec::new();
@@ -1200,27 +1207,41 @@ mod tests {
             if let Some((k, x)) = alternes {
                 montants = (0..k).map(|i| if i.is_multiple_of(2) { x } else { -x }).collect();
             }
+            // Dates : croissantes (pas de 0 ou 1 jour), toutes égales, ou en zigzag.
             let mut jour = 0;
             let mut solde = debut;
             let mut m = Vec::new();
             for (i, x) in montants.iter().enumerate() {
-                if !memes_dates {
-                    jour += lignes.get(i).map_or(1, |l| l.2);
-                }
+                let le = match dates {
+                    0 => { jour += lignes.get(i).map_or(1, |l| l.2); jour }
+                    1 => 0,
+                    _ => i64::from(i % 2 == 1) * 2 - i64::from(i % 4 == 3) * 3,
+                };
                 solde += x;
-                m.push(mouvement_le(*x, Some(solde), jour));
+                m.push(mouvement_le(*x, Some(solde), le));
             }
             let attendu = Some((Decimal::from(debut), Decimal::from(solde)));
             let alterne = montants.len().is_multiple_of(2)
                 && montants.windows(2).all(|p| p[1] == -p[0])
                 && montants[0] != 0;
-            let dates_egales = m.windows(2).all(|p| p[0].date == p[1].date);
+            let jours: Vec<time::Date> = m.iter().map(|x| x.date).collect();
+            let sens_indetermine = sens_des_dates(&jours).is_none();
+            // Un solde absent sur une ligne : soldes inconnus, ni contrôle ni avertissement.
+            let mut partiel = m.clone();
+            for &i in &absents {
+                if let Some(x) = partiel.get_mut(i) {
+                    x.solde = None;
+                }
+            }
+            if absents.iter().any(|&i| i < partiel.len()) {
+                prop_assert_eq!(controle(&partiel, None), Ok(ControleSoldes { soldes: None, ambigus: false }));
+            }
             for ordre in ["chronologique", "inverse"] {
                 if ordre == "inverse" {
                     m.reverse();
                 }
                 let c = controle(&m, None).unwrap();
-                prop_assert_eq!(c.ambigus, alterne && dates_egales, "{}", ordre);
+                prop_assert_eq!(c.ambigus, alterne && sens_indetermine, "{}", ordre);
                 if c.ambigus {
                     prop_assert_eq!(c.soldes, None);
                 } else {

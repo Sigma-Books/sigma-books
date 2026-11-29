@@ -413,6 +413,10 @@ async fn soldes_bloquants_quand_connus_et_rupture_signalee() {
         r.json()["avertissements"],
         json!([{"code": "releve_soldes_ambigus"}])
     );
+    // Ambiguïté tracée à l'audit : un booléen, aucune valeur du relevé.
+    let traces = entrees_audit(b, "soldes_ambigus").await;
+    assert_eq!(traces.len(), 1, "{traces:?}");
+    verifier_sans_valeur_metier(&traces[0], &[], &["155", "-155"]);
     // Dates décroissantes : fichier inverse, soldes retenus (début 0, fin 0).
     let inverse = ambigu
         .replace("11/12/", "13/12/")
