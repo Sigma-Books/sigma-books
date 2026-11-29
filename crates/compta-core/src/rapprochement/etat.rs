@@ -16,8 +16,10 @@
 //!   enjambe la date (une ligne au-delà de D) ne pointe rien à D : ses lignes antérieures
 //!   restent listées, ce sont les « chevauchements de dates » de la fiche 52 (AUDCIF
 //!   p. PDF 416).
-//! - **Non pointées** (suspens) : les lignes de date ≤ D qui ne sont pas pointées à D, listées
-//!   des deux côtés, triées par date puis identifiant.
+//! - **Non pointées** (suspens) : les lignes de date ≤ D dont une partie n'est pas pointée à D,
+//!   listées des deux côtés avec cette partie ([`Suspens::non_pointe`] : le montant moins les
+//!   liens des pointages comptés à D ; pointage partiel, ADR 0034, amendement du 2026-11-28),
+//!   triées par date puis identifiant.
 //!
 //! **Ouverture.** Les deux soldes d'ouverture sont des paramètres ([`Ouverture`]) : le solde
 //! d'ouverture comptable couvre les lignes que l'appelant ne confie pas au registre (par
@@ -34,7 +36,7 @@
 //!
 //! Le calcul ne dépend ni de l'ordre d'ajout des lignes ni de l'ordre des pointages.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use rust_decimal::Decimal;
 use time::Date;
@@ -43,6 +45,28 @@ use super::{
     ErreurRapprochement, IdLigneEcriture, IdLigneReleve, LigneComptable, LigneReleve, Pointage,
     RegistrePointage, ajouter,
 };
+
+/// Ligne en suspens à la date d'un état : la ligne et sa partie non pointée à cette date (non
+/// nulle, du signe de la ligne ; égale au montant si rien n'est pointé).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suspens<L> {
+    ligne: L,
+    non_pointe: Decimal,
+}
+
+impl<L> Suspens<L> {
+    /// La ligne.
+    #[must_use]
+    pub fn ligne(&self) -> &L {
+        &self.ligne
+    }
+
+    /// Partie non pointée à la date de l'état (signée comme la ligne).
+    #[must_use]
+    pub fn non_pointe(&self) -> Decimal {
+        self.non_pointe
+    }
+}
 
 /// Soldes d'ouverture du rapprochement d'un compte de trésorerie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -80,8 +104,8 @@ pub struct EtatRapprochement {
     ouverture: Ouverture,
     solde_releve: Decimal,
     solde_comptable: Decimal,
-    releve_non_pointees: Vec<LigneReleve>,
-    comptables_non_pointees: Vec<LigneComptable>,
+    releve_non_pointees: Vec<Suspens<LigneReleve>>,
+    comptables_non_pointees: Vec<Suspens<LigneComptable>>,
     total_releve_non_pointees: Decimal,
     total_comptables_non_pointees: Decimal,
     pointages: Vec<u64>,
@@ -113,25 +137,27 @@ impl EtatRapprochement {
         self.solde_comptable
     }
 
-    /// Lignes de relevé non pointées, par date puis identifiant.
+    /// Lignes de relevé non entièrement pointées, avec leur partie non pointée, par date puis
+    /// identifiant.
     #[must_use]
-    pub fn releve_non_pointees(&self) -> &[LigneReleve] {
+    pub fn releve_non_pointees(&self) -> &[Suspens<LigneReleve>] {
         &self.releve_non_pointees
     }
 
-    /// Lignes d'écriture non pointées, par date puis identifiant.
+    /// Lignes d'écriture non entièrement pointées, avec leur partie non pointée, par date puis
+    /// identifiant.
     #[must_use]
-    pub fn comptables_non_pointees(&self) -> &[LigneComptable] {
+    pub fn comptables_non_pointees(&self) -> &[Suspens<LigneComptable>] {
         &self.comptables_non_pointees
     }
 
-    /// Somme signée des lignes de relevé non pointées.
+    /// Somme signée des parties non pointées des lignes de relevé.
     #[must_use]
     pub fn total_releve_non_pointees(&self) -> Decimal {
         self.total_releve_non_pointees
     }
 
-    /// Somme signée des lignes d'écriture non pointées.
+    /// Somme signée des parties non pointées des lignes d'écriture.
     #[must_use]
     pub fn total_comptables_non_pointees(&self) -> Decimal {
         self.total_comptables_non_pointees
@@ -173,25 +199,32 @@ impl RegistrePointage {
             .values()
             .filter(|p| self.pris_en_compte(p, date))
             .collect();
-        let pointees_releve: BTreeSet<IdLigneReleve> = pointages
-            .iter()
-            .flat_map(|p| p.releve.iter().copied())
-            .collect();
-        let pointees_comptables: BTreeSet<IdLigneEcriture> = pointages
-            .iter()
-            .flat_map(|p| p.comptables.iter().copied())
-            .collect();
-        let est_pointee_r = |id: &IdLigneReleve| pointees_releve.contains(id);
-        let est_pointee_c = |id: &IdLigneEcriture| pointees_comptables.contains(id);
+        let mut pointe_releve: BTreeMap<IdLigneReleve, Decimal> = BTreeMap::new();
+        let mut pointe_comptables: BTreeMap<IdLigneEcriture, Decimal> = BTreeMap::new();
+        for p in &pointages {
+            for (id, m) in &p.releve {
+                let cumul = pointe_releve.entry(*id).or_default();
+                *cumul = ajouter(*cumul, *m)?;
+            }
+            for (id, m) in &p.comptables {
+                let cumul = pointe_comptables.entry(*id).or_default();
+                *cumul = ajouter(*cumul, *m)?;
+            }
+        }
 
         let mut solde_releve = ouverture.releve;
         let mut total_releve_non_pointees = Decimal::ZERO;
         let mut releve_non_pointees = Vec::new();
         for ligne in self.releve.values().filter(|l| l.date <= date) {
             solde_releve = ajouter(solde_releve, ligne.montant)?;
-            if !est_pointee_r(&ligne.id) {
-                total_releve_non_pointees = ajouter(total_releve_non_pointees, ligne.montant)?;
-                releve_non_pointees.push(ligne.clone());
+            let pointe = pointe_releve.get(&ligne.id).copied().unwrap_or_default();
+            let non_pointe = soustraire(ligne.montant, pointe)?;
+            if !non_pointe.is_zero() {
+                total_releve_non_pointees = ajouter(total_releve_non_pointees, non_pointe)?;
+                releve_non_pointees.push(Suspens {
+                    ligne: ligne.clone(),
+                    non_pointe,
+                });
             }
         }
         let mut solde_comptable = ouverture.comptable;
@@ -199,14 +232,21 @@ impl RegistrePointage {
         let mut comptables_non_pointees = Vec::new();
         for ligne in self.comptables.values().filter(|l| l.date <= date) {
             solde_comptable = ajouter(solde_comptable, ligne.montant)?;
-            if !est_pointee_c(&ligne.id) {
-                total_comptables_non_pointees =
-                    ajouter(total_comptables_non_pointees, ligne.montant)?;
-                comptables_non_pointees.push(ligne.clone());
+            let pointe = pointe_comptables
+                .get(&ligne.id)
+                .copied()
+                .unwrap_or_default();
+            let non_pointe = soustraire(ligne.montant, pointe)?;
+            if !non_pointe.is_zero() {
+                total_comptables_non_pointees = ajouter(total_comptables_non_pointees, non_pointe)?;
+                comptables_non_pointees.push(Suspens {
+                    ligne: ligne.clone(),
+                    non_pointe,
+                });
             }
         }
-        releve_non_pointees.sort_by_key(|l| (l.date, l.id));
-        comptables_non_pointees.sort_by_key(|l| (l.date, l.id));
+        releve_non_pointees.sort_by_key(|s| (s.ligne.date, s.ligne.id));
+        comptables_non_pointees.sort_by_key(|s| (s.ligne.date, s.ligne.id));
 
         let comptable_rapproche = soustraire(solde_comptable, total_comptables_non_pointees)?;
         let releve_rapproche = soustraire(solde_releve, total_releve_non_pointees)?;
@@ -230,11 +270,11 @@ impl RegistrePointage {
         !self.ruptures.contains_key(&pointage.rang)
             && pointage
                 .releve
-                .iter()
+                .keys()
                 .all(|id| self.releve.get(id).is_some_and(|l| l.date <= date))
             && pointage
                 .comptables
-                .iter()
+                .keys()
                 .all(|id| self.comptables.get(id).is_some_and(|l| l.date <= date))
     }
 }

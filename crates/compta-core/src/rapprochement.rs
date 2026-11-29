@@ -2,11 +2,19 @@
 //! décisions B3 et D2 du plan L3).
 //!
 //! - Un **pointage** relie, en **N-N**, des lignes de relevé importées à des lignes d'écriture
-//!   **validées** du compte de trésorerie ; la **somme signée des deux côtés est égale**, sans
-//!   tolérance (décimal exact : la tolérance de 0,01 en flottant de Bigcapital,
-//!   `MatchTransactions.ts:111-118`, n'est pas reprise). Une ligne entre dans un pointage pour
-//!   tout son montant et appartient à **un seul pointage non rompu** : un pointage ne dépasse
-//!   jamais une ligne.
+//!   **validées** du compte de trésorerie ; chaque **lien** (une ligne dans un pointage) porte un
+//!   **montant**, et la **somme signée des liens des deux côtés est égale**, sans tolérance
+//!   (décimal exact : la tolérance de 0,01 en flottant de Bigcapital,
+//!   `MatchTransactions.ts:111-118`, n'est pas reprise).
+//! - **Pointage partiel** (ADR 0034, amendement du 2026-11-28) : une ligne peut se pointer en
+//!   plusieurs fois ; le montant d'un lien est non nul, du signe de la ligne, et au plus son
+//!   **résiduel** (montant moins les liens des pointages non rompus qui la citent), qui ne change
+//!   jamais de signe : un pointage ne dépasse jamais une ligne. Tryton affecte une origine de
+//!   relevé en plusieurs lignes et en calcule le reliquat (`account_statement/statement.py:1210-
+//!   1226`, `pending_amount`, repris par défaut à `:953`, contrôlé à `:605`) ; Odoo, le résiduel
+//!   d'une ligne de relevé (`account_bank_statement_line.py:286-313`,
+//!   `amount_residual`) ; OCA rapproche une ligne pour un montant borné par ce qui reste
+//!   (`account_reconcile_oca/models/account_bank_statement_line.py:209-238`, `max_amount`).
 //! - Les pointages s'**ajoutent** ; la correction est une **rupture** ajoutée, jamais une
 //!   suppression. Aucune ligne n'est modifiée : Dolibarr pose un drapeau sur la ligne
 //!   (`account.class.php:2719-2762`), Odoo réécrit les lignes de l'écriture de la ligne de
@@ -31,8 +39,9 @@
 //! Elles servent à l'audit seulement, **jamais au calcul de l'état** : un état de fin de mois
 //! établi après coup compte les pointages faits après la fin du mois.
 //!
-//! **Une ligne, un seul pointage non rompu** (ADR 0034, point 9) : une ligne pointée ne peut
-//! entrer dans un autre pointage qu'après la rupture du sien, quelles que soient les dates.
+//! **Résiduel** : une ligne entièrement pointée (résiduel nul) n'entre dans un autre pointage
+//! qu'après la rupture d'un des siens, quelles que soient les dates. Une ligne de montant nul ne
+//! se pointe pas (aucun lien de montant nul) ; elle n'est jamais un suspens.
 //!
 //! Le registre ne vérifie pas que les lignes qu'on lui confie sont validées ni qu'elles sont du
 //! même dossier : comme pour [`EcritureValidee::reconstituer`], c'est le contrat de l'appelant.
@@ -40,7 +49,7 @@
 mod etat;
 mod solde;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rust_decimal::Decimal;
 use time::Date;
@@ -49,7 +58,7 @@ use crate::compte::NumeroCompte;
 use crate::ecriture::{Ligne, Sens};
 use crate::livre::EcritureValidee;
 
-pub use etat::{EtatRapprochement, Ouverture};
+pub use etat::{EtatRapprochement, Ouverture, Suspens};
 pub use solde::{AvertissementSolde, TypeTresorerie, avertissements_solde};
 
 /// Erreurs du pointage et du rapprochement.
@@ -84,28 +93,31 @@ pub enum ErreurRapprochement {
     /// Pointage sans ligne d'écriture.
     #[error("pointage sans ligne d'écriture")]
     SansLigneComptable,
-    /// Ligne de relevé déjà dans un pointage non rompu.
-    #[error("ligne de relevé {ligne} déjà pointée (pointage {pointage})")]
-    ReleveDejaPointee {
-        /// Ligne de relevé.
-        ligne: IdLigneReleve,
-        /// Rang du pointage qui la contient.
-        pointage: u64,
-    },
-    /// Ligne d'écriture déjà dans un pointage non rompu.
-    #[error("ligne d'écriture {ligne} déjà pointée (pointage {pointage})")]
-    ComptableDejaPointee {
-        /// Ligne d'écriture.
-        ligne: IdLigneEcriture,
-        /// Rang du pointage qui la contient.
-        pointage: u64,
-    },
-    /// Les sommes signées des deux côtés diffèrent (ADR 0034, point 9).
+    /// Ligne de relevé entièrement pointée (résiduel nul).
+    #[error("ligne de relevé {0} déjà entièrement pointée")]
+    ReleveDejaPointee(IdLigneReleve),
+    /// Ligne d'écriture entièrement pointée (résiduel nul).
+    #[error("ligne d'écriture {0} déjà entièrement pointée")]
+    ComptableDejaPointee(IdLigneEcriture),
+    /// Montant d'un lien de ligne de relevé nul ou de signe contraire à la ligne (une ligne de
+    /// montant nul ne se pointe pas).
+    #[error("montant du lien de la ligne de relevé {0} invalide")]
+    ReleveMontantInvalide(IdLigneReleve),
+    /// Montant d'un lien de ligne d'écriture nul ou de signe contraire à la ligne.
+    #[error("montant du lien de la ligne d'écriture {0} invalide")]
+    ComptableMontantInvalide(IdLigneEcriture),
+    /// Montant d'un lien supérieur au résiduel de la ligne de relevé.
+    #[error("le lien dépasse le résiduel de la ligne de relevé {0}")]
+    ReleveResiduelDepasse(IdLigneReleve),
+    /// Montant d'un lien supérieur au résiduel de la ligne d'écriture.
+    #[error("le lien dépasse le résiduel de la ligne d'écriture {0}")]
+    ComptableResiduelDepasse(IdLigneEcriture),
+    /// Les sommes signées des liens des deux côtés diffèrent (ADR 0034, point 9).
     #[error("pointage déséquilibré : relevé {releve}, écritures {comptable}")]
     Desequilibre {
-        /// Somme signée des lignes de relevé.
+        /// Somme signée des liens de lignes de relevé.
         releve: Decimal,
-        /// Somme signée des lignes d'écriture.
+        /// Somme signée des liens de lignes d'écriture.
         comptable: Decimal,
     },
     /// Rang de pointage inconnu.
@@ -293,13 +305,14 @@ impl LigneComptable {
     }
 }
 
-/// Pointage : une opération, immuable une fois inscrite.
+/// Pointage : une opération, immuable une fois inscrite. Chaque ligne citée y porte le montant
+/// de son **lien** (signé comme la ligne).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pointage {
     rang: u64,
     date: Date,
-    releve: BTreeSet<IdLigneReleve>,
-    comptables: BTreeSet<IdLigneEcriture>,
+    releve: BTreeMap<IdLigneReleve, Decimal>,
+    comptables: BTreeMap<IdLigneEcriture, Decimal>,
     montant: Decimal,
 }
 
@@ -316,19 +329,31 @@ impl Pointage {
         self.date
     }
 
-    /// Lignes de relevé, dans l'ordre des identifiants.
+    /// Liens des lignes de relevé (ligne, montant signé), dans l'ordre des identifiants.
     #[must_use]
-    pub fn releve(&self) -> &BTreeSet<IdLigneReleve> {
+    pub fn releve(&self) -> &BTreeMap<IdLigneReleve, Decimal> {
         &self.releve
     }
 
-    /// Lignes d'écriture, dans l'ordre des identifiants.
+    /// Liens des lignes d'écriture (ligne, montant signé), dans l'ordre des identifiants.
     #[must_use]
-    pub fn comptables(&self) -> &BTreeSet<IdLigneEcriture> {
+    pub fn comptables(&self) -> &BTreeMap<IdLigneEcriture, Decimal> {
         &self.comptables
     }
 
-    /// Montant signé pointé (égal des deux côtés).
+    /// Vrai si une ligne au moins n'y entre que pour une partie de son montant.
+    #[must_use]
+    pub fn est_partiel(&self, registre: &RegistrePointage) -> bool {
+        self.releve
+            .iter()
+            .any(|(id, m)| registre.releve.get(id).is_some_and(|l| l.montant != *m))
+            || self
+                .comptables
+                .iter()
+                .any(|(id, m)| registre.comptables.get(id).is_some_and(|l| l.montant != *m))
+    }
+
+    /// Montant signé pointé (somme des liens, égale des deux côtés).
     #[must_use]
     pub fn montant(&self) -> Decimal {
         self.montant
@@ -370,10 +395,10 @@ pub enum Operation {
     Pointage {
         /// Date de l'opération.
         date: Date,
-        /// Lignes de relevé.
-        releve: Vec<IdLigneReleve>,
-        /// Lignes d'écriture.
-        comptables: Vec<IdLigneEcriture>,
+        /// Liens des lignes de relevé : (ligne, montant signé).
+        releve: Vec<(IdLigneReleve, Decimal)>,
+        /// Liens des lignes d'écriture : (ligne, montant signé).
+        comptables: Vec<(IdLigneEcriture, Decimal)>,
     },
     /// Rupture d'un pointage.
     Rupture {
@@ -476,35 +501,95 @@ impl RegistrePointage {
         self.ruptures.get(&pointage)
     }
 
-    /// Pointage non rompu qui contient la ligne de relevé, s'il y en a un.
+    /// Pointages non rompus qui citent la ligne de relevé, par rang.
     #[must_use]
-    pub fn pointage_releve(&self, id: IdLigneReleve) -> Option<&Pointage> {
-        self.non_rompu(self.index_releve.get(&id))
+    pub fn pointages_releve(&self, id: IdLigneReleve) -> Vec<&Pointage> {
+        self.actifs(self.index_releve.get(&id))
     }
 
-    /// Pointage non rompu qui contient la ligne d'écriture, s'il y en a un.
+    /// Pointages non rompus qui citent la ligne d'écriture, par rang.
     #[must_use]
-    pub fn pointage_comptable(&self, id: IdLigneEcriture) -> Option<&Pointage> {
-        self.non_rompu(self.index_comptables.get(&id))
+    pub fn pointages_comptable(&self, id: IdLigneEcriture) -> Vec<&Pointage> {
+        self.actifs(self.index_comptables.get(&id))
     }
 
-    fn non_rompu(&self, rangs: Option<&Vec<u64>>) -> Option<&Pointage> {
-        rangs?
-            .iter()
+    fn actifs(&self, rangs: Option<&Vec<u64>>) -> Vec<&Pointage> {
+        rangs
+            .into_iter()
+            .flatten()
             .filter(|r| !self.ruptures.contains_key(r))
-            .find_map(|r| self.pointages.get(r))
+            .filter_map(|r| self.pointages.get(r))
+            .collect()
     }
 
-    /// Pointe des lignes de relevé avec des lignes d'écriture du compte (N-N) : les sommes
-    /// signées des deux côtés doivent être égales. L'ordre des sélections est indifférent.
+    /// Résiduel d'une ligne de relevé : son montant moins les liens des pointages non rompus qui
+    /// la citent (nul, ou du signe de la ligne) ; `None` si la ligne est inconnue.
+    #[must_use]
+    pub fn residuel_releve(&self, id: IdLigneReleve) -> Option<Decimal> {
+        let ligne = self.releve.get(&id)?;
+        let lie: Decimal = self
+            .pointages_releve(id)
+            .iter()
+            .filter_map(|p| p.releve.get(&id))
+            .sum();
+        Some(ligne.montant - lie)
+    }
+
+    /// Résiduel d'une ligne d'écriture (même définition) ; `None` si la ligne est inconnue.
+    #[must_use]
+    pub fn residuel_comptable(&self, id: IdLigneEcriture) -> Option<Decimal> {
+        let ligne = self.comptables.get(&id)?;
+        let lie: Decimal = self
+            .pointages_comptable(id)
+            .iter()
+            .filter_map(|p| p.comptables.get(&id))
+            .sum();
+        Some(ligne.montant - lie)
+    }
+
+    /// Pointe des lignes de relevé avec des lignes d'écriture du compte (N-N), chacune pour
+    /// **tout son résiduel** : les sommes signées des deux côtés doivent être égales. L'ordre
+    /// des sélections est indifférent.
     ///
     /// # Errors
-    /// Sélection vide d'un côté, ligne inconnue ou en double, ligne déjà dans un pointage non rompu,
-    /// sommes différentes ([`ErreurRapprochement::Desequilibre`]), dépassement de capacité.
+    /// Ceux de [`Self::pointer_partiel`] ; une ligne de montant nul a un montant de lien invalide.
     pub fn pointer(
         &mut self,
         releve: &[IdLigneReleve],
         comptables: &[IdLigneEcriture],
+        date: Date,
+    ) -> Result<&Pointage, ErreurRapprochement> {
+        let releve: Vec<(IdLigneReleve, Decimal)> = releve
+            .iter()
+            .map(|id| {
+                self.residuel_releve(*id)
+                    .map(|r| (*id, r))
+                    .ok_or(ErreurRapprochement::LigneReleveInconnue(*id))
+            })
+            .collect::<Result<_, _>>()?;
+        let comptables: Vec<(IdLigneEcriture, Decimal)> = comptables
+            .iter()
+            .map(|id| {
+                self.residuel_comptable(*id)
+                    .map(|r| (*id, r))
+                    .ok_or(ErreurRapprochement::LigneComptableInconnue(*id))
+            })
+            .collect::<Result<_, _>>()?;
+        self.pointer_partiel(&releve, &comptables, date)
+    }
+
+    /// Pointe des lignes avec, pour chacune, le **montant de son lien** (signé comme la ligne,
+    /// non nul, au plus son résiduel) : les sommes signées des liens des deux côtés doivent être
+    /// égales (ADR 0034, amendement du 2026-11-28 : pointage partiel).
+    ///
+    /// # Errors
+    /// Sélection vide d'un côté, ligne inconnue ou en double, montant de lien nul ou de signe
+    /// contraire, ligne entièrement pointée, lien au-delà du résiduel, sommes différentes
+    /// ([`ErreurRapprochement::Desequilibre`]), dépassement de capacité.
+    pub fn pointer_partiel(
+        &mut self,
+        releve: &[(IdLigneReleve, Decimal)],
+        comptables: &[(IdLigneEcriture, Decimal)],
         date: Date,
     ) -> Result<&Pointage, ErreurRapprochement> {
         let rang = self.prochain_rang()?;
@@ -573,8 +658,8 @@ impl RegistrePointage {
                 p.rang,
                 Operation::Pointage {
                     date: p.date,
-                    releve: p.releve.iter().copied().collect(),
-                    comptables: p.comptables.iter().copied().collect(),
+                    releve: p.releve.iter().map(|(id, m)| (*id, *m)).collect(),
+                    comptables: p.comptables.iter().map(|(id, m)| (*id, *m)).collect(),
                 },
             )
         });
@@ -604,8 +689,8 @@ impl RegistrePointage {
         &mut self,
         rang: u64,
         date: Date,
-        releve: &[IdLigneReleve],
-        comptables: &[IdLigneEcriture],
+        releve: &[(IdLigneReleve, Decimal)],
+        comptables: &[(IdLigneEcriture, Decimal)],
     ) -> Result<&Pointage, ErreurRapprochement> {
         if releve.is_empty() {
             return Err(ErreurRapprochement::SansLigneReleve);
@@ -613,41 +698,55 @@ impl RegistrePointage {
         if comptables.is_empty() {
             return Err(ErreurRapprochement::SansLigneComptable);
         }
-        let mut ids_releve = BTreeSet::new();
+        let mut liens_releve = BTreeMap::new();
         let mut total_releve = Decimal::ZERO;
-        for id in releve {
-            if !ids_releve.insert(*id) {
+        for (id, montant) in releve {
+            if liens_releve.contains_key(id) {
                 return Err(ErreurRapprochement::LigneReleveEnDouble(*id));
             }
             let ligne = self
                 .releve
                 .get(id)
                 .ok_or(ErreurRapprochement::LigneReleveInconnue(*id))?;
-            if let Some(pointage) = self.pointage_releve(*id) {
-                return Err(ErreurRapprochement::ReleveDejaPointee {
-                    ligne: *id,
-                    pointage: pointage.rang,
-                });
+            let residuel = self
+                .residuel_releve(*id)
+                .ok_or(ErreurRapprochement::LigneReleveInconnue(*id))?;
+            match controler_lien(ligne.montant, residuel, *montant) {
+                Lien::Admis => {}
+                Lien::MontantInvalide => {
+                    return Err(ErreurRapprochement::ReleveMontantInvalide(*id));
+                }
+                Lien::Soldee => return Err(ErreurRapprochement::ReleveDejaPointee(*id)),
+                Lien::Depasse => return Err(ErreurRapprochement::ReleveResiduelDepasse(*id)),
             }
-            total_releve = ajouter(total_releve, ligne.montant)?;
+            total_releve = ajouter(total_releve, *montant)?;
+            liens_releve.insert(*id, *montant);
         }
-        let mut ids_comptables = BTreeSet::new();
+        let mut liens_comptables = BTreeMap::new();
         let mut total_comptable = Decimal::ZERO;
-        for id in comptables {
-            if !ids_comptables.insert(*id) {
+        for (id, montant) in comptables {
+            if liens_comptables.contains_key(id) {
                 return Err(ErreurRapprochement::LigneComptableEnDouble(*id));
             }
             let ligne = self
                 .comptables
                 .get(id)
                 .ok_or(ErreurRapprochement::LigneComptableInconnue(*id))?;
-            if let Some(pointage) = self.pointage_comptable(*id) {
-                return Err(ErreurRapprochement::ComptableDejaPointee {
-                    ligne: *id,
-                    pointage: pointage.rang,
-                });
+            let residuel = self
+                .residuel_comptable(*id)
+                .ok_or(ErreurRapprochement::LigneComptableInconnue(*id))?;
+            match controler_lien(ligne.montant, residuel, *montant) {
+                Lien::Admis => {}
+                Lien::MontantInvalide => {
+                    return Err(ErreurRapprochement::ComptableMontantInvalide(*id));
+                }
+                Lien::Soldee => return Err(ErreurRapprochement::ComptableDejaPointee(*id)),
+                Lien::Depasse => {
+                    return Err(ErreurRapprochement::ComptableResiduelDepasse(*id));
+                }
             }
-            total_comptable = ajouter(total_comptable, ligne.montant)?;
+            total_comptable = ajouter(total_comptable, *montant)?;
+            liens_comptables.insert(*id, *montant);
         }
         if total_releve != total_comptable {
             return Err(ErreurRapprochement::Desequilibre {
@@ -655,18 +754,18 @@ impl RegistrePointage {
                 comptable: total_comptable,
             });
         }
-        for id in &ids_releve {
+        for id in liens_releve.keys() {
             self.index_releve.entry(*id).or_default().push(rang);
         }
-        for id in &ids_comptables {
+        for id in liens_comptables.keys() {
             self.index_comptables.entry(*id).or_default().push(rang);
         }
         self.dernier_rang = rang;
         Ok(self.pointages.entry(rang).or_insert(Pointage {
             rang,
             date,
-            releve: ids_releve,
-            comptables: ids_comptables,
+            releve: liens_releve,
+            comptables: liens_comptables,
             montant: total_releve,
         }))
     }
@@ -689,6 +788,31 @@ impl RegistrePointage {
             pointage,
             date,
         }))
+    }
+}
+
+/// Issue du contrôle d'un lien.
+enum Lien {
+    Admis,
+    MontantInvalide,
+    Soldee,
+    Depasse,
+}
+
+/// Contrôle d'un lien de montant `montant` sur une ligne de montant `ligne` et de résiduel
+/// `residuel` (nul ou du signe de la ligne) : ligne non nulle et non soldée, lien non nul, du
+/// signe de la ligne, au plus le résiduel.
+fn controler_lien(ligne: Decimal, residuel: Decimal, montant: Decimal) -> Lien {
+    if ligne.is_zero() {
+        Lien::MontantInvalide
+    } else if residuel.is_zero() {
+        Lien::Soldee
+    } else if montant.is_zero() || montant.is_sign_negative() != ligne.is_sign_negative() {
+        Lien::MontantInvalide
+    } else if montant.abs() > residuel.abs() {
+        Lien::Depasse
+    } else {
+        Lien::Admis
     }
 }
 
