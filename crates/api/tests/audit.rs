@@ -1114,6 +1114,7 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 assert!(r.statut.is_success(), "{}", r.texte());
             }
             appeler_route(&routeur, route, &chemin, Some(c.administrateur)).await
+        } else if route.cas_usage
             == CasUsage::Lettrage(api::serveur::routes::lettrage::Cas::Appliquer)
         {
             // Application automatique (PR 9b ; autorisée par la route de paramétrage, qui la
