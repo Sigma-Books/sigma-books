@@ -119,6 +119,9 @@ pub struct Reglages {
     /// Relevés importés (L3-22, ADR 0034 point 6) : limites des fichiers et des profils, passées
     /// à `formats` (valeurs initiales de l'ADR, ajustables par l'instance).
     pub releves: routes::releves::ReglagesReleves,
+    /// Lettrage automatique (L3-19, ADR 0032 point 7) : budget d'évaluations par page, lignes
+    /// ouvertes par page, longueur minimale d'une référence.
+    pub lettrage: routes::lettrage::ReglagesLettrage,
 }
 
 impl Reglages {
@@ -148,6 +151,7 @@ impl Reglages {
             facteurs: facteurs::ReglagesFacteurs::default(),
             editions_ecritures_max: crate::base::editions::ECRITURES_MAX,
             releves: routes::releves::ReglagesReleves::default(),
+            lettrage: routes::lettrage::ReglagesLettrage::default(),
         }
     }
 }

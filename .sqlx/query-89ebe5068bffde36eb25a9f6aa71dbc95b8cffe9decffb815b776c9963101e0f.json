@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT debut, fin FROM exercice WHERE cabinet_id = $1 AND dossier_id = $2 AND statut = 'cloture' ORDER BY debut",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "debut",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "exercice",
+            "name": "debut"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "fin",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "exercice",
+            "name": "fin"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "89ebe5068bffde36eb25a9f6aa71dbc95b8cffe9decffb815b776c9963101e0f"
+}

@@ -6,7 +6,7 @@
 //! celles de `compta_core::lettrage` ; ce module ne fait que lire et écrire, filtré par le
 //! cabinet et le dossier du contexte en plus de la RLS (ADR 0011).
 
-use time::OffsetDateTime;
+use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
 use super::super::brouillard::{DeviseStockee, decimal_canonique};
@@ -98,6 +98,43 @@ pub async fn inserer_regles(
     .execute(tx.connexion())
     .await?;
     Ok(())
+}
+
+/// Prend la ligne du dossier du contexte `FOR SHARE` jusqu'à la fin de la transaction : la
+/// publication d'un paramétrage (`FOR NO KEY UPDATE`, `pieces::base::verrouiller_dossier`) attend.
+/// `false` si le dossier est absent.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn partager_dossier(tx: &mut TransactionTenant) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query_scalar!(
+        "SELECT id FROM dossier WHERE cabinet_id = $1 AND id = $2 FOR SHARE",
+        cabinet,
+        dossier,
+    )
+    .fetch_optional(tx.connexion())
+    .await?
+    .is_some())
+}
+
+/// Bornes (début, fin) des exercices clos du dossier du contexte.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn exercices_clos(tx: &mut TransactionTenant) -> Result<Vec<(Date, Date)>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query!(
+        "SELECT debut, fin FROM exercice \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND statut = 'cloture' ORDER BY debut",
+        cabinet,
+        dossier,
+    )
+    .fetch_all(tx.connexion())
+    .await?
+    .into_iter()
+    .map(|e| (e.debut, e.fin))
+    .collect())
 }
 
 // --- Lignes ouvertes d'un compte ----------------------------------------------------------------

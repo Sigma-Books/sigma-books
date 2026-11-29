@@ -10,7 +10,8 @@
 //! - **Référence d'une ligne** : le libellé de son écriture (choix Sigma : une écriture validée
 //!   n'a pas d'autre texte libre ; OCA compare la référence du relevé à `payment_reference`, `ref`
 //!   et `name` de l'écriture, `account_reconcile_oca/models/account_bank_statement_line.py:1040-
-//!   1057`). Le crate pur la normalise et écarte les références de moins de trois caractères.
+//!   1057`). Le crate pur la normalise et écarte les références trop courtes (réglage
+//!   d'instance `reference_min`, 3 caractères par défaut).
 //! - **Montant exact** et **combinaison** : choix Sigma (spec §10.1) ; aucun moteur n'apparie
 //!   par montant exact (le `COUNT(*) = 1` d'OCA, `:1059`, porte sur la référence).
 //!
@@ -34,17 +35,22 @@
 //!   2491`), qui applique les suggestions sans les montrer.
 //!
 //! # Verrous (ADR 0032 point 8)
-//! Compte puis tiers `FOR SHARE` (rang 3 : tiers bruts du groupe **et** tiers résolus, si bien
-//! qu'aucune fusion ne change un groupe pendant le calcul), puis compteur du compte (rang 7).
-//! La résolution est relue après les verrous : changée, la demande est refusée (409
-//! `lettrage_proposition_perimee`).
+//! L'application **calcule d'abord, sans verrou** (lecture seule : le budget de la page n'est
+//! jamais dépensé sous un verrou), puis prend le dossier `FOR SHARE` (le paramétrage, publié sous
+//! `FOR NO KEY UPDATE`, est relu et doit être inchangé), le compte puis les tiers `FOR SHARE`
+//! (rang 3 : tiers bruts **et** résolus, si bien qu'aucune fusion ne change un groupe), puis le
+//! compteur du compte (rang 7). Sous les verrous, chaque groupe est **revalidé** : résolution et
+//! tiers rattachés relus, lignes ouvertes, résiduels et échéances identiques au calcul (sinon la
+//! proposition est écartée, `perimees`). Une proposition dont une ligne est dans un exercice clos
+//! n'est jamais appliquée (le lettrage serait définitif, ADR 0032 amendement du 2026-11-29) : elle
+//! reste proposée avec l'avertissement `lettrage_non_rompable`.
 //!
 //! # Pagination (F2.16)
 //! Par groupes (tiers résolus) : `apres=<tiers>|aucun` (le groupe sans tiers vient d'abord),
 //! `limite` de 1 à 500 (100 par défaut), ou `tiers=<id>` pour un seul groupe ; au plus
-//! [`BUDGET_PAGE`] évaluations par règle et par page (la page est raccourcie, le curseur
-//! `suivant` reprend) et [`LIGNES_OUVERTES_MAX`] lignes ouvertes (409
-//! `lettrage_trop_volumineux`).
+//! `budget_page` évaluations par règle et par page (la page est raccourcie, le curseur `suivant`
+//! reprend) et `lignes_ouvertes_max` lignes ouvertes (409 `lettrage_trop_volumineux`) : réglages
+//! d'instance [`ReglagesLettrage`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,6 +60,7 @@ use axum::response::IntoResponse;
 use compta_core::{
     Bornes, DeviseTenue, IdLigne, NumeroCompte, Origine, Proposition, Propositions, Regle,
 };
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::Date;
 use uuid::Uuid;
@@ -80,13 +87,35 @@ pub const VERSIONS_MAX: i32 = 100;
 pub const GROUPES_DEFAUT: usize = 100;
 /// Groupes au plus par page.
 pub const GROUPES_MAX: usize = 500;
-/// Lignes ouvertes au plus examinées par page (F2.16).
-pub const LIGNES_OUVERTES_MAX: usize = 20_000;
-/// Évaluations au plus par règle et par page (F2.16) : une page compte au plus
-/// `BUDGET_PAGE / budget` groupes, chaque groupe gardant tout son budget (le résultat d'un groupe
-/// ne dépend donc pas de la page). Mesure : 100 000 évaluations épuisées en 0,16 s (build de
-/// débogage) ; avec le budget par défaut, 100 groupes par page au plus.
-pub const BUDGET_PAGE: u64 = 10_000_000;
+
+/// Réglages d'instance du lettrage automatique (`Reglages::lettrage`), ajustables comme les
+/// autres limites de l'instance ; les valeurs par défaut sont documentées sur [`Default`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReglagesLettrage {
+    /// Évaluations au plus par règle et par page (F2.16) : une page compte au plus
+    /// `budget_page / budget` groupes, chaque groupe gardant tout son budget (le résultat d'un
+    /// groupe ne dépend donc pas de la page).
+    pub budget_page: u64,
+    /// Lignes ouvertes au plus examinées par page (F2.16) ; au-delà, 409
+    /// `lettrage_trop_volumineux`.
+    pub lignes_ouvertes_max: usize,
+    /// Longueur minimale d'une référence (libellé normalisé) pour la règle 1, en caractères
+    /// (`compta_core::Bornes::avec_reference_min`).
+    pub reference_min: usize,
+}
+
+impl Default for ReglagesLettrage {
+    /// 10 000 000 évaluations par page (100 groupes au budget par défaut ; mesure : 100 000
+    /// évaluations épuisées en 0,05 à 0,16 s en build de débogage), 20 000 lignes ouvertes par
+    /// page, références de 3 caractères au moins (`compta_core::lettrage::REFERENCE_LONGUEUR_MIN`).
+    fn default() -> Self {
+        Self {
+            budget_page: 10_000_000,
+            lignes_ouvertes_max: 20_000,
+            reference_min: compta_core::lettrage::REFERENCE_LONGUEUR_MIN,
+        }
+    }
+}
 
 // --- Paramétrage ------------------------------------------------------------------------------
 
@@ -109,10 +138,18 @@ impl Regles {
         application_automatique: false,
     };
 
-    /// Groupes au plus par page pour ce budget ([`BUDGET_PAGE`]), au moins un.
-    fn groupes_par_page(&self, demandes: usize) -> usize {
-        let plafond = usize::try_from(BUDGET_PAGE / self.bornes.budget()).unwrap_or(usize::MAX);
+    /// Groupes au plus par page pour ce budget (réglage `budget_page`), au moins un.
+    fn groupes_par_page(&self, demandes: usize, reglages: &ReglagesLettrage) -> usize {
+        let plafond =
+            usize::try_from(reglages.budget_page / self.bornes.budget()).unwrap_or(usize::MAX);
         demandes.min(plafond).max(1)
+    }
+
+    /// Bornes du calcul : celles du dossier, et la longueur minimale de référence de l'instance.
+    fn bornes_du_calcul(&self, reglages: &ReglagesLettrage) -> Result<Bornes, ErreurApi> {
+        self.bornes
+            .avec_reference_min(reglages.reference_min)
+            .map_err(|_| donnee())
     }
 
     /// Bornes admises : au plus les valeurs initiales de l'ADR (le dossier peut les abaisser).
@@ -325,10 +362,11 @@ async fn ouvertes(
     compte_id: Uuid,
     tiers: &[Uuid],
     sans_tiers: bool,
+    max: usize,
 ) -> Result<(Vec<LigneLue>, BTreeMap<RefLigne, String>), ErreurApi> {
-    let borne = i64::try_from(LIGNES_OUVERTES_MAX + 1).map_err(|_| donnee())?;
+    let borne = i64::try_from(max.saturating_add(1)).map_err(|_| donnee())?;
     let lues = base_auto::lignes_ouvertes(tx, compte_id, tiers, sans_tiers, borne).await?;
-    if lues.len() > LIGNES_OUVERTES_MAX {
+    if lues.len() > max {
         return Err(trop_volumineux());
     }
     let references = lues
@@ -345,13 +383,21 @@ pub(super) async fn lignes_du_groupe(
     g: &Groupe,
     compte_id: Uuid,
     lues: Vec<LigneLue>,
+    reglages: &ReglagesLettrage,
 ) -> Result<(Vec<LigneLue>, BTreeMap<RefLigne, String>), ErreurApi> {
     if let Some(r) = g.resolu
         && tiers_rattaches(tx, r).await? != g.bruts
     {
         return Err(perimee());
     }
-    let (groupe, references) = ouvertes(tx, compte_id, &g.bruts, g.resolu.is_none()).await?;
+    let (groupe, references) = ouvertes(
+        tx,
+        compte_id,
+        &g.bruts,
+        g.resolu.is_none(),
+        reglages.lignes_ouvertes_max,
+    )
+    .await?;
     let mut lignes: BTreeMap<RefLigne, LigneLue> =
         lues.into_iter().map(|l| (l.reference(), l)).collect();
     for l in groupe {
@@ -371,13 +417,15 @@ async fn calculer(charge: Charge, bornes: Bornes) -> Result<(Charge, Proposition
 }
 
 /// La sélection (triée) est-elle une proposition des règles du dossier, recalculée sous les
-/// verrous ? Rend le registre pour l'inscription.
+/// verrous ? Rend le registre pour l'inscription. Un seul groupe : au plus trois fois le budget
+/// du dossier (0,05 à 0,16 s mesurées en build de débogage pour un budget épuisé).
 pub(super) async fn verifier_proposition(
     charge: Charge,
     g: &Groupe,
     selection: &[IdLigne],
+    reglages: &ReglagesLettrage,
 ) -> Result<Charge, ErreurApi> {
-    let (charge, propositions) = calculer(charge, g.regles.bornes).await?;
+    let (charge, propositions) = calculer(charge, g.regles.bornes_du_calcul(reglages)?).await?;
     let mut voulue = selection.to_vec();
     voulue.sort_unstable();
     if g.regles
@@ -533,20 +581,114 @@ async fn selection(
     Ok(Selection { groupes, suivant })
 }
 
-/// Registre des lignes ouvertes des groupes de la page, rebâti avec échéances et références.
-async fn charger_page(
+/// Registre rebâti des lignes ouvertes des tiers `bruts` (et sans tiers si `sans_tiers`), avec
+/// échéances effectives au jour `date` et références ; rend aussi les échéances (empreinte).
+#[allow(clippy::too_many_arguments)]
+async fn charger_lignes(
     tx: &mut TransactionTenant,
     tenue: DeviseTenue,
     numero: &NumeroCompte,
     compte_id: Uuid,
-    sel: &Selection,
+    bruts: &[Uuid],
+    sans_tiers: bool,
     date: Date,
-) -> Result<Charge, ErreurApi> {
-    let (lignes, references) =
-        ouvertes(tx, compte_id, &sel.bruts(), sel.groupes.contains_key(&None)).await?;
+    reglages: &ReglagesLettrage,
+) -> Result<(Charge, BTreeMap<RefLigne, Date>), ErreurApi> {
+    let (lignes, references) = ouvertes(
+        tx,
+        compte_id,
+        bruts,
+        sans_tiers,
+        reglages.lignes_ouvertes_max,
+    )
+    .await?;
     let echeances = echeances_effectives(tx, &lignes, date).await?;
     let lue = lire_charge(tx, compte_id, lignes).await?;
-    rebatir_avec_references(lue, tenue, numero, &echeances, &references)
+    let charge = rebatir_avec_references(lue, tenue, numero, &echeances, &references)?;
+    Ok((charge, echeances))
+}
+
+/// Empreinte des groupes d'un registre : pour chaque tiers résolu, ses lignes ouvertes avec leur
+/// résiduel et leur échéance effective. Deux registres de même empreinte pour un groupe donnent
+/// les mêmes propositions pour ce groupe (calcul déterministe, références immuables).
+type Empreinte = BTreeMap<Option<String>, Vec<(RefLigne, Decimal, Option<Date>)>>;
+
+fn empreinte(
+    charge: &Charge,
+    echeances: &BTreeMap<RefLigne, Date>,
+) -> Result<Empreinte, ErreurApi> {
+    let mut e = Empreinte::new();
+    for l in charge.registre.lignes() {
+        let residuel = charge.registre.residuel(l.id()).ok_or_else(donnee)?;
+        if residuel > Decimal::ZERO {
+            let r = charge.reference(l.id())?;
+            e.entry(l.tiers().map(ToString::to_string))
+                .or_default()
+                .push((r, residuel, echeances.get(&r).copied()));
+        }
+    }
+    Ok(e)
+}
+
+/// Exercices clos du dossier : une proposition qui touche une de leurs lignes donnerait un
+/// lettrage qu'on ne peut plus rompre (ADR 0032, amendement du 2026-11-29 du point 5).
+fn non_rompable(
+    charge: &Charge,
+    p: &Proposition,
+    clos: &[(Date, Date)],
+) -> Result<bool, ErreurApi> {
+    for id in p.lignes() {
+        let r = charge.reference(*id)?;
+        let date = charge.lignes.get(&r).map(|l| l.date).ok_or_else(donnee)?;
+        if clos
+            .iter()
+            .any(|(debut, fin)| *debut <= date && date <= *fin)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Calcul d'une page, **sans verrou** (lecture seule) : sélection des groupes, registre, échéances
+/// et propositions.
+struct Calcul {
+    sel: Selection,
+    charge: Charge,
+    echeances: BTreeMap<RefLigne, Date>,
+    propositions: Propositions,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn calculer_page(
+    tx: &mut TransactionTenant,
+    tenue: DeviseTenue,
+    numero: &NumeroCompte,
+    compte_id: Uuid,
+    p: Page,
+    regles: &Regles,
+    date: Date,
+    reglages: &ReglagesLettrage,
+) -> Result<Calcul, ErreurApi> {
+    let sel = selection(tx, compte_id, p).await?;
+    let (charge, echeances) = charger_lignes(
+        tx,
+        tenue,
+        numero,
+        compte_id,
+        &sel.bruts(),
+        sel.groupes.contains_key(&None),
+        date,
+        reglages,
+    )
+    .await?;
+    let (charge, propositions) = calculer(charge, regles.bornes_du_calcul(reglages)?).await?;
+    Ok(Calcul {
+        sel,
+        charge,
+        echeances,
+        propositions,
+    })
 }
 
 /// Compte lettrable du chemin : 404 s'il est absent du dossier, 422 s'il n'est pas lettrable.
@@ -579,6 +721,9 @@ struct VueProposition {
     tiers: Option<String>,
     lignes: Vec<VueRefLigne>,
     liens: Vec<VueLien>,
+    /// `lettrage_non_rompable` si une ligne est dans un exercice clos : jamais appliquée
+    /// automatiquement, seulement validée à la main.
+    avertissements: Vec<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -620,8 +765,17 @@ fn refs(charge: &Charge, ids: &[IdLigne]) -> Result<Vec<VueRefLigne>, ErreurApi>
         .collect()
 }
 
-fn vue_proposition(charge: &Charge, p: &Proposition) -> Result<VueProposition, ErreurApi> {
+fn vue_proposition(
+    charge: &Charge,
+    p: &Proposition,
+    clos: &[(Date, Date)],
+) -> Result<VueProposition, ErreurApi> {
     Ok(VueProposition {
+        avertissements: if non_rompable(charge, p, clos)? {
+            vec!["lettrage_non_rompable"]
+        } else {
+            Vec::new()
+        },
         regle: nom_regle(p.regle()),
         tiers: p.tiers().map(ToString::to_string),
         lignes: refs(charge, p.lignes())?,
@@ -650,11 +804,16 @@ pub(super) async fn proposer(
     let (compte_id, numero) = compte_du_chemin(tx, requete).await?;
     let tenue = dossier.contexte().tenue()?;
     let regles = regles_du_dossier(tx).await?;
-    p.limite = regles.groupes_par_page(p.limite);
-    let sel = selection(tx, compte_id, p).await?;
+    let reglages = requete.lettrage;
+    p.limite = regles.groupes_par_page(p.limite, reglages);
     let date = super::jour_du_dossier(dossier, requete)?;
-    let charge = charger_page(tx, tenue, &numero, compte_id, &sel, date).await?;
-    let (charge, propositions) = calculer(charge, regles.bornes).await?;
+    let Calcul {
+        sel,
+        charge,
+        propositions,
+        ..
+    } = calculer_page(tx, tenue, &numero, compte_id, p, &regles, date, reglages).await?;
+    let clos = base_auto::exercices_clos(tx).await?;
     let vue = VuePropositions {
         compte: VueReferenceCompte {
             id: compte_id.to_string(),
@@ -663,7 +822,7 @@ pub(super) async fn proposer(
         version_regles: regles.version,
         propositions: regles
             .retenues(&propositions)
-            .map(|x| vue_proposition(&charge, x))
+            .map(|x| vue_proposition(&charge, x, &clos))
             .collect::<Result<_, _>>()?,
         ambiguites: propositions
             .ambiguites()
@@ -737,11 +896,17 @@ struct VueApplication {
     date: String,
     origine: &'static str,
     lettrages: Vec<VueLettrageAutomatique>,
+    /// Propositions écartées : une ligne dans un exercice clos (lettrage non rompable, à
+    /// valider à la main).
+    non_rompables: usize,
+    /// Propositions écartées : leur groupe a changé entre le calcul et les verrous.
+    perimees: usize,
     suivant: Option<String>,
 }
 
 /// `POST …/lettrage/comptes/{compte}/application` : inscrit chaque proposition de la page,
 /// origine `automatique`, si le paramètre du dossier l'autorise.
+#[allow(clippy::too_many_lines)]
 pub(super) async fn appliquer(
     tx: &mut TransactionTenant,
     dossier: &DossierAutorise,
@@ -756,32 +921,79 @@ pub(super) async fn appliquer(
     let mut p = page_du_corps(&c)?;
     let (compte_id, numero) = compte_du_chemin(tx, requete).await?;
     let tenue = dossier.contexte().tenue()?;
+    let reglages = requete.lettrage;
     let regles = regles_du_dossier(tx).await?;
     if !regles.application_automatique {
         return Err(conflit(MotifConflit::LettrageAutomatiqueDesactive));
     }
-    p.limite = regles.groupes_par_page(p.limite);
-    let sel = selection(tx, compte_id, p).await?;
+    p.limite = regles.groupes_par_page(p.limite, reglages);
+    let date = super::jour_du_dossier(dossier, requete)?;
 
-    // Verrous : compte puis tiers `FOR SHARE` (rang 3), compteur (rang 7) ; puis la résolution
-    // des tiers de la page est relue : changée entre-temps, la page est périmée.
+    // 1. Calcul **avant** les verrous (lecture seule) : le budget de la page n'est jamais
+    // dépensé sous un verrou.
+    let calcul = calculer_page(tx, tenue, &numero, compte_id, p, &regles, date, reglages).await?;
+    let avant = empreinte(&calcul.charge, &calcul.echeances)?;
+    let clos = base_auto::exercices_clos(tx).await?;
+
+    // 2. Verrous : dossier `FOR SHARE` (le paramétrage, publié sous `FOR NO KEY UPDATE`, ne
+    // change plus), compte puis tiers bruts et résolus `FOR SHARE` (rang 3), compteur (rang 7).
+    if !base_auto::partager_dossier(tx).await? {
+        return Err(ErreurApi::Introuvable);
+    }
+    let sous_verrou = regles_du_dossier(tx).await?;
+    if !sous_verrou.application_automatique {
+        return Err(conflit(MotifConflit::LettrageAutomatiqueDesactive));
+    }
+    if sous_verrou != regles {
+        return Err(perimee());
+    }
+    let sel = &calcul.sel;
     verrouiller_comptes_et_tiers(tx, &[numero.to_string()], &sel.a_verrouiller()).await?;
     let mut compteur = base::verrouiller_compteur(tx, compte_id).await?;
+
+    // 3. Relecture sous les verrous, comme la proposition validée (`lignes_du_groupe`) :
+    // résolution des tiers, tiers rattachés, lignes ouvertes, résiduels et échéances.
     let relus = tiers_resolus(tx, &sel.bruts()).await?;
     for (resolu, bruts) in &sel.groupes {
         if bruts.iter().any(|b| relus.get(b) != resolu.as_ref()) {
             return Err(perimee());
         }
     }
-    let date = super::jour_du_dossier(dossier, requete)?;
-    let charge = charger_page(tx, tenue, &numero, compte_id, &sel, date).await?;
+    let mut bruts: BTreeSet<Uuid> = sel.bruts().into_iter().collect();
+    for r in sel.groupes.keys().flatten() {
+        bruts.extend(tiers_rattaches(tx, *r).await?);
+    }
+    let bruts: Vec<Uuid> = bruts.into_iter().collect();
+    let (mut charge, echeances) = charger_lignes(
+        tx,
+        tenue,
+        &numero,
+        compte_id,
+        &bruts,
+        sel.groupes.contains_key(&None),
+        date,
+        reglages,
+    )
+    .await?;
     controler_compteur(&compteur, &charge)?;
-    let (mut charge, propositions) = calculer(charge, regles.bornes).await?;
+    let apres = empreinte(&charge, &echeances)?;
 
+    // 4. Chaque proposition dont le groupe est inchangé (mêmes lignes ouvertes, résiduels et
+    // échéances : même calcul) est inscrite par la fonction du lettrage manuel ; celles qui
+    // touchent un exercice clos restent à valider à la main.
     let instant = requete.horloge.maintenant();
-    let mut lettrages = Vec::new();
-    let mut traces = Vec::new();
-    for x in regles.retenues(&propositions) {
+    let (mut lettrages, mut traces) = (Vec::new(), Vec::new());
+    let (mut non_rompables, mut perimees) = (0, 0);
+    for x in regles.retenues(&calcul.propositions) {
+        let groupe = x.tiers().map(ToString::to_string);
+        if avant.get(&groupe) != apres.get(&groupe) {
+            perimees += 1;
+            continue;
+        }
+        if non_rompable(&calcul.charge, x, &clos)? {
+            non_rompables += 1;
+            continue;
+        }
         let mut inscrit = super::inscrire(
             tx,
             dossier,
@@ -825,6 +1037,10 @@ pub(super) async fn appliquer(
     resume
         .donnees
         .push(("lettrages", lettrages.len().to_string()));
+    resume
+        .donnees
+        .push(("non_rompables", non_rompables.to_string()));
+    resume.donnees.push(("perimees", perimees.to_string()));
     traces.push(resume);
     let vue = VueApplication {
         compte: VueReferenceCompte {
@@ -835,7 +1051,9 @@ pub(super) async fn appliquer(
         date: interne::date(date),
         origine: nom_origine(Origine::Automatique),
         lettrages,
-        suivant: sel.suivant,
+        non_rompables,
+        perimees,
+        suivant: calcul.sel.suivant.clone(),
     };
     Ok(Resultat {
         reponse: (StatusCode::OK, Json(vue)).into_response(),
@@ -895,13 +1113,14 @@ mod tests {
             assert!(Regles::bornes(l, b).is_none(), "{l} {b}");
         }
         const { assert!(!Regles::PAR_DEFAUT.application_automatique) };
-        assert_eq!(Regles::PAR_DEFAUT.groupes_par_page(500), 100);
-        assert_eq!(Regles::PAR_DEFAUT.groupes_par_page(7), 7);
+        let r = ReglagesLettrage::default();
+        assert_eq!(Regles::PAR_DEFAUT.groupes_par_page(500, &r), 100);
+        assert_eq!(Regles::PAR_DEFAUT.groupes_par_page(7, &r), 7);
         let econome = Regles {
             bornes: Bornes::nouvelles(6, 1_000).unwrap(),
             ..Regles::PAR_DEFAUT
         };
-        assert_eq!(econome.groupes_par_page(500), 500);
+        assert_eq!(econome.groupes_par_page(500, &r), 500);
         assert_eq!(Regles::depuis(None), Ok(Regles::PAR_DEFAUT));
     }
 }

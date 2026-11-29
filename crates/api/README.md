@@ -894,11 +894,19 @@ unique **réciproque**, combinaison bornée ; toujours en **proposition**, rien 
   calcul du groupe (compte, tiers résolu) sous les verrous et n'accepte qu'une proposition (409
   `lettrage_proposition_perimee`) ; origine `proposition_validee`.
 - **Application automatique** (409 `lettrage_automatique_desactive` si le dossier ne l'autorise
-  pas) : chaque proposition de la page est inscrite par la fonction du lettrage manuel
+  pas) : calcul **avant** les verrous, puis dossier `FOR SHARE` (paramétrage relu), compte et
+  tiers bruts et résolus `FOR SHARE`, compteur ; chaque groupe est revalidé sous les verrous
+  (lignes ouvertes, résiduels, échéances, tiers rattachés ; changé : écarté, `perimees`) ; une
+  proposition touchant un exercice clos n'est jamais appliquée (`non_rompables`, avertissement
+  `lettrage_non_rompable` dans les propositions). Inscription par la fonction du lettrage manuel
   (`routes::lettrage::inscrire`), origine `automatique`, sans auteur (acteur `systeme`) ; l'audit
-  garde l'utilisateur qui l'a déclenchée.
-- **Verrous** : compte puis tiers bruts **et** résolus `FOR SHARE`, puis compteur ; résolution
-  relue après les verrous (changée : 409 `lettrage_proposition_perimee`).
+  garde le déclencheur.
+- **Verrous** (proposition validée) : compte puis tiers bruts **et** résolus `FOR SHARE`, puis
+  compteur ; tiers rattachés relus après les verrous (changés : 409
+  `lettrage_proposition_perimee`).
+- **Réglages d'instance** (`Reglages::lettrage`, `ReglagesLettrage`) : `budget_page`
+  (10 000 000 évaluations par règle et par page), `lignes_ouvertes_max` (20 000),
+  `reference_min` (3 caractères).
 - **Pages** (F2.16) : par groupes (tiers résolus), `apres=<tiers>|aucun`, `limite` 1 à 500 (100 ; au plus 10 000 000 / `budget` groupes),
   ou `tiers=<id>` ; au plus 20 000 lignes ouvertes par page (409 `lettrage_trop_volumineux`) ;
   calcul dans `spawn_blocking`.

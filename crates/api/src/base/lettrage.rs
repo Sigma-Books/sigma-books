@@ -106,7 +106,7 @@ pub mod automatique;
 /// ordinaire laissait le planificateur, sur des statistiques absentes ou périmées (`compte` non
 /// analysée), rescanner les 10 000 références pour chacune des 20 000 lignes du dossier, ou tout
 /// le plan comptable pour chaque ligne : 6,4 s à 13 s selon les statistiques, contre moins de
-/// 0,1 s ici dans tous les cas (test ignoré `mesure_lecture_de_10000_lignes`).
+/// 0,1 s ici (test ignoré `mesure_lecture_de_10000_lignes`).
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
@@ -116,6 +116,15 @@ pub async fn lignes(
 ) -> Result<Vec<LigneLue>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
     let (ecritures, positions) = colonnes(refs);
+    // Plan **personnalisé** à chaque appel (paramètres connus du planificateur) : le plan générique
+    // qu'adopte PostgreSQL au sixième appel d'une requête préparée s'est montré instable sur des
+    // statistiques périmées (12,9 s mesurées). Réglage local à la transaction, rétabli ensuite.
+    let mode = sqlx::query!(
+        r#"SELECT current_setting('plan_cache_mode') AS "mode!",
+                  set_config('plan_cache_mode', 'force_custom_plan', true) AS "pose!""#
+    )
+    .fetch_one(tx.connexion())
+    .await?;
     let lues = sqlx::query!(
         r#"SELECT l.ecriture_id, l.position, e.rang, e.numero, e.date_comptable,
                   c.id AS compte_id, l.compte_numero, l.sens, l.montant::text AS "montant!",
@@ -143,6 +152,9 @@ pub async fn lignes(
     )
     .fetch_all(tx.connexion())
     .await?;
+    sqlx::query!("SELECT set_config('plan_cache_mode', $1, true)", mode.mode)
+        .fetch_one(tx.connexion())
+        .await?;
     Ok(lues.into_iter().map(|l| ligne_lue!(l)).collect())
 }
 

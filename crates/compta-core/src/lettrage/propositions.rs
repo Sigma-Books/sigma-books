@@ -4,7 +4,7 @@
 //! résolu), sur les lignes au résiduel non nul triées par échéance effective (à défaut date
 //! comptable) puis rang de chaîne.
 //!
-//! 1. **Référence** : références normalisées d'au moins [`REFERENCE_LONGUEUR_MIN`] caractères,
+//! 1. **Référence** : références normalisées d'au moins [`Bornes::reference_min`] caractères,
 //!    l'une contenue dans l'autre, **résiduels égaux**, sens opposés ;
 //! 2. **Montant exact** : résiduels égaux, sens opposés ;
 //! 3. **Combinaison bornée** : plusieurs lignes d'un sens dont les résiduels somment exactement
@@ -39,10 +39,10 @@ use rust_decimal::Decimal;
 use super::{ErreurLettrage, IdLigne, Lien, RegistreLettrage};
 use crate::ecriture::{IdTiers, Sens};
 
-/// Longueur minimale (en caractères, après normalisation) d'une référence prise en compte par
-/// la règle de référence. Une référence d'un ou deux caractères (« 1 », « A2 ») est contenue
-/// dans presque toute autre et produirait de faux rapprochements ; OCA n'a pas de minimum
-/// (une référence vide y correspond à tout).
+/// Longueur minimale par défaut (en caractères, après normalisation) d'une référence prise en
+/// compte par la règle de référence ([`Bornes::avec_reference_min`] la change). Une référence
+/// d'un ou deux caractères (« 1 », « A2 ») est contenue dans presque toute autre et produirait de
+/// faux rapprochements ; OCA n'a pas de minimum (une référence vide y correspond à tout).
 pub const REFERENCE_LONGUEUR_MIN: usize = 3;
 
 /// Bornes du lettrage automatique (F2.16 : déni de service par combinaison exponentielle).
@@ -50,6 +50,7 @@ pub const REFERENCE_LONGUEUR_MIN: usize = 3;
 pub struct Bornes {
     lignes_max: usize,
     budget: u64,
+    reference_min: usize,
 }
 
 impl Bornes {
@@ -60,6 +61,7 @@ impl Bornes {
     pub const PAR_DEFAUT: Self = Self {
         lignes_max: 6,
         budget: 100_000,
+        reference_min: REFERENCE_LONGUEUR_MIN,
     };
 
     /// Bornes : `lignes_max` lignes au plus par combinaison (2 à [`Self::LIGNES_MAX_ADMIS`]),
@@ -71,7 +73,32 @@ impl Bornes {
         if !(2..=Self::LIGNES_MAX_ADMIS).contains(&lignes_max) || budget == 0 {
             return Err(ErreurLettrage::BornesInvalides);
         }
-        Ok(Self { lignes_max, budget })
+        Ok(Self {
+            lignes_max,
+            budget,
+            reference_min: REFERENCE_LONGUEUR_MIN,
+        })
+    }
+
+    /// Mêmes bornes, longueur minimale d'une référence `n` (au moins 1 : une référence vide ne
+    /// correspond jamais).
+    ///
+    /// # Errors
+    /// [`ErreurLettrage::BornesInvalides`] si `n` est nul.
+    pub fn avec_reference_min(self, n: usize) -> Result<Self, ErreurLettrage> {
+        if n == 0 {
+            return Err(ErreurLettrage::BornesInvalides);
+        }
+        Ok(Self {
+            reference_min: n,
+            ..self
+        })
+    }
+
+    /// Longueur minimale d'une référence, en caractères normalisés.
+    #[must_use]
+    pub fn reference_min(&self) -> usize {
+        self.reference_min
     }
 
     /// Nombre maximal de lignes d'une combinaison (cible comprise).
@@ -268,7 +295,7 @@ impl RegistreLettrage {
                         reference: ligne
                             .reference
                             .as_deref()
-                            .filter(|r| r.chars().count() >= REFERENCE_LONGUEUR_MIN),
+                            .filter(|r| r.chars().count() >= bornes.reference_min),
                     },
                 ));
             }

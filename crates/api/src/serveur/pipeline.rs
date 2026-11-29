@@ -707,6 +707,7 @@ async fn traiter_requete(
         pieces: etat.pieces(),
         fiscal: etat.registre_fiscal(),
         releves: &etat.reglages.releves,
+        lettrage: &etat.reglages.lettrage,
     };
     let resultat = executer(route.cas_usage, &mut tx, &garde, &requete).await?;
     // Une réponse d'erreur du cas d'usage (409 d'un lot refusé, par exemple) n'écrit rien : la

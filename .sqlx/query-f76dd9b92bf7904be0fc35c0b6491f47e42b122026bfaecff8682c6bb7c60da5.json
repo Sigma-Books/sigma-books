@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT current_setting('plan_cache_mode') AS \"mode!\",\n                  set_config('plan_cache_mode', 'force_custom_plan', true) AS \"pose!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "mode!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "pose!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "f76dd9b92bf7904be0fc35c0b6491f47e42b122026bfaecff8682c6bb7c60da5"
+}

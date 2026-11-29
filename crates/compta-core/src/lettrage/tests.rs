@@ -685,6 +685,26 @@ fn reference_courte_ou_montant_different_ignores() {
 }
 
 #[test]
+fn longueur_minimale_de_reference_reglable() {
+    let r = registre([
+        ligne_complete(1, Sens::Debit, 100, None, 0, None, Some("F2")),
+        ligne_complete(2, Sens::Credit, 100, None, 1, None, Some("F2")),
+    ]);
+    // Abaissée à 2 : « F2 » compte, la règle de référence rapproche.
+    let deux = Bornes::default().avec_reference_min(2).unwrap();
+    assert_eq!(deux.reference_min(), 2);
+    assert_eq!(
+        r.proposer(&deux).propositions()[0].regle(),
+        Regle::Reference
+    );
+    assert_eq!(Bornes::default().reference_min(), 3);
+    assert_eq!(
+        Bornes::default().avec_reference_min(0),
+        Err(ErreurLettrage::BornesInvalides)
+    );
+}
+
+#[test]
 fn montant_exact_a_candidat_unique_reciproque() {
     let r = registre([
         ligne(1, Sens::Debit, 100, Some("T1"), 0),

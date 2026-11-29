@@ -51,6 +51,8 @@
 
 mod automatique;
 
+pub use automatique::ReglagesLettrage;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -617,6 +619,55 @@ async fn echeances_effectives(
     Ok(echeances)
 }
 
+/// Accès de test à [`echeances_effectives`] (comparée à [`echeances_effectives_reference`]).
+///
+/// # Errors
+/// Celles de [`echeances_effectives`].
+#[cfg(feature = "tests-postgres")]
+#[doc(hidden)]
+pub async fn echeances_effectives_pour_test(
+    tx: &mut TransactionTenant,
+    lignes: &[LigneLue],
+    date: Date,
+) -> Result<BTreeMap<RefLigne, Date>, ErreurApi> {
+    echeances_effectives(tx, lignes, date).await
+}
+
+/// Implémentation de référence de la PR 9a (une lecture par écriture,
+/// `base::echeancier::lire_ecriture`), gardée pour les tests : même résultat que
+/// [`echeances_effectives`] attendu.
+///
+/// # Errors
+/// Écriture introuvable, donnée incohérente, erreur de PostgreSQL.
+#[cfg(feature = "tests-postgres")]
+#[doc(hidden)]
+pub async fn echeances_effectives_reference(
+    tx: &mut TransactionTenant,
+    lignes: &[LigneLue],
+    date: Date,
+) -> Result<BTreeMap<RefLigne, Date>, ErreurApi> {
+    let ecritures: BTreeSet<Uuid> = lignes
+        .iter()
+        .filter(|l| l.tiers.is_some())
+        .map(|l| l.ecriture_id)
+        .collect();
+    let voulues: BTreeSet<RefLigne> = lignes.iter().map(LigneLue::reference).collect();
+    let mut echeances = BTreeMap::new();
+    for ecriture in ecritures {
+        let lue = crate::base::echeancier::lire_ecriture(tx, ecriture)
+            .await?
+            .ok_or_else(donnee)?;
+        for ligne in &lue.lignes {
+            if voulues.contains(&(ecriture, ligne.position)) {
+                let echeance =
+                    super::echeancier::echeance_de(lue.date_comptable, ligne, &lue.revisions)?;
+                echeances.insert((ecriture, ligne.position), echeance.effective(date));
+            }
+        }
+    }
+    Ok(echeances)
+}
+
 /// Le compteur relu sous verrou couvre les opérations relues ; sinon la base est incohérente.
 fn controler_compteur(compteur: &Compteur, charge: &Charge) -> Result<(), ErreurApi> {
     if charge.dernier_rang() > compteur.dernier_rang {
@@ -994,7 +1045,7 @@ async fn lettrer(
     let date = jour_du_dossier(dossier, requete)?;
     let (initiales, references) = match &groupe {
         None => (lues, BTreeMap::new()),
-        Some(g) => automatique::lignes_du_groupe(tx, g, compte_id, lues).await?,
+        Some(g) => automatique::lignes_du_groupe(tx, g, compte_id, lues, requete.lettrage).await?,
     };
     let echeances = echeances_effectives(tx, &initiales, date).await?;
     let lue = lire_charge(tx, compte_id, initiales).await?;
@@ -1009,7 +1060,7 @@ async fn lettrer(
     let (mut charge, origine) = match &groupe {
         None => (charge, Origine::Manuelle),
         Some(g) => (
-            automatique::verifier_proposition(charge, g, &selection).await?,
+            automatique::verifier_proposition(charge, g, &selection, requete.lettrage).await?,
             Origine::PropositionValidee,
         ),
     };

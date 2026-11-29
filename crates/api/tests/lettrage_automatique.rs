@@ -596,52 +596,73 @@ async fn application_et_lettrage_concurrents_se_suivent_sous_le_compteur() {
     let r = parametrer(&b, b.c.administrateur, &regles(true, true)).await;
     assert_eq!(r.statut, StatusCode::CREATED);
 
-    // 1. Application automatique et lettrage manuel de la même paire, chevauchés.
+    // 1. Lettrage manuel puis application automatique de la même paire, dans cet ordre dans la
+    // file du verrou du compte (le second ne part qu'une fois le premier observé bloqué) : le
+    // manuel passe ; l'application, calculée avant les verrous, revalide le groupe sous eux et
+    // écarte la proposition périmée.
     let f = facture(&b, "Vente concurrente", "900", t).await;
     let g = reglement(&b, "Règlement concurrent", "900", t).await;
     let paire = [f, g];
+    // Compteur du compte créé d'abord : sinon les deux attendent l'insertion du compteur par la
+    // transaction qui le tient (attente sur la transaction, sans file ordonnée).
+    let (h, _) = tenir_le_compte(&b, f).await;
+    h.confirmer().await.unwrap();
     let (h, pid) = tenir_le_compte(&b, f).await;
     let (x, y, ()) = tokio::join!(
-        appliquer(&b, b.c.collaborateur, "{}"),
         lettrer(&b, b.valideur, &paire, false),
+        async {
+            attendre_bloques(&b, pid, 1).await;
+            appliquer(&b, b.c.collaborateur, "{}").await
+        },
         async {
             attendre_bloques(&b, pid, 2).await;
             h.confirmer().await.unwrap();
         }
     );
-    assert_eq!(x.statut, StatusCode::OK, "{}", x.texte());
-    let appliques = x.json()["lettrages"].as_array().unwrap().len();
-    if y.statut == StatusCode::CREATED {
-        assert_eq!(appliques, 0);
-    } else {
-        assert_eq!(code(&y), "lettrage_ligne_soldee", "{}", y.texte());
-        assert_eq!(appliques, 1);
-    }
+    assert_eq!(x.statut, StatusCode::CREATED, "{}", x.texte());
+    assert_eq!(y.statut, StatusCode::OK, "{}", y.texte());
+    assert_eq!(y.json()["lettrages"], json!([]), "{}", y.texte());
+    assert_eq!(y.json()["perimees"], 1);
     assert_eq!(compter_lettrages(&b).await, 1);
 
-    // 2. Deux validations concurrentes de la même proposition : une seule passe.
+    // 2. Deux validations de la même proposition, dans cet ordre : la première passe, la seconde
+    // trouve les lignes soldées (contrôle du lettrage manuel, avant la proposition).
     let f = facture(&b, "Vente bis", "650", t).await;
     let g = reglement(&b, "Règlement bis", "650", t).await;
     let (paire, inverse) = ([f, g], [g, f]);
     let (h, pid) = tenir_le_compte(&b, f).await;
     let (x, y, ()) = tokio::join!(
         lettrer(&b, b.c.collaborateur, &paire, true),
-        lettrer(&b, b.valideur, &inverse, true),
+        async {
+            attendre_bloques(&b, pid, 1).await;
+            lettrer(&b, b.valideur, &inverse, true).await
+        },
         async {
             attendre_bloques(&b, pid, 2).await;
             h.confirmer().await.unwrap();
         }
     );
-    let mut statuts = [x.statut, y.statut];
-    statuts.sort();
+    assert_eq!(x.statut, StatusCode::CREATED, "{}", x.texte());
+    assert_eq!(y.statut, StatusCode::CONFLICT, "{}", y.texte());
+    assert_eq!(code(&y), "lettrage_ligne_soldee");
+    assert_eq!(compter_lettrages(&b).await, 2);
+
+    // 3. Application seule, chevauchée par un verrou tenu : elle attend puis applique.
+    let f = facture(&b, "Vente ter", "333", t).await;
+    let g = reglement(&b, "Règlement ter", "333", t).await;
+    let (h, pid) = tenir_le_compte(&b, f).await;
+    let (y, ()) = tokio::join!(appliquer(&b, b.c.collaborateur, "{}"), async {
+        attendre_bloques(&b, pid, 1).await;
+        h.confirmer().await.unwrap();
+    });
     assert_eq!(
-        statuts,
-        [StatusCode::CREATED, StatusCode::CONFLICT],
-        "{} / {}",
-        x.texte(),
+        y.json()["lettrages"].as_array().unwrap().len(),
+        1,
+        "{}",
         y.texte()
     );
-    assert_eq!(compter_lettrages(&b).await, 2);
+    let _ = g;
+    assert_eq!(compter_lettrages(&b).await, 3);
     // Aucun résiduel négatif.
     let depasses: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM ecriture_validee_ligne l WHERE l.dossier_id = $1 AND l.montant < \
@@ -727,6 +748,265 @@ async fn jeu_synthetique(b: &Banc, tiers: i32, ecritures: i32) {
     }
 }
 
+/// Lignes relues par un oracle naïf (jointure simple, super-utilisateur, filtrée par dossier),
+/// dans l'ordre (rang, position) : (écriture, position, rang, numéro, date, compte, numéro du
+/// compte, sens, montant canonique, devise, tiers).
+type LigneOracle = (
+    Uuid,
+    i16,
+    i64,
+    String,
+    time::Date,
+    Uuid,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<Uuid>,
+);
+
+async fn oracle_lignes(b: &Banc, refs: &[(Uuid, i16)]) -> Vec<LigneOracle> {
+    let (ecritures, positions): (Vec<Uuid>, Vec<i16>) = refs.iter().copied().unzip();
+    let lues: Vec<LigneOracle> = sqlx::query_as(
+        "SELECT l.ecriture_id, l.position, e.rang, e.numero, e.date_comptable, c.id, \
+                    l.compte_numero, l.sens, l.montant::text, l.devise, l.tiers_id \
+             FROM ecriture_validee_ligne l \
+             JOIN ecriture_validee e ON e.dossier_id = l.dossier_id AND e.id = l.ecriture_id \
+             JOIN compte c ON c.dossier_id = l.dossier_id AND c.numero = l.compte_numero \
+             WHERE l.dossier_id = $1 AND (l.ecriture_id, l.position) IN \
+                   (SELECT * FROM unnest($2::uuid[], $3::int2[])) \
+             ORDER BY e.rang, l.position",
+    )
+    .bind(b.c.dossier.uuid())
+    .bind(&ecritures)
+    .bind(&positions)
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap();
+    lues.into_iter()
+        .map(|mut l| {
+            l.8 = api::base::brouillard::decimal_canonique(&l.8);
+            l
+        })
+        .collect()
+}
+
+fn vers_oracle(lues: &[api::base::lettrage::LigneLue]) -> Vec<LigneOracle> {
+    lues.iter()
+        .map(|l| {
+            (
+                l.ecriture_id,
+                l.position,
+                l.rang,
+                l.numero.clone(),
+                l.date,
+                l.compte_id,
+                l.compte.clone(),
+                l.sens.clone(),
+                l.montant.clone(),
+                l.devise.as_ref().map(|d| d.code.clone()),
+                l.tiers,
+            )
+        })
+        .collect()
+}
+
+/// La lecture réécrite (`base::lettrage::lignes`) rend exactement ce que rend un oracle naïf,
+/// dans le même ordre ; les échéances effectives lues en bloc égalent celles de l'implémentation
+/// de la PR 9a (une lecture par écriture), révisions comprises.
+#[tokio::test]
+async fn lignes_et_echeances_egales_aux_implementations_de_reference() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    let s = autre_tiers(&b, "Client second").await;
+    let mut ecritures = Vec::new();
+    for (i, (sens, tiers)) in [("debit", t), ("credit", s), ("debit", s), ("credit", t)]
+        .into_iter()
+        .enumerate()
+    {
+        ecritures.push(
+            ecriture(
+                &b,
+                &format!("Écriture {i}"),
+                sens,
+                &format!("{}", 100 + i),
+                tiers,
+            )
+            .await,
+        );
+    }
+    // Une révision d'échéance sur la première écriture.
+    let nouvelle = commun::brouillard::texte_date(
+        commun::brouillard::aujourd_hui() + time::Duration::days(45),
+    );
+    let r = envoyer(
+        &b.routeur,
+        &format!(
+            "/api/cabinets/{}/dossiers/{}/echeances/{}/revisions",
+            b.c.cabinet, b.c.dossier, ecritures[0]
+        ),
+        Some(b.c.collaborateur),
+        &json!({"position": 1, "nouvelle_echeance": nouvelle, "motif": "Report accordé"})
+            .to_string(),
+        None,
+    )
+    .await;
+    assert!(r.statut.is_success(), "{}", r.texte());
+    // Une écriture d'un autre dossier, une référence inconnue, des doublons, dans le désordre.
+    let autre = banc().await;
+    let etrangere = ecriture(&autre, "Ailleurs", "debit", "5", autre.f.tiers).await;
+    let mut refs: Vec<(Uuid, i16)> = ecritures
+        .iter()
+        .rev()
+        .flat_map(|e| [(*e, 2), (*e, 1)])
+        .collect();
+    refs.extend([
+        (ecritures[1], 1),
+        (etrangere, 1),
+        (Uuid::new_v4(), 1),
+        (ecritures[2], 9),
+    ]);
+    let mut tx = ouvrir_transaction(
+        &b.env.application,
+        ContexteTenant::dossier(b.c.cabinet, b.c.dossier, b.c.administrateur),
+    )
+    .await
+    .unwrap();
+    let lues = api::base::lettrage::lignes(&mut tx, &refs).await.unwrap();
+    let oracle = oracle_lignes(&b, &refs).await;
+    assert_eq!(oracle.len(), 8);
+    assert_eq!(vers_oracle(&lues), oracle);
+    for jours in [0, 30, 90] {
+        let date = commun::brouillard::aujourd_hui() + time::Duration::days(jours);
+        let bloc =
+            api::serveur::routes::lettrage::echeances_effectives_pour_test(&mut tx, &lues, date)
+                .await
+                .unwrap();
+        let reference =
+            api::serveur::routes::lettrage::echeances_effectives_reference(&mut tx, &lues, date)
+                .await
+                .unwrap();
+        assert_eq!(bloc.len(), 4, "une échéance par ligne de tiers");
+        assert_eq!(bloc, reference, "au jour {date}");
+    }
+    tx.annuler().await.unwrap();
+}
+
+/// Une proposition dont une ligne est dans un exercice clos n'est jamais appliquée
+/// automatiquement (le lettrage ne pourrait plus être rompu) : elle reste proposée avec
+/// l'avertissement `lettrage_non_rompable` et se valide à la main.
+#[tokio::test]
+async fn application_ecarte_les_propositions_d_un_exercice_clos() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    // Paire de N (tiers fixe), par les routes.
+    let f = facture(&b, "Vente de N", "500", t).await;
+    let g = reglement(&b, "Règlement de N", "500", t).await;
+    // N+1 ouvert, paire d'un autre tiers datée dans N+1.
+    let r = envoyer(
+        &b.routeur,
+        &format!(
+            "/api/cabinets/{}/dossiers/{}/exercices/suivant",
+            b.c.cabinet, b.c.dossier
+        ),
+        Some(b.c.administrateur),
+        "{}",
+        Some(10),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let debut_suivant: time::Date = sqlx::query_scalar(
+        "SELECT debut FROM exercice WHERE dossier_id = $1 ORDER BY debut DESC LIMIT 1",
+    )
+    .bind(b.c.dossier.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    let u = autre_tiers(&b, "Client de N+1").await;
+    let mut suivantes = Vec::new();
+    for sens in ["debit", "credit"] {
+        suivantes.push(
+            commun::lettrage::ecriture_lettrable_datee(
+                &b.env.admin,
+                b.c.cabinet,
+                b.c.dossier,
+                b.c.administrateur,
+                u,
+                sens,
+                debut_suivant + time::Duration::days(10),
+            )
+            .await,
+        );
+    }
+    // N clos.
+    b.sql(&format!(
+        "UPDATE periode SET statut = 'cloturee', statut_par = '{}', statut_le = now() \
+         WHERE dossier_id = $1 AND debut < '{debut_suivant}'",
+        b.c.administrateur
+    ))
+    .await;
+    b.sql(&format!(
+        "UPDATE exercice SET statut = 'cloture' WHERE dossier_id = $1 AND debut < '{debut_suivant}'"
+    ))
+    .await;
+    let p = propositions(&b, "").await;
+    let liste = p["propositions"].as_array().unwrap();
+    assert_eq!(liste.len(), 2, "{p}");
+    let de_n = liste
+        .iter()
+        .find(|x| ecritures_de(x) == triees(&[f, g]))
+        .unwrap();
+    assert_eq!(de_n["avertissements"], json!(["lettrage_non_rompable"]));
+    let de_suivant = liste
+        .iter()
+        .find(|x| ecritures_de(x) == triees(&suivantes))
+        .unwrap();
+    assert_eq!(de_suivant["avertissements"], json!([]));
+    let r = parametrer(&b, b.c.administrateur, &regles(true, true)).await;
+    assert_eq!(r.statut, StatusCode::CREATED);
+    let r = appliquer(&b, b.c.collaborateur, "{}").await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(
+        r.json()["lettrages"].as_array().unwrap().len(),
+        1,
+        "{}",
+        r.texte()
+    );
+    assert_eq!(r.json()["non_rompables"], 1);
+    assert_eq!(compter_lettrages(&b).await, 1);
+    // À la main : accepté, averti.
+    let r = lettrer(&b, b.c.collaborateur, &[f, g], true).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert_eq!(r.json()["avertissements"], json!(["lettrage_non_rompable"]));
+}
+
+/// Pire cas de la combinaison, à taille réduite (toujours lancé) : budget du dossier abaissé, un
+/// groupe qui l'épuise ; la recherche s'arrête au budget et le dit.
+#[tokio::test]
+async fn budget_de_combinaison_epuise_et_signale() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    let r = parametrer(
+        &b,
+        b.c.administrateur,
+        &json!({"combinaison": true, "lignes_max": 6, "budget": 2_000,
+                "application_automatique": true}),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    for i in 0..14 {
+        facture(&b, "Vente", &(1_000 + 7 * i).to_string(), t).await;
+    }
+    reglement(&b, "Règlement", "999999", t).await;
+    let p = propositions(&b, "").await;
+    assert_eq!(p["propositions"], json!([]), "{p}");
+    assert_eq!(p["groupes"][0]["epuise"], true);
+    assert_eq!(p["groupes"][0]["evaluations"]["combinaison"], 2_000);
+    // L'application ne lettre rien et le dit.
+    let r = appliquer(&b, b.c.collaborateur, "{}").await;
+    assert_eq!(r.json()["lettrages"], json!([]), "{}", r.texte());
+}
+
 /// Mesure (non bloquante, jamais lancée en CI) : `base::lettrage::lignes` sur 10 000
 /// références. `cargo test -p api --all-features --test lettrage_automatique -- --ignored
 /// --nocapture mesure`.
@@ -760,6 +1040,9 @@ async fn mesure_lecture_de_10000_lignes() {
         );
         assert_eq!(lues.len(), 10_000);
     }
+    // Mêmes lignes, même ordre que l'oracle naïf.
+    let lues = api::base::lettrage::lignes(&mut tx, &refs).await.unwrap();
+    assert_eq!(vers_oracle(&lues), oracle_lignes(&b, &refs).await);
     tx.annuler().await.unwrap();
 }
 
