@@ -12,6 +12,8 @@ export interface Compte {
 	actif: boolean;
 	/** Compte de mouvement (sans enfant) : seul un tel compte reçoit des écritures. */
 	mouvement: boolean;
+	/** Compte collectif de tiers (la fiche d'un tiers en choisit un) ; absent si le serveur l'omet. */
+	collectif?: boolean;
 }
 
 export interface Journal {
@@ -47,7 +49,8 @@ const estCompte = (v: unknown): v is Compte =>
 	estId(v.id) &&
 	chaines(v, ['numero', 'intitule']) &&
 	typeof v.actif === 'boolean' &&
-	typeof v.mouvement === 'boolean';
+	typeof v.mouvement === 'boolean' &&
+	(v.collectif === undefined || typeof v.collectif === 'boolean');
 
 const estJournal = (v: unknown): v is Journal =>
 	estObjet(v) && estId(v.id) && chaines(v, ['code', 'intitule']);

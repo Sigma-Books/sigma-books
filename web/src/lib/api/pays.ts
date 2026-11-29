@@ -43,6 +43,11 @@ export interface PackPays {
 	pays: PaysPack[];
 	devises: DevisePack[];
 	fuseaux: FuseauPack[];
+	/**
+	 * Types d'identifiants bancaires des tiers (RIB, IBAN, portefeuille, autre), communs à tous les
+	 * pays. L'API ne les rend pas encore : absents, l'interface n'en propose aucun (jamais en dur).
+	 */
+	identifiants_bancaires?: TypeIdentifiant[];
 }
 
 type Objet = Record<string, unknown>;
@@ -91,7 +96,8 @@ export function estPackPays(v: unknown): v is PackPays {
 		!estObjet(v) ||
 		!liste(v.pays, estPaysPack) ||
 		!liste(v.devises, estDevisePack) ||
-		!liste(v.fuseaux, estFuseauPack)
+		!liste(v.fuseaux, estFuseauPack) ||
+		(v.identifiants_bancaires !== undefined && !liste(v.identifiants_bancaires, estTypeIdentifiant))
 	) {
 		return false;
 	}
