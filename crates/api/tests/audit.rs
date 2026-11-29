@@ -850,6 +850,9 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
     let condition = commun::echeancier::doter(&env.admin, c.cabinet, c.dossier).await;
     // Lettrage (L3, PR 9a) : `{lettrage}` est celui que crée la route de lettrage, rompu ensuite.
     let mut lettrage = uuid::Uuid::nil();
+    // Rapprochement (L3, PR 13a) : `{pointage}` est celui que crée la route de pointage, rompu
+    // ensuite.
+    let mut pointage = uuid::Uuid::nil();
     for route in ROUTES
         .iter()
         .filter(|r| r.methode == Methode::Post && r.portee.du_cabinet())
@@ -881,6 +884,7 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 "import" => import,
                 "condition" => condition,
                 "lettrage" => lettrage,
+                "pointage" => pointage,
                 autre => fixtures.sous_ressource(autre),
             },
         );
@@ -1162,6 +1166,61 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             )
             .await
         } else if route.cas_usage
+            == CasUsage::Rapprochement(api::serveur::routes::rapprochement::Cas::Pointer)
+        {
+            // Pointage réel : la ligne de relevé de 150 000 importée par la route d'import (sur
+            // la caisse fixe) contre la ligne de caisse d'une écriture validée de 150 000.
+            let ecriture = commun::rapprochement::ecriture_de_caisse(
+                &env.admin,
+                c.cabinet,
+                c.dossier,
+                c.administrateur,
+                150_000,
+                commun::brouillard::aujourd_hui(),
+                "Versement",
+            )
+            .await;
+            let ligne = commun::rapprochement::ligne_de_montant(&env.admin, caisse, "150000").await;
+            let corps =
+                commun::rapprochement::corps_pointer(&[(ligne, None)], &[(ecriture, 2, None)]);
+            commun::serveur::envoyer(&routeur, &chemin, Some(c.administrateur), &corps, None).await
+        } else if route.cas_usage
+            == CasUsage::Rapprochement(
+                api::serveur::routes::rapprochement::Cas::PointerPropositions,
+            )
+        {
+            // Une proposition de l'import (route des propositions, plus haut), autre que la ligne
+            // de 150 000 pointée par la route précédente, est validée par un valideur : son
+            // écriture est pointée avec sa ligne.
+            let propositions: Vec<(uuid::Uuid, i32, String)> = sqlx::query_as(
+                "SELECT b.id, b.version, l.montant::text FROM proposition_releve p \
+                 JOIN ligne_releve l ON l.id = p.ligne_releve_id \
+                 JOIN brouillon b ON b.dossier_id = p.dossier_id AND b.id = p.brouillon_id \
+                 WHERE l.import_id = $1 ORDER BY l.ligne",
+            )
+            .bind(import)
+            .fetch_all(&env.admin)
+            .await
+            .unwrap();
+            let (brouillon, version, _) = propositions
+                .into_iter()
+                .find(|(_, _, m)| m.split('.').next() != Some("150000"))
+                .expect("une proposition en brouillon de l'import");
+            let valideur = commun::ajouter_affecte(&env.admin, &c, "valideur").await;
+            let validation = commun::serveur::envoyer(
+                &routeur,
+                &format!(
+                    "/api/cabinets/{}/dossiers/{}/brouillard/{brouillon}/validation",
+                    c.cabinet, c.dossier
+                ),
+                Some(valideur),
+                &format!(r#"{{"version":{version}}}"#),
+                None,
+            )
+            .await;
+            assert!(validation.statut.is_success(), "{}", validation.texte());
+            appeler_route(&routeur, route, &chemin, Some(c.administrateur)).await
+        } else if route.cas_usage
             == CasUsage::Organisation(api::serveur::routes::organisation::Cas::ModifierContexte)
         {
             // Une modification qui change vraiment le contexte (sinon : 409 « aucun changement »).
@@ -1226,6 +1285,10 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             == CasUsage::Lettrage(api::serveur::routes::lettrage::Cas::Lettrer)
         {
             lettrage = reponse.json()["id"].as_str().unwrap().parse().unwrap();
+        } else if route.cas_usage
+            == CasUsage::Rapprochement(api::serveur::routes::rapprochement::Cas::Pointer)
+        {
+            pointage = reponse.json()["id"].as_str().unwrap().parse().unwrap();
         } else if route.cas_usage == CasUsage::Tiers(api::serveur::routes::tiers::Cas::Creer) {
             tiers_cree = reponse.json()["id"].as_str().unwrap().parse().unwrap();
         } else if route.chemin.contains("/pieces") && reponse.statut == StatusCode::CREATED {
