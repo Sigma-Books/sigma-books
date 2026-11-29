@@ -400,6 +400,33 @@ async fn soldes_bloquants_quand_connus_et_rupture_signalee() {
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
     let precedent = r.json()["avertissements"][0].clone();
     assert_eq!(precedent["code"], "releve_rupture_solde");
+    // Soldes lus que les deux ordres suivent (155 puis −155), dates égales : sens indéterminable,
+    // aucun solde retenu, avertissement (précision du 2026-11-29 de l'ADR 0034).
+    let ambigu = format!(
+        "Date;Libellé;Montant;Solde\r\n11/12/{annee};D;155,00;0,00\r\n11/12/{annee};E;-155,00;-155,00\r\n"
+    );
+    let d = deposer(b, compte, ambigu.as_bytes()).await;
+    let r = importer(b, b.c.collaborateur, &d, &profil, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert_eq!(r.json()["import"]["source_soldes"], Value::Null);
+    assert_eq!(
+        r.json()["avertissements"],
+        json!([{"code": "releve_soldes_ambigus"}])
+    );
+    // Ambiguïté tracée à l'audit : un booléen, aucune valeur du relevé.
+    let traces = entrees_audit(b, "soldes_ambigus").await;
+    assert_eq!(traces.len(), 1, "{traces:?}");
+    verifier_sans_valeur_metier(&traces[0], &[], &["155", "-155"]);
+    // Dates décroissantes : fichier inverse, soldes retenus (début 0, fin 0).
+    let inverse = ambigu
+        .replace("11/12/", "13/12/")
+        .replacen("13/12/", "14/12/", 1);
+    let d = deposer(b, compte, inverse.as_bytes()).await;
+    let r = importer(b, b.c.collaborateur, &d, &profil, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert_eq!(r.json()["import"]["source_soldes"], "lus");
+    assert_eq!(r.json()["import"]["solde_debut"], "0");
+    assert_eq!(r.json()["import"]["solde_fin"], "0");
     // Sans colonne de solde ni soldes déclarés : aucun contrôle.
     let sans = corps_profil("Sans solde").replace(r#","solde":"Solde""#, "");
     let profil_sans = creer_profil(b, &sans).await;
