@@ -1286,7 +1286,7 @@ struct Page {
     apres: (i64, i16),
     limite: usize,
     /// Seulement les lignes de résiduel non nul (Odoo `account_move_views.xml:348`, filtre
-    /// « With residual » ; Tryton `account_payment/party.py:165-181`, lignes non lettrées).
+    /// « With residual »).
     ouvertes: bool,
 }
 

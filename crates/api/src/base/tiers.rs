@@ -198,6 +198,8 @@ pub struct FiltreTiers {
 }
 
 /// Une page de tiers filtrés par `filtre`, triés par (nom, identifiant), après le tiers `apres`
+/// (recherche : `strpos(lower(…))`, la casse suit la locale de la base ; aucun index texte, le
+/// dossier est parcouru, borné par lui : un index trigramme est la suite si la lecture ralentit)
 /// (pagination stable : le curseur est une position dans cet ordre, même si le tiers `apres` ne
 /// répond plus au filtre). `None` si `apres` n'est pas un tiers du dossier.
 ///

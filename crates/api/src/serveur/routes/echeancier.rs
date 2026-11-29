@@ -1016,10 +1016,9 @@ fn page_echeances(texte: Option<&str>) -> Result<PageEcheances, ErreurApi> {
 /// d'une fusion non rompue n'a plus de ligne propre : celles-ci sont lues sur la cible), dans
 /// l'ordre de la chaîne (rang, position : pagination stable par curseur), avec échéance
 /// effective, résiduel, statut et situation à la date `au`, calculés comme l'échéancier d'une
-/// écriture. Les lignes de tiers d'un compte (client, fournisseur) et leurs échéances, comme
-/// Tryton (`account_payment/party.py:165-181` : lignes du tiers non lettrées, `maturity_date`)
-/// et Odoo (`account/views/account_move_views.xml:258-266` : lignes par partenaire,
-/// `date_maturity`). Trois requêtes par page, jamais une par écriture.
+/// écriture. Les lignes d'un tiers et leurs échéances, comme Odoo
+/// (`account/views/account_move_views.xml:258-266` : lignes par partenaire, `date_maturity`).
+/// Trois requêtes par page, jamais une par écriture.
 async fn lire_echeances_tiers(
     tx: &mut TransactionTenant,
     dossier: &DossierAutorise,

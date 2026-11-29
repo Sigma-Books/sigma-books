@@ -1710,7 +1710,8 @@ fn identifiant_compare(valeur: &str) -> String {
 
 /// Avertissements d'une fusion, comme Tryton (`party/party.py:1191-1216`) : noms différents ;
 /// identifiants légaux différents, par type (présent chez un seul des deux, ou de valeur
-/// différente, majuscules et blancs ignorés). Jamais bloquants.
+/// différente, majuscules et blancs ignorés). Tryton ne compare que `tax_identifier` ; Sigma
+/// compare chaque type du pack (choix Sigma). Jamais bloquants.
 fn avertissements_fusion(source: &FicheTiers, cible: &FicheTiers) -> Vec<Avertissement> {
     let mut avertissements = Vec::new();
     if source.entete.nom != cible.entete.nom {
@@ -1836,8 +1837,10 @@ struct VueApercuFusion {
 
 /// Aperçu d'une fusion (`GET …/tiers/{source}/fusion/apercu?cible=<uuid>`), **sans effet** :
 /// les avertissements que la fusion rendrait (noms, identifiants légaux différents), **avant**
-/// l'action, comme Tryton, qui les présente avant de remplacer (`party/party.py:1191-1216`,
-/// `check_similarity`, appelé en tête de `transition_replace`, `:1218-1225`). Mêmes refus que
+/// l'action, comme Tryton, qui présente son avertissement avant de remplacer
+/// (`party/party.py:1191-1216`, `check_similarity`, appelé en tête de `transition_replace`,
+/// `:1218-1225` ; Tryton ne compare que le nom et `tax_identifier`, Sigma tous les types
+/// d'identifiants légaux : ADR 0031 point 6, amendement du 2026-11-29). Mêmes refus que
 /// la fusion, sauf le motif qu'elle seule demande : tiers égaux (400), l'un absent du dossier
 /// (404), fusion chaînée (409 `fusion_chainee`). Aucun verrou, aucune écriture, aucune trace
 /// (lecture) ; l'état peut changer avant la fusion, qui recalcule tout sous ses verrous.

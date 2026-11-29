@@ -1233,3 +1233,38 @@ async fn un_brouillon_d_une_autre_echelle_ne_se_valide_pas() {
         assert_eq!(b.compter("ecriture_validee").await, 0);
     }
 }
+
+/// Pack pays : une appartenance suspendue est absente (404, `exiger_membre`), même si Cedar se
+/// trompait. Le rôle `client` ne peut pas exister en base en L3 (contrainte
+/// `appartenance_role_check`, portail en L4) : son refus est vérifié par la matrice Cedar
+/// (`crates/authz/tests/politiques.rs`, colonne client de `AccederCabinet`).
+#[tokio::test]
+async fn le_pack_pays_refuse_l_appartenance_suspendue() {
+    use std::sync::Arc;
+
+    use api::serveur::{Application, Reglages, routeur};
+    use commun::serveur::{AuthentificationTest, ORIGINE, ToujoursAutorise};
+
+    let b = banc().await;
+    let chemin = format!("/api/cabinets/{}/pays", b.c.cabinet);
+    let force = routeur(&Application::new(
+        b.env.application.clone(),
+        b.env.lecture_audit.clone(),
+        Arc::new(ToujoursAutorise),
+        Arc::new(AuthentificationTest::default()),
+        Reglages::new(ORIGINE.to_owned()),
+    ));
+    sqlx::query("UPDATE appartenance SET actif = false WHERE utilisateur_id = $1")
+        .bind(b.c.collaborateur.uuid())
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    let r = lire(&force, &chemin, Some(b.c.collaborateur)).await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    let r = lire(&b.routeur, &chemin, Some(b.c.collaborateur)).await;
+    assert!(
+        [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND].contains(&r.statut),
+        "{}",
+        r.texte()
+    );
+}
