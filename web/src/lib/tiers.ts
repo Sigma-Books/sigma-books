@@ -147,9 +147,10 @@ export function filtrerTiers(liste: readonly EnteteTiers[], filtre: FiltreTiers)
 }
 
 /**
- * Cibles qu'on **propose** pour fusionner `source` : même type, même compte collectif, actives,
- * autres que la source. Simple aide au choix : le serveur contrôle seul (409 `fusion_incompatible`,
- * `fusion_chainee`).
+ * Cibles qu'on **propose** pour fusionner `source` : tiers actifs autres que la source, quels que
+ * soient leur type et leur compte collectif (un même tiers client et fournisseur est le doublon le
+ * plus courant : Tryton `party/party.py:1191-1270` n'avertit que sur le nom et l'identifiant fiscal).
+ * Simple aide au choix : le serveur contrôle seul (409 `fusion_chainee`).
  */
 export function candidatsFusion(
 	liste: readonly EnteteTiers[],
@@ -157,13 +158,7 @@ export function candidatsFusion(
 	recherche: string
 ): EnteteTiers[] {
 	return filtrerTiers(
-		liste.filter(
-			(t) =>
-				t.id !== source.id &&
-				t.actif &&
-				t.type === source.type &&
-				t.compte_collectif === source.compte_collectif
-		),
+		liste.filter((t) => t.id !== source.id && t.actif),
 		{ recherche, statut: 'tous', type: '' }
 	);
 }

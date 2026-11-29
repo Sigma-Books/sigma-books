@@ -156,7 +156,7 @@ describe('liste : recherche et filtres', () => {
 		);
 	});
 
-	it('les cibles de fusion proposées : même type, même compte, actives, autres que la source', () => {
+	it('les cibles de fusion proposées : actives, autres que la source, tous types et comptes', () => {
 		const source = entete(1);
 		const tous = [
 			source,
@@ -168,7 +168,7 @@ describe('liste : recherche et filtres', () => {
 		];
 		assert.deepEqual(
 			candidatsFusion(tous, source, '').map((t) => t.id),
-			[U(2), U(6)]
+			[U(2), U(3), U(4), U(6)]
 		);
 		assert.deepEqual(
 			candidatsFusion(tous, source, 'autre').map((t) => t.id),

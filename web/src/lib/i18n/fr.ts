@@ -564,8 +564,6 @@ export const fr = {
 		'Aucun code n’a pu être attribué automatiquement : saisissez un code.',
 	'saisie.motif.fusion_chainee':
 		'Fusion refusée : l’un des deux tiers est déjà engagé dans une fusion en cours (une cible ne peut pas être source, ni l’inverse).',
-	'saisie.motif.fusion_incompatible':
-		'Fusion refusée : les deux tiers n’ont pas le même type et le même compte collectif.',
 	'saisie.motif.fusion_non_rompable':
 		'Rupture refusée : un lettrage fait depuis la fusion associe des lignes de la source à celles de la cible.',
 	'saisie.motif.tiers_non_archive':
