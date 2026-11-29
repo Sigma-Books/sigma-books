@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO proposition_prelevement_ligne (cabinet_id, dossier_id, proposition_id,\n            import_id, ligne_releve_id, nature, code)\n        SELECT $1, $2, $3, $4, u.ligne, u.nature, u.code\n        FROM UNNEST($5::uuid[], $6::text[], $7::text[]) AS u(ligne, nature, code)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "UuidArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bb10e14792fc620897fd0461c3f9e59769b397c396d697ec22b9a1d0d57a44d4"
+}

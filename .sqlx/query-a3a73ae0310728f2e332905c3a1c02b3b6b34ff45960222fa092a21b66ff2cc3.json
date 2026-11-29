@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT l.id, l.import_id, l.compte_tresorerie_id, l.ligne, l.date, l.date_valeur,\n                   l.libelle, l.reference, l.montant::text AS \"montant!\", l.solde::text AS solde,\n                   l.devise, l.identifiant_transaction, l.alertes, l.empreinte, l.rang,\n                   l.confirmee, p.brouillon_id AS \"brouillon?\", p.nature AS \"nature?\",\n                   (CASE WHEN p.brouillon_id IS NULL THEN NULL\n                         WHEN EXISTS (SELECT 1 FROM ecriture_validee e\n                                       WHERE e.cabinet_id = l.cabinet_id\n                                         AND e.dossier_id = l.dossier_id\n                                         AND e.id = p.brouillon_id) THEN 'validee'\n                         WHEN EXISTS (SELECT 1 FROM brouillon b\n                                       WHERE b.cabinet_id = l.cabinet_id\n                                         AND b.dossier_id = l.dossier_id\n                                         AND b.id = p.brouillon_id) THEN 'brouillon'\n                         ELSE 'abandonnee' END) AS \"etat?\"\n            FROM ligne_releve l\n            LEFT JOIN LATERAL (\n                SELECT q.brouillon_id, q.nature FROM proposition_releve q\n                WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id\n                  AND q.ligne_releve_id = l.id\n                ORDER BY q.cree_le DESC, q.id DESC LIMIT 1\n            ) p ON true\n            WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.import_id = $3\n           AND NOT (p.brouillon_id IS NOT NULL AND (\n               EXISTS (SELECT 1 FROM ecriture_validee e WHERE e.cabinet_id = l.cabinet_id\n                         AND e.dossier_id = l.dossier_id AND e.id = p.brouillon_id)\n               OR EXISTS (SELECT 1 FROM brouillon b WHERE b.cabinet_id = l.cabinet_id\n                         AND b.dossier_id = l.dossier_id AND b.id = p.brouillon_id)))\n           AND l.montant <> 0\n           AND (l.devise IS NULL OR upper(btrim(l.devise)) = $4)\n           AND EXISTS (SELECT 1 FROM dossier d WHERE d.cabinet_id = l.cabinet_id\n                         AND d.id = l.dossier_id\n                         AND scale(trim_scale(l.montant)) <= d.decimales_tenue)\n           AND EXISTS (SELECT 1 FROM periode q\n                         JOIN exercice x ON x.cabinet_id = q.cabinet_id\n                                        AND x.dossier_id = q.dossier_id AND x.id = q.exercice_id\n                       WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id\n                         AND q.debut <= l.date AND q.fin >= l.date\n                         AND q.statut <> 'cloturee' AND x.statut <> 'cloture')\n         ORDER BY l.ligne LIMIT $5",
+  "query": "SELECT l.id, l.import_id, l.compte_tresorerie_id, l.ligne, l.date, l.date_valeur,\n                   l.libelle, l.reference, l.montant::text AS \"montant!\", l.solde::text AS solde,\n                   l.devise, l.identifiant_transaction, l.alertes, l.empreinte, l.rang,\n                   l.confirmee, p.brouillon_id AS \"brouillon?\", p.nature AS \"nature?\",\n                   (CASE WHEN p.brouillon_id IS NULL THEN NULL\n                         WHEN EXISTS (SELECT 1 FROM ecriture_validee e\n                                       WHERE e.cabinet_id = l.cabinet_id\n                                         AND e.dossier_id = l.dossier_id\n                                         AND e.id = p.brouillon_id) THEN 'validee'\n                         WHEN EXISTS (SELECT 1 FROM brouillon b\n                                       WHERE b.cabinet_id = l.cabinet_id\n                                         AND b.dossier_id = l.dossier_id\n                                         AND b.id = p.brouillon_id) THEN 'brouillon'\n                         ELSE 'abandonnee' END) AS \"etat?\"\n            FROM ligne_releve l\n            LEFT JOIN LATERAL (\n                SELECT u.brouillon_id, u.nature FROM (\n                    SELECT q.brouillon_id, q.nature, q.cree_le, q.id FROM proposition_releve q\n                    WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id\n                      AND q.ligne_releve_id = l.id\n                    UNION ALL\n                    SELECT r.brouillon_id, 'prelevement', r.cree_le, r.id\n                    FROM proposition_prelevement_ligne s\n                    JOIN proposition_prelevement r\n                      ON r.cabinet_id = s.cabinet_id AND r.dossier_id = s.dossier_id\n                     AND r.id = s.proposition_id\n                    WHERE s.cabinet_id = l.cabinet_id AND s.dossier_id = l.dossier_id\n                      AND s.ligne_releve_id = l.id\n                ) u\n                ORDER BY u.cree_le DESC, u.id DESC LIMIT 1\n            ) p ON true\n            WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.import_id = $3\n           AND NOT (p.brouillon_id IS NOT NULL AND (\n               EXISTS (SELECT 1 FROM ecriture_validee e WHERE e.cabinet_id = l.cabinet_id\n                         AND e.dossier_id = l.dossier_id AND e.id = p.brouillon_id)\n               OR EXISTS (SELECT 1 FROM brouillon b WHERE b.cabinet_id = l.cabinet_id\n                         AND b.dossier_id = l.dossier_id AND b.id = p.brouillon_id)))\n           AND l.montant <> 0\n           AND (l.devise IS NULL OR upper(btrim(l.devise)) = $4)\n           AND EXISTS (SELECT 1 FROM dossier d WHERE d.cabinet_id = l.cabinet_id\n                         AND d.id = l.dossier_id\n                         AND scale(trim_scale(l.montant)) <= d.decimales_tenue)\n           AND EXISTS (SELECT 1 FROM periode q\n                         JOIN exercice x ON x.cabinet_id = q.cabinet_id\n                                        AND x.dossier_id = q.dossier_id AND x.id = q.exercice_id\n                       WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id\n                         AND q.debut <= l.date AND q.fin >= l.date\n                         AND q.statut <> 'cloturee' AND x.statut <> 'cloture')\n         ORDER BY l.ligne LIMIT $5",
   "describe": {
     "columns": [
       {
@@ -173,23 +173,13 @@
         "ordinal": 16,
         "name": "brouillon?",
         "type_info": "Uuid",
-        "origin": {
-          "Table": {
-            "table": "proposition_releve",
-            "name": "brouillon_id"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 17,
         "name": "nature?",
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "proposition_releve",
-            "name": "nature"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 18,
@@ -224,10 +214,10 @@
       false,
       false,
       false,
-      false,
-      false,
+      null,
+      null,
       null
     ]
   },
-  "hash": "b3c2dd25d54d882b7168c879a1a9685273349e5e924c2d373e732f9082a92363"
+  "hash": "a3a73ae0310728f2e332905c3a1c02b3b6b34ff45960222fa092a21b66ff2cc3"
 }

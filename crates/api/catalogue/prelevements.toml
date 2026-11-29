@@ -1,7 +1,33 @@
-# Catalogue « prelevements » (lot L3, PR 14 ; aucune migration prévue par le plan) : exceptions du
-# test de catalogue (ADR 0011 ; crates/api/tests/catalogue.rs). Voir `socle.toml` pour le format ; toute modification
-# passe par la revue de l'équipe core.
+# Catalogue « prelevements » (lot L3, PR 14 ; migrations `0596` et `0597`) : exceptions du test de
+# catalogue (ADR 0011 ; crates/api/tests/catalogue.rs). Voir `socle.toml` pour le format ; toute
+# modification passe par la revue de l'équipe core.
 #
-# Squelette posé par la PR 6 (L3-14) : aucune table encore. La PR 14 déclare ici les siennes
-# (tables en ajout seul du modèle de données de `docs/lots/L3.md`, avec leur justification), sans
-# éditer le fichier d'une autre voie.
+# `0597` ajoute aussi une clé candidate `UNIQUE (cabinet_id, dossier_id, id, import_id)` à
+# `ligne_releve` (table de la voie relevés, `0571`, inchangée par ailleurs) : une ligne de
+# proposition cite la ligne de relevé et son import par une clé étrangère composite.
+
+[[ajout_seul]]
+nom = "regle_prelevement"
+justification = """
+Paramétrage de prélèvement d'une règle de suggestion (ADR 0034 point 10, migration 0596) : \
+versionné en ajout seul comme la règle ; une proposition cite la version appliquée ; désactiver \
+publie une version."""
+
+[[ajout_seul]]
+nom = "proposition_prelevement"
+justification = """
+Proposition de brouillon d'un paiement soumis à prélèvement (ADR 0034 point 10, migration 0597) : \
+trace de l'origine du brouillon (règle et versions, version des paramètres fiscaux appliquée) ; \
+le sort du brouillon se lit dans le brouillard et les écritures validées."""
+
+[[ajout_seul]]
+nom = "proposition_prelevement_ligne"
+justification = """
+Lignes de relevé d'une opération proposée (paiement, prélèvement, frais ; migration 0597) : une \
+ligne n'a qu'un brouillon en cours, lu par les deux modules ; la trace ne se modifie pas."""
+
+[[ajout_seul]]
+nom = "proposition_prelevement_controle"
+justification = """
+Contrôle du calcul enregistré avec la proposition (montant attendu à la date de l'opération, \
+montant lu, statut ; ADR 0030 et 0034 point 10, migration 0597) : constat daté, jamais réécrit."""

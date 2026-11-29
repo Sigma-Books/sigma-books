@@ -808,7 +808,10 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
     // Référentiel du dossier et ses sous-ressources (sous-compte, tiers) : PR 11.
     let fixtures =
         commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
-    let routeur = routeur_de(&env);
+    // Débits relevés : chaque route coûte quatre vérifications et ses préparatifs ; le débit de
+    // production n'est pas ce que ce test vérifie (il dépassait 600 requêtes par minute avec les
+    // routes des prélèvements, PR 14).
+    let routeur = routeur_sans_limite(&env);
     // Voie pièces (PR 12) : `{piece}` désigne la dernière pièce créée par une route précédente.
     let mut piece = uuid::Uuid::new_v4();
     // Voie brouillard (PR 13a) : `{brouillon}` est celui que crée la première route du module ;
@@ -1079,6 +1082,36 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             }
             let corps = commun::lettrage::corps_lettrer(ecritures[0], ecritures[1]);
             commun::serveur::envoyer(&routeur, &chemin, Some(c.administrateur), &corps, None).await
+        } else if route.cas_usage
+            == CasUsage::Prelevements(api::serveur::routes::prelevements::Cas::Proposer)
+        {
+            // Prélèvements (PR 14) : les lignes de l'import sont déjà proposées par la route des
+            // relevés ; leurs brouillons sont supprimés (par l'API) pour que la ligne reconnue
+            // par la règle paramétrée redevienne proposable.
+            let proposes: Vec<(uuid::Uuid, i32)> = sqlx::query_as(
+                "SELECT b.id, b.version FROM proposition_releve p \
+                 JOIN ligne_releve l ON l.id = p.ligne_releve_id \
+                 JOIN brouillon b ON b.id = p.brouillon_id WHERE l.import_id = $1",
+            )
+            .bind(import)
+            .fetch_all(&env.admin)
+            .await
+            .unwrap();
+            for (b, v) in proposes {
+                let r = commun::serveur::envoyer(
+                    &routeur,
+                    &format!(
+                        "/api/cabinets/{}/dossiers/{}/brouillard/{b}/suppression",
+                        c.cabinet, c.dossier
+                    ),
+                    Some(c.administrateur),
+                    &format!(r#"{{"version":{v}}}"#),
+                    None,
+                )
+                .await;
+                assert!(r.statut.is_success(), "{}", r.texte());
+            }
+            appeler_route(&routeur, route, &chemin, Some(c.administrateur)).await
         } else if route.cas_usage
             == CasUsage::Organisation(api::serveur::routes::organisation::Cas::ModifierContexte)
         {

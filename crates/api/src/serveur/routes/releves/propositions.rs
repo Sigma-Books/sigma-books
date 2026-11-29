@@ -132,7 +132,7 @@ struct CorpsAucune {
 
 /// Libellé du brouillon tiré d'un texte du fichier : espaces réduits, caractères de contrôle et
 /// de format retirés, 200 caractères au plus ; vide : libellé par défaut.
-pub(super) fn libelle_court(texte: &str) -> String {
+pub(crate) fn libelle_court(texte: &str) -> String {
     let propre: String = texte
         .chars()
         .map(|c| {

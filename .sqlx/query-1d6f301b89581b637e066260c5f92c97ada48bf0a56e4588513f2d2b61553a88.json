@@ -1,0 +1,104 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH derniere AS (\n            SELECT DISTINCT ON (regle_id) regle_id, version, actif, definition, empreinte,\n                   cree_par, cree_le\n            FROM regle_prelevement WHERE cabinet_id = $1 AND dossier_id = $2\n            ORDER BY regle_id, version DESC\n        )\n        SELECT d.regle_id AS \"regle_id!\", d.version AS \"version!\", d.actif AS \"actif!\",\n               d.definition AS \"definition!\", d.empreinte AS \"empreinte!\",\n               d.cree_par AS \"cree_par!\", d.cree_le AS \"cree_le!\"\n        FROM derniere d\n        WHERE (NOT $3 OR d.actif) AND ($4::uuid IS NULL OR d.regle_id > $4)\n        ORDER BY d.regle_id\n        LIMIT $5\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "regle_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "regle_prelevement",
+            "name": "regle_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "version!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "regle_prelevement",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "actif!",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "regle_prelevement",
+            "name": "actif"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "definition!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "regle_prelevement",
+            "name": "definition"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "empreinte!",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "regle_prelevement",
+            "name": "empreinte"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "cree_par!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "regle_prelevement",
+            "name": "cree_par"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "cree_le!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "regle_prelevement",
+            "name": "cree_le"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "1d6f301b89581b637e066260c5f92c97ada48bf0a56e4588513f2d2b61553a88"
+}

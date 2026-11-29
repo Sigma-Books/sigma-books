@@ -83,7 +83,7 @@ Sous-plages de la voie L3 (réservées par la PR 2 du lot ; une PR n'écrit que 
 | `0540`–`0559` | Comptes de trésorerie (PR 11 : `0540` `compte_tresorerie`, `0541` `arrete_caisse` ; `0542`–`0549` libres) |
 | `0560`–`0579` | Profils, relevés importés, lignes de relevé, règles et propositions (PR 12a : `0560`–`0569`, dont `0560` type `text/csv` de `piece`, `0561` `profil_releve`, `0562` `depot_releve` ; PR 12b : `0570`–`0579`, dont `0570` `compteur_pointage`, `0571` `releve_import` et `ligne_releve`, `0572` `regle_releve`, `0573` `compte_role_dossier`, `0574` `proposition_releve`) |
 | `0580`–`0589` | Pointage, `etat_rapprochement` (PR 13a : `0580`–`0584`) |
-| `0590`–`0599` | Alertes de L3 (nouveaux sujets de `tache`, PR 15 : `0590`), correctifs (`0591` motif d'archivage d'un tiers facultatif ; `0595` lettrage d'un tiers fusionné) |
+| `0590`–`0599` | Alertes de L3 (nouveaux sujets de `tache`, PR 15 : `0590`), correctifs (`0591` motif d'archivage d'un tiers facultatif ; `0595` lettrage d'un tiers fusionné) ; prélèvements (PR 14 : `0596` `regle_prelevement`, `0597` `proposition_prelevement` et ses lignes et contrôles) |
 
 Une migration fusionnée n'est **jamais modifiée** : colonne ajoutée, droit élargi ou contrainte nouvelle = **nouvelle** migration (comme `0451` pour `0400`), dans la sous-plage de la voie. Les tables dont dépend la voie (`tiers` en `0200`, `brouillon_ligne` en `0202`, `ecriture_validee` en `0203`, pièces en `0300`) appartiennent à des plages **inférieures déjà fusionnées** : aucune exception de numérotation n'est nécessaire.
 
@@ -94,6 +94,7 @@ supérieur à celui de la voie dont elle dépend, hors de sa plage. Même cas po
 dans la plage) aux pièces ; `0352_piece_liee_non_ecartee.sql` (déclencheur sur `piece`) en dépend aussi.
 `0206_dossier_contexte.sql` (ADR 0027) ajoute au dossier pays, devise de tenue, échelle, fuseau, langue, forme juridique (`UPDATE` accordé, pays et devise figés par déclencheur dès la première écriture ou le premier brouillon), la table des identifiants légaux (`dossier_identifiant_legal`, ajout seul), remplace `CHECK devise <> 'XOF'` des lignes par un déclencheur qui compare à `dossier.devise_tenue`, et admet le format canonique 4. `0207_version_parametres_fiscaux.sql` (ADR 0030) ajoute `brouillon.version_parametres` et contrôle la forme de `ecriture_validee.version_parametres` (`sn-2025.1`, `sn-2025.1+d2`). `0209_pays_fige_pieces.sql` (ADR 0030) refuse aussi le changement de pays d'un dossier qui a des pièces. `0208_parametres_fiscaux_dossier.sql` (ADR 0030) ajoute la table `parametres_fiscaux_dossier` (versions propres à un dossier, ajout seul, RLS) et étend `dossier_contexte_fige` : le pays d'un dossier qui a une version propre ne change plus. `0204_contre_passation.sql` (PR 13c) ne dépend que de `0203` : contraintes d'une contre-passation (et, à l'origine, un index unique sur l'origine). `0205_contre_passations_multiples.sql` lève cette unicité (ADR 0021 point 4, révisé le 2026-11-25) : une écriture validée peut être contre-passée plusieurs fois ; l'index sur l'origine devient non unique.
 `0591_tiers_motif_archivage_facultatif.sql` (correctif de L3, ADR 0031 point 5 amendé le 2026-11-28) remplace la contrainte `tiers_archivage` de `0500` : le motif d'archivage devient facultatif.
+`0596_regle_prelevement.sql` et `0597_proposition_prelevement.sql` (PR 14 de L3, prélèvements) dépendent de `regle_releve` (`0572`), `releve_import` et `ligne_releve` (`0571`) : un numéro de la sous-plage des comptes de trésorerie (`0550`–`0559`, encore libre) passerait avant elles sur une base neuve ; elles prennent donc la sous-plage des correctifs, au-dessus de `0595`. `0597` ajoute à `ligne_releve` une clé candidate `(cabinet_id, dossier_id, id, import_id)`, citée par une clé étrangère composite.
 `0595_lettrage_tiers_resolu.sql` (PR 7b de L3) remplace la fonction du déclencheur de `0520_lettrage.sql` (voie lettrage) pour comparer le tiers résolu de la fusion (`0505`) : numéro supérieur à `0520`, dans la sous-plage des correctifs de L3.
 `0450_taches_courriel.sql` (PR 9b) ajoute la nature `courriel` à la table `tache` de `0400`, `0451_alertes.sql` (PR 9c) ses sujets d'alerte : numéros supérieurs à celui de la voie dont elles dépendent, hors de sa plage.
 
@@ -800,6 +801,46 @@ Code : `src/serveur/routes/releves/{import,regles,propositions}.rs` (cas d'usage
 | `GET …/releves/imports[?compte=&depot=&apres=&limite=]`, `GET …/releves/imports/{import}` | `ConsulterTresorerie` |
 | `GET …/releves/imports/{import}/lignes[?apres=&limite=<1…500>]` | `ConsulterTresorerie` |
 | `POST …/releves/imports/{import}/propositions` | `ImporterReleve` |
+
+## Prélèvements : reconnaissance, contrôle, propositions (L3-24, PR 14 ; ADR 0034 point 10)
+
+Code : `src/serveur/routes/prelevements/{regles,propositions,controle}.rs`,
+`src/base/prelevements.rs`, migrations `0596` et `0597`, catalogue `prelevements.toml`. Un
+**mécanisme**, pas une thèse comptable (B5) : le dossier choisit les rôles et les comptes.
+
+- **Paramétrage** d'une règle de suggestion (`ParametrerReleves`) : codes génériques du socle de
+  `crates/fiscal`, rôle par code (`charge_prelevement` ou `dette_collectee`), exonération déclarée
+  (connue d'une version du pays), compte des frais (ni collectif ni de trésorerie) ; versionné en
+  ajout seul. Aucun taux ni plafond : ils viennent de la version des paramètres fiscaux de la date
+  de l'opération (ADR 0030).
+- **Comptes désignés** (`ParametrerTresorerie`) : rôles `charge_prelevement` et `dette_collectee`
+  dans `compte_role_dossier` (`0573`) ; **aucune suggestion** (données de `syscohada`).
+- **Reconnaissance** : la première règle active qui correspond à la ligne (ordre des propositions
+  de relevé) porte un paramétrage actif. Aperçu paginé avec le montant attendu de chaque
+  prélèvement (`statut` `calcule`, `exonere` ou `non_calculable` avec son motif).
+- **Propositions** (`ProposerPrelevement`) : `{"operations":[{"paiement","prelevements":[{"code",
+  "ligne"}],"frais":[…]}]}` facultatif (sinon chaque paiement reconnu sans proposition en cours,
+  seul) ; un **brouillon** par opération (trésorerie au net, contrepartie de la règle, ligne de
+  chaque prélèvement sur le compte de son rôle, frais), montants **du relevé**, relevé en pièce
+  principale ; contrôle inscrit (`conforme`, `ecart`, `exonere`, `non_calculable`) avec la version
+  des paramètres fiscaux. Rôle sans compte désigné : 409 `prelevement_compte_non_designe` avant
+  toute écriture. Opérations ignorées avec un code ; aucune : 409 `prelevement_aucune_proposition`.
+  Une ligne n'a qu'un brouillon en cours, **partagé avec les propositions de relevé** (la vue
+  `lignes!` de `base/releves/import.rs` lit les deux tables). Verrous et refus (compte archivé,
+  pièce écartée) : ceux des propositions de relevé.
+- **Contrôle** : `assiette × taux / 100`, plafond par transaction **avant** l'arrondi, arrondi à
+  l'échelle de la devise de tenue (moitié éloignée de zéro) ; exonération retenue sous son seuil
+  (inclus), fenêtre de temps signalée, non contrôlée. Un écart n'empêche rien.
+- **Audit** : identifiants, versions, statuts des contrôles ; jamais un libellé ni un montant.
+
+| Route | Cedar |
+|---|---|
+| `GET …/prelevements/regles[?apres=&limite=]`, `GET …/prelevements/comptes` | `ConsulterTresorerie` |
+| `POST …/prelevements/regles/{regle}` | `ParametrerReleves` |
+| `POST …/prelevements/comptes` | `ParametrerTresorerie` |
+| `GET …/prelevements/imports/{import}/reconnaissance[?apres=&limite=]` | `ConsulterTresorerie` |
+| `POST …/prelevements/imports/{import}/propositions` | `ProposerPrelevement` |
+| `GET …/prelevements/propositions[?import=&apres=&limite=]` | `ConsulterTresorerie` |
 
 ## Lettrage (L3-18, PR 9a ; ADR 0032)
 

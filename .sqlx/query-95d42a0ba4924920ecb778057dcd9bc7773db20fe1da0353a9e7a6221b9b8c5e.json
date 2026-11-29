@@ -1,0 +1,135 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT p.id, p.import_id, p.brouillon_id, p.regle_id, p.regle_version,\n               p.regle_prelevement_version, p.version_parametres, p.cree_par, p.cree_le,\n               (CASE WHEN EXISTS (SELECT 1 FROM ecriture_validee e\n                                   WHERE e.cabinet_id = p.cabinet_id\n                                     AND e.dossier_id = p.dossier_id\n                                     AND e.id = p.brouillon_id) THEN 'validee'\n                     WHEN EXISTS (SELECT 1 FROM brouillon b\n                                   WHERE b.cabinet_id = p.cabinet_id\n                                     AND b.dossier_id = p.dossier_id\n                                     AND b.id = p.brouillon_id) THEN 'brouillon'\n                     ELSE 'abandonnee' END) AS \"etat!\"\n        FROM proposition_prelevement p\n        WHERE p.cabinet_id = $1 AND p.dossier_id = $2\n          AND ($3::uuid IS NULL OR p.import_id = $3)\n          AND ($4::uuid IS NULL OR (p.cree_le, p.id) < (\n              SELECT c.cree_le, c.id FROM proposition_prelevement c\n              WHERE c.cabinet_id = $1 AND c.dossier_id = $2 AND c.id = $4))\n        ORDER BY p.cree_le DESC, p.id DESC\n        LIMIT $5\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "import_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement",
+            "name": "import_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "brouillon_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement",
+            "name": "brouillon_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "regle_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement",
+            "name": "regle_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "regle_version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement",
+            "name": "regle_version"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "regle_prelevement_version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement",
+            "name": "regle_prelevement_version"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "version_parametres",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement",
+            "name": "version_parametres"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "cree_par",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement",
+            "name": "cree_par"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "cree_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement",
+            "name": "cree_le"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "etat!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "95d42a0ba4924920ecb778057dcd9bc7773db20fe1da0353a9e7a6221b9b8c5e"
+}

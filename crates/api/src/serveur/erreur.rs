@@ -286,11 +286,19 @@ pub enum MotifConflit {
     CompteAttenteNonDesigne,
     /// Aucune ligne n'a pu être proposée en brouillon (toutes déjà proposées ou refusées).
     AucunePropositionReleve,
+    /// Proposition de prélèvement avant la désignation du compte d'un rôle cité par le
+    /// paramétrage (`charge_prelevement`, `dette_collectee` ; ADR 0034 point 10, B5) : aucun
+    /// compte par défaut.
+    ComptePrelevementNonDesigne,
+    /// Aucune opération n'a pu être proposée en brouillon (PR 14).
+    AucunePropositionPrelevement,
+    /// Nombre maximal de versions du paramétrage de prélèvement d'une règle atteint (PR 14).
+    ReglePrelevementVersionsMax,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 66] = [
+    pub const TOUS: [Self; 69] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -357,6 +365,9 @@ impl MotifConflit {
         Self::RegleReleveVersionsMax,
         Self::CompteAttenteNonDesigne,
         Self::AucunePropositionReleve,
+        Self::ComptePrelevementNonDesigne,
+        Self::AucunePropositionPrelevement,
+        Self::ReglePrelevementVersionsMax,
     ];
 
     /// Code du corps de la réponse.
@@ -429,6 +440,9 @@ impl MotifConflit {
             Self::RegleReleveVersionsMax => "releve_regle_versions_max",
             Self::CompteAttenteNonDesigne => "releve_compte_attente_non_designe",
             Self::AucunePropositionReleve => "releve_aucune_proposition",
+            Self::ComptePrelevementNonDesigne => "prelevement_compte_non_designe",
+            Self::AucunePropositionPrelevement => "prelevement_aucune_proposition",
+            Self::ReglePrelevementVersionsMax => "prelevement_regle_versions_max",
         }
     }
 }
@@ -500,11 +514,19 @@ pub enum MotifReleve {
     /// Compte d'attente collectif ou admis en journal de trésorerie (les lignes d'attente n'ont
     /// pas de tiers : `syscohada`, `roles-comptes.toml`).
     CompteAttenteInvalide,
+    /// Paramétrage de prélèvement invalide (codes hors socle ou en double, exonération inconnue
+    /// du pays, compte des frais mal formé ; PR 14).
+    ReglePrelevementInvalide,
+    /// Opérations de prélèvement invalides (nombre, lignes rattachées, ligne citée deux fois).
+    OperationPrelevementInvalide,
+    /// Compte désigné pour un prélèvement, ou compte des frais, collectif ou admis en journal de
+    /// trésorerie (ses lignes n'ont pas de tiers).
+    ComptePrelevementInvalide,
 }
 
 impl MotifReleve {
     /// Tous les motifs.
-    pub const TOUS: [Self; 30] = [
+    pub const TOUS: [Self; 33] = [
         Self::FichierTropGrand,
         Self::OctetNul,
         Self::EncodageInvalide,
@@ -535,6 +557,9 @@ impl MotifReleve {
         Self::RegleInvalide,
         Self::RegleMotif,
         Self::CompteAttenteInvalide,
+        Self::ReglePrelevementInvalide,
+        Self::OperationPrelevementInvalide,
+        Self::ComptePrelevementInvalide,
     ];
 
     /// Code du corps de la réponse.
@@ -571,6 +596,9 @@ impl MotifReleve {
             Self::RegleInvalide => "releve_regle_invalide",
             Self::RegleMotif => "releve_regle_motif",
             Self::CompteAttenteInvalide => "releve_compte_attente_invalide",
+            Self::ReglePrelevementInvalide => "prelevement_regle_invalide",
+            Self::OperationPrelevementInvalide => "prelevement_operation_invalide",
+            Self::ComptePrelevementInvalide => "prelevement_compte_invalide",
         }
     }
 }
