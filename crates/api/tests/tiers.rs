@@ -1240,3 +1240,142 @@ async fn numerotation_des_tiers_existants_par_la_migration() {
         .await
         .unwrap();
 }
+
+/// Liste par pages de `limite`, en suivant le curseur `suite` ; rend les codes lus.
+async fn codes_listes(b: &Banc, base: &str, filtres: &str, limite: usize) -> Vec<String> {
+    let mut codes = Vec::new();
+    let mut apres = String::new();
+    loop {
+        let r = lire(
+            &b.routeur,
+            &format!("{base}?limite={limite}{filtres}{apres}"),
+            Some(b.auditeur),
+        )
+        .await;
+        assert_eq!(r.statut, StatusCode::OK, "{filtres} : {}", r.texte());
+        let v = r.json();
+        let page = v["tiers"].as_array().unwrap();
+        assert!(page.len() <= limite);
+        codes.extend(page.iter().map(|t| t["code"].as_str().unwrap().to_owned()));
+        match v["suite"].as_str() {
+            Some(s) => apres = format!("&apres={s}"),
+            None => return codes,
+        }
+    }
+}
+
+/// Recherche (code, nom) et filtres (actif, type) côté serveur, par requête paramétrée, avec la
+/// pagination par curseur ; aucune autre valeur n'est cherchée (identifiants, contacts).
+#[tokio::test]
+async fn recherche_et_filtres_de_la_liste_cote_serveur() {
+    let b = banc().await;
+    let base = base_tiers(&b.c);
+    let mut id_de = std::collections::BTreeMap::new();
+    for (nom, extra) in [
+        ("Société Sénégalaise des Bois", r#","code":"SSB""#),
+        ("Atelier du Bois", r#","code":"AB-1""#),
+        ("Diallo et fils", r#","code":"DF""#),
+        ("Ndiaye 100%_bois", r#","code":"ND""#),
+    ] {
+        let v = creer_tiers(&b, nom, extra).await;
+        id_de.insert(nom, v["id"].as_str().unwrap().to_owned());
+    }
+    // Un fournisseur, et un client archivé.
+    let r = poster(
+        &b,
+        "",
+        b.c.administrateur,
+        &format!(
+            r#"{{"nom":"Boiserie du Fleuve","type":"fournisseur","compte_collectif":"{}","code":"BF"}}"#,
+            comptes().fournisseur
+        ),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let diallo = &id_de["Diallo et fils"];
+    let r = poster(&b, &format!("/{diallo}/archivage"), b.c.collaborateur, "{}").await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    // Moyen de contact portant « bois » : jamais cherché.
+    let r = poster(
+        &b,
+        &format!("/{diallo}/modification"),
+        b.c.collaborateur,
+        r#"{"contacts":[{"type":"courriel","valeur":"bois@exemple.test"}]}"#,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+
+    // Recherche sans casse dans le nom ou le code, encodée en URL ; ordre (nom, id) conservé.
+    for limite in [1, 2, 50] {
+        assert_eq!(
+            codes_listes(&b, &base, "&q=BOIS", limite).await,
+            ["AB-1", "BF", "ND", "SSB"],
+            "{limite}"
+        );
+    }
+    assert_eq!(
+        codes_listes(&b, &base, "&q=s%C3%A9n%C3%A9", 50).await,
+        ["SSB"]
+    );
+    assert_eq!(codes_listes(&b, &base, "&q=ab-", 50).await, ["AB-1"]);
+    // Caractères de motif pris littéralement (aucun `LIKE`).
+    assert_eq!(codes_listes(&b, &base, "&q=100%25_", 50).await, ["ND"]);
+    assert_eq!(codes_listes(&b, &base, "&q=%25", 50).await, ["ND"]);
+    assert_eq!(codes_listes(&b, &base, "&q=_", 50).await, ["ND"]);
+    // Filtres : type, actifs, archivés, combinés à la recherche.
+    assert_eq!(
+        codes_listes(&b, &base, "&type=fournisseur", 50).await,
+        ["BF"]
+    );
+    assert_eq!(codes_listes(&b, &base, "&actif=false", 1).await, ["DF"]);
+    let actifs = codes_listes(&b, &base, "&actif=true", 2).await;
+    assert!(!actifs.contains(&"DF".to_owned()) && actifs.contains(&"SSB".to_owned()));
+    assert_eq!(
+        codes_listes(&b, &base, "&q=bois&type=client&actif=true", 1).await,
+        ["AB-1", "ND", "SSB"]
+    );
+    // Sans filtre : tous, le tiers fixe compris (contrat inchangé).
+    let tous = codes_listes(&b, &base, "", 2).await;
+    assert_eq!(tous.len(), 6);
+    // Un curseur dont le tiers ne répond plus au filtre reste une position valide.
+    let r = lire(
+        &b.routeur,
+        &format!("{base}?q=bois&apres={diallo}"),
+        Some(b.auditeur),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let v = r.json();
+    let apres: Vec<&str> = v["tiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(apres, ["ND", "SSB"]);
+    // Paramètres invalides : 400 (texte vide, trop long, caractère de contrôle, type inconnu…).
+    let long = format!("q={}", "a".repeat(201));
+    for invalide in [
+        "q=",
+        "q=%0A",
+        long.as_str(),
+        "actif=oui",
+        "type=autre_chose",
+        "q=a&q=b",
+        "nom=bois",
+    ] {
+        let r = lire(&b.routeur, &format!("{base}?{invalide}"), Some(b.auditeur)).await;
+        assert_eq!(r.statut, StatusCode::BAD_REQUEST, "{invalide}");
+    }
+    // Le dossier non affecté reste absent, même avec une recherche.
+    let r = lire(
+        &b.routeur,
+        &format!(
+            "/api/cabinets/{}/dossiers/{}/tiers?q=bois",
+            b.c.cabinet, b.c.autre_dossier
+        ),
+        Some(b.c.collaborateur),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND);
+}

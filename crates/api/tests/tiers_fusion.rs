@@ -1485,3 +1485,170 @@ async fn resolus(tx: &mut api::base::TransactionTenant, ids: &[Uuid]) -> Vec<(Uu
     .await
     .unwrap()
 }
+
+async fn apercu(b: &Banc, source: &str, parametres: &str, qui: IdUtilisateur) -> Reponse {
+    lire(
+        &b.routeur,
+        &format!("{}/{source}/fusion/apercu{parametres}", base_tiers(b)),
+        Some(qui),
+    )
+    .await
+}
+
+/// Codes des avertissements d'une réponse.
+fn codes_avertissements(v: &Value) -> Vec<String> {
+    v["avertissements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            format!(
+                "{}:{}",
+                a["code"].as_str().unwrap(),
+                a["type"].as_str().unwrap_or("")
+            )
+        })
+        .collect()
+}
+
+/// Aperçu d'une fusion (lecture, sans effet) : les avertissements de la fusion **avant** l'action
+/// (Tryton `party/party.py:1191-1225`), mêmes refus, administrateur seul ; la fiche expose
+/// ensuite la fusion (source, cible) et les étapes d'anonymisation faites.
+#[tokio::test]
+async fn apercu_de_fusion_sans_effet_et_etat_de_la_fiche() {
+    let b = banc().await;
+    let source = creer_client(&b, "Diallo et fils").await;
+    let cible = creer_client(&b, "Diallo & fils").await;
+    let r = poster(
+        &b,
+        &format!("/{cible}/modification"),
+        b.c.collaborateur,
+        r#"{"identifiants":[{"type":"NINEA","valeur":"0012345 2G3"}]}"#,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    // Fiche avant : aucune fusion, aucune étape.
+    let f = fiche(&b, &source).await;
+    assert_eq!(f["fusion"], Value::Null);
+    assert_eq!(f["sources_fusion"], serde_json::json!([]));
+    assert_eq!(f["anonymisation"], serde_json::json!([]));
+    // Aperçu : avertissements, sans rien écrire (ni fusion, ni archivage, ni trace).
+    let avant = rang_audit(&b).await;
+    let r = apercu(&b, &source, &format!("?cible={cible}"), b.c.administrateur).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let vue = r.json();
+    assert_eq!(
+        (vue["id"].as_str(), vue["cible"].as_str()),
+        (Some(source.as_str()), Some(cible.as_str()))
+    );
+    let annonces = codes_avertissements(&vue);
+    assert_eq!(
+        annonces,
+        ["noms_differents:", "identifiants_differents:NINEA"]
+    );
+    assert_eq!(rang_audit(&b).await, avant);
+    assert_eq!(resolu(&b, &source).await, Some(source.parse().unwrap()));
+    assert_eq!(fiche(&b, &source).await["actif"], true);
+    // Refus : rôles autres que l'administrateur (403), paramètres (400), cible absente (404).
+    for qui in [b.valideur, b.c.collaborateur, b.auditeur] {
+        let r = apercu(&b, &source, &format!("?cible={cible}"), qui).await;
+        assert_eq!(r.statut, StatusCode::FORBIDDEN);
+    }
+    for parametres in [
+        String::new(),
+        "?cible=x".to_owned(),
+        format!("?cible={source}"),
+        format!("?cible={cible}&cible={cible}"),
+        format!("?autre={cible}"),
+    ] {
+        let r = apercu(&b, &source, &parametres, b.c.administrateur).await;
+        assert_eq!(r.statut, StatusCode::BAD_REQUEST, "{parametres}");
+    }
+    let r = apercu(
+        &b,
+        &source,
+        &format!("?cible={}", Uuid::new_v4()),
+        b.c.administrateur,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND);
+    // La fusion rend exactement les avertissements annoncés.
+    let r = fusionner(&b, &source, &cible).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(codes_avertissements(&r.json()), annonces);
+    let fusion = r.json()["fusion"].clone();
+    // La fiche de la source dit sa fusion ; celle de la cible, ses sources.
+    let f = fiche(&b, &source).await;
+    assert_eq!(f["fusion"]["id"], fusion);
+    assert_eq!(f["fusion"]["cible"], cible.as_str());
+    let c = fiche(&b, &cible).await;
+    assert_eq!(c["fusion"], Value::Null);
+    assert_eq!(c["sources_fusion"], serde_json::json!([source]));
+    // Profondeur 1 : l'aperçu refuse comme la fusion (409 `fusion_chainee`).
+    let tiers_libre = creer_client(&b, "Autre client").await;
+    for (s, ci) in [(&source, &tiers_libre), (&tiers_libre, &source)] {
+        let r = apercu(&b, s, &format!("?cible={ci}"), b.c.administrateur).await;
+        assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+        assert_eq!(code(&r), "fusion_chainee");
+    }
+    // Rupture : la fiche ne dit plus de fusion.
+    assert_eq!(rompre(&b, &source, "Erreur").await.statut, StatusCode::OK);
+    assert_eq!(fiche(&b, &source).await["fusion"], Value::Null);
+    assert_eq!(
+        fiche(&b, &cible).await["sources_fusion"],
+        serde_json::json!([])
+    );
+    // Étapes d'anonymisation faites, lues sur la fiche.
+    archiver(&b, &tiers_libre, "Fin de relation").await;
+    let r = anonymiser(&b, &tiers_libre, "contact").await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(
+        fiche(&b, &tiers_libre).await["anonymisation"],
+        serde_json::json!(["contact"])
+    );
+}
+
+/// L'aperçu ne livre rien d'un autre dossier, même si Cedar se trompait.
+#[tokio::test]
+async fn apercu_de_fusion_isole_quand_cedar_se_trompe() {
+    let b = banc().await;
+    let routeur: Router = routeur(&Application::new(
+        b.env.application.clone(),
+        b.env.lecture_audit.clone(),
+        Arc::new(ToujoursAutorise),
+        Arc::new(AuthentificationTest::default()),
+        Reglages::new(ORIGINE.to_owned()),
+    ));
+    let source = creer_client(&b, "Client A").await;
+    let autre = creer_cabinet(&b.env.admin, "Autre").await;
+    let f = commun::referentiel::doter(
+        &b.env.application,
+        autre.cabinet,
+        autre.dossier,
+        autre.administrateur,
+    )
+    .await;
+    // Cible d'un autre cabinet : absente ; rôle relu en base : le valideur est refusé.
+    let r = lire(
+        &routeur,
+        &format!(
+            "{}/{source}/fusion/apercu?cible={}",
+            base_tiers(&b),
+            f.tiers
+        ),
+        Some(b.c.administrateur),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND);
+    let r = lire(
+        &routeur,
+        &format!(
+            "{}/{source}/fusion/apercu?cible={}",
+            base_tiers(&b),
+            b.f.tiers
+        ),
+        Some(b.valideur),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::FORBIDDEN);
+}

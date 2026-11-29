@@ -190,6 +190,9 @@ actions! {
     RompreFusionTiers => Dossier,
     /// Anonymiser un tiers sous délai de rétention (administrateur ; ré-authentification).
     AnonymiserTiers => Dossier,
+    /// Aperçu d'une fusion de tiers, sans effet : ses avertissements avant l'action
+    /// (administrateur, comme la fusion ; lecture, sans ré-authentification).
+    ApercevoirFusionTiers => Dossier,
     /// Conditions de règlement du dossier (comme le paramétrage).
     ParametrerConditionsReglement => Dossier,
     /// Réviser l'échéance d'une ligne de tiers validée, en ajout seul (comme la saisie).

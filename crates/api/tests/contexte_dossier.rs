@@ -467,14 +467,30 @@ async fn le_pack_pays_est_lu_par_la_route() {
         .find(|d| d["code"] == "CDF")
         .unwrap();
     assert_eq!(cdf["decimales"], 2);
-    // Un collaborateur ne crée pas de dossier : il ne lit pas le pack.
+    // Types d'identifiants bancaires des tiers, lus du pack (jamais en dur).
+    let bancaires: Vec<&str> = v["identifiants_bancaires"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["code"].as_str().unwrap())
+        .collect();
+    let attendus: Vec<&str> = syscohada::PackPays::officiel()
+        .unwrap()
+        .identifiants_bancaires()
+        .iter()
+        .map(syscohada::TypeIdentifiant::code)
+        .collect();
+    assert_ne!(bancaires.len(), 0);
+    assert_eq!(bancaires, attendus);
+    // Un collaborateur, qui tient la fiche des tiers, lit le pack (types d'identifiants) ; il ne
+    // crée toujours pas de dossier.
     let r = lire(
         &b.routeur,
         &format!("/api/cabinets/{}/pays", b.c.cabinet),
         Some(b.c.collaborateur),
     )
     .await;
-    assert_eq!(r.statut, StatusCode::FORBIDDEN);
+    assert_eq!(r.statut, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -1216,4 +1232,39 @@ async fn un_brouillon_d_une_autre_echelle_ne_se_valide_pas() {
         assert_eq!(code(&r), "brouillon_devise_tenue_perimee");
         assert_eq!(b.compter("ecriture_validee").await, 0);
     }
+}
+
+/// Pack pays : une appartenance suspendue est absente (404, `exiger_membre`), même si Cedar se
+/// trompait. Le rôle `client` ne peut pas exister en base en L3 (contrainte
+/// `appartenance_role_check`, portail en L4) : son refus est vérifié par la matrice Cedar
+/// (`crates/authz/tests/politiques.rs`, colonne client de `AccederCabinet`).
+#[tokio::test]
+async fn le_pack_pays_refuse_l_appartenance_suspendue() {
+    use std::sync::Arc;
+
+    use api::serveur::{Application, Reglages, routeur};
+    use commun::serveur::{AuthentificationTest, ORIGINE, ToujoursAutorise};
+
+    let b = banc().await;
+    let chemin = format!("/api/cabinets/{}/pays", b.c.cabinet);
+    let force = routeur(&Application::new(
+        b.env.application.clone(),
+        b.env.lecture_audit.clone(),
+        Arc::new(ToujoursAutorise),
+        Arc::new(AuthentificationTest::default()),
+        Reglages::new(ORIGINE.to_owned()),
+    ));
+    sqlx::query("UPDATE appartenance SET actif = false WHERE utilisateur_id = $1")
+        .bind(b.c.collaborateur.uuid())
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    let r = lire(&force, &chemin, Some(b.c.collaborateur)).await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    let r = lire(&b.routeur, &chemin, Some(b.c.collaborateur)).await;
+    assert!(
+        [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND].contains(&r.statut),
+        "{}",
+        r.texte()
+    );
 }

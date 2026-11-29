@@ -41,8 +41,9 @@ pub enum Cas {
     /// le créateur y est affecté.
     CreerDossier,
     /// Pack pays (ADR 0027) : pays de l'OHADA, valeurs par défaut du dossier (devise de tenue,
-    /// fuseau, langue), types d'identifiants légaux, devises et fuseaux admis. Données publiques
-    /// du produit, lues pour la page de création d'un dossier.
+    /// fuseau, langue), types d'identifiants légaux, types d'identifiants bancaires, devises et
+    /// fuseaux admis. Données publiques du produit, lues par la création d'un dossier et par la
+    /// fiche d'un tiers (types d'identifiants légaux et bancaires).
     ListerPays,
     /// Modifier le contexte du dossier (ADR 0027) : fuseau, langue, forme juridique à tout
     /// moment ; pays et devise de tenue tant que le dossier n'a ni écriture ni brouillon.
@@ -90,11 +91,14 @@ pub const ROUTES: &[Route] = &[
         portee: Portee::Dossier,
         cas_usage: CasUsage::Organisation(Cas::ModifierContexte),
     },
-    // Pack pays : mêmes droits que la création d'un dossier (c'est sa page qui s'en sert).
+    // Pack pays : données publiques du produit, sans aucune donnée d'un dossier ; lu par la
+    // création d'un dossier et par la fiche d'un tiers (types d'identifiants légaux et
+    // bancaires), donc par tout rôle du cabinet qui consulte les tiers : action de lecture du
+    // cabinet `AccederCabinet` (les quatre rôles du cabinet, `adr0012-acceder-cabinet`).
     Route {
         methode: Methode::Get,
         chemin: "/api/cabinets/{cabinet}/pays",
-        action: ActionRoute::Cabinet(Action::CreerDossier),
+        action: ActionRoute::Cabinet(Action::AccederCabinet),
         portee: Portee::Cabinet,
         cas_usage: CasUsage::Organisation(Cas::ListerPays),
     },
@@ -200,6 +204,8 @@ struct VuePack {
     pays: Vec<VuePays>,
     devises: Vec<VueDevise>,
     fuseaux: Vec<VueFuseau>,
+    /// Types d'identifiants bancaires des tiers (communs à tous les pays du pack).
+    identifiants_bancaires: Vec<VueTypeIdentifiant>,
 }
 
 #[derive(Debug, Serialize)]
@@ -270,6 +276,14 @@ impl VuePack {
                     decalage_minutes: z.decalage_minutes(),
                 })
                 .collect(),
+            identifiants_bancaires: pack
+                .identifiants_bancaires()
+                .iter()
+                .map(|t| VueTypeIdentifiant {
+                    code: t.code().to_owned(),
+                    libelle: t.libelle().to_owned(),
+                })
+                .collect(),
         }
     }
 }
@@ -318,11 +332,33 @@ pub(crate) async fn executer(
         Cas::ModifierContexte => modifier(tx, garde, requete).await,
         Cas::ListerPays => {
             garde.exiger_cabinet()?;
-            exiger_createur(tx).await?;
+            exiger_membre(tx).await?;
             let pack =
                 PackPays::officiel().map_err(|_| ErreurApi::Interne(CategorieErreur::Donnee))?;
             Ok(Resultat::lecture(Json(VuePack::de(pack)).into_response()))
         }
+    }
+}
+
+/// Défense en profondeur de la lecture du pack (ADR 0011) : même si Cedar se trompait, la
+/// requête exige une appartenance **active**, lue en base, d'un des quatre rôles du cabinet
+/// (`AccederCabinet`). Appartenance absente ou suspendue : le cabinet est d'autrui (404) ; autre
+/// rôle (`client`) : 403.
+async fn exiger_membre(tx: &mut TransactionTenant) -> Result<(), ErreurApi> {
+    let appartenance = lire_appartenance(tx)
+        .await?
+        .filter(|a| a.actif)
+        .ok_or(ErreurApi::Introuvable)?;
+    let autorises = [
+        authz::Role::Administrateur,
+        authz::Role::Valideur,
+        authz::Role::Collaborateur,
+        authz::Role::Auditeur,
+    ];
+    if autorises.iter().any(|r| r.nom() == appartenance.role) {
+        Ok(())
+    } else {
+        Err(ErreurApi::Interdit)
     }
 }
 

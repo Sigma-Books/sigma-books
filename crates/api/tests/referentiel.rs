@@ -900,3 +900,77 @@ async fn l_intitule_d_un_compte_officiel_ne_s_enregistre_jamais() {
             .intitule()
     );
 }
+
+/// La lecture des comptes dit les comptes **lettrables** (marque `lettrable` de `syscohada`, le
+/// prédicat des routes du lettrage) et, pour un compte collectif, les **types de tiers admis**
+/// (marque `tiers` du référentiel copié) : aucune valeur écrite dans le test, tout est comparé aux
+/// données de `syscohada`.
+#[tokio::test]
+async fn la_lecture_des_comptes_dit_lettrable_et_types_de_tiers() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet").await;
+    let _f = doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    let routeur = routeur_de(&env);
+    let r = lire(
+        &routeur,
+        &format!("{}/comptes", base(&c, c.dossier)),
+        Some(c.collaborateur),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let v = r.json();
+    let officiel = syscohada::Referentiel::officiel().unwrap();
+    let modele = Modele::officiel().unwrap();
+    let etat = modele.etat();
+    let (mut lettrables, mut collectifs_types) = (0, 0);
+    for compte in v["comptes"].as_array().unwrap() {
+        let numero = NumeroCompte::parse(compte["numero"].as_str().unwrap()).unwrap();
+        let lettrable = officiel.est_lettrable(&numero);
+        assert_eq!(compte["lettrable"], lettrable, "{numero}");
+        lettrables += usize::from(lettrable);
+        let attendus: Vec<&str> = if compte["collectif"] == true {
+            api::base::referentiel::types_de_tiers_admis(etat, &numero)
+                .map_or_else(Vec::new, |t| t.iter().map(|x| x.nom()).collect())
+        } else {
+            Vec::new()
+        };
+        let lus: Vec<&str> = compte["types_tiers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect();
+        assert_eq!(lus, attendus, "{numero}");
+        collectifs_types += usize::from(!lus.is_empty());
+    }
+    assert!(lettrables > 0 && collectifs_types > 0);
+    // Les comptes de test : le collectif des clients admet le client et est lettrable ; celui des
+    // fournisseurs admet le fournisseur ; la caisse n'admet aucun tiers.
+    let du = |n: &NumeroCompte| {
+        v["comptes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["numero"] == n.as_str())
+            .unwrap()
+            .clone()
+    };
+    let client = du(&comptes().collectif);
+    assert_eq!(
+        client["types_tiers"],
+        serde_json::json!([TypeTiers::Client.nom()])
+    );
+    assert_eq!(client["lettrable"], true);
+    assert_eq!(
+        du(&comptes().fournisseur)["types_tiers"],
+        serde_json::json!([TypeTiers::Fournisseur.nom()])
+    );
+    assert_eq!(du(&comptes().caisse)["types_tiers"], serde_json::json!([]));
+    // Le type « autre » n'est admis par aucun compte du référentiel.
+    assert!(v["comptes"].as_array().unwrap().iter().all(|x| {
+        !x["types_tiers"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(TypeTiers::Autre.nom()))
+    }));
+}

@@ -31,6 +31,12 @@
 //!   croisé du référentiel : le compte collectif doit rester utilisable). Aucune suppression. Un
 //!   tiers archivé reste saisissable au brouillard, avec un avertissement (`tiers_archive`).
 //!
+//! # Liste
+//! Triée par (nom, identifiant), paginée par curseur ; filtres facultatifs de recherche (`q` :
+//! sous-chaîne sans casse du **code ou du nom** seulement, requête paramétrée, longueur bornée),
+//! d'état (`actif`) et de type (`type`). La fiche dit la fusion non rompue dont le tiers est la
+//! source, les sources des fusions vers lui et les étapes d'anonymisation faites.
+//!
 //! # Fusion par lien (ADR 0031 point 6, plan D1)
 //! `POST …/tiers/{source}/fusion` `{cible, motif}` : la fusion est un **lien en ajout seul**
 //! (`tiers_fusion`) ; la source est archivée ; **aucune ligne d'écriture n'est réécrite** (le
@@ -41,7 +47,9 @@
 //! (ADR 0031 point 6, amendement du 2026-11-28 : Tryton `party/party.py:1191-1274` n'en pose
 //! aucune ; un client et un fournisseur en double se fusionnent) : comme Tryton
 //! (`check_similarity`, `party/party.py:1191-1216`), seulement des **avertissements** non
-//! bloquants si les noms ou les identifiants légaux diffèrent. `…/fusion/rupture` `{motif}` défait la fusion non rompue de la
+//! bloquants si les noms ou les identifiants légaux diffèrent, que `GET …/fusion/apercu?cible=`
+//! rend **avant** l'action, sans effet (comme Tryton, qui les présente avant de remplacer).
+//! `…/fusion/rupture` `{motif}` défait la fusion non rompue de la
 //! source par une ligne de rupture (aucune : 409 `aucun_changement` ; un lettrage non rompu lie
 //! des lignes de la source à des lignes de la cible : 409 `fusion_non_rompable`). Les lettrages,
 //! l'échéancier et les éditions lisent le tiers **résolu** ([`crate::base::tiers::resoudre`],
@@ -141,6 +149,8 @@ pub enum Cas {
     RompreFusion,
     /// Anonymiser un tiers (et les sources de ses fusions) sous délai de rétention.
     Anonymiser,
+    /// Aperçu d'une fusion, sans effet : les avertissements qu'elle rendrait.
+    ApercevoirFusion,
 }
 
 /// Tranche du module.
@@ -227,6 +237,12 @@ pub const ROUTES: &[Route] = &[
         "/api/cabinets/{cabinet}/dossiers/{dossier}/tiers/{tiers}/anonymisation",
         Action::AnonymiserTiers,
         Cas::Anonymiser,
+    ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/tiers/{tiers}/fusion/apercu",
+        Action::ApercevoirFusionTiers,
+        Cas::ApercevoirFusion,
     ),
 ];
 
@@ -358,6 +374,15 @@ struct Avertissement {
     tiers: Vec<String>,
 }
 
+/// Fusion non rompue dont le tiers est la source.
+#[derive(Debug, Serialize)]
+struct VueFusionActive {
+    /// Identifiant de la fusion.
+    id: String,
+    /// Tiers cible (tiers résolu des lignes de la source).
+    cible: String,
+}
+
 #[derive(Debug, Serialize)]
 struct VueFiche {
     #[serde(flatten)]
@@ -368,6 +393,15 @@ struct VueFiche {
     adresses: Vec<VueAdresse>,
     contacts: Vec<VueContact>,
     avertissements: Vec<Avertissement>,
+    /// Fusion non rompue dont ce tiers est la **source** (Tryton `replaced_by`,
+    /// `party/party.py:76-78`, montré sur la fiche `party/view/party_form.xml:15-16`) ; `null`
+    /// sinon. Seule une telle fusion se rompt (`…/fusion/rupture`).
+    fusion: Option<VueFusionActive>,
+    /// Sources des fusions non rompues dont ce tiers est la **cible**, triées.
+    sources_fusion: Vec<String>,
+    /// Étapes d'anonymisation déjà faites (`contact`, `complete`), dans cet ordre (ADR 0031
+    /// point 7) : chacune est irréversible et ne se refait pas.
+    anonymisation: Vec<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -408,7 +442,33 @@ fn courriel_bien_forme(valeur: &str) -> bool {
         && !valeur.chars().any(char::is_whitespace)
 }
 
-fn vue_fiche(fiche: &FicheTiers, doublons: Vec<(String, Vec<Uuid>)>) -> VueFiche {
+/// État de la fiche hors de ses lignes : fusions non rompues et étapes d'anonymisation faites.
+#[derive(Debug, Default)]
+struct EtatFiche {
+    fusions: Vec<tiers::FusionActive>,
+    etapes: Vec<EtapeAnonymisation>,
+}
+
+fn vue_fiche(fiche: &FicheTiers, doublons: Vec<(String, Vec<Uuid>)>, etat: &EtatFiche) -> VueFiche {
+    let id = fiche.entete.id;
+    let fusion = etat
+        .fusions
+        .iter()
+        .find(|f| f.source == id)
+        .map(|f| VueFusionActive {
+            id: f.id.to_string(),
+            cible: f.cible.to_string(),
+        });
+    let mut sources_fusion: Vec<Uuid> = etat
+        .fusions
+        .iter()
+        .filter(|f| f.cible == id)
+        .map(|f| f.source)
+        .collect();
+    sources_fusion.sort_unstable();
+    let mut etapes = etat.etapes.clone();
+    etapes.sort_unstable();
+    etapes.dedup();
     let mut avertissements: Vec<Avertissement> = doublons
         .into_iter()
         .map(|(genre, autres)| Avertissement {
@@ -467,6 +527,9 @@ fn vue_fiche(fiche: &FicheTiers, doublons: Vec<(String, Vec<Uuid>)>) -> VueFiche
             })
             .collect(),
         avertissements,
+        fusion,
+        sources_fusion: sources_fusion.iter().map(Uuid::to_string).collect(),
+        anonymisation: etapes.into_iter().map(EtapeAnonymisation::nom).collect(),
     }
 }
 
@@ -990,6 +1053,10 @@ pub(crate) async fn executer(
             exiger_role(tx, ROLES_ADMINISTRATION).await?;
             anonymiser(tx, garde, &dossier, requete).await
         }
+        Cas::ApercevoirFusion => {
+            exiger_role(tx, ROLES_ADMINISTRATION).await?;
+            apercevoir_fusion(tx, requete).await
+        }
     }
 }
 
@@ -1020,10 +1087,23 @@ async fn exiger_role(tx: &mut TransactionTenant, admis: &[Role]) -> Result<(), E
     }
 }
 
-/// Pagination : `apres` (UUID du dernier tiers reçu) et `limite` (1 à [`PAGE_MAX`]). Tout autre
-/// paramètre, doublon ou valeur invalide : 400.
-fn pagination(parametres: Option<&str>) -> Result<(Option<Uuid>, usize), ErreurApi> {
+/// Paramètres de la liste : pagination et filtres.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParametresListe {
+    apres: Option<Uuid>,
+    limite: usize,
+    filtre: tiers::FiltreTiers,
+}
+
+/// Paramètres de la liste : `apres` (UUID du dernier tiers reçu), `limite` (1 à [`PAGE_MAX`]),
+/// et les filtres facultatifs `q` (texte cherché dans le code ou le nom, encodé en URL, 1 à
+/// [`NOM_MAX`] caractères sans caractère de contrôle ni de format), `actif` (`true` : actifs,
+/// `false` : archivés) et `type` (un type de tiers). Tout autre paramètre, doublon ou valeur
+/// invalide : 400. La recherche ne porte que sur le code et le nom (minimisation, VP17 : ni
+/// identifiant légal, ni moyen de contact, que Tryton cherche aussi, `party/party.py:338-353`).
+fn parametres_liste(parametres: Option<&str>) -> Result<ParametresListe, ErreurApi> {
     let (mut apres, mut limite) = (None, None);
+    let mut filtre = tiers::FiltreTiers::default();
     for paire in parametres
         .unwrap_or("")
         .split('&')
@@ -1042,24 +1122,42 @@ fn pagination(parametres: Option<&str>) -> Result<(Option<Uuid>, usize), ErreurA
                     .ok_or(ErreurApi::RequeteInvalide)?;
                 limite.replace(n).is_some()
             }
+            "q" => {
+                let texte = super::pieces::decoder(valeur)
+                    .filter(|t| texte_borne(t, NOM_MAX))
+                    .ok_or(ErreurApi::RequeteInvalide)?;
+                filtre.texte.replace(texte).is_some()
+            }
+            "actif" => filtre
+                .actif
+                .replace(super::lettrage::booleen(valeur)?)
+                .is_some(),
+            "type" => filtre
+                .genre
+                .replace(TypeTiers::parse(valeur).ok_or(ErreurApi::RequeteInvalide)?)
+                .is_some(),
             _ => true,
         };
         if deja {
             return Err(ErreurApi::RequeteInvalide);
         }
     }
-    Ok((apres, limite.unwrap_or(PAGE_PAR_DEFAUT)))
+    Ok(ParametresListe {
+        apres,
+        limite: limite.unwrap_or(PAGE_PAR_DEFAUT),
+        filtre,
+    })
 }
 
 async fn lister(tx: &mut TransactionTenant, requete: &Requete<'_>) -> Result<Resultat, ErreurApi> {
-    let (apres, limite) = pagination(requete.parametres)?;
+    let p = parametres_liste(requete.parametres)?;
     // Un de plus que la page : dit s'il reste une suite.
-    let lus = i64::try_from(limite + 1).map_err(|_| ErreurApi::RequeteInvalide)?;
-    let mut tous = tiers::lister(tx, apres, lus)
+    let lus = i64::try_from(p.limite + 1).map_err(|_| ErreurApi::RequeteInvalide)?;
+    let mut tous = tiers::lister(tx, &p.filtre, p.apres, lus)
         .await?
         .ok_or(ErreurApi::RequeteInvalide)?;
-    let reste = tous.len() > limite;
-    tous.truncate(limite);
+    let reste = tous.len() > p.limite;
+    tous.truncate(p.limite);
     let page: Vec<VueEntete> = tous.iter().map(vue_entete).collect();
     let suite = reste.then(|| page.last().map(|t| t.id.clone())).flatten();
     Ok(Resultat::lecture(
@@ -1073,7 +1171,15 @@ async fn fiche(tx: &mut TransactionTenant, id: Uuid) -> Result<VueFiche, ErreurA
         .await?
         .ok_or(ErreurApi::Introuvable)?;
     let doublons = tiers::doublons_identifiants(tx, id).await?;
-    Ok(vue_fiche(&fiche, doublons))
+    let etat = EtatFiche {
+        fusions: tiers::fusions_actives(tx, id).await?,
+        etapes: tiers::etapes_faites(tx, &[id])
+            .await?
+            .into_iter()
+            .map(|(_, e)| e)
+            .collect(),
+    };
+    Ok(vue_fiche(&fiche, doublons, &etat))
 }
 
 /// Vue des coordonnées bancaires du tiers `id`, avec les doublons de numéro.
@@ -1604,7 +1710,8 @@ fn identifiant_compare(valeur: &str) -> String {
 
 /// Avertissements d'une fusion, comme Tryton (`party/party.py:1191-1216`) : noms différents ;
 /// identifiants légaux différents, par type (présent chez un seul des deux, ou de valeur
-/// différente, majuscules et blancs ignorés). Jamais bloquants.
+/// différente, majuscules et blancs ignorés). Tryton ne compare que `tax_identifier` ; Sigma
+/// compare chaque type du pack (choix Sigma). Jamais bloquants.
 fn avertissements_fusion(source: &FicheTiers, cible: &FicheTiers) -> Vec<Avertissement> {
     let mut avertissements = Vec::new();
     if source.entete.nom != cible.entete.nom {
@@ -1717,6 +1824,63 @@ async fn fusionner(
         .into_response(),
         traces: vec![t],
     })
+}
+
+/// Réponse de l'aperçu d'une fusion.
+#[derive(Debug, Serialize)]
+struct VueApercuFusion {
+    /// Tiers source.
+    id: String,
+    cible: String,
+    avertissements: Vec<Avertissement>,
+}
+
+/// Aperçu d'une fusion (`GET …/tiers/{source}/fusion/apercu?cible=<uuid>`), **sans effet** :
+/// les avertissements que la fusion rendrait (noms, identifiants légaux différents), **avant**
+/// l'action, comme Tryton, qui présente son avertissement avant de remplacer
+/// (`party/party.py:1191-1216`, `check_similarity`, appelé en tête de `transition_replace`,
+/// `:1218-1225` ; Tryton ne compare que le nom et `tax_identifier`, Sigma tous les types
+/// d'identifiants légaux : ADR 0031 point 6, amendement du 2026-11-29). Mêmes refus que
+/// la fusion, sauf le motif qu'elle seule demande : tiers égaux (400), l'un absent du dossier
+/// (404), fusion chaînée (409 `fusion_chainee`). Aucun verrou, aucune écriture, aucune trace
+/// (lecture) ; l'état peut changer avant la fusion, qui recalcule tout sous ses verrous.
+async fn apercevoir_fusion(
+    tx: &mut TransactionTenant,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    // La source d'abord : celle d'un autre dossier est absente (404) quels que soient les
+    // paramètres.
+    let source = id_chemin(requete.chemin, "tiers")?;
+    let fiche_source = tiers::lire_fiche(tx, source)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    let cible = match requete.parametres.map(|p| p.split_once('=')) {
+        Some(Some(("cible", v))) => Uuid::try_parse(v).map_err(|_| ErreurApi::RequeteInvalide)?,
+        _ => return Err(ErreurApi::RequeteInvalide),
+    };
+    if source == cible {
+        return Err(ErreurApi::RequeteInvalide);
+    }
+    let fiche_cible = tiers::lire_fiche(tx, cible)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    // Même condition de profondeur que la fusion ([`fusionner`]).
+    let source_engagee = !tiers::fusions_actives(tx, source).await?.is_empty();
+    let cible_source = tiers::fusions_actives(tx, cible)
+        .await?
+        .iter()
+        .any(|f| f.source == cible);
+    if source_engagee || cible_source {
+        return Err(conflit(MotifConflit::FusionChainee));
+    }
+    Ok(Resultat::lecture(
+        Json(VueApercuFusion {
+            id: source.to_string(),
+            cible: cible.to_string(),
+            avertissements: avertissements_fusion(&fiche_source, &fiche_cible),
+        })
+        .into_response(),
+    ))
 }
 
 async fn rompre_fusion(
@@ -2286,13 +2450,35 @@ mod tests {
     }
 
     #[test]
-    fn pagination_des_tiers() {
+    fn pagination_et_filtres_des_tiers() {
         let id = Uuid::new_v4();
-        assert_eq!(pagination(None), Ok((None, PAGE_PAR_DEFAUT)));
+        let page = |apres, limite, filtre| ParametresListe {
+            apres,
+            limite,
+            filtre,
+        };
         assert_eq!(
-            pagination(Some(&format!("apres={id}&limite=3"))),
-            Ok((Some(id), 3))
+            parametres_liste(None),
+            Ok(page(None, PAGE_PAR_DEFAUT, tiers::FiltreTiers::default()))
         );
+        assert_eq!(
+            parametres_liste(Some(&format!("apres={id}&limite=3"))),
+            Ok(page(Some(id), 3, tiers::FiltreTiers::default()))
+        );
+        // Texte encodé en URL (`+` et `%XX`), actifs, type.
+        assert_eq!(
+            parametres_liste(Some("q=S%C3%A9n%C3%A9+Bois&actif=false&type=fournisseur")),
+            Ok(page(
+                None,
+                PAGE_PAR_DEFAUT,
+                tiers::FiltreTiers {
+                    texte: Some("Séné Bois".to_owned()),
+                    actif: Some(false),
+                    genre: Some(TypeTiers::Fournisseur),
+                }
+            ))
+        );
+        let trop_long = format!("q={}", "a".repeat(NOM_MAX + 1));
         for invalide_ in [
             "limite=0",
             "limite=201",
@@ -2300,12 +2486,26 @@ mod tests {
             "limite=1&limite=2",
             "autre=1",
             "limite",
+            "q=",
+            "q=%20%20",
+            "q=%0A",
+            "q=%E2%80%AE",
+            "q=%FF",
+            "q=%2",
+            "q=a&q=b",
+            "actif=1",
+            "actif=true&actif=false",
+            "type=inconnu",
+            "type=client&type=client",
+            trop_long.as_str(),
         ] {
             assert_eq!(
-                pagination(Some(invalide_)),
+                parametres_liste(Some(invalide_)),
                 Err(ErreurApi::RequeteInvalide),
                 "{invalide_}"
             );
         }
+        // Aussi long qu'un nom : admis.
+        assert!(parametres_liste(Some(&format!("q={}", "a".repeat(NOM_MAX)))).is_ok());
     }
 }

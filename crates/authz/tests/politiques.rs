@@ -142,6 +142,8 @@ const MATRICE_TIERS: &[(Action, [bool; 5])] = &[
     (Action::FusionnerTiers, [OUI, NON, NON, NON, NON]),
     (Action::RompreFusionTiers, [OUI, NON, NON, NON, NON]),
     (Action::AnonymiserTiers, [OUI, NON, NON, NON, NON]),
+    // Aperçu d'une fusion (lecture, sans effet) : comme la fusion, sans session fraîche.
+    (Action::ApercevoirFusionTiers, [OUI, NON, NON, NON, NON]),
     // Éditions de tiers : comme « Consulter éditions et états ».
     (Action::ConsulterEditionsTiers, [OUI, OUI, OUI, OUI, NON]),
 ];

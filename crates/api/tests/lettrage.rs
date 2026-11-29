@@ -1415,3 +1415,327 @@ async fn revision_reelle_et_lettrage_concurrents_se_suivent() {
     }
     assert_eq!(echeance_lue(&b, f2).await["statut"], "soldee");
 }
+
+// --- Compléments de lecture demandés par les écrans de L3 (lignes ouvertes, libellé, échéance,
+// échéancier d'un tiers) ----------------------------------------------------------------------
+
+fn chemin_echeances_tiers(b: &Banc, tiers: Uuid, parametres: &str) -> String {
+    format!(
+        "/api/cabinets/{}/dossiers/{}/echeances/tiers/{tiers}{parametres}",
+        b.c.cabinet, b.c.dossier
+    )
+}
+
+async fn lire_ok(b: &Banc, chemin: &str) -> Value {
+    let r = lire(&b.routeur, chemin, Some(b.auditeur)).await;
+    assert_eq!(r.statut, StatusCode::OK, "{chemin} : {}", r.texte());
+    r.json()
+}
+
+fn ecritures_de(lignes: &Value) -> Vec<String> {
+    lignes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["ecriture"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Lignes d'une lecture du lettrage, toutes pages comprises, en suivant le curseur.
+async fn toutes_les_pages(b: &Banc, base: &str, parametres: &str, cle: &str) -> Vec<Value> {
+    let mut lues = Vec::new();
+    let mut apres = String::new();
+    loop {
+        let page = lire_ok(b, &format!("{base}?limite=1{parametres}{apres}")).await;
+        let lignes = if cle == "comptes" {
+            page["comptes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|c| c["lignes"].as_array().unwrap().clone())
+                .collect::<Vec<_>>()
+        } else {
+            page[cle].as_array().unwrap().clone()
+        };
+        assert!(lignes.len() <= 1);
+        lues.extend(lignes);
+        match page["suivant"].as_str() {
+            Some(s) => apres = format!("&apres={s}"),
+            None => return lues,
+        }
+    }
+}
+
+#[tokio::test]
+async fn lecture_des_lignes_ouvertes_avec_libelle_et_echeance() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    let f1 = facture(&b, t, "100").await;
+    let f2 = facture(&b, t, "200").await;
+    let r = reglement(&b, t, "100").await;
+    let f3 = facture(&b, t, "300").await;
+    lettrer(&b, &[(f1, 1), (r, 1)]).await;
+    // Report de l'échéance de f2 : l'échéance lue est l'effective, celle de f3 la date comptable
+    // (aucune échéance saisie : repli, ADR 0033 point 2).
+    assert_eq!(
+        reviser_echeance(&b, f2, 30).await.statut,
+        StatusCode::CREATED
+    );
+    let reportee = commun::brouillard::texte_date(
+        commun::brouillard::aujourd_hui() + time::Duration::days(30),
+    );
+    // Sans filtre (contrat inchangé) : toutes les lignes, soldées comprises.
+    let tout = lire_tiers(&b, t).await;
+    let lignes = &tout["comptes"][0]["lignes"];
+    let attendues: Vec<String> = [f1, f2, r, f3].iter().map(ToString::to_string).collect();
+    assert_eq!(ecritures_de(lignes), attendues);
+    for l in lignes.as_array().unwrap() {
+        assert_eq!(l["libelle"], "Écriture de test");
+        let attendue = if l["ecriture"] == f2.to_string() {
+            reportee.clone()
+        } else {
+            aujourd()
+        };
+        assert_eq!(l["echeance"], attendue.as_str(), "{l}");
+    }
+    // Lignes ouvertes : f1 et le règlement, soldés, disparaissent.
+    let ouvertes = lire_ok(&b, &chemin(&b, &format!("/tiers/{t}?ouvertes=true"))).await;
+    let lignes = &ouvertes["comptes"][0]["lignes"];
+    assert_eq!(ecritures_de(lignes), [f2.to_string(), f3.to_string()]);
+    assert!(
+        lignes
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l["residuel"] != "0")
+    );
+    // `ouvertes=false` : comme sans filtre.
+    let explicite = lire_ok(&b, &chemin(&b, &format!("/tiers/{t}?ouvertes=false"))).await;
+    assert_eq!(explicite, tout);
+    // Pagination stable avec le filtre : une ligne par page, mêmes lignes dans le même ordre.
+    let pages = toutes_les_pages(
+        &b,
+        &chemin(&b, &format!("/tiers/{t}")),
+        "&ouvertes=true",
+        "comptes",
+    )
+    .await;
+    assert_eq!(
+        pages
+            .iter()
+            .map(|l| l["ecriture"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        [f2.to_string(), f3.to_string()]
+    );
+    // Même filtre par compte.
+    let compte = tout["comptes"][0]["compte"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let par_compte = lire_ok(&b, &chemin(&b, &format!("/comptes/{compte}?ouvertes=true"))).await;
+    assert_eq!(
+        ecritures_de(&par_compte["comptes"][0]["lignes"]),
+        [f2.to_string(), f3.to_string()]
+    );
+    // Une ligne partiellement lettrée reste ouverte ; soldée, elle sort de la page.
+    let r2 = reglement(&b, t, "50").await;
+    lettrer(&b, &[(f2, 1), (r2, 1)]).await;
+    let ouvertes = lire_ok(&b, &chemin(&b, &format!("/tiers/{t}?ouvertes=true"))).await;
+    assert_eq!(
+        ecritures_de(&ouvertes["comptes"][0]["lignes"]),
+        [f2.to_string(), f3.to_string()]
+    );
+    assert_eq!(residuel(&ouvertes["comptes"][0]["lignes"], f2, 1), "150");
+    // Valeur de filtre invalide : 400.
+    for invalide in ["ouvertes=1", "ouvertes=", "ouvertes=true&ouvertes=true"] {
+        let r = lire(
+            &b.routeur,
+            &chemin(&b, &format!("/tiers/{t}?{invalide}")),
+            Some(b.auditeur),
+        )
+        .await;
+        assert_eq!(r.statut, StatusCode::BAD_REQUEST, "{invalide}");
+    }
+}
+
+/// Fusionne `source` dans `cible` par le code de la production (sans l'API).
+async fn fusionner(b: &Banc, source: Uuid, cible: Uuid) {
+    let mut tx = ouvrir_transaction(
+        &b.env.application,
+        ContexteTenant::dossier(b.c.cabinet, b.c.dossier, b.c.administrateur),
+    )
+    .await
+    .unwrap();
+    api::base::tiers::verrouiller_ensemble(&mut tx, &[source, cible])
+        .await
+        .unwrap();
+    api::base::tiers::fusionner(
+        &mut tx,
+        &api::base::tiers::NouvelleFusion {
+            id: Uuid::new_v4(),
+            source,
+            cible,
+            motif: "Doublon",
+            auteur: b.c.administrateur.uuid(),
+        },
+    )
+    .await
+    .unwrap();
+    tx.confirmer().await.unwrap();
+}
+
+#[tokio::test]
+async fn echeancier_d_un_tiers_pagine_resolu_et_calcule() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    let t2 = autre_tiers(&b).await;
+    let f1 = facture(&b, t, "1000").await;
+    let f2 = facture(&b, t2, "500").await;
+    let r = reglement(&b, t, "400").await;
+    lettrer(&b, &[(f1, 1), (r, 1)]).await;
+    // Avant la fusion : chaque tiers a ses lignes.
+    let avant = lire_ok(&b, &chemin_echeances_tiers(&b, t2, "")).await;
+    assert_eq!(ecritures_de(&avant["lignes"]), [f2.to_string()]);
+    fusionner(&b, t2, t).await;
+    // La cible lit aussi les lignes de la source (tiers résolu, ADR 0031 point 6) ; la source
+    // n'en a plus de propres.
+    let v = lire_ok(&b, &chemin_echeances_tiers(&b, t, "")).await;
+    assert_eq!(v["id"], t.to_string());
+    assert_eq!(v["au"], aujourd());
+    assert_eq!(v["suivant"], Value::Null);
+    let lignes = v["lignes"].as_array().unwrap();
+    assert_eq!(
+        ecritures_de(&v["lignes"]),
+        [f1.to_string(), f2.to_string(), r.to_string()]
+    );
+    let par_ecriture = |e: Uuid| {
+        lignes
+            .iter()
+            .find(|l| l["ecriture"] == e.to_string())
+            .unwrap()
+            .clone()
+    };
+    let l1 = par_ecriture(f1);
+    assert_eq!(l1["residuel"], "600");
+    assert_eq!(l1["statut"], "partiellement_reglee");
+    assert_eq!(l1["situation"], "a_echoir");
+    assert_eq!(l1["echeance"], aujourd());
+    assert_eq!(l1["libelle"], "Écriture de test");
+    assert_eq!(l1["date_comptable"], aujourd());
+    let numeros = lire_tiers(&b, t).await;
+    let numero = numeros["comptes"][0]["lignes"][0]["numero"].clone();
+    assert_eq!(l1["numero"], numero);
+    let l2 = par_ecriture(f2);
+    assert_eq!(l2["tiers"], t2.to_string());
+    assert_eq!(l2["statut"], "ouverte");
+    let lr = par_ecriture(r);
+    assert_eq!(
+        (lr["statut"].as_str(), lr["sens"].as_str()),
+        (Some("soldee"), Some("credit"))
+    );
+    let source = lire_ok(&b, &chemin_echeances_tiers(&b, t2, "")).await;
+    assert_eq!(source["lignes"], json!([]));
+    // Mêmes lignes et mêmes valeurs que l'échéancier de chaque écriture.
+    for e in [f1, f2, r] {
+        let mut attendue = echeance_lue(&b, e).await;
+        let mut lue = par_ecriture(e);
+        for cle in ["ecriture", "numero", "date_comptable", "libelle"] {
+            lue.as_object_mut().unwrap().remove(cle);
+        }
+        attendue.as_object_mut().unwrap().remove("revisions");
+        lue.as_object_mut().unwrap().remove("revisions");
+        assert_eq!(lue, attendue, "{e}");
+    }
+    // Lignes ouvertes seulement, et pagination stable par curseur (une ligne par page).
+    let ouvertes = lire_ok(&b, &chemin_echeances_tiers(&b, t, "?ouvertes=true")).await;
+    assert_eq!(
+        ecritures_de(&ouvertes["lignes"]),
+        [f1.to_string(), f2.to_string()]
+    );
+    let pages = toutes_les_pages(&b, &chemin_echeances_tiers(&b, t, ""), "", "lignes").await;
+    assert_eq!(pages, *lignes);
+    // À une date ultérieure : échue, avec son retard.
+    let plus_tard = commun::brouillard::texte_date(
+        commun::brouillard::aujourd_hui() + time::Duration::days(10),
+    );
+    let tard = lire_ok(
+        &b,
+        &chemin_echeances_tiers(&b, t, &format!("?au={plus_tard}")),
+    )
+    .await;
+    assert_eq!(tard["lignes"][0]["retard_jours"], 10);
+    // Paramètres invalides : 400.
+    for invalide in [
+        "?limite=0",
+        "?limite=1001",
+        "?apres=1",
+        "?ouvertes=oui",
+        "?au=x",
+        "?q=1",
+    ] {
+        let r = lire(
+            &b.routeur,
+            &chemin_echeances_tiers(&b, t, invalide),
+            Some(b.auditeur),
+        )
+        .await;
+        assert_eq!(r.statut, StatusCode::BAD_REQUEST, "{invalide}");
+    }
+}
+
+#[tokio::test]
+async fn echeancier_d_un_tiers_isole_par_la_requete_et_la_rls() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    facture(&b, t, "1000").await;
+    let u = b.c.administrateur;
+    // Dans le contexte de l'autre dossier du cabinet, avec le rôle applicatif : rien.
+    let mut tx = ouvrir_transaction(
+        &b.env.application,
+        ContexteTenant::dossier(b.c.cabinet, b.c.autre_dossier, u),
+    )
+    .await
+    .unwrap();
+    let lues = api::base::echeancier::lignes_de_tiers(&mut tx, &[t], (0, 0), 10, false)
+        .await
+        .unwrap();
+    assert_eq!(lues.len(), 0);
+    let lues = api::base::lettrage::lignes_des_tiers(&mut tx, &[t], (0, 0), 10, true)
+        .await
+        .unwrap();
+    assert_eq!(lues.len(), 0);
+    drop(tx);
+    // Sans dossier dans le contexte : la requête refuse ; la RLS ne livre aucune ligne.
+    let mut tx = ouvrir_transaction(&b.env.application, ContexteTenant::cabinet(b.c.cabinet, u))
+        .await
+        .unwrap();
+    assert!(
+        api::base::echeancier::lignes_de_tiers(&mut tx, &[t], (0, 0), 10, false)
+            .await
+            .is_err()
+    );
+    for table in [
+        "ecriture_validee_ligne",
+        "ecriture_validee",
+        "echeance_ligne",
+    ] {
+        let n: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .fetch_one(tx.connexion())
+                .await
+                .unwrap();
+        assert_eq!(n, 0, "{table}");
+    }
+    drop(tx);
+    // Dans le bon contexte : la ligne.
+    let mut tx = ouvrir_transaction(
+        &b.env.application,
+        ContexteTenant::dossier(b.c.cabinet, b.c.dossier, u),
+    )
+    .await
+    .unwrap();
+    let lues = api::base::echeancier::lignes_de_tiers(&mut tx, &[t], (0, 0), 10, true)
+        .await
+        .unwrap();
+    assert_eq!(lues.len(), 1);
+}

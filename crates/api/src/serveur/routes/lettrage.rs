@@ -737,6 +737,21 @@ struct VueLigne {
     tiers: Option<String>,
 }
 
+/// Ligne d'une **lecture** (par tiers ou par compte) : la ligne, plus le libellé de son écriture
+/// et son échéance effective au jour du dossier, comme les listes de lignes à lettrer de Tryton
+/// (`account/view/move_line_list_reconcile.xml:8-10` : libellé, `maturity_date`) et d'Odoo
+/// (`account/views/account_move_views.xml:188`, `date_maturity`).
+#[derive(Debug, Serialize)]
+struct VueLigneLue {
+    #[serde(flatten)]
+    ligne: VueLigne,
+    /// Libellé de l'écriture validée (la ligne n'a pas de libellé propre).
+    libelle: String,
+    /// Échéance effective au jour du dossier (initiale, puis révisions ; ADR 0033) d'une ligne
+    /// de tiers ; `null` pour une ligne sans tiers (compte d'attente, 585…).
+    echeance: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct VueReferenceCompte {
     id: String,
@@ -746,7 +761,7 @@ struct VueReferenceCompte {
 #[derive(Debug, Serialize)]
 struct VueCompte {
     compte: VueReferenceCompte,
-    lignes: Vec<VueLigne>,
+    lignes: Vec<VueLigneLue>,
     lettrages: Vec<VueLettrage>,
 }
 
@@ -811,12 +826,19 @@ fn vue_lettrage(charge: &Charge, l: &LettrageLu) -> Result<VueLettrage, ErreurAp
     })
 }
 
+/// Libellés des écritures et échéances effectives des lignes d'une page de lecture.
+struct Complements {
+    libelles: BTreeMap<Uuid, String>,
+    echeances: BTreeMap<RefLigne, Date>,
+}
+
 /// Vue d'un compte : les lignes `affichees` (dans l'ordre de la chaîne) et les lettrages relus.
 fn vue_compte(
     charge: &Charge,
     compte_id: Uuid,
     numero: &NumeroCompte,
     affichees: &[RefLigne],
+    complements: &Complements,
 ) -> Result<VueCompte, ErreurApi> {
     Ok(VueCompte {
         compte: VueReferenceCompte {
@@ -825,8 +847,14 @@ fn vue_compte(
         },
         lignes: affichees
             .iter()
-            .map(|r| vue_ligne(charge, *r))
-            .collect::<Result<_, _>>()?,
+            .map(|r| {
+                Ok(VueLigneLue {
+                    ligne: vue_ligne(charge, *r)?,
+                    libelle: complements.libelles.get(&r.0).cloned().ok_or_else(donnee)?,
+                    echeance: complements.echeances.get(r).copied().map(interne::date),
+                })
+            })
+            .collect::<Result<_, ErreurApi>>()?,
         lettrages: charge
             .lettrages
             .iter()
@@ -1251,18 +1279,26 @@ struct VueLecture {
     suivant: Option<String>,
 }
 
-/// Page demandée : clé stable (rang de chaîne, position) après laquelle lire, et taille.
+/// Page demandée : clé stable (rang de chaîne, position) après laquelle lire, taille, et filtre
+/// des lignes ouvertes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Page {
     apres: (i64, i16),
     limite: usize,
+    /// Seulement les lignes de résiduel non nul (Odoo `account_move_views.xml:348`, filtre
+    /// « With residual »).
+    ouvertes: bool,
 }
 
-/// Paramètres des lectures : `apres=<rang>-<position>` (curseur rendu par la page précédente) et
-/// `limite=<1…5000>` (défaut 1 000), chacun au plus une fois. Tout autre paramètre : 400.
+/// Paramètres des lectures : `apres=<rang>-<position>` (curseur rendu par la page précédente),
+/// `limite=<1…5000>` (défaut 1 000) et `ouvertes=true|false` (défaut `false` : toutes les
+/// lignes, comme avant ce paramètre), chacun au plus une fois. Tout autre paramètre : 400. Le
+/// curseur reste la clé (rang, position) : avec le filtre, la page suivante reprend après la
+/// dernière ligne rendue, une ligne soldée entre deux pages disparaît sans décaler les autres.
 fn page(parametres: Option<&str>) -> Result<Page, ErreurApi> {
     let mut apres = None;
     let mut limite = None;
+    let mut ouvertes = None;
     for paire in parametres
         .unwrap_or("")
         .split('&')
@@ -1285,13 +1321,26 @@ fn page(parametres: Option<&str>) -> Result<Page, ErreurApi> {
                 }
                 limite = Some(n);
             }
+            Some(("ouvertes", v)) if ouvertes.is_none() => {
+                ouvertes = Some(booleen(v)?);
+            }
             _ => return Err(ErreurApi::RequeteInvalide),
         }
     }
     Ok(Page {
         apres: apres.unwrap_or((0, 0)),
         limite: limite.unwrap_or(LIGNES_LUES_DEFAUT),
+        ouvertes: ouvertes.unwrap_or(false),
     })
+}
+
+/// Booléen d'un paramètre d'URL : `true` ou `false`, rien d'autre (400).
+pub(crate) fn booleen(v: &str) -> Result<bool, ErreurApi> {
+    match v {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(ErreurApi::RequeteInvalide),
+    }
 }
 
 /// Coupe la page : `limite` lignes au plus, et le curseur de la suivante si une ligne de plus a
@@ -1310,12 +1359,24 @@ fn limite_sql(p: Page) -> Result<i64, ErreurApi> {
 }
 
 /// Vues par compte lettrable des lignes lues (les comptes non lettrables sont omis), dans l'ordre
-/// des numéros de comptes.
+/// des numéros de comptes ; chaque ligne porte le libellé de son écriture et son échéance
+/// effective au jour `jour` du dossier (deux requêtes pour la page, jamais une par écriture).
 async fn vues_par_compte(
     tx: &mut TransactionTenant,
     tenue: &DeviseTenue,
     lues: Vec<LigneLue>,
+    jour: Date,
 ) -> Result<Vec<VueCompte>, ErreurApi> {
+    let ecritures: Vec<Uuid> = lues
+        .iter()
+        .map(|l| l.ecriture_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let complements = Complements {
+        libelles: base::libelles(tx, &ecritures).await?,
+        echeances: echeances_effectives(tx, &lues, jour).await?,
+    };
     let mut par_compte: BTreeMap<String, (Uuid, Vec<LigneLue>)> = BTreeMap::new();
     for l in lues {
         par_compte
@@ -1332,7 +1393,13 @@ async fn vues_par_compte(
         }
         let affichees: Vec<RefLigne> = lignes.iter().map(LigneLue::reference).collect();
         let charge = charger(tx, tenue, &numero, compte_id, lignes, &BTreeMap::new()).await?;
-        vues.push(vue_compte(&charge, compte_id, &numero, &affichees)?);
+        vues.push(vue_compte(
+            &charge,
+            compte_id,
+            &numero,
+            &affichees,
+            &complements,
+        )?);
     }
     Ok(vues)
 }
@@ -1349,9 +1416,10 @@ async fn lire_tiers(
         .ok_or(ErreurApi::Introuvable)?;
     let tenue = dossier.contexte().tenue()?;
     let rattaches = base::tiers_rattaches(tx, id).await?;
-    let lues = base::lignes_des_tiers(tx, &rattaches, p.apres, limite_sql(p)?).await?;
+    let lues = base::lignes_des_tiers(tx, &rattaches, p.apres, limite_sql(p)?, p.ouvertes).await?;
     let (lues, suivant) = couper(lues, p.limite);
-    let comptes = vues_par_compte(tx, &tenue, lues).await?;
+    let jour = jour_du_dossier(dossier, requete)?;
+    let comptes = vues_par_compte(tx, &tenue, lues, jour).await?;
     Ok(Resultat::lecture(
         Json(VueLecture {
             id: id.to_string(),
@@ -1377,9 +1445,10 @@ async fn lire_compte(
         return Err(validation(MotifValidation::LettrageCompteNonLettrable));
     }
     let tenue = dossier.contexte().tenue()?;
-    let lues = base::lignes_du_compte(tx, id, p.apres, limite_sql(p)?).await?;
+    let lues = base::lignes_du_compte(tx, id, p.apres, limite_sql(p)?, p.ouvertes).await?;
     let (lues, suivant) = couper(lues, p.limite);
-    let comptes = vues_par_compte(tx, &tenue, lues).await?;
+    let jour = jour_du_dossier(dossier, requete)?;
+    let comptes = vues_par_compte(tx, &tenue, lues, jour).await?;
     Ok(Resultat::lecture(
         Json(VueLecture {
             id: id.to_string(),
@@ -1485,14 +1554,24 @@ mod tests {
             page(None),
             Ok(Page {
                 apres: (0, 0),
-                limite: LIGNES_LUES_DEFAUT
+                limite: LIGNES_LUES_DEFAUT,
+                ouvertes: false,
             })
         );
         assert_eq!(
             page(Some("apres=12-3&limite=50")),
             Ok(Page {
                 apres: (12, 3),
-                limite: 50
+                limite: 50,
+                ouvertes: false,
+            })
+        );
+        assert_eq!(
+            page(Some("ouvertes=true&apres=12-3")),
+            Ok(Page {
+                apres: (12, 3),
+                limite: LIGNES_LUES_DEFAUT,
+                ouvertes: true,
             })
         );
         for invalide in [
@@ -1504,6 +1583,10 @@ mod tests {
             "apres=1-2&apres=1-2",
             "x=1",
             "limite",
+            "ouvertes=1",
+            "ouvertes=TRUE",
+            "ouvertes=",
+            "ouvertes=true&ouvertes=false",
         ] {
             assert_eq!(
                 page(Some(invalide)),

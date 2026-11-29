@@ -30,6 +30,6 @@ pub fn corps(cas: api::serveur::routes::tiers::Cas) -> &'static str {
         Cas::RompreFusion => r#"{"motif":"Fusion par erreur"}"#,
         Cas::Desarchiver => "{}",
         Cas::Anonymiser => r#"{"etape":"contact"}"#,
-        Cas::Lister | Cas::Lire | Cas::LireComptesBancaires => "",
+        Cas::Lister | Cas::Lire | Cas::LireComptesBancaires | Cas::ApercevoirFusion => "",
     }
 }

@@ -185,13 +185,29 @@ fn genre_lu(texte: &str) -> Result<TypeTiers, ErreurBase> {
 
 // --- Lectures --------------------------------------------------------------------------------
 
-/// Une page de tiers, triés par (nom, identifiant), après le tiers `apres`. `None` si `apres`
-/// n'est pas un tiers du dossier.
+/// Filtres de la liste des tiers (tous facultatifs ; aucun : tous les tiers).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FiltreTiers {
+    /// Texte cherché, sans distinction de casse, dans le code **ou** le nom (sous-chaîne
+    /// littérale : aucun caractère n'a de sens de motif). Aucune autre valeur n'est cherchée.
+    pub texte: Option<String>,
+    /// Actifs seulement (`true`) ou archivés seulement (`false`).
+    pub actif: Option<bool>,
+    /// Type du tiers.
+    pub genre: Option<TypeTiers>,
+}
+
+/// Une page de tiers filtrés par `filtre`, triés par (nom, identifiant), après le tiers `apres`
+/// (recherche : `strpos(lower(…))`, la casse suit la locale de la base ; aucun index texte, le
+/// dossier est parcouru, borné par lui : un index trigramme est la suite si la lecture ralentit)
+/// (pagination stable : le curseur est une position dans cet ordre, même si le tiers `apres` ne
+/// répond plus au filtre). `None` si `apres` n'est pas un tiers du dossier.
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
 pub async fn lister(
     tx: &mut TransactionTenant,
+    filtre: &FiltreTiers,
     apres: Option<Uuid>,
     limite: i64,
 ) -> Result<Option<Vec<EnteteTiers>>, ErreurBase> {
@@ -220,6 +236,10 @@ pub async fn lister(
          FROM tiers \
          WHERE cabinet_id = $1 AND dossier_id = $2 \
            AND ($3::text IS NULL OR (nom, id) > ($3, $4::uuid)) \
+           AND ($6::text IS NULL \
+                OR strpos(lower(code), lower($6)) > 0 OR strpos(lower(nom), lower($6)) > 0) \
+           AND ($7::boolean IS NULL OR actif = $7) \
+           AND ($8::text IS NULL OR type = $8) \
          ORDER BY nom, id \
          LIMIT $5",
         cabinet,
@@ -227,6 +247,9 @@ pub async fn lister(
         nom,
         id,
         limite,
+        filtre.texte.as_deref(),
+        filtre.actif,
+        filtre.genre.map(TypeTiers::nom),
     )
     .fetch_all(tx.connexion())
     .await?;

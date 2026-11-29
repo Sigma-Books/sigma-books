@@ -160,6 +160,8 @@ pub async fn lignes(
 
 /// Lignes validées dont le tiers est l'un de `tiers`, par rang de chaîne puis position,
 /// strictement après la clé `apres` (rang, position ; pagination stable), au plus `limite`.
+/// `ouvertes` : seulement celles dont le résiduel n'est pas nul (même agrégat que
+/// [`residuels`] : montant moins les liens des lettrages non rompus).
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
@@ -168,6 +170,7 @@ pub async fn lignes_des_tiers(
     tiers: &[Uuid],
     apres: (i64, i16),
     limite: i64,
+    ouvertes: bool,
 ) -> Result<Vec<LigneLue>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
     let lues = sqlx::query!(
@@ -184,6 +187,17 @@ pub async fn lignes_des_tiers(
               AND c.numero = l.compte_numero
             WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.tiers_id = ANY($3::uuid[])
               AND (e.rang, l.position) > ($4, $5)
+              AND (NOT $7 OR l.montant <> COALESCE((
+                      SELECT sum(k.montant) FROM lettrage_lien k
+                       WHERE k.cabinet_id = l.cabinet_id AND k.dossier_id = l.dossier_id
+                         AND ((k.debit_ecriture_id = l.ecriture_id
+                               AND k.debit_position = l.position)
+                              OR (k.credit_ecriture_id = l.ecriture_id
+                                  AND k.credit_position = l.position))
+                         AND NOT EXISTS (
+                             SELECT 1 FROM lettrage_rupture x
+                              WHERE x.cabinet_id = k.cabinet_id AND x.dossier_id = k.dossier_id
+                                AND x.lettrage_id = k.lettrage_id)), 0))
             ORDER BY e.rang, l.position
             LIMIT $6"#,
         cabinet,
@@ -192,6 +206,7 @@ pub async fn lignes_des_tiers(
         apres.0,
         apres.1,
         limite,
+        ouvertes,
     )
     .fetch_all(tx.connexion())
     .await?;
@@ -199,7 +214,8 @@ pub async fn lignes_des_tiers(
 }
 
 /// Lignes validées du compte `compte_id`, par rang de chaîne puis position, strictement après la
-/// clé `apres` (rang, position ; pagination stable), au plus `limite`.
+/// clé `apres` (rang, position ; pagination stable), au plus `limite` ; `ouvertes` : comme
+/// [`lignes_des_tiers`].
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
@@ -208,6 +224,7 @@ pub async fn lignes_du_compte(
     compte_id: Uuid,
     apres: (i64, i16),
     limite: i64,
+    ouvertes: bool,
 ) -> Result<Vec<LigneLue>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
     let lues = sqlx::query!(
@@ -224,6 +241,17 @@ pub async fn lignes_du_compte(
               AND e.id = l.ecriture_id
             WHERE c.cabinet_id = $1 AND c.dossier_id = $2 AND c.id = $3
               AND (e.rang, l.position) > ($4, $5)
+              AND (NOT $7 OR l.montant <> COALESCE((
+                      SELECT sum(k.montant) FROM lettrage_lien k
+                       WHERE k.cabinet_id = l.cabinet_id AND k.dossier_id = l.dossier_id
+                         AND ((k.debit_ecriture_id = l.ecriture_id
+                               AND k.debit_position = l.position)
+                              OR (k.credit_ecriture_id = l.ecriture_id
+                                  AND k.credit_position = l.position))
+                         AND NOT EXISTS (
+                             SELECT 1 FROM lettrage_rupture x
+                              WHERE x.cabinet_id = k.cabinet_id AND x.dossier_id = k.dossier_id
+                                AND x.lettrage_id = k.lettrage_id)), 0))
             ORDER BY e.rang, l.position
             LIMIT $6"#,
         cabinet,
@@ -232,6 +260,7 @@ pub async fn lignes_du_compte(
         apres.0,
         apres.1,
         limite,
+        ouvertes,
     )
     .fetch_all(tx.connexion())
     .await?;
@@ -255,6 +284,30 @@ pub async fn numero_du_compte(
     )
     .fetch_optional(tx.connexion())
     .await?)
+}
+
+/// Libellé de chaque écriture validée de `ecritures` du dossier du contexte (une écriture d'un
+/// autre dossier ou inexistante est absente du résultat). Une requête pour toute une page.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn libelles(
+    tx: &mut TransactionTenant,
+    ecritures: &[Uuid],
+) -> Result<BTreeMap<Uuid, String>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query!(
+        "SELECT id, libelle FROM ecriture_validee \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND id = ANY($3)",
+        cabinet,
+        dossier,
+        ecritures,
+    )
+    .fetch_all(tx.connexion())
+    .await?
+    .into_iter()
+    .map(|l| (l.id, l.libelle))
+    .collect())
 }
 
 // --- Tiers résolu (ADR 0031 point 6 ; vue `tiers_resolu`, PR 7b) -----------------------------------

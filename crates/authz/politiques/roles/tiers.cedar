@@ -92,6 +92,15 @@ permit (
 )
 when { principal.role == Sigma::Role::"administrateur" };
 
+// Aperçu d'une fusion, sans effet (lecture des deux fiches et de leurs fusions) : les
+// avertissements que la fusion rendrait, **avant** l'action, comme Tryton qui les présente avant de
+// remplacer (`party/party.py:1191-1225`). Mêmes rôles que la fusion (administrateur seul), qui est
+// la seule à s'en servir ; pas de ré-authentification : rien n'est écrit, et l'aperçu ne livre
+// rien de plus que la fiche (`ConsulterTiers`) des deux tiers.
+@id("l3-apercevoir-fusion-tiers")
+permit (principal, action == Sigma::Action::"ApercevoirFusionTiers", resource)
+when { principal.role == Sigma::Role::"administrateur" };
+
 // Éditions de tiers (grand livre et balance auxiliaires, balance âgée, relevé de compte,
 // échéancier, lettrages) : comme « Consulter éditions et états » (les quatre rôles ; plan C6).
 @id("l3-c6-consulter-editions-tiers")

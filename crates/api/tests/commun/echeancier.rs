@@ -27,7 +27,8 @@ pub fn corps(cas: api::serveur::routes::echeancier::Cas) -> &'static str {
         Cas::ListerConditions
         | Cas::LireCondition
         | Cas::CalculerEcheances
-        | Cas::LireEcheances => "",
+        | Cas::LireEcheances
+        | Cas::LireEcheancesTiers => "",
     }
 }
 

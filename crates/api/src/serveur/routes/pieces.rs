@@ -210,7 +210,9 @@ pub(crate) fn parametres(
     Ok(lus)
 }
 
-fn decoder(texte: &str) -> Option<String> {
+/// Décode une valeur de paramètre d'URL (`+` : espace, `%XX` : octet) ; `None` si un échappement
+/// est incomplet ou si le résultat n'est pas de l'UTF-8.
+pub(crate) fn decoder(texte: &str) -> Option<String> {
     let mut octets = Vec::with_capacity(texte.len());
     let mut i = texte.bytes();
     while let Some(o) = i.next() {

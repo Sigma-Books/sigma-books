@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT l.ecriture_id, l.position, e.rang, e.numero, e.date_comptable,\n                  c.id AS compte_id, l.compte_numero, l.sens, l.montant::text AS \"montant!\",\n                  l.devise, l.montant_devise::text AS montant_devise, l.cours::text AS cours,\n                  l.tiers_id\n             FROM compte c\n             JOIN ecriture_validee_ligne l\n               ON l.cabinet_id = c.cabinet_id AND l.dossier_id = c.dossier_id\n              AND l.compte_numero = c.numero\n             JOIN ecriture_validee e\n               ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id\n              AND e.id = l.ecriture_id\n            WHERE c.cabinet_id = $1 AND c.dossier_id = $2 AND c.id = $3\n              AND (e.rang, l.position) > ($4, $5)\n            ORDER BY e.rang, l.position\n            LIMIT $6",
+  "query": "SELECT l.ecriture_id, l.position, e.rang, e.numero, e.date_comptable,\n                  c.id AS compte_id, l.compte_numero, l.sens, l.montant::text AS \"montant!\",\n                  l.devise, l.montant_devise::text AS montant_devise, l.cours::text AS cours,\n                  l.tiers_id\n             FROM compte c\n             JOIN ecriture_validee_ligne l\n               ON l.cabinet_id = c.cabinet_id AND l.dossier_id = c.dossier_id\n              AND l.compte_numero = c.numero\n             JOIN ecriture_validee e\n               ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id\n              AND e.id = l.ecriture_id\n            WHERE c.cabinet_id = $1 AND c.dossier_id = $2 AND c.id = $3\n              AND (e.rang, l.position) > ($4, $5)\n              AND (NOT $7 OR l.montant <> COALESCE((\n                      SELECT sum(k.montant) FROM lettrage_lien k\n                       WHERE k.cabinet_id = l.cabinet_id AND k.dossier_id = l.dossier_id\n                         AND ((k.debit_ecriture_id = l.ecriture_id\n                               AND k.debit_position = l.position)\n                              OR (k.credit_ecriture_id = l.ecriture_id\n                                  AND k.credit_position = l.position))\n                         AND NOT EXISTS (\n                             SELECT 1 FROM lettrage_rupture x\n                              WHERE x.cabinet_id = k.cabinet_id AND x.dossier_id = k.dossier_id\n                                AND x.lettrage_id = k.lettrage_id)), 0))\n            ORDER BY e.rang, l.position\n            LIMIT $6",
   "describe": {
     "columns": [
       {
@@ -139,7 +139,8 @@
         "Uuid",
         "Int8",
         "Int2",
-        "Int8"
+        "Int8",
+        "Bool"
       ]
     },
     "nullable": [
@@ -158,5 +159,5 @@
       true
     ]
   },
-  "hash": "6dd233c19ffd1390ad153a57ca56c4d2597c4773cbd1575b0bd2a75f144868ac"
+  "hash": "cbad17078079cfb78fcb145261a2de21e5f2504fc949b48e57d12ebc67f9c513"
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, code, nom, type, compte_collectif, actif, devise, assujetti_tva, soumis_retenue, motif_archivage, archive_le, condition_reglement_id FROM tiers WHERE cabinet_id = $1 AND dossier_id = $2 AND ($3::text IS NULL OR (nom, id) > ($3, $4::uuid)) ORDER BY nom, id LIMIT $5",
+  "query": "SELECT id, code, nom, type, compte_collectif, actif, devise, assujetti_tva, soumis_retenue, motif_archivage, archive_le, condition_reglement_id FROM tiers WHERE cabinet_id = $1 AND dossier_id = $2 AND ($3::text IS NULL OR (nom, id) > ($3, $4::uuid)) AND ($6::text IS NULL OR strpos(lower(code), lower($6)) > 0 OR strpos(lower(nom), lower($6)) > 0) AND ($7::boolean IS NULL OR actif = $7) AND ($8::text IS NULL OR type = $8) ORDER BY nom, id LIMIT $5",
   "describe": {
     "columns": [
       {
@@ -142,7 +142,10 @@
         "Uuid",
         "Text",
         "Uuid",
-        "Int8"
+        "Int8",
+        "Text",
+        "Bool",
+        "Text"
       ]
     },
     "nullable": [
@@ -160,5 +163,5 @@
       true
     ]
   },
-  "hash": "a95a68b56beacde9f31c7ebd8143775e39b402f40458d9b17b53dabea2e42637"
+  "hash": "27e2d5ba92b0e8a688bdeb0af5b30844ed913999e7b626e1416575c27ce959d5"
 }
