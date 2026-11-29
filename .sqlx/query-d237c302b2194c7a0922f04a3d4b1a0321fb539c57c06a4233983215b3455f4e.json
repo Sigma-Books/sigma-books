@@ -1,0 +1,49 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT pointage_id, ligne_releve_id, montant::text AS \"montant!\" FROM pointage_releve\n            WHERE cabinet_id = $1 AND dossier_id = $2 AND pointage_id = ANY($3::uuid[])\n            ORDER BY pointage_id, ligne_releve_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pointage_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "pointage_releve",
+            "name": "pointage_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "ligne_releve_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "pointage_releve",
+            "name": "ligne_releve_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "montant!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "d237c302b2194c7a0922f04a3d4b1a0321fb539c57c06a4233983215b3455f4e"
+}

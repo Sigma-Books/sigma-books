@@ -71,14 +71,14 @@ fn registre(releve: Vec<LigneReleve>, comptables: Vec<LigneComptable>) -> Regist
 fn ids_releve(etat: &EtatRapprochement) -> Vec<IdLigneReleve> {
     etat.releve_non_pointees()
         .iter()
-        .map(LigneReleve::id)
+        .map(|s| s.ligne().id())
         .collect()
 }
 
 fn ids_comptables(etat: &EtatRapprochement) -> Vec<IdLigneEcriture> {
     etat.comptables_non_pointees()
         .iter()
-        .map(LigneComptable::id)
+        .map(|s| s.ligne().id())
         .collect()
 }
 
@@ -187,16 +187,106 @@ fn pointage_un_pour_un_et_n_n() {
     assert_eq!(p.rang(), 2);
     assert_eq!(p.montant(), d(-20));
     assert_eq!(
-        p.releve().iter().copied().collect::<Vec<_>>(),
-        vec![idr(2), idr(3)]
+        p.releve().iter().map(|(i, m)| (*i, *m)).collect::<Vec<_>>(),
+        vec![(idr(2), d(-10)), (idr(3), d(-10))]
     );
     assert_eq!(
-        p.comptables().iter().copied().collect::<Vec<_>>(),
-        vec![ide(2), ide(3)]
+        p.comptables()
+            .iter()
+            .map(|(i, m)| (*i, *m))
+            .collect::<Vec<_>>(),
+        vec![(ide(2), d(-15)), (ide(3), d(-5))]
     );
-    assert_eq!(r.pointage_releve(idr(2)).map(Pointage::rang), Some(2));
-    assert_eq!(r.pointage_comptable(ide(1)).map(Pointage::rang), Some(1));
+    let rangs = |v: Vec<&Pointage>| v.into_iter().map(Pointage::rang).collect::<Vec<_>>();
+    assert_eq!(rangs(r.pointages_releve(idr(2))), vec![2]);
+    assert_eq!(rangs(r.pointages_comptable(ide(1))), vec![1]);
+    assert_eq!(r.residuel_comptable(ide(2)), Some(Decimal::ZERO));
     assert_eq!(r.pointages().count(), 2);
+}
+
+/// Pointage partiel (ADR 0034, amendement du 2026-11-28 ; Tryton `pending_amount`,
+/// `account_statement/statement.py:1210-1226` ; Odoo `amount_residual`,
+/// `account_bank_statement_line.py:286-313`) : une remise de 1 000 au relevé pointée contre
+/// deux encaissements comptabilisés, en deux opérations, puis un retrait de 300 en comptabilité
+/// pointé contre deux lignes de relevé.
+#[test]
+fn pointage_partiel_en_plusieurs_fois() {
+    let mut r = registre(
+        vec![
+            lr(1, 1_000, jour(3)),
+            lr(2, -100, jour(4)),
+            lr(3, -200, jour(9)),
+        ],
+        vec![
+            lc(1, 600, jour(1)),
+            lc(2, 400, jour(6)),
+            lc(3, -300, jour(4)),
+        ],
+    );
+    let p = r
+        .pointer_partiel(&[(idr(1), d(600))], &[(ide(1), d(600))], jour(10))
+        .unwrap();
+    assert!(p.clone().est_partiel(&r));
+    assert_eq!(r.residuel_releve(idr(1)), Some(d(400)));
+    assert_eq!(r.residuel_comptable(ide(1)), Some(Decimal::ZERO));
+    // Le reste se pointe par `pointer` (tout le résiduel).
+    let p = r.pointer(&[idr(1)], &[ide(2)], jour(11)).unwrap();
+    assert_eq!(p.montant(), d(400));
+    assert_eq!(r.residuel_releve(idr(1)), Some(Decimal::ZERO));
+    assert_eq!(r.pointages_releve(idr(1)).len(), 2);
+    assert_eq!(
+        r.pointer_partiel(&[(idr(1), d(1))], &[(ide(2), d(1))], jour(11)),
+        Err(ErreurRapprochement::ReleveDejaPointee(idr(1)))
+    );
+    // Côté comptable : 300 en deux lignes de relevé, la première en entier.
+    r.pointer_partiel(&[(idr(2), d(-100))], &[(ide(3), d(-100))], jour(11))
+        .unwrap();
+    // Au-delà du résiduel (200), de signe contraire ou nul : refusés, rien n'est inscrit.
+    let avant = r.clone();
+    for (montant, erreur) in [
+        (d(-250), ErreurRapprochement::ReleveResiduelDepasse(idr(3))),
+        (d(200), ErreurRapprochement::ReleveMontantInvalide(idr(3))),
+        (
+            Decimal::ZERO,
+            ErreurRapprochement::ReleveMontantInvalide(idr(3)),
+        ),
+    ] {
+        assert_eq!(
+            r.pointer_partiel(&[(idr(3), montant)], &[(ide(3), montant)], jour(12))
+                .map(Pointage::rang),
+            Err(erreur)
+        );
+    }
+    assert_eq!(
+        r.pointer_partiel(&[(idr(3), d(-200))], &[(ide(3), d(-201))], jour(12))
+            .map(Pointage::rang),
+        Err(ErreurRapprochement::ComptableResiduelDepasse(ide(3)))
+    );
+    assert_eq!(r, avant);
+
+    // État au 5 : la remise est pointée pour 600 seulement (le second pointage cite une ligne
+    // du 6) ; le retrait de 300 n'est pointé que pour 100.
+    let etat = r.etat(jour(5), Ouverture::default()).unwrap();
+    let releve: Vec<(IdLigneReleve, Decimal)> = etat
+        .releve_non_pointees()
+        .iter()
+        .map(|s| (s.ligne().id(), s.non_pointe()))
+        .collect();
+    assert_eq!(releve, vec![(idr(1), d(400))]);
+    let comptables: Vec<(IdLigneEcriture, Decimal)> = etat
+        .comptables_non_pointees()
+        .iter()
+        .map(|s| (s.ligne().id(), s.non_pointe()))
+        .collect();
+    assert_eq!(comptables, vec![(ide(3), d(-200))]);
+    assert_eq!(etat.total_releve_non_pointees(), d(400));
+    assert_eq!(etat.total_comptables_non_pointees(), d(-200));
+    assert_eq!(etat.pointages(), &[1, 3]);
+    assert!(etat.ecart_nul());
+    // Rupture du second pointage : la remise retrouve un résiduel de 400.
+    r.rompre(2, jour(12)).unwrap();
+    assert_eq!(r.residuel_releve(idr(1)), Some(d(400)));
+    assert_eq!(r.residuel_comptable(ide(2)), Some(d(400)));
 }
 
 #[test]
@@ -279,28 +369,29 @@ fn une_ligne_dans_un_seul_pointage_non_rompu() {
         vec![lc(1, 100, jour(0)), lc(2, 100, jour(0))],
     );
     r.pointer(&[idr(1)], &[ide(1)], jour(1)).unwrap();
-    // Ni la ligne de relevé ni la ligne d'écriture ne peuvent entrer dans un second pointage.
+    // Entièrement pointées, ni la ligne de relevé ni la ligne d'écriture ne peuvent entrer dans
+    // un second pointage.
     assert_eq!(
         r.pointer(&[idr(1)], &[ide(2)], jour(2)),
-        Err(ErreurRapprochement::ReleveDejaPointee {
-            ligne: idr(1),
-            pointage: 1,
-        })
+        Err(ErreurRapprochement::ReleveDejaPointee(idr(1)))
     );
     assert_eq!(
         r.pointer(&[idr(2)], &[ide(1)], jour(2)),
-        Err(ErreurRapprochement::ComptableDejaPointee {
-            ligne: ide(1),
-            pointage: 1,
-        })
+        Err(ErreurRapprochement::ComptableDejaPointee(ide(1)))
     );
     // Après rupture, la ligne se pointe à nouveau, quelle que soit la date de l'opération
     // (même antérieure à la rupture : les dates ne servent qu'à l'audit).
     r.rompre(1, jour(3)).unwrap();
-    assert_eq!(r.pointage_releve(idr(1)), None);
+    assert_eq!(r.pointages_releve(idr(1)).len(), 0);
+    assert_eq!(r.residuel_releve(idr(1)), Some(d(100)));
     let p = r.pointer(&[idr(1)], &[ide(2)], jour(2)).unwrap();
     assert_eq!(p.rang(), 3);
-    assert_eq!(r.pointage_releve(idr(1)).map(Pointage::rang), Some(3));
+    let rangs: Vec<u64> = r
+        .pointages_releve(idr(1))
+        .into_iter()
+        .map(Pointage::rang)
+        .collect();
+    assert_eq!(rangs, vec![3]);
 }
 
 #[test]
@@ -363,8 +454,8 @@ fn rejouer_historique_tout_ou_rien() {
     );
     let pointage = Operation::Pointage {
         date: jour(2),
-        releve: vec![idr(1)],
-        comptables: vec![ide(1)],
+        releve: vec![(idr(1), d(100))],
+        comptables: vec![(ide(1), d(100))],
     };
     assert_eq!(
         copie.rejouer([(1, pointage.clone()), (1, operation.clone())]),
@@ -373,8 +464,8 @@ fn rejouer_historique_tout_ou_rien() {
     // Opération invalide en fin de liste : rien n'est inscrit.
     let desequilibre = Operation::Pointage {
         date: jour(2),
-        releve: vec![idr(2)],
-        comptables: vec![ide(1)],
+        releve: vec![(idr(2), d(-40))],
+        comptables: vec![(ide(1), d(100))],
     };
     assert!(
         copie
@@ -913,13 +1004,13 @@ proptest! {
             prop_assert_eq!(etat.ecart(), d(s.ouverture_comptable - s.ouverture_releve));
             prop_assert_eq!(
                 etat.total_releve_non_pointees(),
-                etat.releve_non_pointees().iter().map(LigneReleve::montant).sum::<Decimal>()
+                etat.releve_non_pointees().iter().map(Suspens::non_pointe).sum::<Decimal>()
             );
             // Listes triées par date puis identifiant.
             let cles: Vec<_> = etat
                 .releve_non_pointees()
                 .iter()
-                .map(|l| (l.date(), l.id()))
+                .map(|s| (s.ligne().date(), s.ligne().id()))
                 .collect();
             let mut triees = cles.clone();
             triees.sort();
@@ -927,9 +1018,10 @@ proptest! {
         }
     }
 
-    /// Un pointage ne dépasse jamais une ligne : une ligne est dans au plus un pointage non
-    /// rompu ; repointer une ligne pointée est refusé, repointer une ligne dont le pointage est
-    /// rompu est admis, quelle que soit la date de l'opération.
+    /// Un pointage ne dépasse jamais une ligne : pointée pour tout son montant, une ligne est
+    /// dans au plus un pointage non rompu ; repointer une ligne entièrement pointée est refusé,
+    /// repointer une ligne dont le pointage est rompu est admis, quelle que soit la date de
+    /// l'opération.
     #[test]
     fn une_ligne_au_plus_un_pointage_actif(s in scenario(), j in -10i64..90) {
         let m = materialiser(&s);
@@ -937,14 +1029,14 @@ proptest! {
         for l in &m.releve {
             let nombre = r
                 .pointages()
-                .filter(|p| p.releve().contains(&l.id()) && r.est_actif(p.rang()))
+                .filter(|p| p.releve().contains_key(&l.id()) && r.est_actif(p.rang()))
                 .count();
             prop_assert!(nombre <= 1);
         }
         for l in &m.comptables {
             let nombre = r
                 .pointages()
-                .filter(|p| p.comptables().contains(&l.id()) && r.est_actif(p.rang()))
+                .filter(|p| p.comptables().contains_key(&l.id()) && r.est_actif(p.rang()))
                 .count();
             prop_assert!(nombre <= 1);
         }
@@ -954,7 +1046,7 @@ proptest! {
             if finit_pointe(g) {
                 let refuse = matches!(
                     resultat,
-                    Err(ErreurRapprochement::ReleveDejaPointee { .. })
+                    Err(ErreurRapprochement::ReleveDejaPointee(_))
                 );
                 prop_assert!(refuse);
                 prop_assert_eq!(r.historique().len(), avant);
@@ -1031,5 +1123,198 @@ proptest! {
         // Seules les lignes hors groupe restent non pointées.
         prop_assert_eq!(etat_simple.releve_non_pointees().len(), s.seuls_releve.len());
         prop_assert_eq!(etat_simple.comptables_non_pointees().len(), s.seuls_comptables.len());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pointage partiel (ADR 0034, amendement du 2026-11-28) : propriétés
+// ---------------------------------------------------------------------------------------------
+
+/// Opération tirée au hasard sur un registre de lignes fixes.
+#[derive(Debug, Clone)]
+enum Tirage {
+    /// Pointe la ligne de relevé `releve` avec la ligne d'écriture `comptable` pour `pour_cent`
+    /// du montant de la ligne de relevé, au signe inversé si `inverse`.
+    Pointer {
+        releve: usize,
+        comptable: usize,
+        pour_cent: i64,
+        inverse: bool,
+    },
+    /// Rompt le pointage d'indice `pointage` (dans l'ordre des rangs), s'il existe.
+    Rompre { pointage: usize },
+}
+
+fn tirage() -> impl Strategy<Value = Tirage> {
+    prop_oneof![
+        3 => (0usize..6, 0usize..6, 1i64..=120, prop::bool::weighted(0.1)).prop_map(
+            |(releve, comptable, pour_cent, inverse)| Tirage::Pointer {
+                releve,
+                comptable,
+                pour_cent,
+                inverse,
+            }
+        ),
+        1 => (0usize..8).prop_map(|pointage| Tirage::Rompre { pointage }),
+    ]
+}
+
+/// Résiduels attendus, recalculés naïvement à partir des pointages actifs du registre.
+fn residuels_naifs(r: &RegistrePointage) -> (Vec<Decimal>, Vec<Decimal>) {
+    let actifs: Vec<&Pointage> = r.pointages().filter(|p| r.est_actif(p.rang())).collect();
+    let releve = r
+        .lignes_releve()
+        .map(|l| {
+            l.montant()
+                - actifs
+                    .iter()
+                    .filter_map(|p| p.releve().get(&l.id()))
+                    .sum::<Decimal>()
+        })
+        .collect();
+    let comptables = r
+        .lignes_comptables()
+        .map(|l| {
+            l.montant()
+                - actifs
+                    .iter()
+                    .filter_map(|p| p.comptables().get(&l.id()))
+                    .sum::<Decimal>()
+        })
+        .collect();
+    (releve, comptables)
+}
+
+/// Le résiduel est nul ou du signe de la ligne, et ne dépasse pas la ligne.
+fn residuel_borne(montant: Decimal, residuel: Decimal) -> bool {
+    residuel.is_zero()
+        || (residuel.is_sign_negative() == montant.is_sign_negative()
+            && residuel.abs() <= montant.abs())
+}
+
+proptest! {
+    /// Sous une suite quelconque de pointages partiels et de ruptures : chaque refus laisse le
+    /// registre inchangé ; un lien est admis exactement quand il est non nul, du signe des deux
+    /// lignes et au plus leurs résiduels ; un résiduel reste nul ou du signe de sa ligne, jamais
+    /// au-delà ; l'écart reste la différence des ouvertures ; l'historique se relit à l'identique.
+    #[test]
+    fn pointage_partiel_borne_et_tout_ou_rien(
+        releve in prop::collection::vec((montant(), 0i64..40), 1..6),
+        comptables in prop::collection::vec((montant(), 0i64..40), 1..6),
+        tirages in prop::collection::vec(tirage(), 1..25),
+        o_r in -100i64..100,
+        o_c in -100i64..100,
+    ) {
+        let lignes_r: Vec<LigneReleve> = releve
+            .iter()
+            .enumerate()
+            .map(|(i, (m, j))| lr(u64::try_from(i).unwrap() + 1, *m, jour(*j)))
+            .collect();
+        let lignes_c: Vec<LigneComptable> = comptables
+            .iter()
+            .enumerate()
+            .map(|(i, (m, j))| lc(u64::try_from(i).unwrap() + 1, *m, jour(*j)))
+            .collect();
+        let mut r = registre(lignes_r.clone(), lignes_c.clone());
+        for t in tirages {
+            let avant = r.clone();
+            match t {
+                Tirage::Pointer { releve, comptable, pour_cent, inverse } => {
+                    let lr_ = &lignes_r[releve % lignes_r.len()];
+                    let lc_ = &lignes_c[comptable % lignes_c.len()];
+                    let mut montant = lr_.montant() * d(pour_cent) / d(100);
+                    if inverse {
+                        montant = -montant;
+                    }
+                    let (res_r, res_c) = (
+                        r.residuel_releve(lr_.id()).unwrap(),
+                        r.residuel_comptable(lc_.id()).unwrap(),
+                    );
+                    let admis = !montant.is_zero()
+                        && montant.is_sign_negative() == lr_.montant().is_sign_negative()
+                        && montant.is_sign_negative() == lc_.montant().is_sign_negative()
+                        && montant.abs() <= res_r.abs()
+                        && montant.abs() <= res_c.abs()
+                        && !res_r.is_zero()
+                        && !res_c.is_zero();
+                    let resultat = r
+                        .pointer_partiel(&[(lr_.id(), montant)], &[(lc_.id(), montant)], jour(50))
+                        .map(Pointage::rang);
+                    prop_assert_eq!(resultat.is_ok(), admis, "{:?}", resultat);
+                    if !admis {
+                        prop_assert_eq!(&r, &avant);
+                    }
+                }
+                Tirage::Rompre { pointage } => {
+                    let rang = u64::try_from(pointage).unwrap() + 1;
+                    let admis = r.pointage(rang).is_some() && r.est_actif(rang);
+                    prop_assert_eq!(r.rompre(rang, jour(60)).is_ok(), admis);
+                    if !admis {
+                        prop_assert_eq!(&r, &avant);
+                    }
+                }
+            }
+            let (naifs_r, naifs_c) = residuels_naifs(&r);
+            for (l, attendu) in lignes_r.iter().zip(naifs_r) {
+                let residuel = r.residuel_releve(l.id()).unwrap();
+                prop_assert_eq!(residuel, attendu);
+                prop_assert!(residuel_borne(l.montant(), residuel));
+            }
+            for (l, attendu) in lignes_c.iter().zip(naifs_c) {
+                let residuel = r.residuel_comptable(l.id()).unwrap();
+                prop_assert_eq!(residuel, attendu);
+                prop_assert!(residuel_borne(l.montant(), residuel));
+            }
+        }
+        let ouverture = Ouverture::nouvelle(d(o_r), d(o_c));
+        for n in JOURS {
+            let etat = r.etat(jour(n), ouverture).unwrap();
+            prop_assert_eq!(etat.ecart(), d(o_c - o_r));
+            prop_assert_eq!(
+                etat.total_comptables_non_pointees(),
+                etat.comptables_non_pointees().iter().map(Suspens::non_pointe).sum::<Decimal>()
+            );
+            for s in etat.releve_non_pointees() {
+                prop_assert!(!s.non_pointe().is_zero());
+                prop_assert!(residuel_borne(s.ligne().montant(), s.non_pointe()));
+            }
+        }
+        let mut relu = registre(lignes_r, lignes_c);
+        relu.rejouer(r.historique()).unwrap();
+        prop_assert_eq!(relu, r);
+    }
+
+    /// Fractionner un pointage en deux (une part de chaque ligne, puis le reste) donne, à toute
+    /// date, le même état que le pointer en une fois : les parts sont proportionnelles, donc
+    /// équilibrées, et datées des mêmes lignes.
+    #[test]
+    fn fractionner_un_pointage_ne_change_pas_l_etat(s in scenario(), pour_cent in 1i64..100) {
+        let m = materialiser(&s);
+        let mut entier = construire(&s, &m, &[], false);
+        let mut fractionne = construire(&s, &m, &[], false);
+        for (ids_r, ids_c) in &m.groupes {
+            entier.pointer(ids_r, ids_c, jour(0)).unwrap();
+            let part = |montant: Decimal| montant * d(pour_cent) / d(100);
+            let parts_r: Vec<(IdLigneReleve, Decimal)> = ids_r
+                .iter()
+                .map(|id| (*id, part(fractionne.residuel_releve(*id).unwrap())))
+                .collect();
+            let parts_c: Vec<(IdLigneEcriture, Decimal)> = ids_c
+                .iter()
+                .map(|id| (*id, part(fractionne.residuel_comptable(*id).unwrap())))
+                .collect();
+            let premiere = fractionne.pointer_partiel(&parts_r, &parts_c, jour(0)).unwrap();
+            prop_assert!(premiere.clone().est_partiel(&fractionne));
+            fractionne.pointer(ids_r, ids_c, jour(1)).unwrap();
+        }
+        for n in JOURS {
+            let a = entier.etat(jour(n), ouverture(&s)).unwrap();
+            let b = fractionne.etat(jour(n), ouverture(&s)).unwrap();
+            prop_assert_eq!(vue(&a), vue(&b));
+            prop_assert_eq!(a.total_releve_non_pointees(), b.total_releve_non_pointees());
+        }
+        for l in &m.releve {
+            prop_assert_eq!(entier.residuel_releve(l.id()), fractionne.residuel_releve(l.id()));
+        }
     }
 }

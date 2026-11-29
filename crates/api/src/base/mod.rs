@@ -53,6 +53,7 @@ pub mod organisation;
 pub mod parametres_fiscaux;
 pub mod passkeys;
 pub mod prelevements;
+pub mod rapprochement;
 pub mod referentiel;
 pub mod releves;
 pub mod session;

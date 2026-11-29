@@ -176,6 +176,11 @@ async fn monde(admin: &PgPool) -> Monde {
             let lettrage =
                 commun::lettrage::doter(admin, c.cabinet, dossier, c.administrateur, f.tiers).await;
             inscrire_sous_ressource(dossier, "lettrage", lettrage);
+            // Un pointage réel de la caisse (L3, PR 13a), sous-ressource `{pointage}`.
+            let pointage =
+                commun::rapprochement::doter(admin, c.cabinet, dossier, c.administrateur, caisse)
+                    .await;
+            inscrire_sous_ressource(dossier, "pointage", pointage);
             fixtures.insert(dossier, f);
         }
     }

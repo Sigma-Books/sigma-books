@@ -15,6 +15,7 @@
 //! | sessions | [`super::session::configurer`] | `SIGMA_CONSERVATION_SESSIONS_JOURS` |
 //! | facteurs | [`super::facteurs::configurer`] | `SIGMA_FICHIER_CLE_INSTANCE` ; passkeys : `SIGMA_ORIGINE` (hôte nommé) |
 //! | pièces | [`crate::pieces::config`] | `SIGMA_PIECES_*` |
+//! | rapprochement | [`super::routes::rapprochement::configurer`] | `SIGMA_RAPPROCHEMENT_*` |
 //!
 //! Variables du serveur :
 //!
@@ -122,6 +123,8 @@ impl Configuration {
         super::session::configurer(&env, &mut reglages.sessions)?;
         // Voie authentification (PR 8b, 8c, 9).
         super::facteurs::configurer(&env, &mut reglages.facteurs)?;
+        // Rapprochement bancaire (L3-23) : critères des suggestions et bornes.
+        super::routes::rapprochement::configurer(&env, &mut reglages.rapprochement)?;
         let smtp = crate::envoi::config::depuis(&env)?;
         // Passkeys (PR 8c) : l'hôte de l'origine est la partie de confiance WebAuthn ; une origine
         // qui n'en est pas une (adresse IP) interdit toute connexion par passkey : refus de démarrer.

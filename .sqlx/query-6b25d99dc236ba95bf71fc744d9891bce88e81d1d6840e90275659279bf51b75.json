@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT dernier_rang FROM compteur_pointage WHERE cabinet_id = $1 AND dossier_id = $2 AND compte_tresorerie_id = $3 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "dernier_rang",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "compteur_pointage",
+            "name": "dernier_rang"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6b25d99dc236ba95bf71fc744d9891bce88e81d1d6840e90275659279bf51b75"
+}

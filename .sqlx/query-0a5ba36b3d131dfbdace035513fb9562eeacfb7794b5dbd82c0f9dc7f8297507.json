@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.ligne_releve_id AS \"ligne!\",\n                  (g.definition::jsonb -> 'effet' ->> 'tiers')::uuid AS tiers\n             FROM (SELECT DISTINCT ON (q.ligne_releve_id) q.ligne_releve_id, q.regle_id,\n                          q.regle_version\n                     FROM proposition_releve q\n                    WHERE q.cabinet_id = $1 AND q.dossier_id = $2\n                      AND q.ligne_releve_id = ANY($3::uuid[])\n                    ORDER BY q.ligne_releve_id, q.cree_le DESC, q.id DESC) p\n             JOIN regle_releve g\n               ON g.cabinet_id = $1 AND g.dossier_id = $2 AND g.id = p.regle_id\n              AND g.version = p.regle_version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ligne!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_releve",
+            "name": "ligne_releve_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tiers",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "0a5ba36b3d131dfbdace035513fb9562eeacfb7794b5dbd82c0f9dc7f8297507"
+}

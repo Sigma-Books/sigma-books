@@ -122,6 +122,9 @@ pub struct Reglages {
     /// Lettrage automatique (L3-19, ADR 0032 point 7) : budget d'évaluations par page, lignes
     /// ouvertes par page, longueur minimale d'une référence.
     pub lettrage: routes::lettrage::ReglagesLettrage,
+    /// Rapprochement bancaire (L3-23, ADR 0034 point 9) : bornes des requêtes et critères des
+    /// suggestions (spec §9.4), réglables par l'instance.
+    pub rapprochement: routes::rapprochement::ReglagesRapprochement,
 }
 
 impl Reglages {
@@ -152,6 +155,7 @@ impl Reglages {
             editions_ecritures_max: crate::base::editions::ECRITURES_MAX,
             releves: routes::releves::ReglagesReleves::default(),
             lettrage: routes::lettrage::ReglagesLettrage::default(),
+            rapprochement: routes::rapprochement::ReglagesRapprochement::default(),
         }
     }
 }

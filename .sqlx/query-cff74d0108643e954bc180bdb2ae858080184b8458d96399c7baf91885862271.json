@@ -1,0 +1,90 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, compte_tresorerie_id, rang, date_operation, origine, auteur FROM pointage WHERE cabinet_id = $1 AND dossier_id = $2 AND id = ANY($3::uuid[]) ORDER BY compte_tresorerie_id, rang",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "pointage",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "compte_tresorerie_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "pointage",
+            "name": "compte_tresorerie_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "rang",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "pointage",
+            "name": "rang"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "date_operation",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "pointage",
+            "name": "date_operation"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "origine",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pointage",
+            "name": "origine"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "auteur",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "pointage",
+            "name": "auteur"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "cff74d0108643e954bc180bdb2ae858080184b8458d96399c7baf91885862271"
+}

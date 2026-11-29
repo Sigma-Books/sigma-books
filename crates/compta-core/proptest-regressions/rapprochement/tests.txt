@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6df7279b7e64f537e08133461b17d52073c98705b6bc8d288cb22f873bcbb321 # shrinks to s = Scenario { groupes: [Groupe { releve: [(-2, 0)], comptables: [(-2, 0)], pointage: 0, rupture: None }], ordre: [0], seuls_releve: [], seuls_comptables: [], ouverture_releve: 0, ouverture_comptable: 0 }, j = 0
