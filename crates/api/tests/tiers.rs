@@ -466,7 +466,9 @@ async fn archivage_libre_reversible_et_saisie_avertie() {
     assert_eq!(r.json()["actif"], false);
     assert_eq!(r.json()["motif_archivage"], "Client parti");
     assert!(r.json()["archive_le"].is_string());
-    // Archivé : la ligne est admise, avec un avertissement (position 1) ; déjà archivé : 409.
+    // Archivé : la ligne est admise, avec un avertissement (position 1), noté dans l'audit par son
+    // code et sa position seulement ; déjà archivé : 409.
+    let rang = rang_audit(&b).await;
     let r = envoyer(
         &b.routeur,
         &b.base(),
@@ -480,6 +482,51 @@ async fn archivage_libre_reversible_et_saisie_avertie() {
         r.json()["avertissements"],
         serde_json::json!([{"code": "tiers_archive", "ligne": 1}])
     );
+    let brouillon = r.json()["id"].as_str().unwrap().to_owned();
+    let audit = audit_depuis(&b, rang).await.join("\n");
+    assert!(
+        audit.contains("donnee=avertissements\nvaleur=tiers_archive@1\n"),
+        "{audit}"
+    );
+    // Modification du brouillon (le tiers passe en position 2) : même avertissement, à sa
+    // nouvelle position, dans la réponse et dans l'audit.
+    let rang = rang_audit(&b).await;
+    let modifie = contenu(
+        &journal_de_saisie(),
+        &texte_date(aujourd_hui()),
+        &[
+            ligne(commun::banc::caisse(), "credit", "2000"),
+            format!(r#"{{"compte":"{collectif}","sens":"debit","montant":"2000","tiers":"{id}"}}"#),
+        ],
+        r#","version":1"#,
+    );
+    let r = envoyer(
+        &b.routeur,
+        &format!("{}/{brouillon}/modification", b.base()),
+        Some(b.c.collaborateur),
+        &modifie,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(
+        r.json()["avertissements"],
+        serde_json::json!([{"code": "tiers_archive", "ligne": 2}])
+    );
+    let audit = audit_depuis(&b, rang).await.join("\n");
+    assert!(
+        audit.contains("donnee=avertissements\nvaleur=tiers_archive@2\n"),
+        "{audit}"
+    );
+    // La lecture du brouillon ne porte pas d'avertissement (il n'est rendu qu'à la saisie).
+    let r = lire(
+        &b.routeur,
+        &format!("{}/{brouillon}", b.base()),
+        Some(b.c.collaborateur),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert!(r.json().get("avertissements").is_none(), "{}", r.texte());
     let r = poster(
         &b,
         &format!("/{id}/archivage"),

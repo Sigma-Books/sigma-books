@@ -14,7 +14,9 @@
 //! champs relationnels sous `inactive_records()`, `trytond/model/modelstorage.py:1675` ; aucun
 //! domaine sur `active` pour `party`, `account/move.py:1007-1017`) ni Odoo (seuls un journal, une
 //! devise, un compte ou un compte bancaire archivés bloquent, `account/models/account_move.py:5641,
-//! 5702-5710`) ne refusent un tiers archivé : l'archivage ne fait que masquer.
+//! 5702-5710, 5713`) ne refusent un tiers archivé : l'archivage ne fait que masquer. Un tiers
+//! **anonymisé** reçoit à la place l'avertissement distinct `tiers_anonymise` (posé par la route,
+//! qui lit les étapes d'anonymisation).
 //!
 //! # Règle de la fiche du tiers
 //! Un tiers peut porter **n'importe quel compte de sa fiche** (marque `tiers` du référentiel
@@ -110,6 +112,9 @@ pub(super) struct AvertissementSaisie {
 
 /// Code de l'avertissement d'un tiers archivé sur une ligne (ADR 0031 point 5).
 pub(super) const TIERS_ARCHIVE: &str = "tiers_archive";
+/// Code de l'avertissement d'un tiers anonymisé sur une ligne (ADR 0031 points 5 et 7) : posé par
+/// la route, qui lit les étapes d'anonymisation ; il remplace [`TIERS_ARCHIVE`] sur la ligne.
+pub(super) const TIERS_ANONYMISE: &str = "tiers_anonymise";
 
 /// Contenu contrôlé : l'écriture de `compta-core` et sa forme stockée, avec les avertissements
 /// non bloquants de la saisie.

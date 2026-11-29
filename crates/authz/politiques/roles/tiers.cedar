@@ -44,9 +44,11 @@ when {
 // Créer un tiers, tenir sa fiche courante, l'archiver ou le désarchiver, réviser l'échéance d'une
 // ligne de tiers : comme « Saisir, corriger dans le brouillard » (administrateur, valideur,
 // collaborateur ; plan C6, ADR 0033). La **création** est rattachée ici depuis le 2026-11-28
-// (écart E3 du tableau des décisions de L3) : Tryton ne restreint pas la création d'un tiers
-// (aucun `ir.model.access` sur `party.party` dans `modules/party/*.xml`), Odoo la confie au groupe
-// des contacts (`group_partner_manager`, `odoo/addons/base/security/ir.model.access.csv:75`) ; un collaborateur qui
+// (écart E3 du tableau des décisions de L3) : **suit Tryton, choix Sigma ; Odoo diverge**. Tryton
+// ne restreint pas la création d'un tiers (aucun `ir.model.access` sur `party.party` dans
+// `modules/party/*.xml`) ; Odoo la **réserve** au groupe « Creation » des contacts
+// (`group_partner_manager`, `odoo/addons/base/security/base_groups.xml:68-72`,
+// `ir.model.access.csv:75`), `group_user` n'ayant que la lecture (`:76`). Un collaborateur qui
 // saisit une écriture doit pouvoir créer le tiers qu'elle cite. La spec §20 n'a pas de ligne
 // « tiers » : amendement à demander au mainteneur. L'archivage est libre et réversible (ADR 0031 point 5) :
 // décision du mainteneur du 2026-11-27, aucun contrôle plus strict que la saisie. Aucune de ces

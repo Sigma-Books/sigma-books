@@ -23,6 +23,8 @@
 //! `version` : un changement de contenu (en-tête, lignes, pièces) la porte, et est refusé (409
 //! `brouillon_perime`) si elle a changé. Le drapeau n'est pas un contenu : il ne la change pas.
 
+use std::collections::BTreeSet;
+
 use authz::Action;
 use axum::Json;
 use axum::http::StatusCode;
@@ -701,7 +703,8 @@ async fn contenu_controle(
     // Paramètres fiscaux du pays du dossier, à la date comptable (ADR 0030).
     let propres = lire_propres(tx, registre).await?;
     let fiscal = ParametresDuDossier::nouveau(registre, &contexte.pays, &propres);
-    let controle = saisie::controler(c, &referentiel, &fiscal, tenue)?;
+    let mut controle = saisie::controler(c, &referentiel, &fiscal, tenue)?;
+    signaler_tiers_anonymises(tx, &mut controle).await?;
     let contenu = &controle.contenu;
     let visee = brouillard::verrouiller_date(tx, contenu.date)
         .await?
@@ -724,6 +727,44 @@ async fn contenu_controle(
         }
     }
     Ok(controle)
+}
+
+/// Tiers **anonymisé** (une étape au moins, ADR 0031 point 7) cité par une ligne : avertissement
+/// distinct `tiers_anonymise`, non bloquant, qui remplace `tiers_archive` sur cette ligne (ADR 0031
+/// point 5, amendement du 2026-11-28 ; Tryton laisse un tiers effacé par `Erase` saisissable).
+async fn signaler_tiers_anonymises(
+    tx: &mut TransactionTenant,
+    controle: &mut saisie::Controle,
+) -> Result<(), ErreurApi> {
+    let cites: BTreeSet<Uuid> = controle
+        .contenu
+        .lignes
+        .iter()
+        .filter_map(|l| l.tiers)
+        .collect();
+    if cites.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = cites.into_iter().collect();
+    let anonymises: BTreeSet<Uuid> = crate::base::tiers::etapes_faites(tx, &ids)
+        .await?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    for (i, l) in controle.contenu.lignes.iter().enumerate() {
+        if l.tiers.is_some_and(|t| anonymises.contains(&t)) {
+            let ligne = i + 1;
+            controle
+                .avertissements
+                .retain(|a| !(a.ligne == ligne && a.code == saisie::TIERS_ARCHIVE));
+            controle.avertissements.push(saisie::AvertissementSaisie {
+                code: saisie::TIERS_ANONYMISE,
+                ligne,
+            });
+        }
+    }
+    controle.avertissements.sort_by_key(|a| a.ligne);
+    Ok(())
 }
 
 /// Verrouille le brouillon et vérifie sa version (409 `brouillon_perime`).

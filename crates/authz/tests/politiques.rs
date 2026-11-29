@@ -129,8 +129,8 @@ const MATRICE_TIERS: &[(Action, [bool; 5])] = &[
         Action::ParametrerConditionsReglement,
         [OUI, OUI, NON, NON, NON],
     ),
-    // Création (depuis le 2026-11-28, écart E3 : Tryton ne restreint pas la création d'un tiers,
-    // Odoo la confie au groupe des contacts), fiche courante, archivage (libre : ADR 0031 point 5,
+    // Création (depuis le 2026-11-28, écart E3 : suit Tryton, qui ne la restreint pas ; choix
+    // Sigma, Odoo diverge et la réserve à un groupe), fiche courante, archivage (libre : ADR 0031 point 5,
     // décision du mainteneur du 2026-11-27) et révision d'échéance : comme « Saisir, corriger dans
     // le brouillard ».
     (Action::CreerTiers, [OUI, OUI, OUI, NON, NON]),

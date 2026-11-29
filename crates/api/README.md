@@ -952,7 +952,9 @@ profondeur).
 - `POST …/tiers/{tiers}/archivage` `{motif?}` (motif **facultatif**, migration `0591`) et
   `…/desarchivage` (`ArchiverTiers`) : archivé, le tiers reste saisissable au brouillard, avec
   l'avertissement `tiers_archive` (ADR 0031 point 5, amendement du 2026-11-28 : ni Tryton ni Odoo
-  ne refusent) ; désarchivage sous le contrôle croisé.
+  ne refusent), ou `tiers_anonymise` s'il est anonymisé (réponse de la création et de la
+  modification d'un brouillon ; audit : `avertissements=<code>@<ligne>`) ; désarchivage sous le
+  contrôle croisé.
 - `GET` et `POST …/tiers/{tiers}/comptes-bancaires` : lecture `ConsulterCoordonneesBancairesTiers`
   (**auditeur exclu**, VP17), remplacement `ModifierTiers` ; type du pack (422
   `tiers_compte_bancaire_type_inconnu`), aucune règle de forme ; chaque modification crée la

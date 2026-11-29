@@ -106,7 +106,7 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
             attendu(m.multi, b.cabinet, b.dossier, tiers(b.dossier)),
         ]),
-        // Création : rôles de saisie (écart E3, 2026-11-28) ; l'auditeur refusé ; le dossier non
+        // Création : rôles de saisie (écart E3, 2026-11-28 : suit Tryton, Odoo diverge) ; l'auditeur refusé ; le dossier non
         // affecté absent ; `multi`, collaborateur dans B, n'agit dans B qu'à ce titre.
         Cas::Creer => vec![
             attendu(m.auditeur, a.cabinet, a.dossier, interdit()),

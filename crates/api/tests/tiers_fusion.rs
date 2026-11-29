@@ -794,6 +794,39 @@ async fn anonymisation_en_deux_etapes_sous_conditions() {
             "aucun_changement"
         );
     }
+    // Une ligne saisie ensuite sur le tiers anonymisé reste admise, avec l'avertissement distinct
+    // `tiers_anonymise` (il remplace `tiers_archive` sur sa ligne) ; un tiers seulement archivé
+    // garde `tiers_archive` (ADR 0031 point 5, amendement du 2026-11-28).
+    let r = envoyer(
+        &b.routeur,
+        &b.base(),
+        Some(b.c.collaborateur),
+        &contenu(
+            &journal_de_saisie(),
+            &jour,
+            &[
+                format!(
+                    r#"{{"compte":"{}","sens":"debit","montant":"10","tiers":"{sans}"}}"#,
+                    comptes().collectif
+                ),
+                format!(
+                    r#"{{"compte":"{}","sens":"credit","montant":"10","tiers":"{brouille}"}}"#,
+                    comptes().collectif
+                ),
+            ],
+            "",
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert_eq!(
+        r.json()["avertissements"],
+        serde_json::json!([
+            {"code": "tiers_anonymise", "ligne": 1},
+            {"code": "tiers_archive", "ligne": 2}
+        ])
+    );
     // La ligne du tiers n'est jamais supprimée.
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM tiers WHERE id = ANY($1::uuid[])")
         .bind(vec![id.parse::<Uuid>().unwrap(), sans.parse().unwrap()])

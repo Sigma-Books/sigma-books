@@ -14,7 +14,7 @@ namespace Sigma {
   action ConsulterTiers appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // Coordonnées bancaires des tiers (lecture) : refusées à l'auditeur (plan C6, VP17).
   action ConsulterCoordonneesBancairesTiers appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
-  // Créer un tiers (comme « Paramétrer plan, journaux, fiscalité »).
+  // Créer un tiers (comme « Saisir, corriger dans le brouillard » ; écart E3 du 2026-11-28).
   action CreerTiers appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // Tenir la fiche courante : champs descriptifs, identifiants, adresses, contacts, coordonnées
   // bancaires (comme « Saisir, corriger dans le brouillard »). Type et compte collectif restent figés.

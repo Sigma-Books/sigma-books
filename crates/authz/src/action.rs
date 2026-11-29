@@ -176,7 +176,8 @@ actions! {
     ConsulterTiers => Dossier,
     /// Coordonnées bancaires des tiers (lecture) : auditeur exclu (VP17).
     ConsulterCoordonneesBancairesTiers => Dossier,
-    /// Créer un tiers (comme le paramétrage : administrateur, valideur).
+    /// Créer un tiers (comme la saisie : administrateur, valideur, collaborateur ; écart E3 du
+    /// 2026-11-28).
     CreerTiers => Dossier,
     /// Tenir la fiche courante d'un tiers, coordonnées bancaires comprises (comme la saisie).
     ModifierTiers => Dossier,

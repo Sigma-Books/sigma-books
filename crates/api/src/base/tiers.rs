@@ -1407,8 +1407,9 @@ pub async fn echeances_ouvertes(
 /// Lignes de **brouillon** qui citent un des tiers `ids` : un mouvement en cours, comme les
 /// factures en brouillon de Tryton (`account_invoice/party.py:80-97`, état hors `paid` et
 /// `cancelled`) et les écritures brouillon d'Odoo (`account/models/partner.py:796-806`). Tant
-/// qu'il en reste, aucune étape d'anonymisation : un brouillon ne peut donc jamais être validé
-/// sur un tiers anonymisé (un tiers archivé n'accepte déjà plus de nouvelle ligne).
+/// qu'il en reste, aucune étape d'anonymisation : aucun brouillon ne cite le tiers **au moment**
+/// où il est anonymisé. Une ligne saisie ensuite reste admise, avec l'avertissement
+/// `tiers_anonymise` (ADR 0031 point 5, amendement du 2026-11-28).
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
