@@ -1,5 +1,5 @@
 //! Pointage bancaire en base (L3-23, PR 13a de `docs/lots/L3.md` ; migrations `0580` à `0583` ;
-//! ADR 0034 point 9 et amendement du 2026-11-28).
+//! ADR 0034 point 9 et amendement du 2026-11-28) ; états figés : [`etat`] (PR 13b, `0585`).
 //!
 //! Ce module ne fait que lire et écrire : les règles (signe, résiduel, équilibre, rupture) sont
 //! celles de `compta_core::rapprochement`, appliquées par
@@ -770,3 +770,7 @@ pub async fn inserer_rupture(
     .await?;
     Ok(())
 }
+
+// --- États de rapprochement (PR 13b) ---------------------------------------------------------------
+
+pub mod etat;

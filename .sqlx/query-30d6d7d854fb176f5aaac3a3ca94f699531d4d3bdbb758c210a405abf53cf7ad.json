@@ -1,0 +1,162 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT l.ecriture_id, l.position, e.rang, e.numero, e.date_comptable,\n                  c.id AS compte_id, l.compte_numero, l.sens, l.montant::text AS \"montant!\",\n                  l.devise, l.montant_devise::text AS montant_devise, l.cours::text AS cours,\n                  l.tiers_id\n             FROM ecriture_validee_ligne l\n             JOIN ecriture_validee e\n               ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id\n              AND e.id = l.ecriture_id\n             JOIN journal j\n               ON j.cabinet_id = e.cabinet_id AND j.dossier_id = e.dossier_id\n              AND j.id = e.journal_id\n             JOIN compte c\n               ON c.cabinet_id = l.cabinet_id AND c.dossier_id = l.dossier_id\n              AND c.numero = l.compte_numero\n            WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.compte_numero = $3\n              AND e.date_comptable <= $4\n              AND ((j.type <> 'a_nouveaux'\n                    AND ($5::date IS NULL OR e.date_comptable >= $5))\n                   OR EXISTS (SELECT 1 FROM pointage_ecriture k\n                               WHERE k.cabinet_id = l.cabinet_id AND k.dossier_id = l.dossier_id\n                                 AND k.ecriture_id = l.ecriture_id AND k.position = l.position\n                                 AND NOT EXISTS (SELECT 1 FROM pointage_rupture r\n                                                  WHERE r.cabinet_id = k.cabinet_id\n                                                    AND r.dossier_id = k.dossier_id\n                                                    AND r.pointage_id = k.pointage_id)))\n            ORDER BY e.rang, l.position\n            LIMIT $6",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ecriture_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee_ligne",
+            "name": "ecriture_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "position",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee_ligne",
+            "name": "position"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "rang",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee",
+            "name": "rang"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "numero",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee",
+            "name": "numero"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "date_comptable",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee",
+            "name": "date_comptable"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "compte_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "compte",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "compte_numero",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee_ligne",
+            "name": "compte_numero"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "sens",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee_ligne",
+            "name": "sens"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "montant!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "devise",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee_ligne",
+            "name": "devise"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "montant_devise",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "cours",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "tiers_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee_ligne",
+            "name": "tiers_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Date",
+        "Date",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      true,
+      null,
+      null,
+      true
+    ]
+  },
+  "hash": "30d6d7d854fb176f5aaac3a3ca94f699531d4d3bdbb758c210a405abf53cf7ad"
+}
