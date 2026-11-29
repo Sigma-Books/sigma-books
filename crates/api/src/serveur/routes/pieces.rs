@@ -484,20 +484,39 @@ pub(crate) async fn creer_note(
     requete: &Requete<'_>,
     note: &NoteOd,
 ) -> Result<(Uuid, Trace), ErreurApi> {
+    let (piece, trace) = creer_piece_interne(
+        tx,
+        dossier,
+        requete,
+        &note.serialiser(),
+        format!("note-od-{}.txt", interne::date(note.date())),
+        note.motif().to_owned(),
+    )
+    .await?;
+    Ok((piece.id, trace))
+}
+
+/// Pièce interne en texte canonique déjà sérialisé par l'appelant (note d'OD, ou état de
+/// rapprochement figé `etat-rapprochement-v1`, L3-23) : hachée et stockée comme toute pièce
+/// interne (`text/plain; charset=utf-8`, WORM). Rend la pièce et sa trace.
+pub(crate) async fn creer_piece_interne(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+    texte: &str,
+    nom_origine: String,
+    motif: String,
+) -> Result<(Piece, Trace), ErreurApi> {
     let pieces = service(requete)?;
-    let texte = note.serialiser();
     let contenu = Contenu {
         octets: texte.as_bytes(),
         type_piece: TypePiece::NoteOd,
         empreinte: Empreinte::calculer(texte.as_bytes()),
         nature: Nature::Interne,
-        nom_origine: Some(format!("note-od-{}.txt", interne::date(note.date()))),
+        nom_origine: Some(nom_origine),
     };
     let registre = requete.registre_fiscal()?;
-    let motif = note.motif().to_owned();
-    let (piece, trace) =
-        enregistrer(tx, dossier, pieces, registre, contenu, Some(motif), &[]).await?;
-    Ok((piece.id, trace))
+    enregistrer(tx, dossier, pieces, registre, contenu, Some(motif), &[]).await
 }
 
 /// Relevé CSV déposé par la route des relevés (L3-22 ; ADR 0034 point 4, amendement de l'ADR

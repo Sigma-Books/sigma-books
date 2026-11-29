@@ -16,7 +16,8 @@ use uuid::Uuid;
 /// pointage cite des lignes **inexistantes** : refusé (422 `pointage_ligne_inconnue`) pour qui a
 /// le droit, sans rien écrire ; les tests qui pointent vraiment passent leurs lignes. Le pointage
 /// des propositions validées n'en trouve aucune dans un dossier sans validation (409). La rupture
-/// donne un motif.
+/// donne un motif. Le figement (PR 13b) vise une date passée fixe : il réussit (ajout seul, un
+/// nouveau figement s'ajoute à chaque appel).
 pub fn corps(cas: api::serveur::routes::rapprochement::Cas) -> &'static str {
     use api::serveur::routes::rapprochement::Cas;
     match cas {
@@ -24,10 +25,13 @@ pub fn corps(cas: api::serveur::routes::rapprochement::Cas) -> &'static str {
             r#"{"releve":[{"ligne":"7a1d0000-0000-4000-8000-0000000000aa"}],"ecritures":[{"ecriture":"7a1d0000-0000-4000-8000-0000000000bb","position":1}]}"#
         }
         Cas::Rompre => r#"{"motif":"Pointage erroné"}"#,
+        Cas::Figer => r#"{"date":"2020-01-31"}"#,
         Cas::PointerPropositions
         | Cas::ListerPointages
         | Cas::Suggestions
-        | Cas::LignesEcriture => "",
+        | Cas::LignesEcriture
+        | Cas::Etat
+        | Cas::ListerEtats => "",
     }
 }
 
@@ -67,12 +71,33 @@ pub async fn ecriture_de_caisse(
     date: time::Date,
     libelle: &str,
 ) -> Uuid {
-    let id = Uuid::new_v4();
     let code = super::brouillard::journal_de_saisie();
+    ecriture_de_caisse_au_journal(
+        admin,
+        (cabinet, dossier, utilisateur),
+        &code,
+        montant,
+        date,
+        libelle,
+    )
+    .await
+}
+
+/// Comme [`ecriture_de_caisse`], dans le journal de code `code` du dossier (par exemple le
+/// journal d'à-nouveaux du référentiel, PR 13b).
+pub async fn ecriture_de_caisse_au_journal(
+    admin: &PgPool,
+    (cabinet, dossier, utilisateur): (IdCabinet, IdDossier, IdUtilisateur),
+    code: &str,
+    montant: i64,
+    date: time::Date,
+    libelle: &str,
+) -> Uuid {
+    let id = Uuid::new_v4();
     let journal: Uuid =
         sqlx::query_scalar("SELECT id FROM journal WHERE dossier_id = $1 AND code = $2")
             .bind(dossier.uuid())
-            .bind(&code)
+            .bind(code)
             .fetch_one(admin)
             .await
             .unwrap();

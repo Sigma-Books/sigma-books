@@ -16,6 +16,9 @@
 //! - La rupture porte sur le pointage fixe de chaque dossier : elle réussit **une fois par
 //!   dossier** ; le second appel sur le même dossier est refusé (409 `pointage_deja_rompu`), ce
 //!   qui prouve que le premier a bien écrit.
+//! - Le figement (PR 13b, `FigerRapprochement` : administrateur et valideur) vise une date passée
+//!   fixe : il réussit à chaque appel permis (ajout seul) ; le collaborateur et l'auditeur sont
+//!   refusés par Cedar (403), sans rien écrire.
 
 use api::serveur::routes::rapprochement::Cas;
 use api::serveur::routes::{CasUsage, Route};
@@ -75,7 +78,25 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             attendu(m.multi, b.cabinet, b.dossier, Cree),
             attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
         ],
-        Cas::ListerPointages | Cas::Suggestions | Cas::LignesEcriture => vec![
+        Cas::Figer => vec![
+            attendu(a.collaborateur, a.cabinet, a.dossier, interdit()),
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.administrateur, a.cabinet, a.dossier, Cree),
+            attendu(a.administrateur, a.cabinet, a.autre_dossier, Cree),
+            attendu(m.valideur, a.cabinet, a.dossier, Cree),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(m.valideur, a.cabinet, a.autre_dossier, absent()),
+            // Collaborateur dans B : Cedar refuse avant tout effet.
+            attendu(m.multi, b.cabinet, b.dossier, interdit()),
+            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+            attendu_croise(a.administrateur, a.cabinet, a.dossier, b.dossier, absent()),
+            attendu_croise(m.valideur, a.cabinet, a.dossier, a.autre_dossier, absent()),
+        ],
+        Cas::ListerPointages
+        | Cas::Suggestions
+        | Cas::LignesEcriture
+        | Cas::Etat
+        | Cas::ListerEtats => vec![
             attendu(a.administrateur, a.cabinet, a.dossier, ok()),
             attendu(a.administrateur, a.cabinet, a.autre_dossier, ok()),
             attendu(m.valideur, a.cabinet, a.dossier, ok()),

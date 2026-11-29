@@ -314,11 +314,14 @@ pub enum MotifConflit {
     PointageDejaRompu,
     /// Aucune proposition validée n'a pu être pointée (PR 13a).
     AucunPointageProposition,
+    /// État de rapprochement : plus de lignes que la borne de lecture (réglage d'instance
+    /// `SIGMA_RAPPROCHEMENT_ETAT_LIGNES_MAX`, F2.16 ; PR 13b).
+    EtatRapprochementTropVolumineux,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 77] = [
+    pub const TOUS: [Self; 78] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -396,6 +399,7 @@ impl MotifConflit {
         Self::PointageResiduelDepasse,
         Self::PointageDejaRompu,
         Self::AucunPointageProposition,
+        Self::EtatRapprochementTropVolumineux,
     ];
 
     /// Code du corps de la réponse.
@@ -479,6 +483,7 @@ impl MotifConflit {
             Self::PointageResiduelDepasse => "pointage_residuel_depasse",
             Self::PointageDejaRompu => "pointage_deja_rompu",
             Self::AucunPointageProposition => "pointage_aucune_proposition",
+            Self::EtatRapprochementTropVolumineux => "etat_rapprochement_trop_volumineux",
         }
     }
 }
@@ -804,11 +809,13 @@ pub enum MotifValidation {
     PointageMotifInvalide,
     /// Pointage d'une ligne de relevé dont la devise lue diffère de celle du compte (L6).
     PointageDeviseDifferente,
+    /// Figement d'un état de rapprochement daté après le jour du dossier (PR 13b).
+    EtatRapprochementDateFuture,
 }
 
 impl MotifValidation {
     /// Tous les motifs.
-    pub const TOUS: [Self; 74] = [
+    pub const TOUS: [Self; 75] = [
         Self::PeriodeVerrouillee,
         Self::PeriodeCloturee,
         Self::ExerciceCloture,
@@ -883,6 +890,7 @@ impl MotifValidation {
         Self::PointageTropDeLignes,
         Self::PointageMotifInvalide,
         Self::PointageDeviseDifferente,
+        Self::EtatRapprochementDateFuture,
     ];
 
     /// Statut HTTP : 409 pour l'état du dossier, 422 pour l'écriture invalide.
@@ -980,6 +988,7 @@ impl MotifValidation {
             Self::PointageTropDeLignes => "pointage_trop_de_lignes",
             Self::PointageMotifInvalide => "pointage_motif_invalide",
             Self::PointageDeviseDifferente => "pointage_devise_differente",
+            Self::EtatRapprochementDateFuture => "etat_rapprochement_date_future",
         }
     }
 }

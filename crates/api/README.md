@@ -82,7 +82,7 @@ Sous-plages de la voie L3 (réservées par la PR 2 du lot ; une PR n'écrit que 
 | `0520`–`0539` | Lettrage : `lettrage`, `lettrage_lien`, `lettrage_rupture`, `compteur_lettrage`, règles (PR 9a : `0520`–`0529`, dont `0520` `lettrage` ; PR 9b : `0530`–`0539`, dont `0530` `regle_lettrage`) |
 | `0540`–`0559` | Comptes de trésorerie (PR 11 : `0540` `compte_tresorerie`, `0541` `arrete_caisse` ; `0542`–`0549` libres) |
 | `0560`–`0579` | Profils, relevés importés, lignes de relevé, règles et propositions (PR 12a : `0560`–`0569`, dont `0560` type `text/csv` de `piece`, `0561` `profil_releve`, `0562` `depot_releve` ; PR 12b : `0570`–`0579`, dont `0570` `compteur_pointage`, `0571` `releve_import` et `ligne_releve`, `0572` `regle_releve`, `0573` `compte_role_dossier`, `0574` `proposition_releve` ; PR 14 : `0575` `regle_prelevement`, `0576` `proposition_prelevement`, ses lignes et ses contrôles) |
-| `0580`–`0589` | Pointage, `etat_rapprochement` (PR 13a : `0580`–`0584`, dont `0580` `pointage` et colonne `dernier_rang` de `compteur_pointage`, `0581` `pointage_releve` et `pointage_ecriture`, `0582` `pointage_rupture`, `0583` déclencheurs de contrôle, `0584` contrôles différés des liens et garde des rangs ; PR 13b : `0585`–`0589`) |
+| `0580`–`0589` | Pointage, `etat_rapprochement` (PR 13a : `0580`–`0584`, dont `0580` `pointage` et colonne `dernier_rang` de `compteur_pointage`, `0581` `pointage_releve` et `pointage_ecriture`, `0582` `pointage_rupture`, `0583` déclencheurs de contrôle, `0584` contrôles différés des liens et garde des rangs ; PR 13b : `0585` `etat_rapprochement` et son déclencheur de contrôle) |
 | `0590`–`0599` | Alertes de L3 (nouveaux sujets de `tache`, PR 15 : `0590`), correctifs (`0591` motif d'archivage d'un tiers facultatif ; `0595` lettrage d'un tiers fusionné) |
 
 Une migration fusionnée n'est **jamais modifiée** : colonne ajoutée, droit élargi ou contrainte nouvelle = **nouvelle** migration (comme `0451` pour `0400`), dans la sous-plage de la voie. Les tables dont dépend la voie (`tiers` en `0200`, `brouillon_ligne` en `0202`, `ecriture_validee` en `0203`, pièces en `0300`) appartiennent à des plages **inférieures déjà fusionnées** : aucune exception de numérotation n'est nécessaire.
@@ -840,6 +840,33 @@ Code : `src/serveur/routes/prelevements/{regles,propositions,controle}.rs`,
 | `GET …/prelevements/imports/{import}/reconnaissance[?apres=&limite=]` | `ConsulterTresorerie` |
 | `POST …/prelevements/imports/{import}/propositions` | `ProposerPrelevement` |
 | `GET …/prelevements/propositions[?import=&apres=&limite=]` | `ConsulterTresorerie` |
+
+## Rapprochement : état à une date, figement (L3-23, PR 13b ; ADR 0034 point 9)
+
+Routes du module `rapprochement` (`src/serveur/routes/rapprochement/etat.rs`), sous
+`/api/cabinets/{cabinet}/dossiers/{dossier}/rapprochement/comptes/{compte_tresorerie}` :
+- `GET …/etat?date=AAAA-MM-JJ` (`ConsulterTresorerie`, les quatre rôles ; défaut : le jour du
+  dossier) : état **calculé** par `compta_core::rapprochement` dans un instantané unique ; rend
+  les ouvertures (relevé : solde de début du premier relevé, `declare`, `lu` ou `inconnu` ;
+  comptable : à-nouveaux et lignes antérieures au départ non pointées), les soldes, les sommes non
+  pointées, l'écart, **`ecart_nul` et les listes de suspens** des deux côtés, les empreintes des
+  relevés et la mention `qualite_releve: importe-non-certifie` (D3) ; avertissements
+  `aucun_releve`, `ouverture_releve_inconnue`.
+- `POST …/etats` `{"date": "AAAA-MM-JJ"}` (`FigerRapprochement` : administrateur et valideur) :
+  compte de trésorerie `FOR SHARE` (rang 3) puis compteur de pointage `FOR UPDATE` (rang 8) ;
+  date au plus tard le jour du dossier (sinon 422 `etat_rapprochement_date_future`) ; pièce
+  interne `etat-rapprochement-v1` (`docs/integrite/etat-rapprochement-v1.md`) et ligne de
+  `etat_rapprochement` en **ajout seul** (`0585` ; le déclencheur exige le rang du compteur et
+  une pièce interne non écartée). 201 avec l'état, la pièce et son empreinte.
+- `GET …/etats?apres=<date>_<id>&limite=n` : états figés, dates décroissantes (50 par défaut,
+  200 au plus) ; la pièce, téléchargeable par la route des pièces, fait foi.
+- Rupture d'un pointage pris dans un état figé (rang au plus `rang_registre` de l'état, lignes
+  datées au plus tard sa date) : avertissement `pointage_fige`, **jamais de refus** (B3).
+
+Réglage d'instance : `SIGMA_RAPPROCHEMENT_ETAT_LIGNES_MAX` (lignes lues au plus de chaque côté,
+50 000 par défaut, 1 à 500 000 ; au-delà, 409 `etat_rapprochement_trop_volumineux`). Rien n'est
+propre à un pays : l'état ne lit aucune donnée du paquet (seule la rétention de la pièce en vient,
+comme pour toute pièce).
 
 ## Lettrage (L3-18, PR 9a ; ADR 0032)
 
