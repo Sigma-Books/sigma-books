@@ -643,15 +643,17 @@ pub async fn changer_condition_reglement(
     Ok(())
 }
 
-/// Archive le tiers (déjà verrouillé et actif) : il n'accepte plus de nouvelle ligne au
-/// brouillon (ADR 0031 point 5).
+/// Archive le tiers (déjà verrouillé et actif), avec un motif **facultatif** (ADR 0031 point 5,
+/// amendement du 2026-11-28 : aucun moteur n'en demande ; l'archivage est journalisé). Un tiers
+/// archivé reste saisissable au brouillard, avec un avertissement : l'archivage ne fait que
+/// masquer, comme chez Tryton et Odoo.
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
 pub async fn archiver(
     tx: &mut TransactionTenant,
     id: Uuid,
-    motif: &str,
+    motif: Option<&str>,
     utilisateur: Uuid,
 ) -> Result<(), ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
@@ -1438,7 +1440,8 @@ pub async fn effacer_contacts(
     id: Uuid,
 ) -> Result<Vec<&'static str>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
-    // Un tiers désactivé en L2 n'a pas de motif (contrainte `tiers_archivage`) : rien à effacer.
+    // Un tiers désactivé en L2, ou archivé sans motif (facultatif depuis `0591`), n'a pas de
+    // motif : rien à effacer.
     let motif = sqlx::query!(
         "UPDATE tiers SET motif_archivage = $4 \
          WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3 \

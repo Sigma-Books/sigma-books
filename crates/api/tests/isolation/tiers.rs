@@ -106,12 +106,13 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
             attendu(m.multi, b.cabinet, b.dossier, tiers(b.dossier)),
         ]),
-        // Création : administrateur et valideur.
+        // Création : rôles de saisie (écart E3, 2026-11-28) ; l'auditeur refusé ; le dossier non
+        // affecté absent ; `multi`, collaborateur dans B, n'agit dans B qu'à ce titre.
         Cas::Creer => vec![
-            attendu(a.collaborateur, a.cabinet, a.dossier, interdit()),
             attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
             attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
-            attendu(m.multi, b.cabinet, b.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.dossier, Cree),
+            attendu(m.multi, b.cabinet, b.dossier, Cree),
             attendu(a.administrateur, a.cabinet, a.autre_dossier, Cree),
             attendu(m.valideur, a.cabinet, a.dossier, Cree),
         ],

@@ -124,14 +124,16 @@ const MATRICE_TIERS: &[(Action, [bool; 5])] = &[
         Action::ConsulterCoordonneesBancairesTiers,
         [OUI, OUI, OUI, NON, NON],
     ),
-    // Création, conditions de règlement : comme « Paramétrer ».
-    (Action::CreerTiers, [OUI, OUI, NON, NON, NON]),
+    // Conditions de règlement : comme « Paramétrer ».
     (
         Action::ParametrerConditionsReglement,
         [OUI, OUI, NON, NON, NON],
     ),
-    // Fiche courante, archivage (libre : ADR 0031 point 5, décision du mainteneur du
-    // 2026-11-27) et révision d'échéance : comme « Saisir, corriger dans le brouillard ».
+    // Création (depuis le 2026-11-28, écart E3 : Tryton ne restreint pas la création d'un tiers,
+    // Odoo la confie au groupe des contacts), fiche courante, archivage (libre : ADR 0031 point 5,
+    // décision du mainteneur du 2026-11-27) et révision d'échéance : comme « Saisir, corriger dans
+    // le brouillard ».
+    (Action::CreerTiers, [OUI, OUI, OUI, NON, NON]),
     (Action::ModifierTiers, [OUI, OUI, OUI, NON, NON]),
     (Action::ArchiverTiers, [OUI, OUI, OUI, NON, NON]),
     (Action::ReviserEcheance, [OUI, OUI, OUI, NON, NON]),

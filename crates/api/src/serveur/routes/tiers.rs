@@ -26,18 +26,22 @@
 //! - **Doublons** d'identifiant (même type, même valeur) ou de numéro bancaire chez un autre tiers
 //!   du dossier : **signalés** (`avertissements`), jamais refusés (Tryton
 //!   `party/party.py:1061-1078`, Odoo `res_partner_bank.py:68-92`). Nom en double : toléré.
-//! - **Archivage** libre, avec motif ; désarchivage possible (contrôle croisé du référentiel :
-//!   le compte collectif doit rester utilisable). Aucune suppression (ADR 0031 point 5).
+//! - **Archivage** libre, motif **facultatif** (ADR 0031 point 5, amendement du 2026-11-28 :
+//!   aucun moteur n'en demande ; l'archivage est journalisé) ; désarchivage possible (contrôle
+//!   croisé du référentiel : le compte collectif doit rester utilisable). Aucune suppression. Un
+//!   tiers archivé reste saisissable au brouillard, avec un avertissement (`tiers_archive`).
 //!
 //! # Fusion par lien (ADR 0031 point 6, plan D1)
 //! `POST …/tiers/{source}/fusion` `{cible, motif}` : la fusion est un **lien en ajout seul**
 //! (`tiers_fusion`) ; la source est archivée ; **aucune ligne d'écriture n'est réécrite** (le
 //! tiers est dans le contenu haché, règle absolue 5 ; Tryton réécrit `account.move.line.party`,
-//! Odoo contourne l'audit, Dolibarr supprime la source : écart nécessaire). Conditions : même
-//! type et même compte collectif (409 `fusion_incompatible`), tiers distincts, profondeur 1 (409
-//! `fusion_chainee` : la cible est source, ou la source est déjà source ou cible d'une fusion non
-//! rompue). Comme Tryton (`party/party.py:1191-1216`), un **avertissement** si les noms ou les
-//! identifiants légaux diffèrent. `…/fusion/rupture` `{motif}` défait la fusion non rompue de la
+//! Odoo contourne l'audit, Dolibarr supprime la source : écart nécessaire). Conditions : tiers
+//! distincts, profondeur 1 (409 `fusion_chainee` : la cible est source, ou la source est déjà
+//! source ou cible d'une fusion non rompue). **Aucune** condition de type ni de compte collectif
+//! (ADR 0031 point 6, amendement du 2026-11-28 : Tryton `party/party.py:1191-1274` n'en pose
+//! aucune ; un client et un fournisseur en double se fusionnent) : comme Tryton
+//! (`check_similarity`, `party/party.py:1191-1216`), seulement des **avertissements** non
+//! bloquants si les noms ou les identifiants légaux diffèrent. `…/fusion/rupture` `{motif}` défait la fusion non rompue de la
 //! source par une ligne de rupture (aucune : 409 `aucun_changement` ; un lettrage non rompu lie
 //! des lignes de la source à des lignes de la cible : 409 `fusion_non_rompable`). Les lettrages,
 //! l'échéancier et les éditions lisent le tiers **résolu** ([`crate::base::tiers::resoudre`],
@@ -123,7 +127,7 @@ pub enum Cas {
     Lire,
     /// Modifier la fiche d'un tiers (en-tête, identifiants, adresses, contacts).
     Modifier,
-    /// Archiver un tiers, avec un motif.
+    /// Archiver un tiers, avec un motif facultatif.
     Archiver,
     /// Désarchiver un tiers.
     Desarchiver,
@@ -267,11 +271,9 @@ const ROLES_LECTURE: &[Role] = &[
     Role::Collaborateur,
     Role::Auditeur,
 ];
-/// Rôles qui tiennent la fiche, coordonnées bancaires comprises, et les lisent
+/// Rôles qui créent un tiers, tiennent la fiche, coordonnées bancaires comprises, et les lisent
 /// (Cedar `l3-c6-tenir-fiche-tiers-et-echeances`, `l3-c6-consulter-coordonnees-bancaires-tiers`).
 const ROLES_SAISIE: &[Role] = &[Role::Administrateur, Role::Valideur, Role::Collaborateur];
-/// Rôles qui créent un tiers (Cedar `l3-c6-parametrer-tiers`).
-const ROLES_CREATION: &[Role] = &[Role::Administrateur, Role::Valideur];
 /// Rôle qui fusionne, rompt une fusion et anonymise (Cedar `l3-c6-fusion-anonymisation-tiers`).
 const ROLES_ADMINISTRATION: &[Role] = &[Role::Administrateur];
 /// Essais de verrouillage de l'ensemble « tiers et sources » de l'anonymisation : une fusion
@@ -577,7 +579,8 @@ impl CorpsModification {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CorpsArchivage {
-    motif: String,
+    /// Facultatif (ADR 0031 point 5, amendement du 2026-11-28).
+    motif: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -960,7 +963,7 @@ pub(crate) async fn executer(
             ))
         }
         Cas::Creer => {
-            exiger_role(tx, ROLES_CREATION).await?;
+            exiger_role(tx, ROLES_SAISIE).await?;
             creer(tx, &dossier, requete).await
         }
         Cas::Modifier => {
@@ -1440,9 +1443,10 @@ async fn archiver(
     dossier: &DossierAutorise,
     requete: &Requete<'_>,
 ) -> Result<Resultat, ErreurApi> {
-    let motif = if cas == Cas::Archiver {
-        Some(texte(
-            &corps::<CorpsArchivage>(requete.corps)?.motif,
+    // Archivage : `Some(motif)`, le motif étant lui-même facultatif ; désarchivage : `None`.
+    let archivage = if cas == Cas::Archiver {
+        Some(texte_facultatif(
+            corps::<CorpsArchivage>(requete.corps)?.motif.as_deref(),
             MOTIF_MAX,
         )?)
     } else {
@@ -1450,12 +1454,12 @@ async fn archiver(
         None
     };
     let id = id_chemin(requete.chemin, "tiers")?;
-    let operation = if let Some(motif) = motif {
+    let operation = if let Some(motif) = archivage {
         let avant = fiche_verrouillee(tx, requete).await?;
         if !avant.entete.actif {
             return Err(aucun_changement());
         }
-        tiers::archiver(tx, id, &motif, garde.utilisateur().uuid()).await?;
+        tiers::archiver(tx, id, motif.as_deref(), garde.utilisateur().uuid()).await?;
         "archivage"
     } else {
         // Le verrou du référentiel (contrôle croisé du désarchivage) précède celui du tiers.
@@ -1668,11 +1672,10 @@ async fn fusionner(
     let fiche_cible = tiers::lire_fiche(tx, cible)
         .await?
         .ok_or(ErreurApi::Introuvable)?;
-    if fiche_source.entete.genre != fiche_cible.entete.genre
-        || fiche_source.entete.compte_collectif != fiche_cible.entete.compte_collectif
-    {
-        return Err(conflit(MotifConflit::FusionIncompatible));
-    }
+    // Aucune condition de type ni de compte collectif (ADR 0031 point 6, amendement du
+    // 2026-11-28) : Tryton `Replace` n'en pose aucune (`party/party.py:1191-1274`, avertissement
+    // seul), Dolibarr réunit les types (`societe.class.php:6232-6233`). Chaque ligne garde son
+    // compte ; les lettrages restent par compte et les éditions par (compte, tiers résolu).
     // Profondeur 1 : la source n'est ni source ni cible d'une fusion non rompue ; la cible n'en
     // est pas source (elle peut déjà être la cible d'autres sources).
     let source_engagee = !tiers::fusions_actives(tx, source).await?.is_empty();

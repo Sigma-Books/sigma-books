@@ -435,20 +435,6 @@ async fn chaque_refus_de_saisie() {
             "tiers_inconnu",
         ),
         (
-            "tiers inactif",
-            corps(
-                &j,
-                &d,
-                &[format!(
-                    r#"{{"compte":"{}","sens":"credit","montant":"5","tiers":"{tiers_inactif}"}}"#,
-                    c.collectif
-                )],
-                "",
-            ),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "tiers_inactif",
-        ),
-        (
             "étiquette : régime inconnu",
             corps(
                 &j,
@@ -531,6 +517,27 @@ async fn chaque_refus_de_saisie() {
         assert_eq!(r.statut, statut, "{nom} : {}", r.texte());
         assert_eq!(code(&r), erreur, "{nom}");
     }
+    // Tiers archivé (désactivé) : **admis**, avec un avertissement (ADR 0031 point 5, amendement
+    // du 2026-11-28 : ni Tryton ni Odoo ne refusent un tiers archivé sur une ligne).
+    let r = b
+        .creer(
+            b.c.collaborateur,
+            &corps(
+                &j,
+                &d,
+                &[format!(
+                    r#"{{"compte":"{}","sens":"credit","montant":"5","tiers":"{tiers_inactif}"}}"#,
+                    c.collectif
+                )],
+                "",
+            ),
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert_eq!(
+        r.json()["avertissements"],
+        serde_json::json!([{"code": "tiers_archive", "ligne": 1}])
+    );
     // Le motif de l'étiquette reste valide avec un régime et un taux admis ; la position de la
     // ligne fautive est rendue.
     let r = b
@@ -558,9 +565,10 @@ async fn chaque_refus_de_saisie() {
         "TAXABLE_NORMAL"
     );
     assert_eq!(r.json()["lignes"][0]["etiquette"]["taux"], "18");
-    // Seul le brouillon valide existe : rien n'a été écrit par les refus.
-    assert_eq!(b.compter("brouillon").await, 1);
-    assert_eq!(b.compter("brouillon_ligne").await, 1);
+    // Seuls les brouillons admis existent (tiers archivé, étiquette valide) : rien n'a été écrit
+    // par les refus.
+    assert_eq!(b.compter("brouillon").await, 2);
+    assert_eq!(b.compter("brouillon_ligne").await, 2);
 }
 
 #[tokio::test]

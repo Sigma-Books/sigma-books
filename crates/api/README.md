@@ -83,7 +83,7 @@ Sous-plages de la voie L3 (réservées par la PR 2 du lot ; une PR n'écrit que 
 | `0540`–`0559` | Comptes de trésorerie (PR 11 : `0540` `compte_tresorerie`, `0541` `arrete_caisse` ; `0542`–`0549` libres) |
 | `0560`–`0579` | Profils, relevés importés, lignes de relevé, règles et propositions (PR 12a : `0560`–`0569`, dont `0560` type `text/csv` de `piece`, `0561` `profil_releve`, `0562` `depot_releve` ; PR 12b : `0570`–`0579`, dont `0570` `compteur_pointage`, `0571` `releve_import` et `ligne_releve`, `0572` `regle_releve`, `0573` `compte_role_dossier`, `0574` `proposition_releve`) |
 | `0580`–`0589` | Pointage, `etat_rapprochement` (PR 13a : `0580`–`0584`) |
-| `0590`–`0599` | Alertes de L3 (nouveaux sujets de `tache`, PR 15 : `0590`), correctifs |
+| `0590`–`0599` | Alertes de L3 (nouveaux sujets de `tache`, PR 15 : `0590`), correctifs (`0591` motif d'archivage d'un tiers facultatif ; `0595` lettrage d'un tiers fusionné) |
 
 Une migration fusionnée n'est **jamais modifiée** : colonne ajoutée, droit élargi ou contrainte nouvelle = **nouvelle** migration (comme `0451` pour `0400`), dans la sous-plage de la voie. Les tables dont dépend la voie (`tiers` en `0200`, `brouillon_ligne` en `0202`, `ecriture_validee` en `0203`, pièces en `0300`) appartiennent à des plages **inférieures déjà fusionnées** : aucune exception de numérotation n'est nécessaire.
 
@@ -93,6 +93,7 @@ supérieur à celui de la voie dont elle dépend, hors de sa plage. Même cas po
 `0351_ecriture_validee_pieces.sql` (PR 13b), qui lie les écritures validées (`0203_validation.sql`,
 dans la plage) aux pièces ; `0352_piece_liee_non_ecartee.sql` (déclencheur sur `piece`) en dépend aussi.
 `0206_dossier_contexte.sql` (ADR 0027) ajoute au dossier pays, devise de tenue, échelle, fuseau, langue, forme juridique (`UPDATE` accordé, pays et devise figés par déclencheur dès la première écriture ou le premier brouillon), la table des identifiants légaux (`dossier_identifiant_legal`, ajout seul), remplace `CHECK devise <> 'XOF'` des lignes par un déclencheur qui compare à `dossier.devise_tenue`, et admet le format canonique 4. `0207_version_parametres_fiscaux.sql` (ADR 0030) ajoute `brouillon.version_parametres` et contrôle la forme de `ecriture_validee.version_parametres` (`sn-2025.1`, `sn-2025.1+d2`). `0209_pays_fige_pieces.sql` (ADR 0030) refuse aussi le changement de pays d'un dossier qui a des pièces. `0208_parametres_fiscaux_dossier.sql` (ADR 0030) ajoute la table `parametres_fiscaux_dossier` (versions propres à un dossier, ajout seul, RLS) et étend `dossier_contexte_fige` : le pays d'un dossier qui a une version propre ne change plus. `0204_contre_passation.sql` (PR 13c) ne dépend que de `0203` : contraintes d'une contre-passation (et, à l'origine, un index unique sur l'origine). `0205_contre_passations_multiples.sql` lève cette unicité (ADR 0021 point 4, révisé le 2026-11-25) : une écriture validée peut être contre-passée plusieurs fois ; l'index sur l'origine devient non unique.
+`0591_tiers_motif_archivage_facultatif.sql` (correctif de L3, ADR 0031 point 5 amendé le 2026-11-28) remplace la contrainte `tiers_archivage` de `0500` : le motif d'archivage devient facultatif.
 `0595_lettrage_tiers_resolu.sql` (PR 7b de L3) remplace la fonction du déclencheur de `0520_lettrage.sql` (voie lettrage) pour comparer le tiers résolu de la fusion (`0505`) : numéro supérieur à `0520`, dans la sous-plage des correctifs de L3.
 `0450_taches_courriel.sql` (PR 9b) ajoute la nature `courriel` à la table `tache` de `0400`, `0451_alertes.sql` (PR 9c) ses sujets d'alerte : numéros supérieurs à celui de la voie dont elles dépendent, hors de sa plage.
 
@@ -933,7 +934,7 @@ profondeur).
 - `GET …/tiers` (`ConsulterTiers`, quatre rôles) : liste paginée (`apres`, `limite` ≤ 200), triée
   par nom ; `GET …/tiers/{tiers}` : fiche (en-tête, identifiants, adresses, contacts,
   `avertissements`), **sans** coordonnées bancaires.
-- `POST …/tiers` (`CreerTiers` : administrateur, valideur) : `nom`, `type`, `compte_collectif`
+- `POST …/tiers` (`CreerTiers` : administrateur, valideur, collaborateur) : `nom`, `type`, `compte_collectif`
   (contrôle croisé du référentiel, comme en L2 : 400), `code` facultatif (`A-Z 0-9 . _ -`, 1 à 20 ;
   tiré d'office `T` et six chiffres ; unique : 409 `tiers_code_deja_utilise` ; suite épuisée par un
   code saisi : 409 `tiers_code_tirage_impossible`), `devise`, `assujetti_tva`, `soumis_retenue`.
@@ -948,8 +949,10 @@ profondeur).
   du pack du pays **du dossier**, un par type (422 `tiers_identifiant_type_inconnu`) ; valeurs
   bornées (422 `tiers_valeur_invalide`), sans caractère de contrôle ni de format Unicode `Cf` (422
   `tiers_caractere_invalide`) ; rien ne change : 409 `aucun_changement`.
-- `POST …/tiers/{tiers}/archivage` `{motif}` et `…/desarchivage` (`ArchiverTiers`) : archivé, le tiers
-  n'accepte plus de ligne au brouillard (`tiers_inactif`) ; désarchivage sous le contrôle croisé.
+- `POST …/tiers/{tiers}/archivage` `{motif?}` (motif **facultatif**, migration `0591`) et
+  `…/desarchivage` (`ArchiverTiers`) : archivé, le tiers reste saisissable au brouillard, avec
+  l'avertissement `tiers_archive` (ADR 0031 point 5, amendement du 2026-11-28 : ni Tryton ni Odoo
+  ne refusent) ; désarchivage sous le contrôle croisé.
 - `GET` et `POST …/tiers/{tiers}/comptes-bancaires` : lecture `ConsulterCoordonneesBancairesTiers`
   (**auditeur exclu**, VP17), remplacement `ModifierTiers` ; type du pack (422
   `tiers_compte_bancaire_type_inconnu`), aucune règle de forme ; chaque modification crée la
@@ -974,8 +977,9 @@ et déclencheur `tiers_fusion_motif_efface` ; anonymisation complète, VP17). Ac
 **administrateur** et session **fraîche** (403 sinon) ; le rôle est relu en base.
 
 - `POST …/tiers/{source}/fusion` `{cible, motif}` : lien en ajout seul, **aucune ligne d'écriture
-  réécrite** (chaîne inchangée) ; la source est archivée (motif fixe). Même type et même compte
-  collectif (409 `fusion_incompatible`), tiers distincts (400), profondeur 1 (409 `fusion_chainee`
+  réécrite** (chaîne inchangée) ; la source est archivée (motif fixe). Aucune condition de type
+  ni de compte collectif (ADR 0031 point 6, amendement du 2026-11-28 : Tryton n'en pose aucune) ;
+  tiers distincts (400), profondeur 1 (409 `fusion_chainee`
   : cible déjà source, ou source déjà source ou cible d'une fusion non rompue ; seconde barrière en
   base). Avertissements non bloquants, comme Tryton : `noms_differents`,
   `identifiants_differents` (par type). Verrous `FOR UPDATE` des deux tiers par identifiant

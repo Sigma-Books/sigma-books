@@ -385,6 +385,10 @@ struct VueBrouillon {
     contributeurs: Vec<String>,
     lignes: Vec<VueLigne>,
     pieces: Vec<VuePieceLiee>,
+    /// Avertissements non bloquants de la saisie (création, modification) : tiers archivé
+    /// (`tiers_archive`, ADR 0031 point 5). Absent sans avertissement et dans les lectures.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    avertissements: Vec<saisie::AvertissementSaisie>,
 }
 
 fn vue(b: &BrouillonStocke) -> VueBrouillon {
@@ -411,6 +415,7 @@ fn vue(b: &BrouillonStocke) -> VueBrouillon {
             .map(|(i, l)| vue_ligne(i + 1, l))
             .collect(),
         pieces: b.pieces.iter().map(vue_lien).collect(),
+        avertissements: Vec::new(),
     }
 }
 
@@ -680,12 +685,13 @@ fn donnees_liste(trace: &mut Trace, noms: &[&'static str; 10], ids: &[String]) {
 // --- Contrôles communs --------------------------------------------------------------------
 
 /// Contenu contrôlé contre le référentiel relu, **puis** période de la date verrouillée
-/// `FOR SHARE` et son statut relu : une période ou un exercice clôturé refuse (409).
+/// `FOR SHARE` et son statut relu : une période ou un exercice clôturé refuse (409). Rend le
+/// contenu et les avertissements non bloquants de la saisie.
 async fn contenu_controle(
     tx: &mut TransactionTenant,
     c: &saisie::CorpsContenu,
     registre: &fiscal::Registre,
-) -> Result<ContenuStocke, ErreurApi> {
+) -> Result<saisie::Controle, ErreurApi> {
     let referentiel = charger(tx).await?.ok_or(ErreurApi::Introuvable)?;
     // Verrou partagé sur la ligne du dossier, tenu jusqu'à la fin de la transaction : une
     // modification du contexte (pays, devise) attend que ce brouillon soit enregistré, puis le
@@ -696,7 +702,7 @@ async fn contenu_controle(
     let propres = lire_propres(tx, registre).await?;
     let fiscal = ParametresDuDossier::nouveau(registre, &contexte.pays, &propres);
     let controle = saisie::controler(c, &referentiel, &fiscal, tenue)?;
-    let contenu = controle.contenu;
+    let contenu = &controle.contenu;
     let visee = brouillard::verrouiller_date(tx, contenu.date)
         .await?
         .ok_or(ErreurApi::Saisie {
@@ -717,7 +723,7 @@ async fn contenu_controle(
             return Err(conflit(MotifConflit::JournalNonAdmisEnCloture));
         }
     }
-    Ok(contenu)
+    Ok(controle)
 }
 
 /// Verrouille le brouillon et vérifie sa version (409 `brouillon_perime`).
@@ -740,6 +746,29 @@ fn reponse_brouillon(statut: StatusCode, b: &BrouillonStocke) -> Response {
     (statut, Json(vue(b))).into_response()
 }
 
+/// Réponse d'une saisie (création, modification) : le brouillon et ses avertissements.
+fn reponse_saisie(
+    statut: StatusCode,
+    b: &BrouillonStocke,
+    avertissements: Vec<saisie::AvertissementSaisie>,
+) -> Response {
+    let mut v = vue(b);
+    v.avertissements = avertissements;
+    (statut, Json(v)).into_response()
+}
+
+/// Donnée d'audit des avertissements d'une saisie : codes et positions de ligne seulement
+/// (`tiers_archive@2`), jamais un tiers ni un montant.
+fn noter_avertissements(traces: &mut [Trace], avertissements: &[saisie::AvertissementSaisie]) {
+    if let (Some(t), false) = (traces.first_mut(), avertissements.is_empty()) {
+        let codes: Vec<String> = avertissements
+            .iter()
+            .map(|a| format!("{}@{}", a.code, a.ligne))
+            .collect();
+        t.donnees.push(("avertissements", codes.join(",")));
+    }
+}
+
 async fn relire(tx: &mut TransactionTenant, id: Uuid) -> Result<BrouillonStocke, ErreurApi> {
     brouillard::lire(tx, id)
         .await?
@@ -754,31 +783,43 @@ async fn creer(
     requete: &Requete<'_>,
 ) -> Result<Resultat, ErreurApi> {
     sans_parametres(requete)?;
-    let (b, traces) = creer_depuis(tx, dossier, requete.corps, requete.registre_fiscal()?).await?;
+    let (b, traces, avertissements) =
+        creer_depuis(tx, dossier, requete.corps, requete.registre_fiscal()?).await?;
     Ok(Resultat {
-        reponse: reponse_brouillon(StatusCode::CREATED, &b),
+        reponse: reponse_saisie(StatusCode::CREATED, &b, avertissements),
         traces,
     })
 }
 
 /// Crée un brouillon du corps `octets` (celui de la création), avec les contrôles de la saisie ;
-/// rend le brouillon relu et ses traces.
+/// rend le brouillon relu, ses traces et les avertissements de la saisie.
 async fn creer_depuis(
     tx: &mut TransactionTenant,
     dossier: &DossierAutorise,
     octets: &[u8],
     registre: &fiscal::Registre,
-) -> Result<(BrouillonStocke, Vec<Trace>), ErreurApi> {
+) -> Result<
+    (
+        BrouillonStocke,
+        Vec<Trace>,
+        Vec<saisie::AvertissementSaisie>,
+    ),
+    ErreurApi,
+> {
     let c: saisie::CorpsContenu = corps(octets)?;
     if c.version.is_some() {
         return Err(ErreurApi::RequeteInvalide);
     }
-    let contenu = contenu_controle(tx, &c, registre).await?;
+    let saisie::Controle {
+        contenu,
+        avertissements,
+    } = contenu_controle(tx, &c, registre).await?;
     let id = Uuid::new_v4();
     brouillard::creer(tx, id, &contenu, maintenant()).await?;
     let b = relire(tx, id).await?;
-    let traces = traces_contenu(dossier, id, "creation", None, Some((&contenu, b.version)));
-    Ok((b, traces))
+    let mut traces = traces_contenu(dossier, id, "creation", None, Some((&contenu, b.version)));
+    noter_avertissements(&mut traces, &avertissements);
+    Ok((b, traces, avertissements))
 }
 
 /// Brouillon **proposé** par un autre cas d'usage (écart d'un arrêté de caisse, L3-21 ; ADR 0034
@@ -791,7 +832,7 @@ pub(crate) async fn proposer(
     octets: &[u8],
     registre: &fiscal::Registre,
 ) -> Result<(Uuid, i32, Vec<Trace>), ErreurApi> {
-    let (b, traces) = creer_depuis(tx, dossier, octets, registre).await?;
+    let (b, traces, _) = creer_depuis(tx, dossier, octets, registre).await?;
     Ok((b.id, b.version, traces))
 }
 
@@ -837,7 +878,10 @@ async fn modifier(
     sans_parametres(requete)?;
     let c: saisie::CorpsContenu = corps(requete.corps)?;
     let version = c.version.ok_or(ErreurApi::RequeteInvalide)?;
-    let contenu = contenu_controle(tx, &c, requete.registre_fiscal()?).await?;
+    let saisie::Controle {
+        contenu,
+        avertissements,
+    } = contenu_controle(tx, &c, requete.registre_fiscal()?).await?;
     verrouiller_a_la_version(tx, id, version).await?;
     let avant = relire(tx, id).await?;
     // Un brouillon saisi sous une autre devise de tenue ne se modifie pas : il se refait.
@@ -851,15 +895,16 @@ async fn modifier(
     }
     let nouvelle = brouillard::remplacer(tx, id, &contenu, maintenant()).await?;
     let apres = relire(tx, id).await?;
-    let traces = traces_contenu(
+    let mut traces = traces_contenu(
         dossier,
         id,
         "modification",
         Some(&avant),
         Some((&contenu, nouvelle)),
     );
+    noter_avertissements(&mut traces, &avertissements);
     Ok(Resultat {
-        reponse: reponse_brouillon(StatusCode::OK, &apres),
+        reponse: reponse_saisie(StatusCode::OK, &apres, avertissements),
         traces,
     })
 }

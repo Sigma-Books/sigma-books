@@ -298,8 +298,10 @@ async fn contraintes_de_la_fiche_selon_le_pays_du_dossier() {
     assert_eq!(code(&r), "tiers_code_deja_utilise");
     let r = poster(&b, "", b.valideur, &corps("min")).await;
     assert_eq!(code(&r), "tiers_valeur_invalide");
-    // La création reste au paramétrage : le collaborateur est refusé.
+    // La création suit la saisie (écart E3, 2026-11-28) : le collaborateur crée ; l'auditeur non.
     let r = poster(&b, "", b.c.collaborateur, &corps("COLLAB")).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let r = poster(&b, "", b.auditeur, &corps("AUDIT")).await;
     assert_eq!(r.statut, StatusCode::FORBIDDEN);
 }
 
@@ -414,8 +416,11 @@ async fn coordonnees_bancaires_masquees_a_l_auditeur_et_alerte_aux_administrateu
     );
 }
 
+/// Archivage libre, motif facultatif, réversible ; un tiers archivé reste saisissable au
+/// brouillard, avec l'avertissement `tiers_archive` (ADR 0031 point 5, amendement du 2026-11-28 :
+/// ni Tryton ni Odoo n'exigent de motif ni ne refusent un tiers archivé).
 #[tokio::test]
-async fn archivage_libre_et_reversible_sans_nouvelle_ligne_au_brouillon() {
+async fn archivage_libre_reversible_et_saisie_avertie() {
     let b = banc().await;
     let id = b.f.tiers;
     let collectif = comptes().collectif.to_string();
@@ -432,9 +437,24 @@ async fn archivage_libre_et_reversible_sans_nouvelle_ligne_au_brouillon() {
             "",
         )
     };
-    // Motif exigé.
-    let r = poster(&b, &format!("/{id}/archivage"), b.c.collaborateur, "{}").await;
-    assert_eq!(r.statut, StatusCode::BAD_REQUEST);
+    // Motif facultatif : absent ou nul, admis ; vide, refusé (texte borné).
+    let r = poster(
+        &b,
+        &format!("/{id}/archivage"),
+        b.c.collaborateur,
+        r#"{"motif":""}"#,
+    )
+    .await;
+    assert_eq!(code(&r), "tiers_valeur_invalide");
+    for corps in ["{}", r#"{"motif":null}"#] {
+        let r = poster(&b, &format!("/{id}/archivage"), b.c.collaborateur, corps).await;
+        assert_eq!(r.statut, StatusCode::OK, "{corps} : {}", r.texte());
+        assert_eq!(r.json()["actif"], false);
+        assert!(r.json()["motif_archivage"].is_null());
+        assert!(r.json()["archive_le"].is_string());
+        let r = poster(&b, &format!("/{id}/desarchivage"), b.c.collaborateur, "{}").await;
+        assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    }
     let r = poster(
         &b,
         &format!("/{id}/archivage"),
@@ -446,7 +466,7 @@ async fn archivage_libre_et_reversible_sans_nouvelle_ligne_au_brouillon() {
     assert_eq!(r.json()["actif"], false);
     assert_eq!(r.json()["motif_archivage"], "Client parti");
     assert!(r.json()["archive_le"].is_string());
-    // Archivé : aucune nouvelle ligne au brouillon ; déjà archivé : 409.
+    // Archivé : la ligne est admise, avec un avertissement (position 1) ; déjà archivé : 409.
     let r = envoyer(
         &b.routeur,
         &b.base(),
@@ -455,8 +475,11 @@ async fn archivage_libre_et_reversible_sans_nouvelle_ligne_au_brouillon() {
         None,
     )
     .await;
-    assert_eq!(r.statut, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.texte());
-    assert_eq!(code(&r), "tiers_inactif");
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert_eq!(
+        r.json()["avertissements"],
+        serde_json::json!([{"code": "tiers_archive", "ligne": 1}])
+    );
     let r = poster(
         &b,
         &format!("/{id}/archivage"),
@@ -468,7 +491,7 @@ async fn archivage_libre_et_reversible_sans_nouvelle_ligne_au_brouillon() {
     // Toujours lisible et listé.
     let r = lire(&b.routeur, &base_tiers(&b.c), Some(b.auditeur)).await;
     assert!(r.texte().contains(&id.to_string()));
-    // Désarchivage : le motif s'efface, la saisie reprend.
+    // Désarchivage : le motif s'efface, la saisie reprend sans avertissement.
     let r = poster(&b, &format!("/{id}/desarchivage"), b.c.collaborateur, "{}").await;
     assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
     assert_eq!(r.json()["actif"], true);
@@ -482,6 +505,7 @@ async fn archivage_libre_et_reversible_sans_nouvelle_ligne_au_brouillon() {
     )
     .await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert!(r.json().get("avertissements").is_none(), "{}", r.texte());
     let r = poster(&b, &format!("/{id}/desarchivage"), b.c.collaborateur, "{}").await;
     assert_eq!(code(&r), "aucun_changement");
     // L'auditeur n'archive pas.
@@ -496,7 +520,7 @@ async fn archivage_libre_et_reversible_sans_nouvelle_ligne_au_brouillon() {
 }
 
 /// Cedar forcé à « autorisé » : la requête tient seule. Le rôle relu en base refuse la création
-/// au collaborateur et à l'auditeur, les coordonnées bancaires et la tenue de la fiche à
+/// à l'auditeur, les coordonnées bancaires et la tenue de la fiche à
 /// l'auditeur ; un tiers d'un autre dossier reste absent et inchangé.
 #[tokio::test]
 async fn la_requete_tient_quand_cedar_se_trompe() {
@@ -514,10 +538,8 @@ async fn la_requete_tient_quand_cedar_se_trompe() {
         r#"{{"nom":"X","type":"client","compte_collectif":"{}"}}"#,
         comptes().collectif
     );
-    for qui in [b.c.collaborateur, b.auditeur] {
-        let r = envoyer(&routeur, &base, Some(qui), &creation, None).await;
-        assert_eq!(r.statut, StatusCode::FORBIDDEN, "{}", r.texte());
-    }
+    let r = envoyer(&routeur, &base, Some(b.auditeur), &creation, None).await;
+    assert_eq!(r.statut, StatusCode::FORBIDDEN, "{}", r.texte());
     let r = lire(
         &routeur,
         &format!("{base}/{id}/comptes-bancaires"),

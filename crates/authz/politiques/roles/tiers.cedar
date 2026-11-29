@@ -33,24 +33,22 @@ when {
   ].contains(principal.role)
 };
 
-// Créer un tiers et tenir les conditions de règlement du dossier : comme « Paramétrer plan,
-// journaux, fiscalité » (administrateur, valideur ; plan C6).
+// Tenir les conditions de règlement du dossier : comme « Paramétrer plan, journaux, fiscalité »
+// (administrateur, valideur ; plan C6).
 @id("l3-c6-parametrer-tiers")
-permit (
-  principal,
-  action in [
-    Sigma::Action::"CreerTiers",
-    Sigma::Action::"ParametrerConditionsReglement"
-  ],
-  resource
-)
+permit (principal, action == Sigma::Action::"ParametrerConditionsReglement", resource)
 when {
   [Sigma::Role::"administrateur", Sigma::Role::"valideur"].contains(principal.role)
 };
 
-// Tenir la fiche courante d'un tiers, l'archiver ou le désarchiver, réviser l'échéance d'une
+// Créer un tiers, tenir sa fiche courante, l'archiver ou le désarchiver, réviser l'échéance d'une
 // ligne de tiers : comme « Saisir, corriger dans le brouillard » (administrateur, valideur,
-// collaborateur ; plan C6, ADR 0033). L'archivage est libre et réversible (ADR 0031 point 5) :
+// collaborateur ; plan C6, ADR 0033). La **création** est rattachée ici depuis le 2026-11-28
+// (écart E3 du tableau des décisions de L3) : Tryton ne restreint pas la création d'un tiers
+// (aucun `ir.model.access` sur `party.party` dans `modules/party/*.xml`), Odoo la confie au groupe
+// des contacts (`group_partner_manager`, `odoo/addons/base/security/ir.model.access.csv:75`) ; un collaborateur qui
+// saisit une écriture doit pouvoir créer le tiers qu'elle cite. La spec §20 n'a pas de ligne
+// « tiers » : amendement à demander au mainteneur. L'archivage est libre et réversible (ADR 0031 point 5) :
 // décision du mainteneur du 2026-11-27, aucun contrôle plus strict que la saisie. Aucune de ces
 // actions ne touche une écriture validée : la fiche est hors du contenu haché, la révision
 // d'échéance est une ligne en ajout seul. Une coordonnée bancaire modifiée est journalisée et
@@ -59,6 +57,7 @@ when {
 permit (
   principal,
   action in [
+    Sigma::Action::"CreerTiers",
     Sigma::Action::"ModifierTiers",
     Sigma::Action::"ArchiverTiers",
     Sigma::Action::"ReviserEcheance"
