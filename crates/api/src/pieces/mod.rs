@@ -10,13 +10,15 @@
 //!   posée à l'écriture en mode gouvernance, clé `<cabinet>/<dossier>/<UUID v4>` ([`CleObjet`]).
 //!   L'objet est écrit **avant** la ligne de la table `piece`, dans la transaction de la requête.
 //! - **Pièce interne** : note d'opérations diverses sous forme canonique ([`interne`],
-//!   `docs/integrite/piece-interne-v1.md`), hachée et stockée comme une pièce externe.
+//!   `docs/integrite/piece-interne-v1.md`), hachée et stockée comme une pièce externe ; état de
+//!   rapprochement figé ([`etat_rapprochement`], `docs/integrite/etat-rapprochement-v1.md`).
 //!
 //! Routes et cas d'usage : [`crate::serveur::routes::pieces`]. Accès à la table `piece` :
 //! [`base`]. Configuration : [`config`].
 
 pub mod base;
 pub mod config;
+pub mod etat_rapprochement;
 pub mod interne;
 pub mod s3;
 pub mod stockage;
@@ -205,7 +207,10 @@ pub enum TypePiece {
     Jpeg,
     /// PNG (`89 50 4E 47 0D 0A 1A 0A`).
     Png,
-    /// Note d'opérations diverses, forme canonique de [`interne`] (pièce interne seulement).
+    /// Pièce interne en texte canonique (pièce interne seulement) : note d'opérations diverses
+    /// ([`interne`]) ou état de rapprochement figé ([`etat_rapprochement`]), distingués par
+    /// leur marqueur de première ligne. Même type stocké (`text/plain; charset=utf-8`) : la
+    /// contrainte de la table `piece` (`0300`) n'est pas touchée.
     NoteOd,
     /// Relevé CSV (type « texte » de l'ADR 0034 point 4, amendement de l'ADR 0015) : sans
     /// signature, reconnu par son **contenu** et seulement par la route de dépôt de relevé
