@@ -82,8 +82,8 @@ use crate::serveur::erreur::{CategorieErreur, ErreurApi, MotifConflit, MotifRele
 use crate::serveur::pipeline::{DossierAutorise, Garde, id_chemin};
 
 mod import;
-mod propositions;
-mod regles;
+pub(crate) mod propositions;
+pub(crate) mod regles;
 
 /// Cas d'usage du module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

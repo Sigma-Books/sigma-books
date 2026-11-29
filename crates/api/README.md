@@ -81,7 +81,7 @@ Sous-plages de la voie L3 (réservées par la PR 2 du lot ; une PR n'écrit que 
 | `0510`–`0519` | Conditions de règlement, `brouillon_ligne.date_echeance`, `echeance_ligne`, `echeance_report` (PR 8 : `0510`–`0514`) |
 | `0520`–`0539` | Lettrage : `lettrage`, `lettrage_lien`, `lettrage_rupture`, `compteur_lettrage`, règles (PR 9a : `0520`–`0529`, dont `0520` `lettrage` ; PR 9b : `0530`–`0539`) |
 | `0540`–`0559` | Comptes de trésorerie (PR 11 : `0540` `compte_tresorerie`, `0541` `arrete_caisse` ; `0542`–`0549` libres) |
-| `0560`–`0579` | Profils, relevés importés, lignes de relevé, règles et propositions (PR 12a : `0560`–`0569`, dont `0560` type `text/csv` de `piece`, `0561` `profil_releve`, `0562` `depot_releve` ; PR 12b : `0570`–`0579`, dont `0570` `compteur_pointage`, `0571` `releve_import` et `ligne_releve`, `0572` `regle_releve`, `0573` `compte_role_dossier`, `0574` `proposition_releve`) |
+| `0560`–`0579` | Profils, relevés importés, lignes de relevé, règles et propositions (PR 12a : `0560`–`0569`, dont `0560` type `text/csv` de `piece`, `0561` `profil_releve`, `0562` `depot_releve` ; PR 12b : `0570`–`0579`, dont `0570` `compteur_pointage`, `0571` `releve_import` et `ligne_releve`, `0572` `regle_releve`, `0573` `compte_role_dossier`, `0574` `proposition_releve` ; PR 14 : `0575` `regle_prelevement`, `0576` `proposition_prelevement`, ses lignes et ses contrôles) |
 | `0580`–`0589` | Pointage, `etat_rapprochement` (PR 13a : `0580`–`0584`) |
 | `0590`–`0599` | Alertes de L3 (nouveaux sujets de `tache`, PR 15 : `0590`), correctifs (`0591` motif d'archivage d'un tiers facultatif ; `0595` lettrage d'un tiers fusionné) |
 
@@ -800,6 +800,46 @@ Code : `src/serveur/routes/releves/{import,regles,propositions}.rs` (cas d'usage
 | `GET …/releves/imports[?compte=&depot=&apres=&limite=]`, `GET …/releves/imports/{import}` | `ConsulterTresorerie` |
 | `GET …/releves/imports/{import}/lignes[?apres=&limite=<1…500>]` | `ConsulterTresorerie` |
 | `POST …/releves/imports/{import}/propositions` | `ImporterReleve` |
+
+## Prélèvements : reconnaissance, contrôle, propositions (L3-24, PR 14 ; ADR 0034 point 10)
+
+Code : `src/serveur/routes/prelevements/{regles,propositions,controle}.rs`,
+`src/base/prelevements.rs`, migrations `0575` et `0576`, catalogue `prelevements.toml`. Un
+**mécanisme**, pas une thèse comptable (B5) : le dossier choisit les rôles et les comptes.
+
+- **Paramétrage** d'une règle de suggestion (`ParametrerReleves`) : codes génériques du socle de
+  `crates/fiscal`, rôle par code (`charge_prelevement` ou `dette_collectee`), exonération déclarée
+  (connue d'une version du pays), compte des frais (ni collectif ni de trésorerie) ; versionné en
+  ajout seul. Aucun taux ni plafond : ils viennent de la version des paramètres fiscaux de la date
+  de l'opération (ADR 0030).
+- **Comptes désignés** (`ParametrerTresorerie`) : rôles `charge_prelevement` et `dette_collectee`
+  dans `compte_role_dossier` (`0573`) ; **aucune suggestion** (données de `syscohada`).
+- **Reconnaissance** : la première règle active qui correspond à la ligne (ordre des propositions
+  de relevé) porte un paramétrage actif. Aperçu paginé avec le montant attendu de chaque
+  prélèvement (`statut` `calcule`, `exonere` ou `non_calculable` avec son motif).
+- **Propositions** (`ProposerPrelevement`) : `{"operations":[{"paiement","prelevements":[{"code",
+  "ligne"}],"frais":[…]}]}` facultatif (sinon chaque paiement reconnu sans proposition en cours,
+  seul) ; un **brouillon** par opération (trésorerie au net, contrepartie de la règle, ligne de
+  chaque prélèvement sur le compte de son rôle, frais), montants **du relevé**, relevé en pièce
+  principale ; contrôle inscrit (`conforme`, `ecart`, `exonere`, `non_calculable`) avec la version
+  des paramètres fiscaux. Rôle d'une ligne de prélèvement rattachée sans compte désigné : 409
+  `prelevement_compte_non_designe` avant toute écriture. Opérations ignorées avec un code ; aucune : 409 `prelevement_aucune_proposition`.
+  Une ligne n'a qu'un brouillon en cours, **partagé avec les propositions de relevé** (la vue
+  `lignes!` de `base/releves/import.rs` lit les deux tables). Verrous et refus (compte archivé,
+  pièce écartée) : ceux des propositions de relevé.
+- **Contrôle** : `assiette × taux / 100`, plafond par transaction **avant** l'arrondi, arrondi à
+  l'échelle de la devise de tenue (moitié éloignée de zéro) ; exonération retenue sous son seuil
+  (inclus), fenêtre de temps signalée, non contrôlée. Un écart n'empêche rien.
+- **Audit** : identifiants, versions, statuts des contrôles ; jamais un libellé ni un montant.
+
+| Route | Cedar |
+|---|---|
+| `GET …/prelevements/regles[?apres=&limite=]`, `GET …/prelevements/comptes` | `ConsulterTresorerie` |
+| `POST …/prelevements/regles/{regle}` | `ParametrerReleves` |
+| `POST …/prelevements/comptes` | `ParametrerTresorerie` |
+| `GET …/prelevements/imports/{import}/reconnaissance[?apres=&limite=]` | `ConsulterTresorerie` |
+| `POST …/prelevements/imports/{import}/propositions` | `ProposerPrelevement` |
+| `GET …/prelevements/propositions[?import=&apres=&limite=]` | `ConsulterTresorerie` |
 
 ## Lettrage (L3-18, PR 9a ; ADR 0032)
 

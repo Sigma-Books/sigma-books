@@ -82,7 +82,7 @@ const PAGE_MAX: u64 = 100;
 /// Sens d'une ligne.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Sens {
+pub(crate) enum Sens {
     /// Montant positif (entrée d'argent).
     Entree,
     /// Montant négatif (sortie d'argent).
@@ -92,7 +92,7 @@ pub(super) enum Sens {
 /// Mode du critère de libellé.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum ModeLibelle {
+pub(crate) enum ModeLibelle {
     /// Contient, sans tenir compte de la casse.
     Contient,
     /// Ne contient pas, sans tenir compte de la casse.
@@ -104,60 +104,60 @@ pub(super) enum ModeLibelle {
 /// Critère de libellé.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CritereLibelle {
-    pub(super) mode: ModeLibelle,
-    pub(super) valeur: String,
+pub(crate) struct CritereLibelle {
+    pub(crate) mode: ModeLibelle,
+    pub(crate) valeur: String,
 }
 
 /// Effet d'une règle : la contrepartie proposée.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Effet {
+pub(crate) struct Effet {
     /// Numéro du compte de contrepartie (plan du dossier).
-    pub(super) compte: String,
+    pub(crate) compte: String,
     /// Tiers de la contrepartie.
     #[serde(default)]
-    pub(super) tiers: Option<Uuid>,
+    pub(crate) tiers: Option<Uuid>,
     /// Libellé du brouillon (à défaut, celui de la ligne).
     #[serde(default)]
-    pub(super) libelle: Option<String>,
+    pub(crate) libelle: Option<String>,
 }
 
 /// Définition d'une règle : critères et effet. Forme JSON canonique stockée (ordre des champs
 /// fixe, absents en `null`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Definition {
+pub(crate) struct Definition {
     #[serde(default)]
-    pub(super) compte_tresorerie: Option<Uuid>,
+    pub(crate) compte_tresorerie: Option<Uuid>,
     #[serde(default)]
-    pub(super) sens: Option<Sens>,
+    pub(crate) sens: Option<Sens>,
     #[serde(default)]
-    pub(super) montant_min: Option<String>,
+    pub(crate) montant_min: Option<String>,
     #[serde(default)]
-    pub(super) montant_max: Option<String>,
+    pub(crate) montant_max: Option<String>,
     #[serde(default)]
-    pub(super) libelle: Option<CritereLibelle>,
-    pub(super) effet: Effet,
+    pub(crate) libelle: Option<CritereLibelle>,
+    pub(crate) effet: Effet,
 }
 
 /// Règle prête à l'emploi : définition contrôlée, montants lus, motif compilé.
 #[derive(Debug, Clone)]
-pub(super) struct Regle {
-    pub(super) id: Uuid,
-    pub(super) version: i32,
-    pub(super) definition: Definition,
+pub(crate) struct Regle {
+    pub(crate) id: Uuid,
+    pub(crate) version: i32,
+    pub(crate) definition: Definition,
     min: Option<Decimal>,
     max: Option<Decimal>,
     motif: Option<Motif>,
 }
 
 /// Ce qu'une règle regarde d'une ligne.
-pub(super) struct LigneRegardee<'a> {
-    pub(super) compte_tresorerie: Uuid,
-    pub(super) montant: Decimal,
-    pub(super) libelle: &'a str,
-    pub(super) reference: Option<&'a str>,
+pub(crate) struct LigneRegardee<'a> {
+    pub(crate) compte_tresorerie: Uuid,
+    pub(crate) montant: Decimal,
+    pub(crate) libelle: &'a str,
+    pub(crate) reference: Option<&'a str>,
 }
 
 /// Texte court sûr : 1 à 200 caractères après retrait des espaces de bord, sans caractère de
@@ -174,7 +174,7 @@ fn invalide() -> ErreurApi {
 
 impl Regle {
     /// Contrôle de forme d'une définition (sans la base) : montants, bornes, libellé, motif.
-    pub(super) fn preparer(
+    pub(crate) fn preparer(
         id: Uuid,
         version: i32,
         definition: Definition,
@@ -229,7 +229,7 @@ impl Regle {
     }
 
     /// Vrai si la règle correspond à la ligne (tous ses critères).
-    pub(super) fn correspond(&self, l: &LigneRegardee<'_>) -> bool {
+    pub(crate) fn correspond(&self, l: &LigneRegardee<'_>) -> bool {
         let d = &self.definition;
         if d.compte_tresorerie
             .is_some_and(|c| c != l.compte_tresorerie)
@@ -265,12 +265,12 @@ impl Regle {
 }
 
 /// Première règle qui correspond (dans l'ordre donné, celui de l'application).
-pub(super) fn premiere<'a>(regles: &'a [Regle], ligne: &LigneRegardee<'_>) -> Option<&'a Regle> {
+pub(crate) fn premiere<'a>(regles: &'a [Regle], ligne: &LigneRegardee<'_>) -> Option<&'a Regle> {
     regles.iter().find(|r| r.correspond(ligne))
 }
 
 /// Règle stockée, relue : empreinte vérifiée, définition revalidée (une ligne altérée : 500).
-pub(super) fn regle_stockee(lu: &RegleLue, bornes: &BornesMotif) -> Result<Regle, ErreurApi> {
+pub(crate) fn regle_stockee(lu: &RegleLue, bornes: &BornesMotif) -> Result<Regle, ErreurApi> {
     if Empreinte::calculer(lu.definition.as_bytes()) != empreinte_lue(&lu.empreinte)? {
         return Err(donnee());
     }
@@ -279,7 +279,7 @@ pub(super) fn regle_stockee(lu: &RegleLue, bornes: &BornesMotif) -> Result<Regle
 }
 
 /// Règles actives du dossier, dans l'ordre d'application.
-pub(super) async fn regles_actives(
+pub(crate) async fn regles_actives(
     tx: &mut TransactionTenant,
     requete: &Requete<'_>,
 ) -> Result<Vec<Regle>, ErreurApi> {
@@ -294,7 +294,10 @@ pub(super) async fn regles_actives(
 
 /// Compte de mouvement actif du plan du dossier : identifiant et numéro ; sinon 422 des codes de
 /// la trésorerie.
-fn compte_du_plan(r: &ReferentielDossier, numero: &str) -> Result<(Uuid, NumeroCompte), ErreurApi> {
+pub(crate) fn compte_du_plan(
+    r: &ReferentielDossier,
+    numero: &str,
+) -> Result<(Uuid, NumeroCompte), ErreurApi> {
     let numero = NumeroCompte::parse(numero).map_err(|_| invalide())?;
     let validation = |motif| ErreurApi::Validation { motif, ligne: None };
     r.etat()
@@ -362,7 +365,7 @@ struct VuePageRegles {
 
 /// `GET …/releves/regles[?apres=&limite=]` : dernière version de chaque règle, actives ou non,
 /// dans l'ordre d'application.
-pub(super) async fn lister(
+pub(crate) async fn lister(
     tx: &mut TransactionTenant,
     requete: &Requete<'_>,
 ) -> Result<Resultat, ErreurApi> {
@@ -387,7 +390,7 @@ pub(super) async fn lister(
 
 /// Création (version 1) ou version suivante d'une règle, sous le verrou du dossier (nombre de
 /// règles et numéro de version relus sous ce verrou).
-pub(super) async fn publier_regle(
+pub(crate) async fn publier_regle(
     tx: &mut TransactionTenant,
     dossier: &DossierAutorise,
     requete: &Requete<'_>,
@@ -520,7 +523,7 @@ struct VueSuggestion {
 }
 
 /// Rôles de comptes des données de `syscohada`, chargés une fois.
-fn roles() -> Result<&'static syscohada::RolesComptes, ErreurApi> {
+pub(crate) fn roles() -> Result<&'static syscohada::RolesComptes, ErreurApi> {
     static ROLES: OnceLock<Option<syscohada::RolesComptes>> = OnceLock::new();
     ROLES
         .get_or_init(|| {
@@ -561,7 +564,7 @@ fn vue_compte_attente(d: Option<&base::DesignationLue>) -> Result<VueCompteAtten
 }
 
 /// `GET …/releves/compte-attente` : désignation en vigueur et suggestions des données.
-pub(super) async fn lire_compte_attente(
+pub(crate) async fn lire_compte_attente(
     tx: &mut TransactionTenant,
     requete: &Requete<'_>,
 ) -> Result<Resultat, ErreurApi> {
@@ -580,7 +583,7 @@ struct CorpsDesignation {
 
 /// `POST …/releves/compte-attente` `{"compte":"<numéro>"}` : version suivante de la désignation,
 /// sous le verrou du dossier.
-pub(super) async fn designer_compte_attente(
+pub(crate) async fn designer_compte_attente(
     tx: &mut TransactionTenant,
     dossier: &DossierAutorise,
     requete: &Requete<'_>,
@@ -638,12 +641,12 @@ pub(super) async fn designer_compte_attente(
 }
 
 /// Montant d'une ligne lu en base (texte décimal exact).
-pub(super) fn montant(texte: &str) -> Result<Decimal, ErreurApi> {
+pub(crate) fn montant(texte: &str) -> Result<Decimal, ErreurApi> {
     Decimal::from_str(texte).map_err(|_| donnee())
 }
 
 /// Texte décimal normalisé (sans zéro final).
-pub(super) fn texte_montant(d: Decimal) -> String {
+pub(crate) fn texte_montant(d: Decimal) -> String {
     decimal(d)
 }
 

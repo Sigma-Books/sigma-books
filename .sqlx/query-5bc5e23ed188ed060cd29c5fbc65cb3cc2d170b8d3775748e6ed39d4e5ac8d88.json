@@ -1,0 +1,118 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT proposition_id, code, statut, motif, exoneration, exoneration_retenue,\n               assiette::text AS \"assiette!\",\n               attendu_avant_arrondi::text AS attendu_avant_arrondi,\n               attendu::text AS attendu, lu::text AS \"lu!\"\n        FROM proposition_prelevement_controle\n        WHERE cabinet_id = $1 AND dossier_id = $2 AND proposition_id = ANY($3::uuid[])\n        ORDER BY proposition_id, code\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "proposition_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement_controle",
+            "name": "proposition_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement_controle",
+            "name": "code"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "statut",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement_controle",
+            "name": "statut"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "motif",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement_controle",
+            "name": "motif"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "exoneration",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement_controle",
+            "name": "exoneration"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "exoneration_retenue",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "proposition_prelevement_controle",
+            "name": "exoneration_retenue"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "assiette!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "attendu_avant_arrondi",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "attendu",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "lu!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "5bc5e23ed188ed060cd29c5fbc65cb3cc2d170b8d3775748e6ed39d4e5ac8d88"
+}

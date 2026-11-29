@@ -483,7 +483,8 @@ pub struct LigneLue {
     pub confirmee: bool,
     /// Brouillon de la dernière proposition.
     pub brouillon: Option<Uuid>,
-    /// Nature de la dernière proposition (`regle`, `attente`).
+    /// Nature de la dernière proposition (`regle`, `attente`, ou `prelevement` : la ligne
+    /// appartient à une opération proposée par le module des prélèvements, PR 14).
     pub nature: Option<String>,
     /// État du brouillon de la dernière proposition : `brouillon`, `validee` ou `abandonnee`.
     pub etat: Option<String>,
@@ -509,10 +510,20 @@ macro_rules! lignes {
                          ELSE 'abandonnee' END) AS "etat?"
             FROM ligne_releve l
             LEFT JOIN LATERAL (
-                SELECT q.brouillon_id, q.nature FROM proposition_releve q
-                WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id
-                  AND q.ligne_releve_id = l.id
-                ORDER BY q.cree_le DESC, q.id DESC LIMIT 1
+                SELECT u.brouillon_id, u.nature FROM (
+                    SELECT q.brouillon_id, q.nature, q.cree_le, q.id FROM proposition_releve q
+                    WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id
+                      AND q.ligne_releve_id = l.id
+                    UNION ALL
+                    SELECT r.brouillon_id, 'prelevement', r.cree_le, r.id
+                    FROM proposition_prelevement_ligne s
+                    JOIN proposition_prelevement r
+                      ON r.cabinet_id = s.cabinet_id AND r.dossier_id = s.dossier_id
+                     AND r.id = s.proposition_id
+                    WHERE s.cabinet_id = l.cabinet_id AND s.dossier_id = l.dossier_id
+                      AND s.ligne_releve_id = l.id
+                ) u
+                ORDER BY u.cree_le DESC, u.id DESC LIMIT 1
             ) p ON true
             WHERE l.cabinet_id = $1 AND l.dossier_id = $2 "#
                 + $filtre,
