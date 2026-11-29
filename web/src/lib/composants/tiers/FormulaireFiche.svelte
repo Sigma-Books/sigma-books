@@ -17,13 +17,7 @@
 	import { ErreurApi } from '#lib/api/erreurs.ts';
 	import type { TypeIdentifiant } from '#lib/api/pays.ts';
 	import type { Compte } from '#lib/api/referentiel.ts';
-	import {
-		creerTiers,
-		modifierTiers,
-		TYPES_CONTACT,
-		TYPES_TIERS,
-		type FicheTiers
-	} from '#lib/api/tiers.ts';
+	import { creerTiers, modifierTiers, TYPES_CONTACT, type FicheTiers } from '#lib/api/tiers.ts';
 	import type { Uuid } from '#lib/api/types.ts';
 	import { api } from '#lib/application.ts';
 	import { tick, untrack } from 'svelte';
@@ -31,6 +25,7 @@
 	import {
 		adresseVide,
 		BORNES,
+		compteAdmetType,
 		comptesCollectifs,
 		contactVide,
 		corpsCreation,
@@ -45,6 +40,7 @@
 		messageTiers,
 		suiteRelecture,
 		typesProposes,
+		typesTiersAdmis,
 		type FormulaireFiche
 	} from '#lib/tiers.ts';
 	import '#lib/styles/editions.css';
@@ -56,7 +52,7 @@
 		fiche: FicheTiers | null;
 		/** Plan de comptes du dossier, ou `null` s'il n'a pas pu être lu. */
 		comptes: readonly Compte[] | null;
-		/** Types d'identifiants légaux du pays du dossier (API), ou `null` si l'API ne les a pas rendus. */
+		/** Types d'identifiants légaux du pays du dossier (pack pays), ou `null` si le pack n'a pas pu être lu. */
 		typesIdentifiants: readonly TypeIdentifiant[] | null;
 		/** Nom du pays du dossier (ou son code), pour la légende des identifiants. */
 		nomPays: string;
@@ -127,11 +123,21 @@
 		tente = false;
 	}
 
-	const typesOfferts = $derived<readonly string[]>(
-		formulaire.type === '' || (TYPES_TIERS as readonly string[]).includes(formulaire.type)
-			? TYPES_TIERS
-			: [...TYPES_TIERS, formulaire.type]
-	);
+	// Types admis par au moins un compte collectif du plan (API : `types_tiers`) ; le type actuel de
+	// la fiche reste proposé même si aucun compte ne l'admet plus (le serveur décide).
+	const typesOfferts = $derived.by<readonly string[]>(() => {
+		const admis = typesTiersAdmis(comptes ?? []);
+		return formulaire.type === '' || admis.includes(formulaire.type)
+			? admis
+			: [...admis, formulaire.type];
+	});
+
+	/** Un type choisi qui n'est pas admis sur le compte déjà choisi : le compte est à rechoisir. */
+	function surChangementType(): void {
+		if (!compteAdmetType(comptes ?? [], formulaire.compteCollectif, formulaire.type)) {
+			formulaire.compteCollectif = '';
+		}
+	}
 
 	const problemes = $derived(tente ? diagnostiquerFiche(formulaire, creation) : []);
 	const messagesDe = (champ: string): string[] =>
@@ -144,7 +150,8 @@
 		return ids.length === 0 ? undefined : ids.join(' ');
 	};
 
-	const collectifs = $derived(comptesCollectifs(comptes ?? []));
+	// Comptes collectifs qui admettent le type choisi (tous si aucun type n'est choisi).
+	const collectifs = $derived(comptesCollectifs(comptes ?? [], formulaire.type));
 	// Le compte actuel reste proposé même s'il n'est plus collectif ou actif : le serveur décide.
 	const optionsComptes = $derived(
 		formulaire.compteCollectif !== '' &&
@@ -325,6 +332,7 @@
 						aria-describedby={decrit('type', 'aide-type')}
 						aria-invalid={messagesDe('type').length > 0}
 						bind:value={formulaire.type}
+						onchange={surChangementType}
 					>
 						<option value="">Choisir…</option>
 						{#each typesOfferts as t (t)}
@@ -332,7 +340,8 @@
 						{/each}
 					</select>
 					<span id="aide-type" class="aide">
-						Le serveur contrôle que le type est admis sur le compte collectif choisi.
+						Types admis par les comptes collectifs du plan du dossier ; le serveur contrôle que le
+						type est admis sur le compte choisi.
 					</span>
 					{#each messagesDe('type') as m (m)}
 						<span id={idErreur('type')} class="erreur-champ" role="alert">{m}</span>
@@ -355,8 +364,8 @@
 						{/each}
 					</select>
 					<span id="aide-compte" class="aide">
-						Comptes collectifs proposés par le plan du dossier. Le changement ne vaut que pour les
-						écritures futures : aucune écriture existante n’est touchée.
+						Comptes collectifs du plan du dossier qui admettent le type choisi. Le changement ne
+						vaut que pour les écritures futures : aucune écriture existante n’est touchée.
 					</span>
 					{#each messagesDe('compte') as m (m)}
 						<span id={idErreur('compte')} class="erreur-champ" role="alert">{m}</span>
@@ -411,8 +420,9 @@
 					</p>
 					{#if typesIdentifiants === null}
 						<p class="aide">
-							La liste des types d’identifiants du pays n’est pas rendue à votre rôle : vous pouvez
-							modifier ou retirer les identifiants existants, mais pas en ajouter d’un autre type.
+							La liste des types d’identifiants du pays n’a pas pu être lue (pack pays) : vous
+							pouvez modifier ou retirer les identifiants existants, mais pas en ajouter d’un autre
+							type. Rechargez la page.
 						</p>
 					{/if}
 					{#each formulaire.identifiants as ligne, i (i)}

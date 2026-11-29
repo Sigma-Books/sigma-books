@@ -121,4 +121,74 @@ describe('chargeur de tiers', () => {
 		await c.charger();
 		assert.equal(changements(), 1);
 	});
+
+	it('un changement de filtre repart de zéro et ne garde rien de l’ancienne liste', async () => {
+		const { c, demandes } = cree(
+			{ debut: { tiers: [tiers(7)], suite: null } },
+			{ tiers: [tiers(1), tiers(2)], suite: U(2) }
+		);
+		c.recommencer();
+		assert.equal(c.vue.tiers.length, 0);
+		assert.equal(c.vue.suite, null);
+		assert.equal(c.vue.erreur, null);
+		await c.charger();
+		// La première page du nouveau filtre, pas la suite de l'ancien curseur.
+		assert.deepEqual(demandes, [null]);
+		assert.deepEqual(
+			c.vue.tiers.map((t) => t.id),
+			[U(7)]
+		);
+	});
+
+	it('la réponse tardive d’un ancien filtre est jetée', async () => {
+		const lectures: ((p: PageTiers) => void)[] = [];
+		const c = new ChargeurTiers(
+			{
+				lirePage: () => new Promise<PageTiers>((resolve) => lectures.push(resolve))
+			},
+			() => {},
+			{ tiers: [tiers(1)], suite: U(1) }
+		);
+		const ancienne = c.charger();
+		// L'utilisateur change le filtre avant la réponse : la lecture en cours est abandonnée.
+		c.recommencer();
+		assert.equal(c.vue.enCours, false);
+		const nouvelle = c.charger();
+		assert.equal(lectures.length, 2);
+		lectures[1]!({ tiers: [tiers(9)], suite: null });
+		await nouvelle;
+		// La réponse de l'ancien filtre arrive après : elle ne se mêle pas à la nouvelle liste.
+		lectures[0]!({ tiers: [tiers(2), tiers(3)], suite: U(3) });
+		await ancienne;
+		assert.deepEqual(
+			c.vue.tiers.map((t) => t.id),
+			[U(9)]
+		);
+		assert.equal(c.vue.suite, null);
+		assert.equal(c.vue.enCours, false);
+	});
+
+	it('l’erreur tardive d’un ancien filtre n’écrase pas la nouvelle liste', async () => {
+		const rejets: ((e: unknown) => void)[] = [];
+		const c = new ChargeurTiers(
+			{
+				lirePage: (apres) =>
+					apres === null
+						? Promise.resolve({ tiers: [tiers(9)], suite: null })
+						: new Promise<PageTiers>((_, rejet) => rejets.push(rejet))
+			},
+			() => {},
+			{ tiers: [tiers(1)], suite: U(1) }
+		);
+		const ancienne = c.charger();
+		c.recommencer();
+		await c.charger();
+		rejets[0]!(new ErreurApi('reseau', null));
+		await ancienne;
+		assert.equal(c.vue.erreur, null);
+		assert.deepEqual(
+			c.vue.tiers.map((t) => t.id),
+			[U(9)]
+		);
+	});
 });

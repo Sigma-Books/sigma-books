@@ -90,6 +90,11 @@
 		{#if fiche}
 			Tiers — <bdi>{fiche.nom}</bdi>
 			{#if !fiche.actif}<span class="badge">{libelleStatutTiers(false)}</span>{/if}
+			{#if fiche.fusion !== null}<span class="badge">Fusionné</span>{/if}
+			{#if fiche.anonymisation.includes('complete')}<span class="badge">Anonymisé</span>
+			{:else if fiche.anonymisation.includes('contact')}<span class="badge">
+					Données de contact effacées
+				</span>{/if}
 		{:else}
 			Nouveau tiers — {contexte.nomDossier.nom}
 		{/if}
@@ -111,6 +116,28 @@
 				Code <span class="mono">{fiche.code}</span> · {libelleTypeTiers(fiche.type)} · compte collectif
 				<span class="mono">{fiche.compte_collectif}</span> · {libelleStatutTiers(fiche.actif)}
 			</p>
+			{#if fiche.fusion !== null}
+				<!-- Tryton `party/view/party_form.xml:15-16` : le tiers remplaçant est montré sur la fiche. -->
+				<div class="message message-avertissement" role="status">
+					<p>
+						Ce tiers est fusionné dans un autre tiers : ses lignes sont lues comme celles du tiers
+						cible.
+						<a
+							href={resolve(
+								`tiers/fiche/?cabinet=${contexte.cabinet}&dossier=${contexte.dossier}&tiers=${fiche.fusion.cible}`
+							)}
+						>
+							Ouvrir la fiche du tiers cible
+						</a>
+					</p>
+				</div>
+			{/if}
+			{#if fiche.sources_fusion.length > 0}
+				<p class="aide">
+					{fiche.sources_fusion.length}
+					{fiche.sources_fusion.length > 1 ? 'tiers sont fusionnés' : 'tiers est fusionné'} dans ce tiers.
+				</p>
+			{/if}
 			<AvertissementsTiers
 				avertissements={fiche.avertissements}
 				typesIdentifiants={typesLegaux}
@@ -172,6 +199,7 @@
 						cabinet={contexte.cabinet}
 						dossier={contexte.dossier}
 						{fiche}
+						typesIdentifiants={typesLegaux}
 						onrelire={relire}
 					/>
 					<AnonymisationTiers

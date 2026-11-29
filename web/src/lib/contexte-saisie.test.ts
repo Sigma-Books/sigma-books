@@ -63,7 +63,8 @@ const PACK: PackPays = {
 		{ nom: 'Africa/Dakar', decalage_minutes: 0 },
 		{ nom: 'Africa/Kinshasa', decalage_minutes: 60 },
 		{ nom: 'Africa/Lubumbashi', decalage_minutes: 120 }
-	]
+	],
+	identifiants_bancaires: [{ code: 'IBAN', libelle: 'Numéro IBAN' }]
 };
 
 const AUJOURDHUI = '2026-11-26';

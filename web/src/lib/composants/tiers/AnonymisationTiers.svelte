@@ -8,14 +8,14 @@
 
 	L'interface n'évalue aucune condition (archivé, solde nul, échéance ouverte, brouillon en cours,
 	délai écoulé) : elle envoie la demande après une confirmation en deux temps et affiche le refus
-	du serveur. Étape complète : le code du tiers (non personnel) est retapé.
+	du serveur. Étape complète : le code du tiers (non personnel) est retapé. Les étapes déjà faites
+	sont lues de la fiche (`anonymisation`) : une étape faite ne se refait pas et n'est plus proposée.
 -->
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
 	import { ActionSensible } from '#lib/action-tiers.ts';
 	import {
 		anonymiserTiers,
-		ETAPES_ANONYMISATION,
 		type EtapeAnonymisation,
 		type FicheTiers,
 		type ResultatAnonymisation
@@ -24,7 +24,7 @@
 	import { api } from '#lib/application.ts';
 	import { traduire } from '#lib/i18n/index.ts';
 	import { executerSensible } from '#lib/reauthentification.svelte.ts';
-	import { confirmationAnonymisationValide } from '#lib/tiers.ts';
+	import { confirmationAnonymisationValide, etapesRestantes } from '#lib/tiers.ts';
 	import MessagesAction from './MessagesAction.svelte';
 	import '#lib/styles/editions.css';
 
@@ -37,7 +37,14 @@
 
 	let { cabinet, dossier, fiche, onrelire }: Props = $props();
 
-	let etape = $state<EtapeAnonymisation>('contact');
+	const restantes = $derived(etapesRestantes(fiche.anonymisation));
+	// svelte-ignore state_referenced_locally
+	let etape = $state<EtapeAnonymisation>(restantes[0] ?? 'contact');
+	// Une étape devenue faite (relecture de la fiche) n'est plus celle qu'on prépare.
+	$effect(() => {
+		const premiere = restantes[0];
+		if (premiere !== undefined && !restantes.includes(etape)) etape = premiere;
+	});
 	let comprend = $state(false);
 	let saisieCode = $state('');
 	let zone = $state<HTMLElement>();
@@ -93,6 +100,17 @@
 		<p><strong>Opération irréversible.</strong> {traduire('tiers.anonymisation.explication')}</p>
 	</div>
 	<p class="aide">{traduire('tiers.anonymisation.conditions')}</p>
+
+	{#if fiche.anonymisation.length > 0}
+		<p class="aide" role="status">
+			Étapes déjà faites :
+			{fiche.anonymisation
+				.map((e) =>
+					e === 'contact' ? 'effacement des données de contact' : 'anonymisation complète'
+				)
+				.join(', ')}.
+		</p>
+	{/if}
 
 	<MessagesAction
 		{vue}
@@ -163,12 +181,14 @@
 				Annuler
 			</button>
 		</div>
+	{:else if restantes.length === 0}
+		<p class="aide">Toutes les étapes d’anonymisation de ce tiers sont faites.</p>
 	{:else}
 		<form onsubmit={continuer}>
 			<fieldset class="groupe">
 				<legend>Étape à faire</legend>
 				<div class="choix">
-					{#each ETAPES_ANONYMISATION as e (e)}
+					{#each restantes as e (e)}
 						<label>
 							<input type="radio" name="etape-anonymisation" value={e} bind:group={etape} />
 							{e === 'contact' ? 'Effacement des données de contact' : 'Anonymisation complète'}

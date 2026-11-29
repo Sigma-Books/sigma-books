@@ -1,15 +1,11 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { beforeEach, describe, it } from 'node:test';
 import { ErreurApi, traduireReponse } from './api/erreurs.ts';
 import type { PackPays } from './api/pays.ts';
 import type { Compte } from './api/referentiel.ts';
 import type { Resultat } from './api/resultat.ts';
-import {
-	TYPES_TIERS,
-	type ComptesBancairesTiers,
-	type EnteteTiers,
-	type FicheTiers
-} from './api/tiers.ts';
+import { type ComptesBancairesTiers, type EnteteTiers, type FicheTiers } from './api/tiers.ts';
 import type { Uuid } from './api/types.ts';
 import { fixerLangue } from './i18n/index.ts';
 import {
@@ -17,6 +13,7 @@ import {
 	adresseVide,
 	bancairesChanges,
 	candidatsFusion,
+	compteAdmetType,
 	compteVide,
 	comptesChanges,
 	comptesCollectifs,
@@ -28,7 +25,8 @@ import {
 	diagnostiquerComptes,
 	diagnostiquerFiche,
 	diagnostiquerMotif,
-	filtrerTiers,
+	etapesRestantes,
+	filtreServeur,
 	FILTRE_PAR_DEFAUT,
 	formulaireDepuis,
 	formulaireModifie,
@@ -40,11 +38,12 @@ import {
 	messageAvertissement,
 	messageProbleme,
 	messageTiers,
-	normaliserRecherche,
+	rechercheAdmissible,
 	suiteRelecture,
 	typesIdentifiantsBancaires,
 	typesIdentifiantsLegaux,
-	typesProposes
+	typesProposes,
+	typesTiersAdmis
 } from './tiers.ts';
 
 // Données d'exemple inventées : aucun nom, courriel ni numéro réel, aucun pays réel.
@@ -83,7 +82,10 @@ const FICHE: FicheTiers = {
 		}
 	],
 	contacts: [{ id: U(12), type: 'courriel', valeur: 'a@b.example', nom: null }],
-	avertissements: []
+	avertissements: [],
+	fusion: null,
+	sources_fusion: [],
+	anonymisation: []
 };
 
 const PACK: PackPays = {
@@ -107,95 +109,109 @@ const PACK: PackPays = {
 
 beforeEach(() => fixerLangue('fr'));
 
-describe('liste : recherche et filtres', () => {
-	const liste = [
-		entete(1, { nom: 'Société Éclair' }),
-		entete(2, { nom: 'Boulangerie', type: 'fournisseur', actif: false }),
-		entete(3, { code: 'ZED', nom: 'Zèbre', type: 'fournisseur' })
-	];
-
-	it('par défaut, seuls les tiers actifs sont affichés', () => {
-		assert.deepEqual(
-			filtrerTiers(liste, FILTRE_PAR_DEFAUT).map((t) => t.id),
-			[U(1), U(3)]
-		);
+describe('liste : recherche et filtres du serveur', () => {
+	it('par défaut, seuls les tiers actifs sont demandés, sans recherche ni type', () => {
+		assert.deepEqual(filtreServeur(FILTRE_PAR_DEFAUT), { actif: true });
 	});
 
-	it('la recherche ignore la casse et les accents, sur le code et le nom', () => {
-		const f = { ...FILTRE_PAR_DEFAUT, statut: 'tous' as const };
-		assert.deepEqual(
-			filtrerTiers(liste, { ...f, recherche: 'eclair' }).map((t) => t.id),
-			[U(1)]
-		);
-		assert.deepEqual(
-			filtrerTiers(liste, { ...f, recherche: ' ZEBRE ' }).map((t) => t.id),
-			[U(3)]
-		);
-		assert.deepEqual(
-			filtrerTiers(liste, { ...f, recherche: 'zed' }).map((t) => t.id),
-			[U(3)]
-		);
-		assert.deepEqual(filtrerTiers(liste, { ...f, recherche: 'introuvable' }), []);
-		assert.equal(normaliserRecherche('  École '), 'ecole');
+	it('la recherche est rognée et transmise telle quelle, vide : absente', () => {
+		const tous = { ...FILTRE_PAR_DEFAUT, statut: 'tous' as const };
+		assert.deepEqual(filtreServeur({ ...tous, recherche: '  Société Éclair ' }), {
+			q: 'Société Éclair'
+		});
+		assert.deepEqual(filtreServeur({ ...tous, recherche: '   ' }), {});
 	});
 
 	it('les filtres de statut et de type se combinent', () => {
-		assert.deepEqual(
-			filtrerTiers(liste, { recherche: '', statut: 'archives', type: '' }).map((t) => t.id),
-			[U(2)]
-		);
-		assert.deepEqual(
-			filtrerTiers(liste, { recherche: '', statut: 'tous', type: 'fournisseur' }).map((t) => t.id),
-			[U(2), U(3)]
-		);
-		assert.deepEqual(
-			filtrerTiers(liste, { recherche: '', statut: 'actifs', type: 'fournisseur' }).map(
-				(t) => t.id
-			),
-			[U(3)]
-		);
+		assert.deepEqual(filtreServeur({ recherche: '', statut: 'archives', type: '' }), {
+			actif: false
+		});
+		assert.deepEqual(filtreServeur({ recherche: 'x', statut: 'tous', type: 'fournisseur' }), {
+			q: 'x',
+			type: 'fournisseur'
+		});
+		assert.deepEqual(filtreServeur({ recherche: '', statut: 'actifs', type: 'client' }), {
+			actif: true,
+			type: 'client'
+		});
 	});
 
-	it('les cibles de fusion proposées : actives, autres que la source, tous types et comptes', () => {
+	it('la recherche admissible reprend les bornes du serveur (confort)', () => {
+		assert.equal(rechercheAdmissible(''), true);
+		assert.equal(rechercheAdmissible('  '), true);
+		assert.equal(rechercheAdmissible('a'.repeat(200)), true);
+		assert.equal(rechercheAdmissible('a'.repeat(201)), false);
+		assert.equal(rechercheAdmissible('a\u0007b'), false);
+		assert.equal(rechercheAdmissible('a\u200Fb'), false);
+		assert.equal(rechercheAdmissible('Zoé % _ \\'), true);
+	});
+
+	it('les cibles de fusion proposées : autres que la source, tous types et comptes', () => {
 		const source = entete(1);
-		const tous = [
+		const lus = [
 			source,
 			entete(2),
 			entete(3, { type: 'fournisseur' }),
-			entete(4, { compte_collectif: '4112' }),
-			entete(5, { actif: false }),
-			entete(6, { nom: 'Autre nom' })
+			entete(4, { compte_collectif: '4112' })
 		];
 		assert.deepEqual(
-			candidatsFusion(tous, source, '').map((t) => t.id),
-			[U(2), U(3), U(4), U(6)]
-		);
-		assert.deepEqual(
-			candidatsFusion(tous, source, 'autre').map((t) => t.id),
-			[U(6)]
+			candidatsFusion(lus, source).map((t) => t.id),
+			[U(2), U(3), U(4)]
 		);
 	});
 
+	const compte = (numero: string, c: Partial<Compte>): Compte => ({
+		id: U(Number(numero)),
+		numero,
+		intitule: `Compte ${numero}`,
+		actif: true,
+		mouvement: true,
+		lettrable: false,
+		types_tiers: [],
+		...c
+	});
+	const plan = [
+		compte('4012', { collectif: true, types_tiers: ['fournisseur', 'associe'] }),
+		compte('4011', { collectif: true, types_tiers: ['client'] }),
+		compte('4013', { collectif: true, actif: false, types_tiers: ['salarie'] }),
+		compte('6011', { collectif: false }),
+		compte('7011', {})
+	];
+
 	it('les comptes collectifs proposés viennent de l’API, triés par numéro', () => {
-		const compte = (numero: string, c: Partial<Compte>): Compte => ({
-			id: U(Number(numero)),
-			numero,
-			intitule: `Compte ${numero}`,
-			actif: true,
-			mouvement: true,
-			...c
-		});
-		const comptes = [
-			compte('4012', { collectif: true }),
-			compte('4011', { collectif: true }),
-			compte('4013', { collectif: true, actif: false }),
-			compte('6011', { collectif: false }),
-			compte('7011', {})
-		];
 		assert.deepEqual(
-			comptesCollectifs(comptes).map((c) => c.numero),
+			comptesCollectifs(plan).map((c) => c.numero),
 			['4011', '4012']
 		);
+	});
+
+	it('un type choisi restreint les comptes à ceux qui l’admettent', () => {
+		assert.deepEqual(
+			comptesCollectifs(plan, 'client').map((c) => c.numero),
+			['4011']
+		);
+		assert.deepEqual(
+			comptesCollectifs(plan, 'associe').map((c) => c.numero),
+			['4012']
+		);
+		assert.deepEqual(comptesCollectifs(plan, 'salarie'), []);
+	});
+
+	it('les types proposés sont ceux des comptes collectifs actifs, jamais une liste en dur', () => {
+		assert.deepEqual(typesTiersAdmis(plan), ['associe', 'client', 'fournisseur']);
+		assert.deepEqual(typesTiersAdmis([]), []);
+		// Un type inconnu du catalogue (autre pays, autre plan) est proposé tel quel.
+		assert.deepEqual(
+			typesTiersAdmis([compte('1', { collectif: true, types_tiers: ['zz_type'] })]),
+			['zz_type']
+		);
+	});
+
+	it('un compte inconnu ou aucun type : le serveur décide seul', () => {
+		assert.equal(compteAdmetType(plan, '4011', 'client'), true);
+		assert.equal(compteAdmetType(plan, '4011', 'fournisseur'), false);
+		assert.equal(compteAdmetType(plan, '4011', ''), true);
+		assert.equal(compteAdmetType(plan, '9999', 'client'), true);
 	});
 });
 
@@ -211,7 +227,7 @@ describe('types d’identifiants de l’API', () => {
 			typesIdentifiantsBancaires(PACK)?.map((t) => t.code),
 			['IBAN']
 		);
-		assert.equal(typesIdentifiantsBancaires({ ...PACK, identifiants_bancaires: undefined }), null);
+		assert.deepEqual(typesIdentifiantsBancaires({ ...PACK, identifiants_bancaires: [] }), []);
 		assert.equal(typesIdentifiantsBancaires(null), null);
 	});
 
@@ -538,11 +554,58 @@ describe('messages', () => {
 	});
 });
 
-describe('types proposés', () => {
-	it('le type « autre » n’est pas proposé : aucun compte ne l’admet en L2', () => {
-		assert.deepEqual([...TYPES_TIERS], ['client', 'fournisseur', 'salarie', 'associe']);
-		// Un tiers existant de ce type reste affiché avec son libellé.
+describe('recherche : aucune donnée personnelle hors de la requête à l’API', () => {
+	// La recherche est un nom : ni dans l'adresse de l'interface, ni dans un stockage du navigateur,
+	// ni dans la console. Contrôle de source des écrans qui la saisissent.
+	const sources = ['composants/tiers/ListeTiers.svelte', 'composants/tiers/FusionTiers.svelte'].map(
+		(f) => [f, readFileSync(new URL(`./${f}`, import.meta.url), 'utf8')] as const
+	);
+
+	it('les écrans de recherche ne naviguent, ne stockent ni ne journalisent', () => {
+		for (const [fichier, source] of sources) {
+			// Les commentaires (qui expliquent la règle) ne comptent pas.
+			const code = source.replace(/<!--[\s\S]*?-->/g, '').replace(/\/\/[^\n]*/g, '');
+			for (const interdit of [
+				'goto(',
+				'localStorage',
+				'sessionStorage',
+				'indexedDB',
+				'history.',
+				'searchParams',
+				'console.',
+				'document.cookie',
+				'replaceState',
+				'pushState'
+			]) {
+				assert.ok(!code.includes(interdit), `${fichier} : ${interdit}`);
+			}
+		}
+	});
+
+	it('ces écrans lisent la liste par le filtre du serveur, jamais par un filtre local', () => {
+		for (const [fichier, source] of sources) {
+			assert.ok(source.includes('listerPageTiers'), fichier);
+			assert.ok(!source.includes('filtrerTiers'), fichier);
+		}
+	});
+});
+
+describe('types de tiers', () => {
+	it('le type « autre » garde son libellé pour un tiers existant', () => {
 		assert.equal(libelleTypeTiers('autre'), 'Autre');
+	});
+});
+
+describe('anonymisation : étapes à faire', () => {
+	it('aucune étape faite : les deux restent', () => {
+		assert.deepEqual(etapesRestantes([]), ['contact', 'complete']);
+	});
+	it('l’étape contact faite : reste la complète', () => {
+		assert.deepEqual(etapesRestantes(['contact']), ['complete']);
+	});
+	it('l’étape complète comprend la première : plus rien à faire', () => {
+		assert.deepEqual(etapesRestantes(['complete']), []);
+		assert.deepEqual(etapesRestantes(['contact', 'complete']), []);
 	});
 });
 

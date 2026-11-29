@@ -1,7 +1,7 @@
 // Fiche et liste des tiers : présentation seulement (ADR 0031). Aucune règle comptable ici.
 //
-// Ce module met en forme ce que l'utilisateur a tapé (formulaires, corps JSON des requêtes), filtre
-// la liste déjà chargée, choisit les messages français des codes du serveur et lit les types
+// Ce module met en forme ce que l'utilisateur a tapé (formulaires, corps JSON des requêtes), traduit
+// les filtres de la liste en paramètres du serveur (qui cherche et filtre seul), choisit les messages français des codes du serveur et lit les types
 // d'identifiants dans le pack pays de l'API. Les contrôles de forme (`diagnostiquer*`) sont un
 // confort, qui reprend les bornes du serveur : le serveur décide de tout (compatibilité du type et
 // du compte collectif, unicité du code, doublons, conditions de l'archivage, de la fusion et de
@@ -16,6 +16,8 @@ import type { TypeIdentifiant, PackPays } from './api/pays.ts';
 import type { Compte } from './api/referentiel.ts';
 import type { Resultat } from './api/resultat.ts';
 import {
+	ETAPES_ANONYMISATION,
+	rechercheTiersValide,
 	TYPES_CONTACT,
 	type AvertissementTiers,
 	type CompteBancaireTiers,
@@ -27,7 +29,8 @@ import {
 	type CorpsModificationTiers,
 	type EnteteTiers,
 	type EtapeAnonymisation,
-	type FicheTiers
+	type FicheTiers,
+	type FiltreServeurTiers
 } from './api/tiers.ts';
 import { chercher, traduire } from './i18n/index.ts';
 
@@ -80,8 +83,8 @@ export function libelleTypeIdentifiant(
 
 /**
  * Types d'identifiants légaux admis pour le pays du dossier, lus dans le pack pays de l'API.
- * `null` si le pack n'a pas été lu (le serveur ne le rend qu'à qui peut créer un dossier) ou si le
- * pays n'y figure pas : l'interface n'en propose alors aucun nouveau, elle n'en invente jamais.
+ * `null` si le pack n'a pas pu être lu (il est lisible par tout rôle du cabinet) ou si le pays n'y
+ * figure pas : l'interface n'en propose alors aucun nouveau, elle n'en invente jamais.
  */
 export function typesIdentifiantsLegaux(
 	pack: PackPays | null,
@@ -90,7 +93,7 @@ export function typesIdentifiantsLegaux(
 	return pack?.pays.find((p) => p.code === pays)?.identifiants ?? null;
 }
 
-/** Types d'identifiants bancaires de l'API, ou `null` si elle ne les rend pas. */
+/** Types d'identifiants bancaires du pack, ou `null` si le pack n'a pas pu être lu. */
 export function typesIdentifiantsBancaires(
 	pack: PackPays | null
 ): readonly TypeIdentifiant[] | null {
@@ -112,7 +115,7 @@ export function typesProposes(
 	return liste;
 }
 
-// --- Liste : filtres (présentation de ce qui est chargé) ---------------------------------------
+// --- Liste : filtres (portés par le serveur) ----------------------------------------------------
 
 export type StatutFiltre = 'actifs' | 'archives' | 'tous';
 
@@ -125,49 +128,68 @@ export interface FiltreTiers {
 
 export const FILTRE_PAR_DEFAUT: FiltreTiers = { recherche: '', statut: 'actifs', type: '' };
 
-/** Texte comparé sans casse ni accents (« Société » se trouve par « societe »). */
-export function normaliserRecherche(texte: string): string {
-	return texte.normalize('NFD').replace(/\p{M}/gu, '').toLocaleLowerCase('fr').trim();
-}
-
 /**
- * Tiers **déjà chargés** qui répondent au filtre : l'API ne filtre ni ne cherche (pagination par
- * curseur seulement), la recherche et les filtres ne portent donc que sur les pages reçues.
+ * Le texte cherché est-il admissible ? Vide : aucune recherche (valide). Sinon 1 à 200 caractères
+ * sans caractère de contrôle ni de format, comme le serveur (confort : il décide et refuse en 400).
  */
-export function filtrerTiers(liste: readonly EnteteTiers[], filtre: FiltreTiers): EnteteTiers[] {
-	const cherche = normaliserRecherche(filtre.recherche);
-	return liste.filter(
-		(t) =>
-			(filtre.statut === 'tous' || t.actif === (filtre.statut === 'actifs')) &&
-			(filtre.type === '' || t.type === filtre.type) &&
-			(cherche === '' ||
-				normaliserRecherche(t.code).includes(cherche) ||
-				normaliserRecherche(t.nom).includes(cherche))
-	);
+export function rechercheAdmissible(texte: string): boolean {
+	const net = texte.trim();
+	return net === '' || rechercheTiersValide(net);
 }
 
 /**
- * Cibles qu'on **propose** pour fusionner `source` : tiers actifs autres que la source, quels que
- * soient leur type et leur compte collectif (un même tiers client et fournisseur est le doublon le
- * plus courant : Tryton `party/party.py:1191-1270` n'avertit que sur le nom et l'identifiant fiscal).
+ * Paramètres de la liste que le serveur applique (recherche du code ou du nom, actifs ou archivés,
+ * type) : la recherche et les filtres portent sur tous les tiers du dossier, pas sur les pages déjà
+ * chargées. La recherche est une donnée personnelle (un nom) : elle ne va que dans la requête à
+ * l'API, jamais dans l'adresse de l'interface ni dans un stockage du navigateur.
+ */
+export function filtreServeur(filtre: FiltreTiers): FiltreServeurTiers {
+	const parametres: FiltreServeurTiers = {};
+	const q = filtre.recherche.trim();
+	if (q !== '') parametres.q = q;
+	if (filtre.statut !== 'tous') parametres.actif = filtre.statut === 'actifs';
+	if (filtre.type !== '') parametres.type = filtre.type;
+	return parametres;
+}
+
+/**
+ * Cibles qu'on **propose** pour fusionner `source` : les tiers lus (déjà actifs et filtrés par le
+ * serveur) autres que la source, quels que soient leur type et leur compte collectif (un même tiers
+ * client et fournisseur est le doublon le plus courant : Tryton `party/party.py:1191-1270`
+ * n'avertit que sur le nom et l'identifiant fiscal ; ADR 0031 point 6, amendement du 2026-11-28).
  * Simple aide au choix : le serveur contrôle seul (409 `fusion_chainee`).
  */
-export function candidatsFusion(
-	liste: readonly EnteteTiers[],
-	source: EnteteTiers,
-	recherche: string
-): EnteteTiers[] {
-	return filtrerTiers(
-		liste.filter((t) => t.id !== source.id && t.actif),
-		{ recherche, statut: 'tous', type: '' }
-	);
+export function candidatsFusion(liste: readonly EnteteTiers[], source: EnteteTiers): EnteteTiers[] {
+	return liste.filter((t) => t.id !== source.id);
 }
 
-/** Comptes proposés comme compte collectif : ceux que l'API marque collectifs et actifs. */
-export function comptesCollectifs(comptes: readonly Compte[]): Compte[] {
+/**
+ * Comptes proposés comme compte collectif : ceux que l'API marque collectifs et actifs, et, quand un
+ * type est choisi, ceux qui l'admettent (`types_tiers`, marque `tiers` du référentiel du dossier).
+ */
+export function comptesCollectifs(comptes: readonly Compte[], type: string = ''): Compte[] {
 	return comptes
-		.filter((c) => c.collectif === true && c.actif)
+		.filter((c) => c.collectif === true && c.actif && (type === '' || c.types_tiers.includes(type)))
 		.sort((a, b) => a.numero.localeCompare(b.numero, 'fr', { numeric: true }));
+}
+
+/**
+ * Types de tiers qu'au moins un compte collectif actif admet, d'après l'API (jamais une liste en
+ * dur), par ordre alphabétique de leur libellé. Le serveur contrôle seul la compatibilité d'une
+ * fiche (compte et type).
+ */
+export function typesTiersAdmis(comptes: readonly Compte[]): string[] {
+	const types = new Set(comptesCollectifs(comptes).flatMap((c) => c.types_tiers));
+	return [...types].sort((a, b) => libelleTypeTiers(a).localeCompare(libelleTypeTiers(b), 'fr'));
+}
+
+/**
+ * Le compte `numero` admet-il ce type ? Vrai si aucun type n'est choisi ou si le compte n'est pas
+ * dans le plan lu (le serveur décide alors seul).
+ */
+export function compteAdmetType(comptes: readonly Compte[], numero: string, type: string): boolean {
+	const compte = comptes.find((c) => c.numero === numero);
+	return type === '' || compte === undefined || compte.types_tiers.includes(type);
 }
 
 // --- Fiche : formulaire ------------------------------------------------------------------------
@@ -587,6 +609,19 @@ export interface ConfirmationAnonymisation {
 export function confirmationAnonymisationValide(c: ConfirmationAnonymisation): boolean {
 	if (!c.comprend) return false;
 	return c.etape === 'contact' || c.saisieCode.trim() === c.code;
+}
+
+/**
+ * Étapes d'anonymisation encore à faire d'après la fiche (`anonymisation`, étapes faites), dans
+ * l'ordre des étapes. L'étape complète comprend l'étape contact (ADR 0031 point 7, amendement du
+ * 2026-11-28) : faite, elle les clôt toutes les deux. Présentation seulement : le serveur refuse
+ * une étape déjà faite (409 `aucun_changement`).
+ */
+export function etapesRestantes(faites: readonly EtapeAnonymisation[]): EtapeAnonymisation[] {
+	const complete = faites.includes('complete');
+	return ETAPES_ANONYMISATION.filter((e) =>
+		e === 'complete' ? !complete : !complete && !faites.includes('contact')
+	);
 }
 
 /** Motif d'archivage, de fusion ou de rupture : texte libre non vide, borné. */
