@@ -487,6 +487,97 @@ pub async fn lire_ecriture(
     }))
 }
 
+/// Ligne de tiers validée relue pour l'échéancier d'un tiers : son écriture (identifiant, rang
+/// de chaîne, numéro, date comptable, libellé) et la ligne avec son échéance initiale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LigneEcheanceTiers {
+    /// Écriture validée.
+    pub ecriture: Uuid,
+    /// Rang de chaîne de l'écriture (clé de pagination avec la position).
+    pub rang: i64,
+    /// Numéro de l'écriture.
+    pub numero: String,
+    /// Date comptable (repli de l'échéance, ADR 0033 point 2).
+    pub date_comptable: Date,
+    /// Libellé de l'écriture.
+    pub libelle: String,
+    /// Ligne de tiers et son échéance initiale.
+    pub ligne: LigneTiersValidee,
+}
+
+/// Lignes validées du dossier du contexte dont le tiers est l'un de `tiers`, par rang de chaîne
+/// puis position, strictement après la clé `apres` (pagination stable), au plus `limite`.
+/// `ouvertes` : seulement celles dont le résiduel n'est pas nul (même agrégat que
+/// [`super::lettrage::residuels`]).
+///
+/// # Errors
+/// Contexte sans dossier, montant stocké illisible, erreur de PostgreSQL.
+pub async fn lignes_de_tiers(
+    tx: &mut TransactionTenant,
+    tiers: &[Uuid],
+    apres: (i64, i16),
+    limite: i64,
+    ouvertes: bool,
+) -> Result<Vec<LigneEcheanceTiers>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    sqlx::query!(
+        r#"SELECT l.ecriture_id, e.rang, e.numero, e.date_comptable, e.libelle,
+                  l.position, l.compte_numero, l.sens, l.montant::text AS "montant!",
+                  l.tiers_id AS "tiers_id!", x.date_echeance AS "initiale?"
+             FROM ecriture_validee_ligne l
+             JOIN ecriture_validee e
+               ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id
+              AND e.id = l.ecriture_id
+             LEFT JOIN echeance_ligne x
+               ON x.cabinet_id = l.cabinet_id AND x.dossier_id = l.dossier_id
+              AND x.ecriture_id = l.ecriture_id AND x.position = l.position
+            WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.tiers_id = ANY($3::uuid[])
+              AND (e.rang, l.position) > ($4, $5)
+              AND (NOT $7 OR l.montant <> COALESCE((
+                      SELECT sum(k.montant) FROM lettrage_lien k
+                       WHERE k.cabinet_id = l.cabinet_id AND k.dossier_id = l.dossier_id
+                         AND ((k.debit_ecriture_id = l.ecriture_id
+                               AND k.debit_position = l.position)
+                              OR (k.credit_ecriture_id = l.ecriture_id
+                                  AND k.credit_position = l.position))
+                         AND NOT EXISTS (
+                             SELECT 1 FROM lettrage_rupture r
+                              WHERE r.cabinet_id = k.cabinet_id AND r.dossier_id = k.dossier_id
+                                AND r.lettrage_id = k.lettrage_id)), 0))
+            ORDER BY e.rang, l.position
+            LIMIT $6"#,
+        cabinet,
+        dossier,
+        tiers,
+        apres.0,
+        apres.1,
+        limite,
+        ouvertes,
+    )
+    .fetch_all(tx.connexion())
+    .await?
+    .into_iter()
+    .map(|l| {
+        Ok(LigneEcheanceTiers {
+            ecriture: l.ecriture_id,
+            rang: l.rang,
+            numero: l.numero,
+            date_comptable: l.date_comptable,
+            libelle: l.libelle,
+            ligne: LigneTiersValidee {
+                position: l.position,
+                compte: l.compte_numero,
+                sens: l.sens,
+                montant: Decimal::from_str_exact(&l.montant)
+                    .map_err(|_| ErreurBase::Donnee("montant d'une ligne validée"))?,
+                tiers: l.tiers_id,
+                initiale: l.initiale,
+            },
+        })
+    })
+    .collect()
+}
+
 /// **Interface du lettrage** (ADR 0032, branchée par la PR 9a) : résiduel de la ligne
 /// `(ecriture, position)`, de montant `montant` : le montant moins les liens des lettrages non
 /// rompus qui la citent ([`super::lettrage::residuels`]). Lecture simple : la **révision** prend

@@ -182,5 +182,24 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
                 Statut(StatusCode::UNPROCESSABLE_ENTITY),
             ),
         ]),
+        // Échéancier d'un tiers : les quatre rôles ; le tiers fixe du dossier, celui d'un autre
+        // dossier absent (404 identique), le dossier non affecté absent.
+        Cas::LireEcheancesTiers => {
+            let tiers = |d: IdDossier| Ressource(m.fixtures[&d].tiers);
+            croises(vec![
+                attendu(a.administrateur, a.cabinet, a.dossier, tiers(a.dossier)),
+                attendu(
+                    a.administrateur,
+                    a.cabinet,
+                    a.autre_dossier,
+                    tiers(a.autre_dossier),
+                ),
+                attendu(m.valideur, a.cabinet, a.dossier, tiers(a.dossier)),
+                attendu(m.auditeur, a.cabinet, a.dossier, tiers(a.dossier)),
+                attendu(a.collaborateur, a.cabinet, a.dossier, tiers(a.dossier)),
+                attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+                attendu(m.multi, b.cabinet, b.dossier, tiers(b.dossier)),
+            ])
+        }
     })
 }

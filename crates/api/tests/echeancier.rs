@@ -794,6 +794,7 @@ async fn les_roles_relus_en_base_suivent_cedar() {
             |nom| match nom {
                 "condition" => condition,
                 "ecriture" => ecriture,
+                "tiers" => b.f.tiers,
                 autre => panic!("sous-ressource {autre}"),
             },
         );
@@ -813,5 +814,5 @@ async fn les_roles_relus_en_base_suivent_cedar() {
             vus += 1;
         }
     }
-    assert_eq!(vus, 7 * 4);
+    assert_eq!(vus, 8 * 4);
 }

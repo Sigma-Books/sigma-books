@@ -25,6 +25,8 @@
 //! ([`crate::base::echeancier::residuel`], interface que la PR 9a branche). Le statut (ouverte,
 //! partiellement réglée, soldée) et la situation (à échoir, échue, soldée) sont **calculés**,
 //! jamais stockés (Odoo `account_move.py:49-57`, Tryton `invoice.py:883-895`).
+//! `GET …/echeances/tiers/{tiers}` rend les mêmes vues pour toutes les lignes d'un tiers (et des
+//! sources de ses fusions non rompues), paginées par curseur, filtrables aux lignes ouvertes.
 //!
 //! # Audit sans valeur personnelle
 //! Condition : opération, code, noms des champs modifiés, nombre de termes. Révision : écriture,
@@ -81,6 +83,9 @@ pub enum Cas {
     LireEcheances,
     /// Réviser l'échéance d'une ligne de tiers validée (ajout seul).
     ReviserEcheance,
+    /// Échéances des lignes validées d'un tiers (et des sources de ses fusions), paginées,
+    /// statut et situation calculés.
+    LireEcheancesTiers,
 }
 
 /// Tranche du module.
@@ -145,6 +150,12 @@ pub const ROUTES: &[Route] = &[
         Action::ReviserEcheance,
         Cas::ReviserEcheance,
     ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/echeances/tiers/{tiers}",
+        Action::ConsulterEditionsTiers,
+        Cas::LireEcheancesTiers,
+    ),
 ];
 
 // --- Rôles et bornes -------------------------------------------------------------------------
@@ -172,6 +183,11 @@ const LIBELLE_MAX: usize = 100;
 const CODE_MAX: usize = 20;
 /// Chiffres entiers au plus d'un montant fixe (`numeric` < 10^20, comme les lignes).
 const CHIFFRES_ENTIERS_MAX: usize = 20;
+/// Lignes par page des échéances d'un tiers sans paramètre `limite`.
+pub const ECHEANCES_LUES_DEFAUT: usize = 200;
+/// Lignes au plus par page des échéances d'un tiers (limite de sécurité, F2.16 : pagination
+/// imposée, curseur `apres` ; chaque ligne porte ses révisions).
+pub const ECHEANCES_LUES_MAX: usize = 1_000;
 
 // --- Modèles d'usage -------------------------------------------------------------------------
 
@@ -460,6 +476,28 @@ struct VueLigneEcheance {
     revisions: Vec<VueRevision>,
 }
 
+/// Ligne de l'échéancier d'un tiers : son écriture (identifiant, numéro, date comptable,
+/// libellé), puis la ligne comme dans l'échéancier d'une écriture.
+#[derive(Debug, Serialize)]
+struct VueLigneEcheanceTiers {
+    ecriture: String,
+    numero: String,
+    date_comptable: String,
+    libelle: String,
+    #[serde(flatten)]
+    ligne: VueLigneEcheance,
+}
+
+#[derive(Debug, Serialize)]
+struct VueEcheancesTiers {
+    /// Tiers lu.
+    id: String,
+    au: String,
+    lignes: Vec<VueLigneEcheanceTiers>,
+    /// Curseur de la page suivante (`apres=<rang>-<position>`), absent sur la dernière page.
+    suivant: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct VueEcheances {
     /// Écriture validée.
@@ -645,6 +683,10 @@ pub(crate) async fn executer(
         Cas::ReviserEcheance => {
             exiger_role(tx, ROLES_SAISIE).await?;
             reviser(tx, &dossier, requete).await
+        }
+        Cas::LireEcheancesTiers => {
+            exiger_role(tx, ROLES_LECTURE).await?;
+            lire_echeances_tiers(tx, &dossier, requete).await
         }
     }
 }
@@ -916,6 +958,131 @@ async fn lire_echeances(
             date_comptable: interne::date(ecriture.date_comptable),
             au: interne::date(au),
             lignes,
+        })
+        .into_response(),
+    ))
+}
+
+/// Paramètres de l'échéancier d'un tiers : date `au` (défaut : jour du dossier), `ouvertes`
+/// (`true`, `false` ; défaut `false`), `apres=<rang>-<position>` et `limite` (1 à
+/// [`ECHEANCES_LUES_MAX`], défaut [`ECHEANCES_LUES_DEFAUT`]), chacun au plus une fois.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageEcheances {
+    au: Option<Date>,
+    ouvertes: bool,
+    apres: (i64, i16),
+    limite: usize,
+}
+
+fn page_echeances(texte: Option<&str>) -> Result<PageEcheances, ErreurApi> {
+    let lus = parametres(texte, &["au", "ouvertes", "apres", "limite"])?;
+    let au = parametre(&lus, "au")
+        .map(|t| date_lue(t).ok_or(ErreurApi::RequeteInvalide))
+        .transpose()?;
+    let ouvertes = parametre(&lus, "ouvertes")
+        .map(super::lettrage::booleen)
+        .transpose()?
+        .unwrap_or(false);
+    let apres = match parametre(&lus, "apres") {
+        None => (0, 0),
+        Some(v) => {
+            let (rang, position) = v.split_once('-').ok_or(ErreurApi::RequeteInvalide)?;
+            let rang: i64 = rang.parse().map_err(|_| ErreurApi::RequeteInvalide)?;
+            let position: i16 = position.parse().map_err(|_| ErreurApi::RequeteInvalide)?;
+            if rang < 0 || position < 0 {
+                return Err(ErreurApi::RequeteInvalide);
+            }
+            (rang, position)
+        }
+    };
+    let limite = match parametre(&lus, "limite") {
+        None => ECHEANCES_LUES_DEFAUT,
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=ECHEANCES_LUES_MAX).contains(n))
+            .ok_or(ErreurApi::RequeteInvalide)?,
+    };
+    Ok(PageEcheances {
+        au,
+        ouvertes,
+        apres,
+        limite,
+    })
+}
+
+/// Échéancier d'un tiers (lecture seule) : ses lignes validées **et celles des sources de ses
+/// fusions non rompues** (tiers résolu, ADR 0031 point 6, comme le lettrage ; un tiers source
+/// d'une fusion non rompue n'a plus de ligne propre : celles-ci sont lues sur la cible), dans
+/// l'ordre de la chaîne (rang, position : pagination stable par curseur), avec échéance
+/// effective, résiduel, statut et situation à la date `au`, calculés comme l'échéancier d'une
+/// écriture. Les lignes de tiers d'un compte (client, fournisseur) et leurs échéances, comme
+/// Tryton (`account_payment/party.py:165-181` : lignes du tiers non lettrées, `maturity_date`)
+/// et Odoo (`account/views/account_move_views.xml:258-266` : lignes par partenaire,
+/// `date_maturity`). Trois requêtes par page, jamais une par écriture.
+async fn lire_echeances_tiers(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    let p = page_echeances(requete.parametres)?;
+    let au = match p.au {
+        Some(au) => au,
+        None => dossier.contexte().date_du_jour(requete.maintenant)?,
+    };
+    let id = id_chemin(requete.chemin, "tiers")?;
+    crate::base::tiers::lire_entete(tx, id)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    let donnee = || ErreurApi::Interne(CategorieErreur::Donnee);
+    let rattaches = crate::base::lettrage::tiers_rattaches(tx, id).await?;
+    // Une ligne de plus que la page : dit s'il reste une suite.
+    let borne = i64::try_from(p.limite + 1).map_err(|_| donnee())?;
+    let mut lues = base::lignes_de_tiers(tx, &rattaches, p.apres, borne, p.ouvertes).await?;
+    let suivant = if lues.len() > p.limite {
+        lues.truncate(p.limite);
+        lues.last()
+            .map(|l| format!("{}-{}", l.rang, l.ligne.position))
+    } else {
+        None
+    };
+    let refs: Vec<(Uuid, i16)> = lues
+        .iter()
+        .map(|l| (l.ecriture, l.ligne.position))
+        .collect();
+    let residuels = crate::base::lettrage::residuels(tx, &refs).await?;
+    let ecritures: Vec<Uuid> = refs
+        .iter()
+        .map(|r| r.0)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let revisions = crate::base::editions_tiers::echeances(tx, &ecritures)
+        .await?
+        .revisions;
+    let mut lignes = Vec::with_capacity(lues.len());
+    for l in &lues {
+        let revisions_ecriture = revisions.get(&l.ecriture).map_or(&[][..], Vec::as_slice);
+        let echeance = echeance_de(l.date_comptable, &l.ligne, revisions_ecriture)?;
+        let texte = residuels
+            .get(&(l.ecriture, l.ligne.position))
+            .ok_or_else(donnee)?;
+        let residuel = Decimal::from_str_exact(texte).map_err(|_| donnee())?;
+        let residuel = Residuel::nouveau(l.ligne.montant.abs(), residuel).map_err(|_| donnee())?;
+        lignes.push(VueLigneEcheanceTiers {
+            ecriture: l.ecriture.to_string(),
+            numero: l.numero.clone(),
+            date_comptable: interne::date(l.date_comptable),
+            libelle: l.libelle.clone(),
+            ligne: vue_ligne(au, &l.ligne, &echeance, &residuel, revisions_ecriture),
+        });
+    }
+    Ok(Resultat::lecture(
+        Json(VueEcheancesTiers {
+            id: id.to_string(),
+            au: interne::date(au),
+            lignes,
+            suivant,
         })
         .into_response(),
     ))
@@ -1213,6 +1380,44 @@ mod tests {
         }
         assert!(decimal_positif(&"9".repeat(20)).is_some());
         assert!(decimal_positif(&"9".repeat(21)).is_none());
+    }
+
+    #[test]
+    fn page_des_echeances_d_un_tiers_stricte() {
+        assert_eq!(
+            page_echeances(None),
+            Ok(PageEcheances {
+                au: None,
+                ouvertes: false,
+                apres: (0, 0),
+                limite: ECHEANCES_LUES_DEFAUT,
+            })
+        );
+        assert_eq!(
+            page_echeances(Some("ouvertes=true&au=2026-03-31&apres=4-2&limite=10")),
+            Ok(PageEcheances {
+                au: Some(time::macros::date!(2026 - 03 - 31)),
+                ouvertes: true,
+                apres: (4, 2),
+                limite: 10,
+            })
+        );
+        for invalide in [
+            "limite=0",
+            "limite=1001",
+            "apres=4",
+            "apres=-1-2",
+            "ouvertes=oui",
+            "au=2026-13-01",
+            "au=2026-01-01&au=2026-01-02",
+            "tiers=1",
+        ] {
+            assert_eq!(
+                page_echeances(Some(invalide)),
+                Err(ErreurApi::RequeteInvalide),
+                "{invalide}"
+            );
+        }
     }
 
     #[test]
