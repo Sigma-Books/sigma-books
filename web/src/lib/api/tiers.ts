@@ -14,16 +14,6 @@ import type { ClientApi } from './client.ts';
 import { curseurOuNul, estId, estObjet, tableauDe, type Objet } from './gardes.ts';
 import type { Garde, Uuid } from './types.ts';
 
-/**
- * Types de tiers **proposés** à la création, à la modification et au filtre, dans l'ordre
- * d'affichage. Le type `autre` existe côté serveur (`TypeTiers::nom`) mais n'est pas offert : aucun
- * compte ne l'admet en L2 (marques `tiers` de `crates/syscohada/data/comptes.toml` : fournisseur
- * fiche 40, client 41, salarie 42, associe 46 ; test `crates/syscohada/src/tests.rs:556-560`, « aucun
- * compte n'admet le type autre »), donc le serveur refuserait toute fiche de ce type. L'API exposera
- * les types admis par compte (PR serveur à venir) : cette liste en sera alors tirée.
- */
-export const TYPES_TIERS = ['client', 'fournisseur', 'salarie', 'associe'] as const;
-
 /** Types de moyens de contact (`TYPES_CONTACT` du serveur ; Tryton `contact_mechanism.py`). */
 export const TYPES_CONTACT = [
 	'telephone',
@@ -117,6 +107,22 @@ export interface FicheTiers extends EnteteTiers {
 	adresses: AdresseTiers[];
 	contacts: ContactTiers[];
 	avertissements: AvertissementTiers[];
+	/**
+	 * Fusion non rompue dont ce tiers est la **source** (Tryton `replaced_by`, `party/party.py:76-78`,
+	 * montré sur la fiche `party/view/party_form.xml:15-16`), sinon `null`. Seule une telle fusion se
+	 * rompt.
+	 */
+	fusion: FusionActiveTiers | null;
+	/** Sources des fusions non rompues dont ce tiers est la **cible**. */
+	sources_fusion: Uuid[];
+	/** Étapes d'anonymisation déjà faites : chacune est irréversible et ne se refait pas. */
+	anonymisation: EtapeAnonymisation[];
+}
+
+/** Fusion non rompue lue sur la fiche de la source : son identifiant et le tiers cible. */
+export interface FusionActiveTiers {
+	id: Uuid;
+	cible: Uuid;
 }
 
 export interface ComptesBancairesTiers {
@@ -133,6 +139,18 @@ export interface ResultatFusion {
 	fusion: Uuid;
 	rompue: boolean;
 	source_archivee: boolean;
+	avertissements: AvertissementTiers[];
+}
+
+/**
+ * Aperçu d'une fusion, **sans effet** : les avertissements que la fusion rendrait (`noms_differents`,
+ * `identifiants_differents`), lus avant la confirmation comme Tryton les présente avant de remplacer
+ * (`party/party.py:1191-1216`, `:1218-1225`).
+ */
+export interface ApercuFusion {
+	/** Tiers source. */
+	id: Uuid;
+	cible: Uuid;
 	avertissements: AvertissementTiers[];
 }
 
@@ -227,6 +245,13 @@ export function estAvertissement(v: unknown): v is AvertissementTiers {
 	);
 }
 
+const estEtape = (v: unknown): v is EtapeAnonymisation =>
+	(ETAPES_ANONYMISATION as readonly unknown[]).includes(v);
+
+function estFusionActive(v: unknown): v is FusionActiveTiers {
+	return estObjet(v) && estId(v.id) && estId(v.cible);
+}
+
 const texteOuNul = (v: string | null | undefined): string | null => v ?? null;
 
 export function lireAdresse(a: AdresseTiers): AdresseTiers {
@@ -263,7 +288,10 @@ export const estFicheTiers: Garde<FicheTiers> = (v): v is FicheTiers => {
 		!tableauDe(o.identifiants, estIdentifiant) ||
 		!tableauDe(o.adresses, estAdresse) ||
 		!tableauDe(o.contacts, estContact) ||
-		!tableauDe(o.avertissements, estAvertissement)
+		!tableauDe(o.avertissements, estAvertissement) ||
+		!(o.fusion === null || estFusionActive(o.fusion)) ||
+		!tableauDe(o.sources_fusion, estId as Garde<string>) ||
+		!tableauDe(o.anonymisation, estEtape)
 	) {
 		return false;
 	}
@@ -304,12 +332,15 @@ export const estResultatFusion: Garde<ResultatFusion> = (v): v is ResultatFusion
 	typeof v.source_archivee === 'boolean' &&
 	tableauDe(v.avertissements, estAvertissement);
 
+export const estApercuFusion: Garde<ApercuFusion> = (v): v is ApercuFusion =>
+	estObjet(v) && estId(v.id) && estId(v.cible) && tableauDe(v.avertissements, estAvertissement);
+
 export const estResultatAnonymisation: Garde<ResultatAnonymisation> = (
 	v
 ): v is ResultatAnonymisation =>
 	estObjet(v) &&
 	estId(v.id) &&
-	(ETAPES_ANONYMISATION as readonly unknown[]).includes(v.etape) &&
+	estEtape(v.etape) &&
 	tableauDe(v.anonymises, estId as Garde<string>);
 
 // --- Corps des requêtes ------------------------------------------------------------------------
@@ -382,21 +413,73 @@ const base = (cabinet: Uuid, dossier: Uuid) => `/api/cabinets/${cabinet}/dossier
 
 const chemin = (cabinet: Uuid, dossier: Uuid, tiers: Uuid) => `${base(cabinet, dossier)}/${tiers}`;
 
+/** Longueur maximale (en caractères) de la recherche : celle d'un nom, bornée par le serveur. */
+export const RECHERCHE_TIERS_MAX = 200;
+
+/** Caractère de contrôle ou de format : le serveur refuse la recherche qui en contient (400). */
+const CARACTERE_REFUSE = /[\p{Cc}\p{Cf}]/u;
+
 /**
- * Une page de tiers, triée par nom puis identifiant (ordre du serveur). `apres` est le curseur
- * reçu de la page précédente : il est vérifié avant de former l'adresse.
+ * Texte cherché : 1 à 200 caractères, sans caractère de contrôle ni de format (les mêmes bornes que
+ * le serveur, qui décide). Confort de saisie : évite un aller-retour refusé.
+ */
+export function rechercheTiersValide(texte: string): boolean {
+	const n = [...texte].length;
+	return n >= 1 && n <= RECHERCHE_TIERS_MAX && !CARACTERE_REFUSE.test(texte);
+}
+
+/**
+ * Filtres **serveur** de la liste (`GET …/tiers`). `q` : sous-chaîne sans casse du code ou du nom
+ * seulement (jamais un motif) ; elle voyage dans la requête à l'API, jamais dans l'adresse de
+ * l'interface ni dans un stockage du navigateur (donnée personnelle, VP17). `actif` : `true` les
+ * actifs, `false` les archivés (Odoo `base/views/res_partner_views.xml:330`) ; `type` : un type de
+ * tiers (choix Sigma).
+ */
+export interface FiltreServeurTiers {
+	q?: string;
+	actif?: boolean;
+	type?: string;
+}
+
+/** Paramètres de la requête de liste, vérifiés avant de former l'adresse. */
+export function parametresListeTiers(
+	apres: string | null,
+	limite: number,
+	filtre: FiltreServeurTiers = {}
+): string {
+	if (!Number.isInteger(limite) || limite < 1 || limite > 200) throw new TypeError('limite');
+	if (apres !== null && !estId(apres)) throw new TypeError('curseur');
+	const paires = [`limite=${limite}`];
+	if (apres !== null) paires.push(`apres=${apres}`);
+	if (filtre.q !== undefined) {
+		if (!rechercheTiersValide(filtre.q)) throw new TypeError('recherche');
+		paires.push(`q=${encodeURIComponent(filtre.q)}`);
+	}
+	if (filtre.actif !== undefined) paires.push(`actif=${filtre.actif ? 'true' : 'false'}`);
+	if (filtre.type !== undefined) {
+		if (!CODE_STABLE.test(filtre.type)) throw new TypeError('type');
+		paires.push(`type=${filtre.type}`);
+	}
+	return paires.join('&');
+}
+
+/**
+ * Une page de tiers, triée par nom puis identifiant (ordre du serveur), filtrée par le serveur.
+ * `apres` est le curseur reçu de la page précédente (valable même si le tiers du curseur ne répond
+ * plus au filtre) : il est vérifié avant de former l'adresse.
  */
 export function listerPageTiers(
 	api: ClientApi,
 	cabinet: Uuid,
 	dossier: Uuid,
 	apres: string | null = null,
-	limite: number = TAILLE_PAGE_TIERS
+	limite: number = TAILLE_PAGE_TIERS,
+	filtre: FiltreServeurTiers = {}
 ): Promise<PageTiers> {
-	if (!Number.isInteger(limite) || limite < 1 || limite > 200) throw new TypeError('limite');
-	if (apres !== null && !estId(apres)) throw new TypeError('curseur');
-	const suffixe = apres === null ? '' : `&apres=${apres}`;
-	return api.lire(`${base(cabinet, dossier)}?limite=${limite}${suffixe}`, estPageTiers);
+	return api.lire(
+		`${base(cabinet, dossier)}?${parametresListeTiers(apres, limite, filtre)}`,
+		estPageTiers
+	);
 }
 
 /** Fiche d'un tiers, sans ses coordonnées bancaires. */
@@ -492,6 +575,24 @@ export function fusionnerTiers(
 		cible,
 		motif
 	});
+}
+
+/**
+ * Aperçu de la fusion de `source` dans `cible`, **sans effet** (ni verrou, ni écriture, ni trace) :
+ * administrateur seulement, sans session fraîche. Mêmes refus que la fusion (400, 404, 409
+ * `fusion_chainee`).
+ */
+export function apercevoirFusionTiers(
+	api: ClientApi,
+	cabinet: Uuid,
+	dossier: Uuid,
+	source: Uuid,
+	cible: Uuid
+): Promise<ApercuFusion> {
+	return api.lire(
+		`${chemin(cabinet, dossier, source)}/fusion/apercu?cible=${cible}`,
+		estApercuFusion
+	);
 }
 
 /** Rupture de la fusion non rompue dont `source` est la source (administrateur, session fraîche). */

@@ -7,9 +7,11 @@ import { ErreurApi, traduireReponse } from './erreurs.ts';
 import { messageMetier } from './messages.ts';
 import {
 	anonymiserTiers,
+	apercevoirFusionTiers,
 	archiverTiers,
 	creerTiers,
 	desarchiverTiers,
+	estApercuFusion,
 	estAvertissement,
 	estComptesBancaires,
 	estFicheTiers,
@@ -23,6 +25,8 @@ import {
 	modifierComptesBancaires,
 	modifierTiers,
 	MOTIFS_TIERS,
+	parametresListeTiers,
+	rechercheTiersValide,
 	rompreFusionTiers
 } from './tiers.ts';
 import type { Uuid } from './types.ts';
@@ -55,7 +59,10 @@ const FICHE = {
 		{ id: C, libelle: null, rue: 'Rue 1', code_postal: null, ville: null, region: null, pays: 'SN' }
 	],
 	contacts: [{ id: D, type: 'courriel', valeur: 'a@b.example', nom: null }],
-	avertissements: [{ code: 'identifiant_doublon', type: 'TYPE_A', tiers: [T2] }]
+	avertissements: [{ code: 'identifiant_doublon', type: 'TYPE_A', tiers: [T2] }],
+	fusion: null,
+	sources_fusion: [],
+	anonymisation: []
 };
 
 describe('gardes', () => {
@@ -110,9 +117,44 @@ describe('gardes', () => {
 			{ ...FICHE, avertissements: [{ code: 'Pas Valide' }] },
 			{ ...FICHE, avertissements: [{ code: 'a', tiers: ['x'] }] },
 			{ ...FICHE, avertissements: undefined },
-			{ ...FICHE, motif_archivage: 4 }
+			{ ...FICHE, motif_archivage: 4 },
+			{ ...FICHE, fusion: undefined },
+			{ ...FICHE, fusion: { id: D } },
+			{ ...FICHE, fusion: { id: 'x', cible: T2 } },
+			{ ...FICHE, sources_fusion: undefined },
+			{ ...FICHE, sources_fusion: ['x'] },
+			{ ...FICHE, anonymisation: undefined },
+			{ ...FICHE, anonymisation: ['tout'] }
 		];
 		for (const v of refuses) assert.equal(estFicheTiers(v), false, JSON.stringify(v));
+	});
+
+	it('la fiche dit la fusion, les sources de fusion et les étapes d’anonymisation faites', () => {
+		const fusionnee = {
+			...FICHE,
+			fusion: { id: D, cible: T2 },
+			sources_fusion: [C],
+			anonymisation: ['contact', 'complete']
+		};
+		assert.equal(estFicheTiers(fusionnee), true);
+		assert.deepEqual(fusionnee.fusion, { id: D, cible: T2 });
+		assert.equal(estFicheTiers({ ...FICHE, anonymisation: ['contact'] }), true);
+	});
+
+	it('l’aperçu d’une fusion rend la source, la cible et les avertissements', () => {
+		const apercu = {
+			id: T,
+			cible: T2,
+			avertissements: [
+				{ code: 'noms_differents' },
+				{ code: 'identifiants_differents', type: 'TYPE_A' }
+			]
+		};
+		assert.equal(estApercuFusion(apercu), true);
+		assert.equal(estApercuFusion({ ...apercu, avertissements: [] }), true);
+		assert.equal(estApercuFusion({ ...apercu, cible: 'x' }), false);
+		assert.equal(estApercuFusion({ ...apercu, avertissements: [{ code: 'Pas Valide' }] }), false);
+		assert.equal(estApercuFusion({ id: T, cible: T2 }), false);
 	});
 
 	it('les avertissements ont une forme sûre', () => {
@@ -191,6 +233,52 @@ describe('appels', () => {
 		for (const limite of [0, 201, 1.5]) {
 			assert.throws(() => listerPageTiers(api, C, D, null, limite), TypeError);
 		}
+	});
+
+	it('la recherche et les filtres de la liste partent au serveur, encodés et bornés', async () => {
+		const { api, appels } = faux({ tiers: [], suite: null });
+		await listerPageTiers(api, C, D, null, 100, { q: 'Société & Fils 100%', actif: true });
+		await listerPageTiers(api, C, D, T, 50, { actif: false, type: 'fournisseur' });
+		await listerPageTiers(api, C, D, null, 100, { q: 'é+_' });
+		assert.deepEqual(
+			appels.map((a) => a.chemin),
+			[
+				`${base}?limite=100&q=Soci%C3%A9t%C3%A9%20%26%20Fils%20100%25&actif=true`,
+				`${base}?limite=50&apres=${T}&actif=false&type=fournisseur`,
+				`${base}?limite=100&q=%C3%A9%2B_`
+			]
+		);
+		// Sans filtre : la requête d'avant.
+		assert.equal(parametresListeTiers(null, 100), 'limite=100');
+		assert.equal(parametresListeTiers(null, 100, {}), 'limite=100');
+	});
+
+	it('un filtre hors bornes ne forme jamais d’adresse', () => {
+		const { api } = faux({ tiers: [], suite: null });
+		for (const filtre of [
+			{ q: '' },
+			{ q: 'a'.repeat(201) },
+			{ q: 'a\u0000b' },
+			{ q: 'a\u200Eb' },
+			{ type: 'Client' },
+			{ type: 'a&actif=true' },
+			{ type: '' }
+		]) {
+			assert.throws(() => listerPageTiers(api, C, D, null, 100, filtre), TypeError);
+		}
+		// 200 caractères exactement : admis, y compris hors plan de base (compté par point de code).
+		assert.equal(rechercheTiersValide('é'.repeat(200)), true);
+		assert.equal(rechercheTiersValide('😀'.repeat(200)), true);
+		assert.equal(rechercheTiersValide('😀'.repeat(201)), false);
+	});
+
+	it('l’aperçu de fusion est une lecture, avec la cible dans la requête', async () => {
+		const { api, appels } = faux({ id: T, cible: T2, avertissements: [] });
+		const apercu = await apercevoirFusionTiers(api, C, D, T, T2);
+		assert.deepEqual(apercu.avertissements, []);
+		assert.deepEqual(appels, [
+			{ methode: 'GET', chemin: `${base}/${T}/fusion/apercu?cible=${T2}` }
+		]);
 	});
 
 	it('chaque action vise la bonne route avec le bon corps', async () => {

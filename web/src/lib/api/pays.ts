@@ -2,7 +2,8 @@
 // `crates/api/src/serveur/routes/organisation.rs`, `referentiel.rs`).
 //
 // L'API fournit les listes (pays, devises avec leur échelle, fuseaux, types d'identifiants légaux
-// du pays) et les valeurs par défaut de chaque pays : l'interface n'en connaît aucune. Les gardes
+// du pays, types bancaires) et les valeurs par défaut de chaque pays : l'interface n'en connaît
+// aucune. Le pack est lisible par les quatre rôles du cabinet (ADR 0027, amendement du 2026-11-29). Les gardes
 // vérifient la forme de la réponse ; le serveur décide de tout le reste.
 
 import { estDecimales, estDevise, estFuseau, estLangue, estPays } from '../regional.ts';
@@ -38,16 +39,16 @@ export interface FuseauPack {
 	decalage_minutes: number;
 }
 
-/** Réponse de `GET /api/cabinets/{cabinet}/pays`. */
+/** Réponse de `GET /api/cabinets/{cabinet}/pays` (tout rôle du cabinet : données publiques du produit). */
 export interface PackPays {
 	pays: PaysPack[];
 	devises: DevisePack[];
 	fuseaux: FuseauPack[];
 	/**
 	 * Types d'identifiants bancaires des tiers (RIB, IBAN, portefeuille, autre), communs à tous les
-	 * pays. L'API ne les rend pas encore : absents, l'interface n'en propose aucun (jamais en dur).
+	 * pays, lus du pack : toujours présents. L'interface n'en connaît aucun en dur.
 	 */
-	identifiants_bancaires?: TypeIdentifiant[];
+	identifiants_bancaires: TypeIdentifiant[];
 }
 
 type Objet = Record<string, unknown>;
@@ -97,7 +98,7 @@ export function estPackPays(v: unknown): v is PackPays {
 		!liste(v.pays, estPaysPack) ||
 		!liste(v.devises, estDevisePack) ||
 		!liste(v.fuseaux, estFuseauPack) ||
-		(v.identifiants_bancaires !== undefined && !liste(v.identifiants_bancaires, estTypeIdentifiant))
+		!liste(v.identifiants_bancaires, estTypeIdentifiant)
 	) {
 		return false;
 	}

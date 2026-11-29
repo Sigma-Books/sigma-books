@@ -14,6 +14,17 @@ export interface Compte {
 	mouvement: boolean;
 	/** Compte collectif de tiers (la fiche d'un tiers en choisit un) ; absent si le serveur l'omet. */
 	collectif?: boolean;
+	/**
+	 * Lettrage admis sur ce compte (le prédicat même des routes du lettrage, données `syscohada` :
+	 * Tryton `account/account.py:498`, Odoo `account/models/account_account.py:89`, drapeau
+	 * `reconcile`). L'interface ne devine plus aucun numéro de compte.
+	 */
+	lettrable: boolean;
+	/**
+	 * Types de tiers admis sur un compte **collectif** (marque `tiers` du référentiel du dossier,
+	 * dans l'ordre du serveur) ; vide pour un compte non collectif ou sans marque.
+	 */
+	types_tiers: string[];
 }
 
 export interface Journal {
@@ -50,7 +61,12 @@ const estCompte = (v: unknown): v is Compte =>
 	chaines(v, ['numero', 'intitule']) &&
 	typeof v.actif === 'boolean' &&
 	typeof v.mouvement === 'boolean' &&
-	(v.collectif === undefined || typeof v.collectif === 'boolean');
+	(v.collectif === undefined || typeof v.collectif === 'boolean') &&
+	typeof v.lettrable === 'boolean' &&
+	tableauDe(
+		v.types_tiers,
+		(t): t is string => typeof t === 'string' && /^[a-z0-9_]{1,64}$/.test(t)
+	);
 
 const estJournal = (v: unknown): v is Journal =>
 	estObjet(v) && estId(v.id) && chaines(v, ['code', 'intitule']);

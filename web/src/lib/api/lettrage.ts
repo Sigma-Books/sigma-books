@@ -37,6 +37,20 @@ export interface LigneLettrable {
 	tiers: Uuid | null;
 }
 
+/**
+ * Ligne d'une **lecture** (par tiers ou par compte) : la ligne, plus le libellé de son écriture et
+ * son échéance effective au jour du dossier, comme les listes de lignes à lettrer de Tryton
+ * (`account/view/move_line_list_reconcile.xml:8-10` : libellé, `maturity_date`) et d'Odoo
+ * (`account/views/account_move_views.xml:188`, `date_maturity`). Les réponses d'un lettrage et d'une
+ * rupture, elles, n'ont ni l'un ni l'autre.
+ */
+export interface LigneLue extends LigneLettrable {
+	/** Libellé de l'écriture validée (la ligne n'a pas de libellé propre) ; texte libre à afficher en `<bdi>`. */
+	libelle: string;
+	/** Échéance effective (initiale, puis révisions) d'une ligne de tiers ; `null` sans tiers. */
+	echeance: string | null;
+}
+
 export interface LienLettrage {
 	debit: RefLigne;
 	credit: RefLigne;
@@ -67,7 +81,7 @@ export interface Lettrage {
 
 export interface CompteLettrage {
 	compte: { id: Uuid; numero: string };
-	lignes: LigneLettrable[];
+	lignes: LigneLue[];
 	lettrages: Lettrage[];
 }
 
@@ -149,6 +163,12 @@ export function estLigneLettrable(v: unknown): v is LigneLettrable {
 	);
 }
 
+export function estLigneLue(v: unknown): v is LigneLue {
+	if (!estLigneLettrable(v)) return false;
+	const o = v as LigneLettrable & { libelle?: unknown; echeance?: unknown };
+	return estTexte(o.libelle) && (o.echeance === null || estDate(o.echeance));
+}
+
 function estLien(v: unknown): v is LienLettrage {
 	return (
 		estObjet(v) && estRefLigne(v.debit) && estRefLigne(v.credit) && estMontantCanonique(v.montant)
@@ -179,7 +199,7 @@ function estCompteLettrage(v: unknown): v is CompteLettrage {
 	return (
 		estObjet(v) &&
 		estReferenceCompte(v.compte) &&
-		tableauDe(v.lignes, estLigneLettrable) &&
+		tableauDe(v.lignes, estLigneLue) &&
 		tableauDe(v.lettrages, estLettrage)
 	);
 }
@@ -236,6 +256,11 @@ const base = (cabinet: Uuid, dossier: Uuid) =>
 export interface PageLettrage {
 	apres?: string;
 	limite?: number;
+	/**
+	 * `true` : seulement les lignes de résiduel non nul, filtrées **par le serveur** (Odoo
+	 * `account_move_views.xml:348`, « With residual »). Absent ou `false` : toutes les lignes.
+	 */
+	ouvertes?: boolean;
 }
 
 const CURSEUR = /^[0-9]{1,19}-[0-9]{1,5}$/;
@@ -251,6 +276,7 @@ export function parametresPage(page: PageLettrage): string {
 		if (!CURSEUR.test(page.apres)) throw new TypeError('curseur');
 		paires.push(`apres=${page.apres}`);
 	}
+	if (page.ouvertes === true) paires.push('ouvertes=true');
 	return paires.length === 0 ? '' : `?${paires.join('&')}`;
 }
 
@@ -274,7 +300,7 @@ export function lireLettrageTiers(
 	);
 }
 
-/** Lignes d'un compte lettrable (585, compte d'attente…), page par page. */
+/** Lignes d'un compte lettrable (compte d'attente…), page par page. */
 export function lireLettrageCompte(
 	api: ClientApi,
 	cabinet: Uuid,
