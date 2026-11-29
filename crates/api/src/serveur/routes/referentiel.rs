@@ -31,9 +31,9 @@ use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, R
 use crate::base::audit::PorteeAudit;
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
 use crate::base::referentiel::{
-    Changement, ErreurMutation, Instanciation, Modele, Mutation, Ouverture, RefusReferentiel,
-    charger, muter, nom_genre_compte, nom_sens, nom_statut_exercice, nom_statut_periode,
-    nom_type_journal,
+    Changement, ErreurMutation, EtatReferentiel, Instanciation, Modele, Mutation, Ouverture,
+    RefusReferentiel, charger, muter, nom_genre_compte, nom_sens, nom_statut_exercice,
+    nom_statut_periode, nom_type_journal, types_de_tiers_admis,
 };
 use crate::base::{IdDossier, TransactionTenant};
 use crate::contexte_dossier::{
@@ -394,6 +394,16 @@ struct VueCompte {
     actif: bool,
     /// Compte de mouvement (sans enfant) : seul un tel compte reçoit des écritures.
     mouvement: bool,
+    /// Lettrage admis sur le compte : marque `lettrable` des données de `syscohada` sur lui-même
+    /// ou un ascendant, le prédicat même des routes du lettrage (jamais un numéro dans le code ;
+    /// Tryton `account/account.py:498`, Odoo `account/models/account_account.py:89` : drapeau
+    /// `reconcile` du compte).
+    lettrable: bool,
+    /// Types de tiers admis sur un compte **collectif** (marque `tiers` la plus proche du
+    /// référentiel copié dans le dossier, `crates/syscohada/data/comptes.toml`), dans l'ordre
+    /// des types ; vide pour un compte non collectif ou sans marque. La fiche d'un tiers ne
+    /// choisit qu'un compte collectif qui admet son type (contrôle croisé du référentiel).
+    types_tiers: Vec<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -443,8 +453,15 @@ struct ListeExercices {
     exercices: Vec<VueExercice>,
 }
 
-fn vue_compte(id: Uuid, compte: &Compte, plan: &compta_core::PlanComptes) -> VueCompte {
-    VueCompte {
+fn vue_compte(id: Uuid, compte: &Compte, etat: &EtatReferentiel) -> Result<VueCompte, ErreurApi> {
+    let plan = &etat.plan;
+    let types_tiers = if compte.est_collectif() {
+        types_de_tiers_admis(etat, compte.numero())
+            .map_or_else(Vec::new, |types| types.iter().map(|t| t.nom()).collect())
+    } else {
+        Vec::new()
+    };
+    Ok(VueCompte {
         id: id.to_string(),
         numero: compte.numero().to_string(),
         intitule: compte.intitule().to_string(),
@@ -454,7 +471,9 @@ fn vue_compte(id: Uuid, compte: &Compte, plan: &compta_core::PlanComptes) -> Vue
         tresorerie: compte.est_admis_en_journal_de_tresorerie(),
         actif: compte.est_actif(),
         mouvement: !plan.a_des_enfants(compte.numero()),
-    }
+        lettrable: super::lettrage::officiel()?.est_lettrable(compte.numero()),
+        types_tiers,
+    })
 }
 
 fn vue_journal(id: Uuid, journal: &Journal) -> VueJournal {
@@ -552,7 +571,7 @@ async fn lire(cas: Cas, tx: &mut TransactionTenant) -> Result<Resultat, ErreurAp
                     let id = r
                         .id_compte(c.numero())
                         .ok_or(ErreurApi::Interne(CategorieErreur::Donnee))?;
-                    Ok(vue_compte(id, c, plan))
+                    vue_compte(id, c, r.etat())
                 })
                 .collect::<Result<Vec<_>, ErreurApi>>()?;
             Ok(Resultat::lecture(
@@ -800,11 +819,7 @@ fn rendre(
     let reponse: Response = match &mutation.resultat {
         Rendu::Compte(n) => {
             let compte = etat.plan.compte(n).ok_or(interne)?;
-            (
-                statut,
-                Json(vue_compte(id_de("compte")?, compte, &etat.plan)),
-            )
-                .into_response()
+            (statut, Json(vue_compte(id_de("compte")?, compte, etat)?)).into_response()
         }
         Rendu::Journal(code) => {
             let journal = etat.journaux.journal(code).ok_or(interne)?;
