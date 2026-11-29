@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import type { CompteLettrage, Lettrage, LigneLettrable } from './api/lettrage.ts';
+import type { CompteLettrage, Lettrage, LigneLettrable, LigneLue } from './api/lettrage.ts';
 import type { Uuid } from './api/types.ts';
 import {
 	aDeuxCotes,
@@ -8,11 +8,8 @@ import {
 	basculer,
 	cleLigne,
 	ecartSelection,
-	ecrituresOuvertes,
-	estOuverte,
 	fusionnerPages,
 	lettragesTries,
-	lignesAffichees,
 	lignesChoisies,
 	refsDe,
 	selectionRestante
@@ -118,32 +115,15 @@ describe('écart indicatif', () => {
 	});
 });
 
-describe('lignes ouvertes', () => {
-	it('une ligne est ouverte tant que le résiduel du serveur n’est pas nul', () => {
-		assert.equal(estOuverte(ligne(1, 'debit', '10', '0')), false);
-		assert.equal(estOuverte(ligne(1, 'debit', '10', '0.001')), true);
-		const l = [ligne(1, 'debit', '10', '0'), ligne(2, 'debit', '10', '4')];
-		assert.equal(lignesAffichees(l, false).length, 1);
-		assert.equal(lignesAffichees(l, true).length, 2);
-	});
-
-	it('les écritures à suivre sont distinctes, dans l’ordre, avec le numéro de toutes les lignes lues', () => {
-		const l = [
-			ligne(1, 'debit', '10', '4', 1),
-			ligne(1, 'debit', '10', '4', 2),
-			ligne(2, 'credit', '10', '0'),
-			ligne(3, 'credit', '10', '10')
-		];
-		const { ids, numeros } = ecrituresOuvertes(l);
-		assert.deepEqual(ids, [id(1), id(3)]);
-		assert.equal(numeros.get(id(2)), 'OD-2026-000002');
-	});
-});
-
 describe('pages et lettres', () => {
+	const lue = (l: LigneLettrable): LigneLue => ({
+		...l,
+		libelle: `Libellé ${l.numero}`,
+		echeance: null
+	});
 	const compte = (lignes: LigneLettrable[], lettrages: Lettrage[] = []): CompteLettrage => ({
 		compte: { id: id(500), numero: '411000' },
-		lignes,
+		lignes: lignes.map(lue),
 		lettrages
 	});
 	const lettrage = (n: number, date: string, rompu = false): Lettrage => ({

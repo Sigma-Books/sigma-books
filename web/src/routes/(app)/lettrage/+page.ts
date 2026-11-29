@@ -1,5 +1,5 @@
 // Lettrage manuel d'un dossier (`?cabinet=<uuid>&dossier=<uuid>[&tiers=<uuid>|&compte=<uuid>]`) :
-// lignes ouvertes d'un tiers ou d'un compte lettrable, lettres et dé-lettrage. L'adresse
+// lignes ouvertes (filtre du serveur) d'un tiers ou d'un compte lettrable, lettres et dé-lettrage. L'adresse
 // `…&tiers=<uuid>` est celle qu'une fiche de tiers peut lier directement.
 import { lireLettrageCompte, lireLettrageTiers } from '#lib/api/lettrage.ts';
 import { listerComptes, listerTiers } from '#lib/api/referentiel.ts';
@@ -18,7 +18,8 @@ export const load: PageLoad = ({ url }) => {
 			listerTiers(api, cabinet, dossier),
 			listerComptes(api, cabinet, dossier)
 		]);
-		const page = { limite: LIGNES_PAR_PAGE };
+		// Lignes ouvertes seulement (filtre du serveur), comme l'écran à son ouverture.
+		const page = { limite: LIGNES_PAR_PAGE, ouvertes: true };
 		// Une erreur de lecture (compte non lettrable, tiers absent) s'affiche sous les sélecteurs.
 		const cible =
 			tiers !== null

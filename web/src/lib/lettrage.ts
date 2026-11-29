@@ -1,10 +1,10 @@
-// Aides d'affichage du lettrage manuel : sélection de lignes, écart indicatif, filtre des lignes
-// ouvertes, fusion des pages. Aucune règle comptable : le serveur décide de l'admissibilité d'un
+// Aides d'affichage du lettrage manuel : sélection de lignes, écart indicatif, fusion des pages
+// (le filtre des lignes ouvertes est celui du serveur : `ouvertes=true`). Aucune règle comptable : le serveur décide de l'admissibilité d'un
 // lettrage, de l'imputation et des résiduels ; l'écart ci-dessous n'est qu'un repère de lecture,
 // calculé sur les chaînes décimales du serveur en entiers `BigInt` (jamais de `number`).
 
-import type { CompteLettrage, LigneLettrable, Lettrage, RefLigne } from './api/lettrage.ts';
-import { depuisUnites, estNul, versUnites } from './montants.ts';
+import type { CompteLettrage, Lettrage, LigneLettrable, RefLigne } from './api/lettrage.ts';
+import { depuisUnites, versUnites } from './montants.ts';
 
 /** Lignes par page de lecture : le serveur borne la page, la suite se demande par curseur. */
 export const LIGNES_PAR_PAGE = 200;
@@ -45,18 +45,6 @@ export function lignesChoisies(
 
 export function refsDe(lignes: readonly LigneLettrable[]): RefLigne[] {
 	return lignes.map((l) => ({ ecriture: l.ecriture, position: l.position }));
-}
-
-/** Une ligne est ouverte tant que son résiduel (calculé par le serveur) n'est pas nul. */
-export function estOuverte(l: Pick<LigneLettrable, 'residuel'>): boolean {
-	return !estNul(l.residuel);
-}
-
-export function lignesAffichees(
-	lignes: readonly LigneLettrable[],
-	avecSoldees: boolean
-): LigneLettrable[] {
-	return avecSoldees ? [...lignes] : lignes.filter(estOuverte);
 }
 
 export type CoteEcart = 'aucun' | 'debit' | 'credit';
@@ -146,21 +134,4 @@ export function selectionRestante(
 ): Set<string> {
 	const presentes = new Set(lignes.map(cleLigne));
 	return new Set([...selection].filter((c) => presentes.has(c)));
-}
-
-/**
- * Écritures qui ont au moins une ligne ouverte (identifiants distincts, dans l'ordre de lecture) et
- * numéros de toutes les écritures lues : le serveur ne rend pas le numéro avec les échéances.
- */
-export function ecrituresOuvertes(lignes: readonly LigneLettrable[]): {
-	ids: string[];
-	numeros: Map<string, string>;
-} {
-	const ids: string[] = [];
-	const numeros = new Map<string, string>();
-	for (const l of lignes) {
-		numeros.set(l.ecriture, l.numero);
-		if (estOuverte(l) && !ids.includes(l.ecriture)) ids.push(l.ecriture);
-	}
-	return { ids, numeros };
 }

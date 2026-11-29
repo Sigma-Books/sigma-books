@@ -36,8 +36,10 @@
 		dossier: Uuid;
 		regional: Regional;
 		ecritures: EcheancesEcriture[];
-		/** Numéros d'écriture connus (le serveur ne les rend pas avec les échéances). */
+		/** Numéros d'écriture connus (rendus avec chaque ligne de l'échéancier d'un tiers, pas avec celui d'une écriture). */
 		numeros: ReadonlyMap<string, string>;
+		/** Libellés d'écriture connus (texte libre) : la colonne n'existe que s'il y en a. */
+		libelles?: ReadonlyMap<string, string>;
 		/** Tiers affiché (les autres lignes de l'écriture sont masquées), ou `null` : toutes. */
 		filtreTiers: string | null;
 		noms: ReadonlyMap<string, string>;
@@ -51,6 +53,7 @@
 		regional,
 		ecritures = $bindable(),
 		numeros,
+		libelles = new Map(),
 		filtreTiers,
 		noms,
 		peutReviser
@@ -163,6 +166,7 @@
 				<tr>
 					<th scope="col">Écriture</th>
 					<th scope="col">N°</th>
+					{#if libelles.size > 0}<th scope="col">Libellé</th>{/if}
 					{#if filtreTiers === null}<th scope="col">Tiers</th>{/if}
 					<th scope="col">Compte</th>
 					<th scope="col" class="num">Débit</th>
@@ -183,6 +187,7 @@
 							</a>
 						</td>
 						<td>{ligne.position}</td>
+						{#if libelles.size > 0}<td><bdi>{libelles.get(ecriture.id) ?? ''}</bdi></td>{/if}
 						{#if filtreTiers === null}<td>{nom(ligne.tiers)}</td>{/if}
 						<td class="mono">{ligne.compte}</td>
 						<td class="num">

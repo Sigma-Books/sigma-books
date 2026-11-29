@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import type { Condition, EcheancesEcriture, LigneEcheance } from './api/echeancier.ts';
+import type {
+	Condition,
+	EcheancesEcriture,
+	EcheancesTiers,
+	LigneEcheance,
+	LigneEcheanceTiers
+} from './api/echeancier.ts';
 import type { Uuid } from './api/types.ts';
 import {
+	ajouterPageEcheances,
 	conditionVide,
+	echeancesVides,
 	corpsCondition,
 	decrireCondition,
 	decrireTerme,
@@ -190,5 +198,70 @@ describe('mise à jour après une révision réussie', () => {
 		assert.equal(suite[1], b);
 		// Les entrées reçues ne sont pas modifiées.
 		assert.equal(a.lignes[1]?.echeance, '2026-05-01');
+	});
+});
+
+describe('échéancier d’un tiers : pages regroupées par écriture', () => {
+	const U = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}` as Uuid;
+	const ligne = (ecriture: number, position: number, residuel = '100'): LigneEcheanceTiers => ({
+		ecriture: U(ecriture),
+		numero: `VT-2026-${String(ecriture).padStart(6, '0')}`,
+		date_comptable: '2026-03-01',
+		libelle: `Libellé ${ecriture}`,
+		position,
+		compte: '4111',
+		tiers: U(900),
+		sens: 'debit',
+		montant: '100',
+		echeance_initiale: null,
+		echeance: '2026-04-01',
+		residuel,
+		statut: 'ouverte',
+		situation: 'a_echoir',
+		retard_jours: null,
+		revisions: []
+	});
+	const page = (lignes: LigneEcheanceTiers[], suivant: string | null = null): EcheancesTiers => ({
+		id: U(900),
+		au: '2026-03-15',
+		lignes,
+		suivant
+	});
+
+	it('regroupe les lignes par écriture avec numéro et libellé, sans champ en trop', () => {
+		const r = ajouterPageEcheances(
+			echeancesVides(),
+			page([ligne(1, 1), ligne(1, 2), ligne(2, 1)], '3-1')
+		);
+		assert.deepEqual(
+			r.ecritures.map((e) => [e.id, e.lignes.map((l) => l.position)]),
+			[
+				[U(1), [1, 2]],
+				[U(2), [1]]
+			]
+		);
+		assert.equal(r.ecritures[0]?.au, '2026-03-15');
+		assert.equal(r.ecritures[0]?.date_comptable, '2026-03-01');
+		assert.equal(r.numeros.get(U(2)), 'VT-2026-000002');
+		assert.equal(r.libelles.get(U(1)), 'Libellé 1');
+		// Les champs propres à l'écriture ne restent pas sur la ligne.
+		assert.equal('numero' in (r.ecritures[0]!.lignes[0] as object), false);
+		assert.equal('libelle' in (r.ecritures[0]!.lignes[0] as object), false);
+	});
+
+	it('une écriture qui court sur deux pages garde ses lignes ; une ligne relue est remplacée', () => {
+		const p1 = ajouterPageEcheances(echeancesVides(), page([ligne(1, 1)], '1-1'));
+		const p2 = ajouterPageEcheances(p1, page([ligne(1, 1, '40'), ligne(1, 2), ligne(2, 1)]));
+		assert.equal(p2.ecritures.length, 2);
+		assert.deepEqual(
+			p2.ecritures[0]?.lignes.map((l) => [l.position, l.residuel]),
+			[
+				[1, '40'],
+				[2, '100']
+			]
+		);
+		// L'entrée n'est pas modifiée.
+		assert.equal(p1.ecritures[0]?.lignes.length, 1);
+		assert.equal(p1.ecritures[0]?.lignes[0]?.residuel, '100');
 	});
 });

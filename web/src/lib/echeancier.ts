@@ -9,6 +9,7 @@
 import type {
 	Condition,
 	EcheancesEcriture,
+	EcheancesTiers,
 	CorpsCondition,
 	CorpsRevision,
 	DelaiTerme,
@@ -219,4 +220,46 @@ export function remplacerLignes(
 				}
 			: e
 	);
+}
+
+// --- Échéancier d'un tiers : regroupement des pages ---------------------------------------------
+
+/** Lignes de l'échéancier d'un tiers regroupées par écriture, avec numéros et libellés. */
+export interface EcheancesRegroupees {
+	ecritures: EcheancesEcriture[];
+	/** Numéro de chaque écriture (le serveur le rend avec chaque ligne de l'échéancier d'un tiers). */
+	numeros: Map<string, string>;
+	/** Libellé de chaque écriture : texte libre, affiché en `<bdi>`. */
+	libelles: Map<string, string>;
+}
+
+export function echeancesVides(): EcheancesRegroupees {
+	return { ecritures: [], numeros: new Map(), libelles: new Map() };
+}
+
+/**
+ * Ajoute une page de l'échéancier d'un tiers : les lignes sont regroupées par écriture (une écriture
+ * peut courir sur deux pages), une ligne déjà connue est remplacée par la plus récente. Aucun
+ * calcul : statut, situation et retard viennent du serveur.
+ */
+export function ajouterPageEcheances(
+	deja: EcheancesRegroupees,
+	page: EcheancesTiers
+): EcheancesRegroupees {
+	const ecritures = deja.ecritures.map((e) => ({ ...e, lignes: [...e.lignes] }));
+	const numeros = new Map(deja.numeros);
+	const libelles = new Map(deja.libelles);
+	for (const { ecriture, numero, date_comptable, libelle, ...ligne } of page.lignes) {
+		numeros.set(ecriture, numero);
+		libelles.set(ecriture, libelle);
+		let groupe = ecritures.find((e) => e.id === ecriture);
+		if (groupe === undefined) {
+			groupe = { id: ecriture, date_comptable, au: page.au, lignes: [] };
+			ecritures.push(groupe);
+		}
+		const i = groupe.lignes.findIndex((l) => l.position === ligne.position);
+		if (i < 0) groupe.lignes.push(ligne);
+		else groupe.lignes[i] = ligne;
+	}
+	return { ecritures, numeros, libelles };
 }
