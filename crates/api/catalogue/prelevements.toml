@@ -1,33 +1,36 @@
-# Catalogue « prelevements » (lot L3, PR 14 ; migrations `0596` et `0597`) : exceptions du test de
+# Catalogue « prelevements » (lot L3, PR 14 ; migrations `0575` et `0576`) : exceptions du test de
 # catalogue (ADR 0011 ; crates/api/tests/catalogue.rs). Voir `socle.toml` pour le format ; toute
 # modification passe par la revue de l'équipe core.
 #
-# `0597` ajoute aussi une clé candidate `UNIQUE (cabinet_id, dossier_id, id, import_id)` à
+# `0576` ajoute aussi une clé candidate `UNIQUE (cabinet_id, dossier_id, id, import_id)` à
 # `ligne_releve` (table de la voie relevés, `0571`, inchangée par ailleurs) : une ligne de
-# proposition cite la ligne de relevé et son import par une clé étrangère composite.
+# proposition cite la ligne de relevé et son import par une clé étrangère composite. Elle ajoute
+# deux fonctions de déclencheur ordinaires (droits de l'appelant, sous RLS, sans `SECURITY
+# DEFINER`, `EXECUTE` retiré à PUBLIC) : `proposition_prelevement_ligne_unique` et
+# `proposition_releve_ligne_unique` (une ligne de relevé n'a qu'un brouillon en cours).
 
 [[ajout_seul]]
 nom = "regle_prelevement"
 justification = """
-Paramétrage de prélèvement d'une règle de suggestion (ADR 0034 point 10, migration 0596) : \
+Paramétrage de prélèvement d'une règle de suggestion (ADR 0034 point 10, migration 0575) : \
 versionné en ajout seul comme la règle ; une proposition cite la version appliquée ; désactiver \
 publie une version."""
 
 [[ajout_seul]]
 nom = "proposition_prelevement"
 justification = """
-Proposition de brouillon d'un paiement soumis à prélèvement (ADR 0034 point 10, migration 0597) : \
+Proposition de brouillon d'un paiement soumis à prélèvement (ADR 0034 point 10, migration 0576) : \
 trace de l'origine du brouillon (règle et versions, version des paramètres fiscaux appliquée) ; \
 le sort du brouillon se lit dans le brouillard et les écritures validées."""
 
 [[ajout_seul]]
 nom = "proposition_prelevement_ligne"
 justification = """
-Lignes de relevé d'une opération proposée (paiement, prélèvement, frais ; migration 0597) : une \
+Lignes de relevé d'une opération proposée (paiement, prélèvement, frais ; migration 0576) : une \
 ligne n'a qu'un brouillon en cours, lu par les deux modules ; la trace ne se modifie pas."""
 
 [[ajout_seul]]
 nom = "proposition_prelevement_controle"
 justification = """
 Contrôle du calcul enregistré avec la proposition (montant attendu à la date de l'opération, \
-montant lu, statut ; ADR 0030 et 0034 point 10, migration 0597) : constat daté, jamais réécrit."""
+montant lu, statut ; ADR 0030 et 0034 point 10, migration 0576) : constat daté, jamais réécrit."""

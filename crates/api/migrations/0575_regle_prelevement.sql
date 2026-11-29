@@ -13,9 +13,8 @@
 -- **Versionné en ajout seul**, comme la règle (`0572`) : une version publiée ne change jamais ;
 -- désactiver publie une version `actif = false`. Une proposition cite la version.
 --
--- Numéro : la table dépend de `regle_releve` (`0572`) ; une migration de la sous-plage des
--- comptes de trésorerie (`0550`–`0559`) passerait avant elle sur une base neuve. Elle prend donc
--- la sous-plage des correctifs de L3 (`0596`), au-dessus de `0595` (`crates/api/README.md`).
+-- Numéro : sous-plage « règles et propositions » (`0570`–`0579`, plan L3 et ADR 0034), après
+-- `regle_releve` (`0572`) dont elle dépend.
 CREATE TABLE regle_prelevement (
     cabinet_id uuid NOT NULL,
     dossier_id uuid NOT NULL,

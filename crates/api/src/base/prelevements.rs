@@ -1,4 +1,4 @@
-//! Prélèvements en base (L3-24, PR 14 de `docs/lots/L3.md` ; migrations `0596` et `0597` ; ADR
+//! Prélèvements en base (L3-24, PR 14 de `docs/lots/L3.md` ; migrations `0575` et `0576` ; ADR
 //! 0034 point 10) : paramétrages de prélèvement des règles de suggestion, propositions de
 //! brouillon, leurs lignes de relevé et leurs contrôles.
 //!

@@ -13,8 +13,8 @@
 -- brouillon se supprime ou devient une écriture validée de même identifiant (`0203`), la
 -- proposition reste (trace de l'origine), comme `proposition_releve` (`0574`).
 --
--- Numéro : dépend de `ligne_releve`, `releve_import` (`0571`) et `regle_releve` (`0572`), donc
--- au-dessus de `0574` (sous-plage des correctifs de L3, comme `0596`).
+-- Numéro : sous-plage « règles et propositions » (`0570`–`0579`), après `ligne_releve`,
+-- `releve_import` (`0571`), `regle_releve` (`0572`) et `regle_prelevement` (`0575`).
 
 -- Clé candidate : une ligne de proposition cite la ligne de relevé **et son import** (celui de la
 -- proposition), par une clé étrangère composite.
@@ -86,7 +86,8 @@ CREATE TABLE proposition_prelevement_controle (
     -- Motif d'un contrôle non calculable (version absente, prélèvement absent ou hors validité,
     -- devise différente, assiette non trouvée dans le texte).
     motif text CHECK (motif IN ('sans_version', 'absent_de_la_version', 'hors_validite',
-                                'devise_differente', 'assiette_non_trouvee')),
+                                'devise_differente', 'assiette_non_trouvee',
+                                'assiette_hors_bornes')),
     -- Exonération déclarée par la règle et son sort (retenue, ou non : inconnue de la version,
     -- seuil dépassé).
     exoneration text CHECK (exoneration ~ '^[A-Z][A-Z0-9_]{0,63}-[A-Za-z0-9_]{1,8}$'),
@@ -142,6 +143,95 @@ CREATE POLICY proposition_prelevement_controle_tenant ON proposition_prelevement
         cabinet_id = NULLIF(current_setting('sigma.cabinet', true), '')::uuid
         AND dossier_id = NULLIF(current_setting('sigma.dossier', true), '')::uuid
     );
+
+-- Seconde barrière en base de « une ligne de relevé n'a qu'un brouillon **en cours** » (ADR 0034
+-- point 8, précisions de la PR 12b et de la PR 14), en plus du verrou du `compteur_pointage` que
+-- prennent les deux modules : une ligne ne s'inscrit pas dans une proposition (de prélèvement ou
+-- de relevé) si une **autre** proposition de cette ligne a encore son brouillon, ou son écriture
+-- validée de même identifiant (`0203`). Un index unique ne peut pas le dire : un brouillon
+-- supprimé rend la ligne de nouveau proposable (règle commune aux deux modules). Refus :
+-- `unique_violation` (23505). Fonctions ordinaires (droits de l'appelant, sous RLS), `AFTER` :
+-- la politique RLS (`WITH CHECK`) est appliquée d'abord.
+CREATE FUNCTION proposition_prelevement_ligne_unique() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    courant uuid;
+BEGIN
+    SELECT r.brouillon_id INTO courant FROM public.proposition_prelevement r
+     WHERE r.cabinet_id = NEW.cabinet_id AND r.dossier_id = NEW.dossier_id
+       AND r.id = NEW.proposition_id;
+    IF EXISTS (
+        SELECT 1 FROM (
+            SELECT q.brouillon_id FROM public.proposition_releve q
+             WHERE q.cabinet_id = NEW.cabinet_id AND q.dossier_id = NEW.dossier_id
+               AND q.ligne_releve_id = NEW.ligne_releve_id
+            UNION ALL
+            SELECT r.brouillon_id FROM public.proposition_prelevement_ligne s
+              JOIN public.proposition_prelevement r
+                ON r.cabinet_id = s.cabinet_id AND r.dossier_id = s.dossier_id
+               AND r.id = s.proposition_id
+             WHERE s.cabinet_id = NEW.cabinet_id AND s.dossier_id = NEW.dossier_id
+               AND s.ligne_releve_id = NEW.ligne_releve_id
+        ) autre
+        WHERE autre.brouillon_id <> courant
+          AND (EXISTS (SELECT 1 FROM public.brouillon b
+                        WHERE b.cabinet_id = NEW.cabinet_id AND b.dossier_id = NEW.dossier_id
+                          AND b.id = autre.brouillon_id)
+               OR EXISTS (SELECT 1 FROM public.ecriture_validee e
+                           WHERE e.cabinet_id = NEW.cabinet_id AND e.dossier_id = NEW.dossier_id
+                             AND e.id = autre.brouillon_id))
+    ) THEN
+        RAISE EXCEPTION 'ligne de relevé déjà proposée (brouillon en cours)'
+            USING ERRCODE = 'unique_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+REVOKE EXECUTE ON FUNCTION proposition_prelevement_ligne_unique() FROM PUBLIC;
+CREATE TRIGGER proposition_prelevement_ligne_unique
+    AFTER INSERT ON proposition_prelevement_ligne
+    FOR EACH ROW EXECUTE FUNCTION proposition_prelevement_ligne_unique();
+
+-- Même barrière sur les propositions de relevé (`0574`, table de la PR 12b, inchangée par
+-- ailleurs) : une ligne proposée par le module des prélèvements ne l'est pas une seconde fois.
+CREATE FUNCTION proposition_releve_ligne_unique() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM (
+            SELECT q.brouillon_id FROM public.proposition_releve q
+             WHERE q.cabinet_id = NEW.cabinet_id AND q.dossier_id = NEW.dossier_id
+               AND q.ligne_releve_id = NEW.ligne_releve_id
+            UNION ALL
+            SELECT r.brouillon_id FROM public.proposition_prelevement_ligne s
+              JOIN public.proposition_prelevement r
+                ON r.cabinet_id = s.cabinet_id AND r.dossier_id = s.dossier_id
+               AND r.id = s.proposition_id
+             WHERE s.cabinet_id = NEW.cabinet_id AND s.dossier_id = NEW.dossier_id
+               AND s.ligne_releve_id = NEW.ligne_releve_id
+        ) autre
+        WHERE autre.brouillon_id <> NEW.brouillon_id
+          AND (EXISTS (SELECT 1 FROM public.brouillon b
+                        WHERE b.cabinet_id = NEW.cabinet_id AND b.dossier_id = NEW.dossier_id
+                          AND b.id = autre.brouillon_id)
+               OR EXISTS (SELECT 1 FROM public.ecriture_validee e
+                           WHERE e.cabinet_id = NEW.cabinet_id AND e.dossier_id = NEW.dossier_id
+                             AND e.id = autre.brouillon_id))
+    ) THEN
+        RAISE EXCEPTION 'ligne de relevé déjà proposée (brouillon en cours)'
+            USING ERRCODE = 'unique_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+REVOKE EXECUTE ON FUNCTION proposition_releve_ligne_unique() FROM PUBLIC;
+CREATE TRIGGER proposition_releve_ligne_unique
+    AFTER INSERT ON proposition_releve
+    FOR EACH ROW EXECUTE FUNCTION proposition_releve_ligne_unique();
 
 -- Ajout seul (catalogue `prelevements.toml`) : ni UPDATE ni DELETE.
 GRANT SELECT, INSERT ON proposition_prelevement TO sigma_application;

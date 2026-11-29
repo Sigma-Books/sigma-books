@@ -23,7 +23,7 @@ use api::base::{ContexteTenant, ouvrir_transaction};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use commun::audit_valeurs::verifier_sans_valeur_metier;
-use commun::banc::{Banc, banc, code};
+use commun::banc::{Banc, banc, banc_avec_registre, code};
 use commun::code_sql;
 use commun::prelevements::corps_designation;
 use commun::referentiel::comptes;
@@ -845,4 +845,206 @@ async fn rls_ajout_seul_et_cles_composites() {
             .unwrap_err();
         assert_eq!(code_sql(&e).as_deref(), Some(sqlstate), "{requete} : {e}");
     }
+
+    // Seconde barrière en base : une ligne dont la proposition a encore son brouillon ne
+    // s'inscrit dans aucune autre proposition, de prélèvement ou de relevé (23505).
+    for requete in [
+        format!(
+            "WITH p AS (INSERT INTO proposition_prelevement (cabinet_id, dossier_id, id, \
+             import_id, brouillon_id, regle_id, regle_version, regle_prelevement_version, \
+             cree_par, cree_le) VALUES ($1, $2, gen_random_uuid(), '{import}', \
+             gen_random_uuid(), '{regle}', 1, 1, $3, now()) RETURNING id) \
+             INSERT INTO proposition_prelevement_ligne (cabinet_id, dossier_id, proposition_id, \
+             import_id, ligne_releve_id, nature) SELECT $1, $2, p.id, '{import}', '{}', \
+             'paiement' FROM p",
+            l[1]
+        ),
+        format!(
+            "INSERT INTO proposition_releve (cabinet_id, dossier_id, id, ligne_releve_id, \
+             brouillon_id, nature, cree_par, cree_le) VALUES ($1, $2, gen_random_uuid(), '{}', \
+             gen_random_uuid(), 'attente', $3, now())",
+            l[0]
+        ),
+    ] {
+        let mut tx = ouvrir_transaction(
+            &b.env.application,
+            ContexteTenant::cabinet(b.c.cabinet, b.c.administrateur),
+        )
+        .await
+        .unwrap();
+        tx.restreindre_au_dossier(b.c.dossier).await.unwrap();
+        let e = sqlx::query(sqlx::AssertSqlSafe(requete.clone()))
+            .bind(b.c.cabinet.uuid())
+            .bind(b.c.dossier.uuid())
+            .bind(b.c.administrateur.uuid())
+            .execute(tx.connexion())
+            .await
+            .unwrap_err();
+        assert_eq!(code_sql(&e).as_deref(), Some("23505"), "{requete} : {e}");
+    }
+    // Une ligne libre (jamais proposée) s'inscrit.
+    let mut tx = ouvrir_transaction(
+        &b.env.application,
+        ContexteTenant::cabinet(b.c.cabinet, b.c.administrateur),
+    )
+    .await
+    .unwrap();
+    tx.restreindre_au_dossier(b.c.dossier).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO proposition_releve (cabinet_id, dossier_id, id, ligne_releve_id, \
+         brouillon_id, nature, cree_par, cree_le) VALUES ($1, $2, gen_random_uuid(), '{}', \
+         gen_random_uuid(), 'attente', $3, now())",
+        l[5]
+    )))
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(b.c.administrateur.uuid())
+    .execute(tx.connexion())
+    .await
+    .unwrap();
+}
+
+/// Registre du Sénégal et du paquet **factice** (`crates/fiscal/tests/fixtures/zz/2026.1`,
+/// valeurs inventées : taxe de 1,25 %, plafond 1 500,50 CDF) rattaché au pays CD pour l'année en
+/// cours. Aucune valeur n'est écrite ici : elles viennent du paquet de test.
+fn registre_factice_cd(annee: i32) -> fiscal::Registre {
+    let lire = |f: &str| {
+        std::fs::read_to_string(format!(
+            "{}/../fiscal/tests/fixtures/zz/2026.1/{f}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    };
+    let texte = [
+        "version.toml",
+        "regimes-tva.toml",
+        "motifs-exoneration.toml",
+        "prelevements.toml",
+    ]
+    .map(lire)
+    .join("\n")
+    .replace("pays = \"ZZ\"", "pays = \"CD\"")
+    .replace(
+        "date_effet = \"2026-07-01\"",
+        &format!("date_effet = \"{annee}-01-01\""),
+    )
+    .replace("fin = \"2026-12-31\"", &format!("fin = \"{annee}-12-31\""));
+    let socle = fiscal::Socle::officiel().unwrap();
+    let mut versions = fiscal::Registre::officiel()
+        .unwrap()
+        .versions_du_pays("SN")
+        .to_vec();
+    versions.push(
+        fiscal::ParametresFiscaux::depuis_texte(&socle, fiscal::Portee::Pack, &texte).unwrap(),
+    );
+    fiscal::Registre::depuis_versions(socle, versions).unwrap()
+}
+
+#[tokio::test]
+async fn un_autre_pays_s_applique_par_l_api_sans_toucher_au_code() {
+    let annee = time::OffsetDateTime::now_utc().year();
+    let banc_de_test = banc_avec_registre(registre_factice_cd(annee)).await;
+    let b = &banc_de_test;
+    // Dossier tenu en CDF à deux décimales (pack pays de `syscohada`), avant toute pièce.
+    let mut tx = b.env.admin.begin().await.unwrap();
+    sqlx::query(
+        "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true)",
+    )
+    .bind(b.c.cabinet.to_string())
+    .bind(b.c.dossier.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE dossier SET pays = 'CD', devise_tenue = 'CDF', decimales_tenue = 2, \
+         fuseau = 'Africa/Kinshasa' WHERE cabinet_id = $1 AND id = $2",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let contenu = format!(
+        "Date;Libellé;Montant;Solde\r\n\
+         10/12/{annee};PAIEMENT MARCHAND client C;-1234,56;-1234,56\r\n\
+         10/12/{annee};TAXE TRANSFERT;-15,43;-1249,99\r\n\
+         11/12/{annee};PAIEMENT MARCHAND client D;-200000,00;-201249,99\r\n\
+         11/12/{annee};TAXE TRANSFERT;-1500,50;-202750,49\r\n"
+    );
+    let (import, l) = importer(b, &contenu).await;
+    // Règle des sorties « paiement marchand » ; la taxe est supportée par le dossier.
+    let r = poster(
+        b,
+        b.valideur,
+        "/releves/regles",
+        &format!(
+            r#"{{"nom":"Transferts","rang":1,"regle":{{"sens":"sortie",
+               "libelle":{{"mode":"contient","valeur":"paiement marchand"}},
+               "effet":{{"compte":"{}"}}}}}}"#,
+            compte_contrepartie()
+        ),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let regle = r.json()["id"].as_str().unwrap().to_owned();
+    let r = parametrer(
+        b,
+        &regle,
+        &format!(r#"{{"prelevements":[{{"code":"{TTA}","role":"charge_prelevement"}}]}}"#),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let charge = sous_compte(b, "CHG").await;
+    let r = poster(
+        b,
+        b.valideur,
+        "/prelevements/comptes",
+        &corps_designation("charge_prelevement", &charge),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let r = proposer(
+        b,
+        &import,
+        &json!({"operations": [
+            {"paiement": l[0], "prelevements": [{"code": TTA, "ligne": l[1]}]},
+            {"paiement": l[2], "prelevements": [{"code": TTA, "ligne": l[3]}]},
+        ]})
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let p = r.json();
+    // 1 234,56 × 1,25 % = 15,432 → 15,43 ; 200 000 × 1,25 % = 2 500 → plafond 1 500,50.
+    let c = &p["propositions"][0]["controles"][0];
+    assert_eq!(p["propositions"][0]["version_parametres"], "cd-2026.1");
+    assert_eq!(
+        (
+            &c["taux"],
+            &c["attendu_avant_arrondi"],
+            &c["attendu"],
+            &c["statut"]
+        ),
+        (
+            &json!("1.25"),
+            &json!("15.432"),
+            &json!("15.43"),
+            &json!("conforme")
+        )
+    );
+    let c = &p["propositions"][1]["controles"][0];
+    assert_eq!(
+        (&c["plafond"], &c["attendu"], &c["statut"]),
+        (&json!("1500.5"), &json!("1500.5"), &json!("conforme"))
+    );
+    // Brouillon : sortie nette au crédit de la caisse, paiement et taxe au débit.
+    assert_eq!(
+        lignes_du_brouillon(b, p["propositions"][0]["brouillon"].as_str().unwrap()).await,
+        vec![
+            (caisse(), "credit".into(), "1249.99".into()),
+            (compte_contrepartie(), "debit".into(), "1234.56".into()),
+            (charge, "debit".into(), "15.43".into()),
+        ]
+    );
 }

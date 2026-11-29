@@ -34,9 +34,10 @@
 //! l'opération, version des paramètres fiscaux enregistrée, ADR 0030 ; lu ; écart) est inscrit
 //! avec la proposition et rendu ; un écart **n'empêche rien**.
 //!
-//! **Comptes non désignés** : tant qu'un rôle cité par le paramétrage d'une opération à proposer
-//! n'a pas de compte désigné, l'appel entier est refusé avant toute écriture (409
-//! `prelevement_compte_non_designe`) : aucun compte par défaut n'existe (règle absolue 9 ; B5).
+//! **Comptes non désignés** : tant que le rôle d'une ligne de prélèvement rattachée à une
+//! opération à proposer n'a pas de compte désigné, l'appel entier est refusé avant toute écriture
+//! (409 `prelevement_compte_non_designe`) : aucun compte par défaut n'existe (règle absolue 9 ;
+//! B5). Une opération sans ligne de prélèvement n'utilise aucun compte de rôle : rien n'est exigé.
 //!
 //! Opération ignorée sans refus (`ignorees`, avec un code) : paiement non reconnu
 //! (`non_reconnue`), ligne déjà proposée (`deja_proposee`, partagée avec les propositions de
@@ -686,10 +687,21 @@ pub(super) async fn proposer(
             }
         }
     }
+    // Seuls les rôles des lignes de prélèvement rattachées sont exigés : un brouillon sans ligne
+    // de prélèvement n'utilise aucun compte de rôle.
     let mut designes = Designes::new();
     for p in &pretes {
-        for x in &p.reconnu.parametrage.prelevements {
-            let role = x.role.role().code();
+        for (_, _, code) in p.rattachees.iter().filter(|(_, n, _)| *n == "prelevement") {
+            let role = p
+                .reconnu
+                .parametrage
+                .prelevements
+                .iter()
+                .find(|x| Some(&x.code) == code.as_ref())
+                .ok_or_else(donnee)?
+                .role
+                .role()
+                .code();
             if !designes.contains_key(role) {
                 let d = releves::designation(tx, role)
                     .await?

@@ -19,7 +19,7 @@
 //! Actions Cedar (`roles/tresorerie.cedar`, PR 6) : lecture `ConsulterTresorerie` (quatre rôles,
 //! auditeur compris) ; paramétrage des règles `ParametrerReleves` et désignation des comptes
 //! `ParametrerTresorerie` (administrateur, valideur) ; proposition `ProposerPrelevement`
-//! (administrateur, valideur, collaborateur). Migrations `0596` et `0597`.
+//! (administrateur, valideur, collaborateur). Migrations `0575` et `0576`.
 //!
 //! # Défense en profondeur (ADR 0011)
 //! Même si Cedar se trompait : chaque cas relit le dossier **visible** et, pour une mutation, le

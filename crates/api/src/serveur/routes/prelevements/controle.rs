@@ -14,10 +14,13 @@
 //! [`fiscal::Prelevement::montant_avant_arrondi`].
 //!
 //! **Arrondi** : à l'échelle de la devise de tenue, au plus près, la moitié s'éloignant de zéro
-//! (`compta_core::DeviseTenue::arrondir`, convention de Sigma). Les moteurs divergent : Odoo
-//! arrondit la moitié vers le haut (`odoo/addons/base/models/res_currency.py:216-223`,
-//! `float_round`), Tryton au pair (`currency/currency.py:152`, `ROUND_HALF_EVEN`). Le texte ne
-//! dit rien : question au fiscaliste (B5) ; le montant **avant arrondi** est rendu avec le montant
+//! (`compta_core::DeviseTenue::arrondir`, convention de Sigma), **comme Odoo** : `res.currency`
+//! arrondit par `float_round` (`odoo/addons/base/models/res_currency.py:216-223`), dont la méthode
+//! par défaut `HALF-UP` arrondit la moitié en s'éloignant de zéro (tests
+//! `odoo/odoo/addons/base/tests/test_float.py:27-28` : 0,005 → 0,01 et −0,005 → −0,01 ;
+//! `float_round` lui-même n'est pas dans le clone de référence). **Seul Tryton diverge** : la
+//! moitié au pair par défaut (`currency/currency.py:152`, `ROUND_HALF_EVEN`). Le texte ne dit
+//! rien : question au fiscaliste (B5) ; le montant **avant arrondi** est rendu avec le montant
 //! arrondi, pour que l'écart dû à la seule règle d'arrondi se voie.
 //!
 //! **Exonération** : déclarée par le paramétrage de la règle (code d'une exonération de la
@@ -71,6 +74,8 @@ pub(crate) enum Motif {
     DeviseDifferente,
     /// Assiette non trouvée dans le texte (paquet `a_valider`).
     AssietteNonTrouvee,
+    /// Assiette hors des bornes du calcul décimal (dépassement de capacité).
+    AssietteHorsBornes,
 }
 
 impl Motif {
@@ -82,6 +87,7 @@ impl Motif {
             Self::HorsValidite => "hors_validite",
             Self::DeviseDifferente => "devise_differente",
             Self::AssietteNonTrouvee => "assiette_non_trouvee",
+            Self::AssietteHorsBornes => "assiette_hors_bornes",
         }
     }
 }
@@ -216,7 +222,7 @@ pub(crate) fn controler(e: &Entree<'_>) -> Controle {
         match p.montant_avant_arrondi(&Montant::nouveau(c.assiette, p.devise())) {
             Ok(m) => m.valeur(),
             // Assiette hors bornes du décimal : rien n'est calculé.
-            Err(_) => return non_calculable(c, Motif::AssietteNonTrouvee),
+            Err(_) => return non_calculable(c, Motif::AssietteHorsBornes),
         }
     };
     let attendu = e.tenue.arrondir(avant);
@@ -478,6 +484,18 @@ mod tests {
             tenue: &cdf,
         });
         assert_eq!(m.motif, Some(Motif::AssietteNonTrouvee));
+        // Assiette dont le produit par le taux dépasse le décimal : erreur distincte.
+        let hors = controler(&Entree {
+            version: Some(&zz),
+            jour,
+            code: TTA,
+            assiette: Decimal::MAX,
+            exoneration: None,
+            lu: None,
+            tenue: &cdf,
+        });
+        assert_eq!(hors.motif, Some(Motif::AssietteHorsBornes));
+        assert_eq!(hors.attendu, None);
     }
 
     proptest! {
