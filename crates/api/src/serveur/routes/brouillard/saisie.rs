@@ -3,10 +3,20 @@
 //! # Ce qui est refusé dès la saisie
 //! Tout ce qui est **invalide en soi** : forme (400, sans écho), montant négatif ou nul, compte
 //! inexistant, inactif ou de regroupement, journal inconnu ou sans saisie, date de valeur non
-//! antérieure, tiers inconnu, inactif ou sur un compte hors de sa fiche, étiquette fiscale
-//! incohérente (422, un code par motif et la position de la ligne). Un brouillon peut en
-//! revanche être **déséquilibré** et sans justification : ces contrôles dépendent de
-//! l'ensemble de l'écriture et se font à la validation (`EcritureEquilibree`, PR 13b).
+//! antérieure, tiers inconnu ou sur un compte hors de sa fiche, étiquette fiscale incohérente
+//! (422, un code par motif et la position de la ligne). Un brouillon peut en revanche être
+//! **déséquilibré** et sans justification : ces contrôles dépendent de l'ensemble de l'écriture
+//! et se font à la validation (`EcritureEquilibree`, PR 13b).
+//!
+//! # Avertissements (jamais bloquants)
+//! Un tiers **archivé** reste admis sur une ligne, avec l'avertissement `tiers_archive` et la
+//! position de la ligne (ADR 0031 point 5, amendement du 2026-11-28) : ni Tryton (validation des
+//! champs relationnels sous `inactive_records()`, `trytond/model/modelstorage.py:1675` ; aucun
+//! domaine sur `active` pour `party`, `account/move.py:1007-1017`) ni Odoo (seuls un journal, une
+//! devise, un compte ou un compte bancaire archivés bloquent, `account/models/account_move.py:5641,
+//! 5702-5710, 5713`) ne refusent un tiers archivé : l'archivage ne fait que masquer. Un tiers
+//! **anonymisé** reçoit à la place l'avertissement distinct `tiers_anonymise` (posé par la route,
+//! qui lit les étapes d'anonymisation).
 //!
 //! # Règle de la fiche du tiers
 //! Un tiers peut porter **n'importe quel compte de sa fiche** (marque `tiers` du référentiel
@@ -19,7 +29,7 @@ use compta_core::{
     ErreurEtiquette, ErreurMontant, ErreurPlan, EtiquetteFiscale, Exigibilite, IdTiers, Ligne,
     Montant, NatureEtiquette, NumeroCompte, ReferentielFiscal, Sens, SensTva, TauxTva, TexteCourt,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use time::{Date, Month};
 use uuid::Uuid;
 
@@ -93,9 +103,24 @@ pub(crate) fn date_lue(texte: &str) -> Option<Date> {
     .ok()
 }
 
-/// Contenu contrôlé : l'écriture de `compta-core` et sa forme stockée.
+/// Avertissement non bloquant d'une saisie : code stable et position de la ligne (à partir de 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(super) struct AvertissementSaisie {
+    pub code: &'static str,
+    pub ligne: usize,
+}
+
+/// Code de l'avertissement d'un tiers archivé sur une ligne (ADR 0031 point 5).
+pub(super) const TIERS_ARCHIVE: &str = "tiers_archive";
+/// Code de l'avertissement d'un tiers anonymisé sur une ligne (ADR 0031 points 5 et 7) : posé par
+/// la route, qui lit les étapes d'anonymisation ; il remplace [`TIERS_ARCHIVE`] sur la ligne.
+pub(super) const TIERS_ANONYMISE: &str = "tiers_anonymise";
+
+/// Contenu contrôlé : l'écriture de `compta-core` et sa forme stockée, avec les avertissements
+/// non bloquants de la saisie.
 pub(super) struct Controle {
     pub contenu: ContenuStocke,
+    pub avertissements: Vec<AvertissementSaisie>,
 }
 
 fn refus(refus: RefusSaisie, ligne: Option<usize>) -> ErreurApi {
@@ -173,6 +198,7 @@ fn ligne(
     referentiel: &ReferentielDossier,
     fiscal: Option<&dyn ReferentielFiscal>,
     tenue: DeviseTenue,
+    avertissements: &mut Vec<AvertissementSaisie>,
 ) -> Result<Ligne, ErreurApi> {
     let numero = NumeroCompte::parse(&c.compte)
         .map_err(|_| refus(RefusSaisie::CompteInconnu, Some(position)))?;
@@ -233,8 +259,12 @@ fn ligne(
             .tiers
             .get(&id)
             .ok_or_else(|| refus(RefusSaisie::TiersInconnu, Some(position)))?;
+        // Archivé : admis, avec un avertissement (voir l'en-tête du module).
         if !tiers.est_actif() {
-            return Err(refus(RefusSaisie::TiersInactif, Some(position)));
+            avertissements.push(AvertissementSaisie {
+                code: TIERS_ARCHIVE,
+                ligne: position,
+            });
         }
         let admis = types_de_tiers_admis(etat, &numero).is_some_and(|t| t.contains(&tiers.genre()));
         if !admis {
@@ -307,6 +337,7 @@ pub(super) fn controler(
     let mut ecriture = EcritureBrouillon::nouvelle(code, date, libelle.clone());
     ecriture.mentionner_date_valeur_comptable(date_valeur);
     let mut lignes = Vec::with_capacity(corps.lignes.len());
+    let mut avertissements = Vec::new();
     for (i, c) in corps.lignes.iter().enumerate() {
         let l = ligne(
             c,
@@ -314,6 +345,7 @@ pub(super) fn controler(
             referentiel,
             vue.as_ref().map(|v| v as &dyn ReferentielFiscal),
             tenue,
+            &mut avertissements,
         )?;
         let mut stockee = LigneStockee::depuis(&l)?;
         stockee.date_echeance = echeance(c, i + 1)?;
@@ -332,6 +364,7 @@ pub(super) fn controler(
             decimales_tenue: tenue.decimales(),
             version_parametres: version.map(|v| v.identifiant().to_owned()),
         },
+        avertissements,
     })
 }
 

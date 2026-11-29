@@ -94,6 +94,42 @@ async fn rompre(b: &Banc, source: &str, motif: &str) -> Reponse {
     .await
 }
 
+/// Fusion d'un fournisseur dans un client (types et comptes collectifs différents) : **admise**,
+/// avec les seuls avertissements de Tryton (ADR 0031 point 6, amendement du 2026-11-28 : Tryton
+/// `party/party.py:1191-1274` ne pose aucune condition de compte ni de type ; Dolibarr réunit les
+/// drapeaux client et fournisseur). Chaque ligne garde son compte ; le tiers résolu est la cible.
+#[tokio::test]
+async fn fusion_sans_condition_de_type_ni_de_compte_collectif() {
+    let b = banc().await;
+    let client = creer_client(&b, "Diallo et fils").await;
+    let fournisseur = creer(
+        &b,
+        "Diallo & fils",
+        "fournisseur",
+        comptes().fournisseur.as_str(),
+    )
+    .await;
+    let r = fusionner(&b, &fournisseur, &client).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["source_archivee"], true);
+    let vue = r.json();
+    let codes: Vec<&str> = vue["avertissements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["noms_differents"]);
+    assert_eq!(
+        resolu(&b, &fournisseur).await,
+        Some(client.parse().unwrap())
+    );
+    // Le type et le compte collectif de chacun restent les siens (aucune réécriture).
+    let f = fiche(&b, &fournisseur).await;
+    assert_eq!(f["type"], "fournisseur");
+    assert_eq!(f["compte_collectif"], comptes().fournisseur.as_str());
+}
+
 /// Motifs non effacés des fusions (et de leurs ruptures) qui citent `id`.
 async fn motifs_restants(b: &Banc, id: &str) -> i64 {
     sqlx::query_scalar(
@@ -237,7 +273,7 @@ async fn fiche(b: &Banc, id: &str) -> Value {
 
 /// Fusion par lien (ADR 0031 point 6) : la source est archivée, ses lignes validées ne sont pas
 /// réécrites (chaîne inchangée), le tiers résolu est la cible ; avertissements comme Tryton ;
-/// profondeur 1, mêmes type et compte collectif ; rupture en ajout seul, puis nouvelle fusion.
+/// profondeur 1 ; rupture en ajout seul, puis nouvelle fusion.
 #[tokio::test]
 async fn fusion_par_lien_sans_reecriture_profondeur_un_et_rupture() {
     let b = banc().await;
@@ -258,22 +294,11 @@ async fn fusion_par_lien_sans_reecriture_profondeur_un_et_rupture() {
     assert_eq!(resolu(&b, &source).await, Some(source.parse().unwrap()));
     let rang = rang_audit(&b).await;
 
-    // Refus avant toute fusion : même tiers (400), cible inconnue ou d'un autre dossier (404),
-    // type ou compte collectif différents (409).
+    // Refus avant toute fusion : même tiers (400), cible inconnue ou d'un autre dossier (404).
     let r = fusionner(&b, &source, &source).await;
     assert_eq!(r.statut, StatusCode::BAD_REQUEST);
     let r = fusionner(&b, &source, &Uuid::new_v4().to_string()).await;
     assert_eq!(r.statut, StatusCode::NOT_FOUND);
-    let fournisseur = creer(
-        &b,
-        "Fournisseur",
-        "fournisseur",
-        comptes().fournisseur.as_str(),
-    )
-    .await;
-    let r = fusionner(&b, &source, &fournisseur).await;
-    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
-    assert_eq!(code(&r), "fusion_incompatible");
     // Motif exigé, sans caractère de format (F11.8) ; aucun champ de plus.
     for corps in [
         format!(r#"{{"cible":"{cible}"}}"#),
@@ -769,6 +794,39 @@ async fn anonymisation_en_deux_etapes_sous_conditions() {
             "aucun_changement"
         );
     }
+    // Une ligne saisie ensuite sur le tiers anonymisé reste admise, avec l'avertissement distinct
+    // `tiers_anonymise` (il remplace `tiers_archive` sur sa ligne) ; un tiers seulement archivé
+    // garde `tiers_archive` (ADR 0031 point 5, amendement du 2026-11-28).
+    let r = envoyer(
+        &b.routeur,
+        &b.base(),
+        Some(b.c.collaborateur),
+        &contenu(
+            &journal_de_saisie(),
+            &jour,
+            &[
+                format!(
+                    r#"{{"compte":"{}","sens":"debit","montant":"10","tiers":"{sans}"}}"#,
+                    comptes().collectif
+                ),
+                format!(
+                    r#"{{"compte":"{}","sens":"credit","montant":"10","tiers":"{brouille}"}}"#,
+                    comptes().collectif
+                ),
+            ],
+            "",
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert_eq!(
+        r.json()["avertissements"],
+        serde_json::json!([
+            {"code": "tiers_anonymise", "ligne": 1},
+            {"code": "tiers_archive", "ligne": 2}
+        ])
+    );
     // La ligne du tiers n'est jamais supprimée.
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM tiers WHERE id = ANY($1::uuid[])")
         .bind(vec![id.parse::<Uuid>().unwrap(), sans.parse().unwrap()])

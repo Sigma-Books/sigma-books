@@ -98,8 +98,6 @@ pub enum RefusSaisie {
     MontantEchelleTenue,
     /// Tiers inconnu du dossier.
     TiersInconnu,
-    /// Tiers désactivé.
-    TiersInactif,
     /// Compte hors de la fiche du tiers (un fournisseur sur un compte de la fiche 40, un
     /// client sur la fiche 41…).
     CompteHorsFicheDuTiers,
@@ -153,7 +151,6 @@ impl RefusSaisie {
             Self::MontantInvalide => "montant_invalide",
             Self::MontantEchelleTenue => "montant_echelle_devise_tenue",
             Self::TiersInconnu => "tiers_inconnu",
-            Self::TiersInactif => "tiers_inactif",
             Self::CompteHorsFicheDuTiers => "compte_hors_fiche_du_tiers",
             Self::EtiquetteCodeInvalide => "etiquette_code_invalide",
             Self::EtiquetteTauxInvalide => "etiquette_taux_invalide",
@@ -174,7 +171,7 @@ impl RefusSaisie {
     }
 
     /// Tous les motifs (test de l'unicité des codes).
-    pub const TOUS: [Self; 28] = [
+    pub const TOUS: [Self; 27] = [
         Self::JournalInconnu,
         Self::JournalSansSaisie,
         Self::DateHorsExercice,
@@ -186,7 +183,6 @@ impl RefusSaisie {
         Self::MontantInvalide,
         Self::MontantEchelleTenue,
         Self::TiersInconnu,
-        Self::TiersInactif,
         Self::CompteHorsFicheDuTiers,
         Self::EtiquetteCodeInvalide,
         Self::EtiquetteTauxInvalide,

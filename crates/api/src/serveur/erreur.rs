@@ -256,8 +256,6 @@ pub enum MotifConflit {
     /// Fusion de tiers qui dépasserait la profondeur 1 : la cible est source d'une fusion non
     /// rompue, ou la source en est déjà source ou cible (ADR 0031 point 6).
     FusionChainee,
-    /// Fusion de deux tiers de type ou de compte collectif différents (ADR 0031 point 6).
-    FusionIncompatible,
     /// Anonymisation d'un tiers (ou d'une de ses sources de fusion) non archivé (ADR 0031
     /// point 7 ; Tryton `party/party.py:1380-1383`).
     TiersNonArchive,
@@ -292,7 +290,7 @@ pub enum MotifConflit {
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 67] = [
+    pub const TOUS: [Self; 66] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -348,7 +346,6 @@ impl MotifConflit {
         Self::LettrageDejaRompu,
         Self::LettrageLigneSoldee,
         Self::FusionChainee,
-        Self::FusionIncompatible,
         Self::TiersNonArchive,
         Self::TiersSoldeNonNul,
         Self::AnonymisationDelaiNonEcoule,
@@ -421,7 +418,6 @@ impl MotifConflit {
             Self::LettrageDejaRompu => "lettrage_deja_rompu",
             Self::LettrageLigneSoldee => "lettrage_ligne_soldee",
             Self::FusionChainee => "fusion_chainee",
-            Self::FusionIncompatible => "fusion_incompatible",
             Self::TiersNonArchive => "tiers_non_archive",
             Self::TiersSoldeNonNul => "tiers_solde_non_nul",
             Self::AnonymisationDelaiNonEcoule => "anonymisation_delai_non_ecoule",
