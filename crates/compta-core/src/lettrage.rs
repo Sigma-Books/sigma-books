@@ -10,10 +10,12 @@
 //! - Le **résiduel** d'une ligne (|montant| moins la somme des liens non rompus) est
 //!   **calculé**, jamais écrit sur la ligne ; il reste compris entre 0 et le montant.
 //! - Le dé-lettrage est une **rupture** ajoutée (B2), jamais une suppression ; elle est refusée
-//!   si la date du lettrage tombe dans un exercice clos (spec §10.1).
-//! - Les dates (lettrage, rupture) sont le **jour de l'opération** dans le fuseau du dossier,
-//!   passé en paramètre (ADR 0032, point 3) : écart assumé avec Tryton et Odoo, qui datent par
-//!   la plus haute date des lignes.
+//!   si **une ligne liée** appartient à un exercice clos (spec §10.1 ; ADR 0032, amendement du
+//!   2026-11-29 : l'exercice des pièces, pas celui de l'opération).
+//! - Les dates des opérations (lettrage, rupture) sont le **jour de l'opération** dans le fuseau
+//!   du dossier, passé en paramètre (ADR 0032, point 3) : audit et ordre du rejeu. Dans les états
+//!   à une date, un lettrage compte à la **plus haute date des lignes liées**, comme chez Tryton
+//!   et Odoo (ADR 0032, amendement du 2026-11-27).
 //!
 //! Le [`RegistreLettrage`] d'un compte ne modifie jamais une ligne : il ne garde que les
 //! lettrages et les ruptures ajoutés, et un état dérivé (montant imputé par ligne). Chaque
@@ -808,8 +810,9 @@ impl RegistreLettrage {
     /// liens ne comptent plus dans les résiduels ; re-lettrer crée un nouveau lettrage.
     ///
     /// # Errors
-    /// [`ErreurLettrage::ExerciceClos`] si la date du lettrage tombe dans un exercice clos
-    /// (B2, option 1) ; lettre inconnue, déjà rompue, date antérieure au lettrage.
+    /// [`ErreurLettrage::ExerciceClos`] si une ligne liée appartient à un exercice clos (B2 ;
+    /// ADR 0032, amendement du 2026-11-29, voir [`Self::rompable`]) ; lettre inconnue, déjà
+    /// rompue, date antérieure au lettrage.
     pub fn rompre(
         &mut self,
         lettre: Lettre,
@@ -817,18 +820,38 @@ impl RegistreLettrage {
         motif: MotifRupture,
         exercices: &Exercices,
     ) -> Result<&Rupture, ErreurLettrage> {
-        let lettrage = self
-            .lettrages
-            .get(&lettre)
-            .ok_or(ErreurLettrage::LettreInconnue(lettre))?;
-        if exercices
-            .exercice_contenant(lettrage.date)
-            .is_some_and(|e| e.statut() == StatutExercice::Cloture)
-        {
+        if !self.rompable(lettre, exercices)? {
             return Err(ErreurLettrage::ExerciceClos(lettre));
         }
         let rang = self.prochain_rang()?;
         self.inscrire_rupture(rang, lettre, date, motif)
+    }
+
+    /// Vrai si le lettrage `lettre` peut être rompu au regard des exercices : **aucune de ses
+    /// lignes** n'appartient à un exercice clos (un exercice `en_cloture` ne bloque pas). La date
+    /// de l'opération n'intervient pas (ADR 0032, amendement du 2026-11-29).
+    ///
+    /// # Errors
+    /// [`ErreurLettrage::LettreInconnue`] ; [`ErreurLettrage::LigneInconnue`] si une ligne liée
+    /// manque au registre.
+    pub fn rompable(&self, lettre: Lettre, exercices: &Exercices) -> Result<bool, ErreurLettrage> {
+        let lettrage = self
+            .lettrages
+            .get(&lettre)
+            .ok_or(ErreurLettrage::LettreInconnue(lettre))?;
+        for id in lettrage.lignes() {
+            let ligne = self
+                .lignes
+                .get(&id)
+                .ok_or(ErreurLettrage::LigneInconnue(id))?;
+            if exercices
+                .exercice_contenant(ligne.date)
+                .is_some_and(|e| e.statut() == StatutExercice::Cloture)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn inscrire_rupture(

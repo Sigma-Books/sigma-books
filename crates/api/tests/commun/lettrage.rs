@@ -14,7 +14,8 @@ use uuid::Uuid;
 /// Corps d'exemple des mutations du module `lettrage` (`commun::serveur::corps_de`). Le lettrage
 /// cite deux lignes **inexistantes** : refusé (422 `lettrage_ligne_inconnue`) pour qui a le droit,
 /// sans rien écrire ; les tests qui lettrent vraiment passent leurs lignes. La rupture donne un
-/// motif.
+/// motif. Le paramétrage (PR 9b) autorise l'application automatique ; l'application porte sur le
+/// compte du chemin.
 pub fn corps(cas: api::serveur::routes::lettrage::Cas) -> &'static str {
     use api::serveur::routes::lettrage::Cas;
     match cas {
@@ -22,7 +23,12 @@ pub fn corps(cas: api::serveur::routes::lettrage::Cas) -> &'static str {
             r#"{"lignes":[{"ecriture":"7a1d0000-0000-4000-8000-000000000001","position":1},{"ecriture":"7a1d0000-0000-4000-8000-000000000001","position":2}]}"#
         }
         Cas::Rompre => r#"{"motif":"Règlement imputé sur la mauvaise facture"}"#,
-        Cas::LireTiers | Cas::LireCompte => "",
+        // Paramétrage complet, application automatique autorisée (PR 9b).
+        Cas::ParametrerRegles => {
+            r#"{"combinaison":true,"lignes_max":6,"budget":100000,"application_automatique":true}"#
+        }
+        Cas::Appliquer => "{}",
+        Cas::LireTiers | Cas::LireCompte | Cas::LireRegles | Cas::Proposer => "",
     }
 }
 
@@ -45,6 +51,20 @@ pub async fn ecriture_lettrable(
     tiers: Uuid,
     sens: &str,
 ) -> Uuid {
+    let jour = super::brouillard::aujourd_hui();
+    ecriture_lettrable_datee(admin, cabinet, dossier, utilisateur, tiers, sens, jour).await
+}
+
+/// [`ecriture_lettrable`] datée du jour `jour`, dans l'exercice qui le contient.
+pub async fn ecriture_lettrable_datee(
+    admin: &PgPool,
+    cabinet: IdCabinet,
+    dossier: IdDossier,
+    utilisateur: IdUtilisateur,
+    tiers: Uuid,
+    sens: &str,
+    jour: time::Date,
+) -> Uuid {
     let id = Uuid::new_v4();
     let code = super::brouillard::journal_de_saisie();
     let journal: Uuid =
@@ -55,9 +75,10 @@ pub async fn ecriture_lettrable(
             .await
             .unwrap();
     let (exercice, annee): (Uuid, String) = sqlx::query_as(
-        "SELECT id, code FROM exercice WHERE dossier_id = $1 ORDER BY debut LIMIT 1",
+        "SELECT id, code FROM exercice WHERE dossier_id = $1 AND debut <= $2 AND fin >= $2",
     )
     .bind(dossier.uuid())
+    .bind(jour)
     .fetch_one(admin)
     .await
     .unwrap();
@@ -83,7 +104,7 @@ pub async fn ecriture_lettrable(
     .bind(exercice)
     .bind(sequence)
     .bind(format!("{code}-{annee}-{sequence:06}"))
-    .bind(super::brouillard::aujourd_hui())
+    .bind(jour)
     .bind(vec![2u8; 32])
     .bind(vec![0u8; 32])
     .bind(rang)

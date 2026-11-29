@@ -811,6 +811,8 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
     // Débits relevés : chaque route coûte quatre vérifications et ses préparatifs ; le débit de
     // production n'est pas ce que ce test vérifie (il dépassait 600 requêtes par minute avec les
     // routes des prélèvements, PR 14).
+    // Plus de 300 requêtes (chaque mutation et quatre vérifications) : limites de débit relevées,
+    // elles ne sont pas l'objet de ce test (PR 9b, 62 mutations).
     let routeur = routeur_sans_limite(&env);
     // Voie pièces (PR 12) : `{piece}` désigne la dernière pièce créée par une route précédente.
     let mut piece = uuid::Uuid::new_v4();
@@ -1112,6 +1114,53 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 assert!(r.statut.is_success(), "{}", r.texte());
             }
             appeler_route(&routeur, route, &chemin, Some(c.administrateur)).await
+        } else if route.cas_usage
+            == CasUsage::Lettrage(api::serveur::routes::lettrage::Cas::Appliquer)
+        {
+            // Application automatique (PR 9b ; autorisée par la route de paramétrage, qui la
+            // précède) : un tiers neuf et deux lignes opposées de même montant sur le compte
+            // collectif, seules de leur groupe (filtre `tiers`).
+            let tiers = uuid::Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO tiers (cabinet_id, dossier_id, id, nom, type, compte_collectif, \
+                 actif, code) VALUES ($1, $2, $3, 'Client lettré', 'client', $4, true, 'AUTO01')",
+            )
+            .bind(c.cabinet.uuid())
+            .bind(c.dossier.uuid())
+            .bind(tiers)
+            .bind(commun::referentiel::comptes().collectif.to_string())
+            .execute(&env.admin)
+            .await
+            .unwrap();
+            for sens in ["debit", "credit"] {
+                commun::lettrage::ecriture_lettrable(
+                    &env.admin,
+                    c.cabinet,
+                    c.dossier,
+                    c.administrateur,
+                    tiers,
+                    sens,
+                )
+                .await;
+            }
+            let collectif: uuid::Uuid =
+                sqlx::query_scalar("SELECT id FROM compte WHERE dossier_id = $1 AND numero = $2")
+                    .bind(c.dossier.uuid())
+                    .bind(commun::referentiel::comptes().collectif.to_string())
+                    .fetch_one(&env.admin)
+                    .await
+                    .unwrap();
+            commun::serveur::envoyer(
+                &routeur,
+                &chemin.replace(
+                    &fixtures.sous_ressource("compte").to_string(),
+                    &collectif.to_string(),
+                ),
+                Some(c.administrateur),
+                &format!(r#"{{"tiers":"{tiers}"}}"#),
+                None,
+            )
+            .await
         } else if route.cas_usage
             == CasUsage::Organisation(api::serveur::routes::organisation::Cas::ModifierContexte)
         {

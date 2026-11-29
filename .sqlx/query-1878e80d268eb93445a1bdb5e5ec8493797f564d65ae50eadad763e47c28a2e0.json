@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT l.ecriture_id, l.position, e.rang, e.numero, e.date_comptable,\n                  c.id AS compte_id, l.compte_numero, l.sens, l.montant::text AS \"montant!\",\n                  l.devise, l.montant_devise::text AS montant_devise, l.cours::text AS cours,\n                  l.tiers_id\n             FROM (SELECT DISTINCT * FROM unnest($3::uuid[], $4::int2[])) AS r (ecriture_id, position)\n             JOIN ecriture_validee_ligne l\n               ON l.cabinet_id = $1 AND l.dossier_id = $2\n              AND l.ecriture_id = r.ecriture_id AND l.position = r.position\n             JOIN ecriture_validee e\n               ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id\n              AND e.id = l.ecriture_id\n             JOIN compte c\n               ON c.cabinet_id = l.cabinet_id AND c.dossier_id = l.dossier_id\n              AND c.numero = l.compte_numero\n            ORDER BY e.rang, l.position",
+  "query": "WITH imputes AS (\n               SELECT x.ecriture_id, x.position, sum(x.montant) AS montant\n                 FROM lettrage t\n                 JOIN lettrage_lien k\n                   ON k.cabinet_id = t.cabinet_id AND k.dossier_id = t.dossier_id\n                  AND k.lettrage_id = t.id\n                CROSS JOIN LATERAL (VALUES (k.debit_ecriture_id, k.debit_position, k.montant),\n                                           (k.credit_ecriture_id, k.credit_position, k.montant))\n                      AS x (ecriture_id, position, montant)\n                WHERE t.cabinet_id = $1 AND t.dossier_id = $2 AND t.compte_id = $3\n                  AND NOT EXISTS (SELECT 1 FROM lettrage_rupture r\n                                   WHERE r.cabinet_id = t.cabinet_id\n                                     AND r.dossier_id = t.dossier_id AND r.lettrage_id = t.id)\n                GROUP BY x.ecriture_id, x.position)\n           SELECT l.ecriture_id, l.position, e.rang, e.numero, e.date_comptable,\n                  c.id AS compte_id, l.compte_numero, l.sens, l.montant::text AS \"montant!\",\n                  l.devise, l.montant_devise::text AS montant_devise, l.cours::text AS cours,\n                  l.tiers_id, e.libelle\n             FROM compte c\n             JOIN ecriture_validee_ligne l\n               ON l.cabinet_id = c.cabinet_id AND l.dossier_id = c.dossier_id\n              AND l.compte_numero = c.numero\n             JOIN ecriture_validee e\n               ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id\n              AND e.id = l.ecriture_id\n             LEFT JOIN imputes i ON i.ecriture_id = l.ecriture_id AND i.position = l.position\n            WHERE c.cabinet_id = $1 AND c.dossier_id = $2 AND c.id = $3\n              AND (l.tiers_id = ANY($4::uuid[]) OR ($5 AND l.tiers_id IS NULL))\n              AND l.montant > COALESCE(i.montant, 0)\n            ORDER BY e.rang, l.position\n            LIMIT $6",
   "describe": {
     "columns": [
       {
@@ -130,14 +130,27 @@
             "name": "tiers_id"
           }
         }
+      },
+      {
+        "ordinal": 13,
+        "name": "libelle",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee",
+            "name": "libelle"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
         "Uuid",
         "Uuid",
+        "Uuid",
         "UuidArray",
-        "Int2Array"
+        "Bool",
+        "Int8"
       ]
     },
     "nullable": [
@@ -153,8 +166,9 @@
       true,
       null,
       null,
-      true
+      true,
+      false
     ]
   },
-  "hash": "981e1d1b97a4b3231a58f9dfefcc1e71b98043d001c6c3dad58c981f1d299104"
+  "hash": "1878e80d268eb93445a1bdb5e5ec8493797f564d65ae50eadad763e47c28a2e0"
 }

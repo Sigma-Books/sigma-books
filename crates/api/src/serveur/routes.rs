@@ -399,6 +399,8 @@ pub struct Requete<'a> {
     pub fiscal: Option<&'a fiscal::Registre>,
     /// Limites des relevés et des profils d'import (L3-22, réglage d'instance).
     pub releves: &'a releves::ReglagesReleves,
+    /// Limites du lettrage automatique (L3-19, réglage d'instance).
+    pub lettrage: &'a lettrage::ReglagesLettrage,
 }
 
 impl Requete<'_> {

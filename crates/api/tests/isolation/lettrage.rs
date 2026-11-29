@@ -14,6 +14,9 @@
 //!   qui prouve que le premier a bien écrit.
 //! - La lecture d'un tiers rend le tiers fixe de son dossier ; celle du sous-compte fixe, qui n'est
 //!   pas lettrable, est refusée (422) pour qui a le droit de lire.
+//! - PR 9b : le paramétrage (`ParametrerLettrage` : administrateur, valideur) publie une version
+//!   par appel ; sa lecture rend le dossier du chemin. Propositions et application (`Lettrer`)
+//!   portent sur le sous-compte fixe, non lettrable : 422 pour qui a le droit.
 
 use api::base::IdDossier;
 use api::serveur::routes::lettrage::Cas;
@@ -87,6 +90,45 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             attendu(m.valideur, a.cabinet, a.dossier, refuse()),
             attendu(m.auditeur, a.cabinet, a.dossier, refuse()),
             attendu(a.collaborateur, a.cabinet, a.dossier, refuse()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(m.multi, b.cabinet, b.dossier, refuse()),
+            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+            attendu_croise(a.administrateur, a.cabinet, a.dossier, b.dossier, absent()),
+        ],
+        Cas::LireRegles => {
+            let d = |d: IdDossier| Ressource(d.uuid());
+            vec![
+                attendu(a.administrateur, a.cabinet, a.dossier, d(a.dossier)),
+                attendu(
+                    a.administrateur,
+                    a.cabinet,
+                    a.autre_dossier,
+                    d(a.autre_dossier),
+                ),
+                attendu(m.valideur, a.cabinet, a.dossier, d(a.dossier)),
+                attendu(m.auditeur, a.cabinet, a.dossier, d(a.dossier)),
+                attendu(a.collaborateur, a.cabinet, a.dossier, d(a.dossier)),
+                attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+                attendu(m.multi, b.cabinet, b.dossier, d(b.dossier)),
+                attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+            ]
+        }
+        Cas::ParametrerRegles => vec![
+            attendu(a.administrateur, a.cabinet, a.dossier, Cree),
+            attendu(a.administrateur, a.cabinet, a.autre_dossier, Cree),
+            attendu(m.valideur, a.cabinet, a.dossier, Cree),
+            attendu(a.collaborateur, a.cabinet, a.dossier, interdit()),
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            // Collaborateur dans B : le paramétrage lui est refusé.
+            attendu(m.multi, b.cabinet, b.dossier, interdit()),
+            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+        ],
+        Cas::Proposer | Cas::Appliquer => vec![
+            attendu(a.administrateur, a.cabinet, a.dossier, refuse()),
+            attendu(m.valideur, a.cabinet, a.dossier, refuse()),
+            attendu(a.collaborateur, a.cabinet, a.dossier, refuse()),
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
             attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
             attendu(m.multi, b.cabinet, b.dossier, refuse()),
             attendu(m.multi, b.cabinet, b.autre_dossier, absent()),

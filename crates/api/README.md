@@ -79,7 +79,7 @@ Sous-plages de la voie L3 (réservées par la PR 2 du lot ; une PR n'écrit que 
 |---|---|
 | `0500`–`0509` | Tiers : fiche, identifiants, contacts, adresses, banques, fusion, anonymisation (PR 7a : `0500`–`0504` ; PR 7b : `0505` fusion, rupture, vue `tiers_resolu` ; `0506` anonymisation ; `0595` lettrage d'un tiers fusionné) |
 | `0510`–`0519` | Conditions de règlement, `brouillon_ligne.date_echeance`, `echeance_ligne`, `echeance_report` (PR 8 : `0510`–`0514`) |
-| `0520`–`0539` | Lettrage : `lettrage`, `lettrage_lien`, `lettrage_rupture`, `compteur_lettrage`, règles (PR 9a : `0520`–`0529`, dont `0520` `lettrage` ; PR 9b : `0530`–`0539`) |
+| `0520`–`0539` | Lettrage : `lettrage`, `lettrage_lien`, `lettrage_rupture`, `compteur_lettrage`, règles (PR 9a : `0520`–`0529`, dont `0520` `lettrage` ; PR 9b : `0530`–`0539`, dont `0530` `regle_lettrage`) |
 | `0540`–`0559` | Comptes de trésorerie (PR 11 : `0540` `compte_tresorerie`, `0541` `arrete_caisse` ; `0542`–`0549` libres) |
 | `0560`–`0579` | Profils, relevés importés, lignes de relevé, règles et propositions (PR 12a : `0560`–`0569`, dont `0560` type `text/csv` de `piece`, `0561` `profil_releve`, `0562` `depot_releve` ; PR 12b : `0570`–`0579`, dont `0570` `compteur_pointage`, `0571` `releve_import` et `ligne_releve`, `0572` `regle_releve`, `0573` `compte_role_dossier`, `0574` `proposition_releve` ; PR 14 : `0575` `regle_prelevement`, `0576` `proposition_prelevement`, ses lignes et ses contrôles) |
 | `0580`–`0589` | Pointage, `etat_rapprochement` (PR 13a : `0580`–`0584`) |
@@ -856,9 +856,10 @@ d'opération** persisté, `imputer`, `rompre`).
   lettrable selon les données de `syscohada`, même tiers résolu, au moins un débit et un crédit,
   non soldées ; aucun contrôle de période au lettrage. Un appel lettre N lignes (200 au plus),
   imputées du plus ancien au plus récent.
-- **Dé-lettrage** : rupture en ajout seul, refusée (409 `lettrage_exercice_clos`) si la date de
-  l'opération de lettrage tombe dans un exercice clos (B2, option 1) ; un lettrage fait dans un
-  exercice déjà clos reçoit l'avertissement `lettrage_non_rompable`. Une rupture ne précède jamais
+- **Dé-lettrage** : rupture en ajout seul, refusée (409 `lettrage_exercice_clos`) si une ligne
+  liée appartient à un exercice clos, quelle que soit la date de l'opération (B2 ; ADR 0032,
+  amendement du 2026-11-29) ; un lettrage dont une ligne est déjà dans un exercice clos reçoit
+  l'avertissement `lettrage_non_rompable`. Une rupture ne précède jamais
   son lettrage (date recadrée sur celle du lettrage, jour du dossier gardé dans l'audit).
 - **Verrous** (ADR 0032 point 8) : lettrage, compte puis tiers `FOR SHARE` puis compteur ;
   rupture, calendrier `FOR SHARE` puis compteur. Seconde barrière **autonome** : le déclencheur
@@ -874,9 +875,51 @@ d'opération** persisté, `imputer`, `rompre`).
 
 | Route | Cedar |
 |---|---|
-| `POST …/lettrage/lettrages` : `{"lignes":[{"ecriture":…,"position":…},…]}` | `Lettrer` |
+| `POST …/lettrage/lettrages` : `{"lignes":[{"ecriture":…,"position":…},…],"proposition"?:true}` | `Lettrer` |
 | `POST …/lettrage/lettrages/{lettrage}/rupture` : `{"motif":…}` | `Delettrer` |
 | `GET …/lettrage/tiers/{tiers}`, `GET …/lettrage/comptes/{compte}` `[?apres=<rang>-<position>&limite=<1…5000>]` : lignes (page de 1 000 par défaut, curseur `suivant`), résiduels, lettres, lettrages et ruptures | `ConsulterEditionsTiers` |
+
+### Lettrage automatique (L3-19, PR 9b ; ADR 0032 point 7)
+
+Code : `src/serveur/routes/lettrage/automatique.rs`, `src/base/lettrage/automatique.rs`, migration
+`0530_regle_lettrage.sql`. Règles : `compta_core::lettrage` (`RegistreLettrage::proposer`), dans
+l'ordre de la spec §10.1 : référence (libellé de l'écriture, normalisé), montant exact à candidat
+unique **réciproque**, combinaison bornée ; toujours en **proposition**, rien n'est inscrit.
+
+- **Paramétrage du dossier** (`regle_lettrage`, versionné en ajout seul, 100 versions au plus) :
+  combinaison active, `lignes_max` (2 à 6) et `budget` (1 à 100 000 évaluations par groupe et
+  par règle), plafonnés aux valeurs initiales de l'ADR ; `application_automatique` (désactivée par
+  défaut). Sans version : valeurs par défaut (version 0).
+- **Proposition validée** : la route du lettrage manuel avec `"proposition": true` refait le
+  calcul du groupe (compte, tiers résolu) sous les verrous et n'accepte qu'une proposition (409
+  `lettrage_proposition_perimee`) ; origine `proposition_validee`.
+- **Application automatique** (409 `lettrage_automatique_desactive` si le dossier ne l'autorise
+  pas) : calcul **avant** les verrous, puis dossier `FOR SHARE` (paramétrage relu), compte et
+  tiers bruts et résolus `FOR SHARE`, compteur ; chaque groupe est revalidé sous les verrous
+  (lignes ouvertes, résiduels, échéances, tiers rattachés ; changé : écarté, `perimees`) ; une
+  proposition touchant un exercice clos n'est jamais appliquée (`non_rompables`, avertissement
+  `lettrage_non_rompable` dans les propositions). Inscription par la fonction du lettrage manuel
+  (`routes::lettrage::inscrire`), origine `automatique`, sans auteur (acteur `systeme`) ; l'audit
+  garde le déclencheur.
+- **Verrous** (proposition validée) : compte puis tiers bruts **et** résolus `FOR SHARE`, puis
+  compteur ; tiers rattachés relus après les verrous (changés : 409
+  `lettrage_proposition_perimee`).
+- **Réglages d'instance** (`Reglages::lettrage`, `ReglagesLettrage`) : `budget_page`
+  (10 000 000 évaluations par règle et par page), `lignes_ouvertes_max` (20 000),
+  `reference_min` (3 caractères).
+- **Pages** (F2.16) : par groupes (tiers résolus), `apres=<tiers>|aucun`, `limite` 1 à 500 (100 ; au plus 10 000 000 / `budget` groupes),
+  ou `tiers=<id>` ; au plus 20 000 lignes ouvertes par page (409 `lettrage_trop_volumineux`) ;
+  calcul dans `spawn_blocking`.
+- **Lecture des lignes** : `base::lettrage::lignes` lit chaque référence par clé dans des
+  sous-requêtes latérales (`OFFSET 0`) : plan indépendant des statistiques (6,4 s avant, 0,09 s
+  après pour 10 000 références, test ignoré `mesure_lecture_de_10000_lignes`).
+
+| Route | Cedar |
+|---|---|
+| `GET …/lettrage/regles` | `ConsulterEditionsTiers` |
+| `POST …/lettrage/regles` : `{"combinaison":…,"lignes_max":…,"budget":…,"application_automatique":…}` | `ParametrerLettrage` |
+| `GET …/lettrage/comptes/{compte}/propositions[?apres=&limite=&tiers=]` | `Lettrer` |
+| `POST …/lettrage/comptes/{compte}/application` : `{"apres"?,"limite"?,"tiers"?}` | `Lettrer` |
 
 ## Éditions de tiers (L3-20, PR 10 ; ADR 0033 points 4 et 5)
 

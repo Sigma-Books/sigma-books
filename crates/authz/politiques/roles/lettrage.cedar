@@ -23,8 +23,10 @@ when {
 
 // Règles de lettrage automatique et paramètre d'application automatique du dossier : comme
 // « Paramétrer plan, journaux, fiscalité » (administrateur, valideur). L'application
-// automatique, quand le dossier l'autorise, est faite par l'acteur `systeme` (ADR 0032 point 7),
-// hors Cedar ; elle n'écrit que des liens de lettrage, jamais une écriture.
+// automatique, quand le dossier l'autorise, est **déclenchée par un utilisateur** sous l'action
+// `Lettrer` (route `…/lettrage/comptes/{compte}/application`, PR 9b) ; les lettrages créés n'ont
+// pas d'auteur (origine `automatique`, acteur `systeme`, ADR 0032 point 7) et l'audit garde le
+// déclencheur. Elle n'écrit que des liens de lettrage, jamais une écriture.
 @id("l3-parametrer-lettrage")
 permit (principal, action == Sigma::Action::"ParametrerLettrage", resource)
 when {
