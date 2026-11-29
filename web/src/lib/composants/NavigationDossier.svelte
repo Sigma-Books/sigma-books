@@ -1,4 +1,4 @@
-<!-- Navigation entre les écrans de saisie d'un dossier (saisie, brouillard, écritures validées, éditions , intégrité, alertes). -->
+<!-- Navigation entre les écrans de saisie d'un dossier (saisie, brouillard, écritures validées, éditions, lettrage, échéancier, intégrité, alertes). -->
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { ROLES_INTEGRITE } from '#lib/api/integrite.ts';
@@ -8,7 +8,15 @@
 		cabinet: Uuid;
 		dossier: Uuid;
 		actif:
-			'saisie' | 'brouillard' | 'ecritures' | 'editions' | 'integrite' | 'alertes' | 'parametres';
+			| 'saisie'
+			| 'brouillard'
+			| 'ecritures'
+			| 'editions'
+			| 'lettrage'
+			| 'echeancier'
+			| 'integrite'
+			| 'alertes'
+			| 'parametres';
 		/** Rôle du membre : l'onglet Intégrité est masqué sans accès (le serveur décide, §20). */
 		role?: string;
 	}
@@ -49,6 +57,22 @@
 				aria-current={actif === 'editions' ? 'page' : undefined}
 			>
 				Éditions
+			</a>
+		</li>
+		<li>
+			<a
+				href={resolve(`lettrage/?cabinet=${cabinet}&dossier=${dossier}`)}
+				aria-current={actif === 'lettrage' ? 'page' : undefined}
+			>
+				Lettrage
+			</a>
+		</li>
+		<li>
+			<a
+				href={resolve(`echeancier/?cabinet=${cabinet}&dossier=${dossier}`)}
+				aria-current={actif === 'echeancier' ? 'page' : undefined}
+			>
+				Échéancier
 			</a>
 		</li>
 		{#if avecIntegrite}

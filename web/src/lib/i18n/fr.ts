@@ -382,6 +382,69 @@ export const fr = {
 	'csv.dec.virgule': 'virgule ( , )',
 	'csv.dec.point': 'point ( . )',
 
+	// Lettrage manuel et échéancier (L3, `api/lettrage.ts`, `api/echeancier.ts`) : motifs du serveur.
+	'saisie.motif.lettrage_ligne_inconnue':
+		'Une des lignes choisies est inconnue dans ce dossier (ou n’est pas validée).',
+	'saisie.motif.lettrage_comptes_differents':
+		'Les lignes choisies ne sont pas toutes sur le même compte.',
+	'saisie.motif.lettrage_compte_non_lettrable': 'Ce compte n’est pas lettrable.',
+	'saisie.motif.lettrage_ligne_en_double': 'Une ligne est citée deux fois dans la sélection.',
+	'saisie.motif.lettrage_sens_manquant':
+		'Il faut au moins une ligne au débit et une ligne au crédit pour lettrer.',
+	'saisie.motif.lettrage_tiers_differents':
+		'Les lignes choisies ne portent pas toutes le même tiers.',
+	'saisie.motif.lettrage_devise_etrangere':
+		'Une ligne en devise étrangère ne peut pas être lettrée pour l’instant.',
+	'saisie.motif.lettrage_motif_invalide':
+		'Le motif est vide, trop long ou contient des caractères non admis.',
+	'saisie.motif.lettrage_trop_de_lignes': 'Trop de lignes dans un seul lettrage.',
+	'saisie.motif.lettrage_ligne_soldee':
+		'Une des lignes est déjà soldée (ou le lettrage dépasse son résiduel) : relisez les lignes.',
+	'saisie.motif.lettrage_exercice_clos':
+		'Dé-lettrage refusé : la date de ce lettrage tombe dans un exercice clos.',
+	'saisie.motif.lettrage_deja_rompu': 'Ce lettrage est déjà rompu (dé-lettré).',
+	'saisie.motif.condition_reglement_invalide':
+		'La condition de règlement est refusée : vérifiez le code, le libellé et les termes.',
+	'saisie.motif.condition_reglement_code_deja_utilise':
+		'Une condition de règlement porte déjà ce code.',
+	'saisie.motif.echeance_motif_invalide':
+		'Le motif est vide, trop long ou contient des caractères non admis.',
+	'saisie.motif.echeance_sans_tiers': 'Cette ligne n’a pas de tiers : elle n’a pas d’échéance.',
+	'saisie.motif.echeance_soldee': 'Cette ligne est soldée : son échéance ne se révise plus.',
+	'saisie.motif.echeance_revision_concurrente':
+		'Une autre révision de cette échéance vient d’être enregistrée. Les échéances ont été relues : vérifiez et recommencez.',
+	'lettrage.avertissement.lettrage_non_rompable':
+		'Lettrage enregistré, mais son exercice est déjà clos : le serveur refusera de le dé-lettrer.',
+	'lettrage.avertissement.inconnu': 'Avertissement du serveur non reconnu par l’interface.',
+	'lettrage.origine.manuelle': 'Manuel',
+	'lettrage.origine.automatique': 'Automatique',
+	'lettrage.origine.proposition_validee': 'Proposition validée',
+	'echeancier.terme.solde': 'le solde',
+	'echeancier.terme.pourcentage': '{valeur} %',
+	'echeancier.terme.fixe': '{valeur} fixes',
+	'echeancier.delai.jours': 'à {duree}',
+	'echeancier.delai.fin_de_mois': 'à {duree} après la fin du mois',
+	'echeancier.delai.fin_du_mois_suivant': 'à {duree} après la fin du mois suivant',
+	'echeancier.delai.jour_du_mois_suivant': 'à {duree}, puis le {jour} du mois suivant',
+	'echeancier.delai.jour_du_mois_suivant_fin': 'à {duree}, puis à la fin du mois suivant',
+	'echeancier.statut.ouverte': 'Ouverte',
+	'echeancier.statut.partiellement_reglee': 'Partiellement réglée',
+	'echeancier.statut.soldee': 'Soldée',
+	'echeancier.situation.a_echoir': 'À échoir',
+	'echeancier.situation.echue': 'Échue',
+	'echeancier.situation.soldee': 'Soldée',
+	'echeancier.probleme.code_vide': 'Le code est obligatoire.',
+	'echeancier.probleme.code_trop_long': 'Le code est trop long (20 caractères au plus).',
+	'echeancier.probleme.libelle_vide': 'Le libellé est obligatoire.',
+	'echeancier.probleme.libelle_trop_long': 'Le libellé est trop long (100 caractères au plus).',
+	'echeancier.probleme.termes_vide': 'Il faut au moins un terme.',
+	'echeancier.probleme.termes_trop_de_termes': 'Trop de termes.',
+	'echeancier.probleme.terme_montant':
+		'Terme {rang} : le pourcentage ou le montant est illisible (séparateur décimal du dossier).',
+	'echeancier.probleme.terme_jours': 'Terme {rang} : le nombre de jours doit être un entier.',
+	'echeancier.probleme.terme_jour':
+		'Terme {rang} : le jour du mois doit être compris entre 0 et 31.',
+
 	// Libellés des valeurs codées (`libelles.ts`).
 	'role.administrateur': 'Administrateur',
 	'role.valideur': 'Valideur',
