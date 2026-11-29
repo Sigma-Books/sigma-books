@@ -1,5 +1,6 @@
 //! Lettrage manuel, dé-lettrage par rupture, lettres (L3-18, PR 9a de `docs/lots/L3.md` ;
-//! ADR 0032 ; spec §10.1, §20). Le lettrage automatique (L3-19) est de la PR 9b.
+//! ADR 0032 ; spec §10.1, §20). Le lettrage automatique (L3-19, PR 9b) est dans [`automatique`] :
+//! il passe par la même inscription ([`inscrire`]) que le lettrage manuel.
 //!
 //! # Principe : ajout seul, règles de `compta-core`
 //! Aucune écriture validée n'est modifiée (règle absolue 5) : un lettrage s'inscrit dans les tables
@@ -47,6 +48,8 @@
 //! Une entrée chaînée par mutation, **sans valeur personnelle** : identifiants (lettrage, compte),
 //! lettre, rang, origine, nombres de liens et de lignes ; jamais un montant, un libellé ni le motif.
 
+mod automatique;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -59,6 +62,7 @@ use compta_core::{
     DeviseTenue, ErreurLettrage, IdLigne, IdTiers, Lettre, Lien, LigneLettrable, Montant,
     MotifRupture, NumeroCompte, Origine, RegistreLettrage,
 };
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::Date;
 use uuid::Uuid;
@@ -68,6 +72,7 @@ use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, R
 use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
 use crate::base::brouillard::LigneStockee;
+use crate::base::echeancier::LigneTiersValidee;
 use crate::base::lettrage::{
     self as base, Compteur, LettrageLu, LigneLue, NouveauLettrage, NouvelleRupture, RefLigne,
 };
@@ -89,6 +94,14 @@ pub enum Cas {
     LireTiers,
     /// Lignes d'un compte lettrable (585, compte d'attente…) : mêmes informations.
     LireCompte,
+    /// Paramétrage du lettrage automatique du dossier (dernière version).
+    LireRegles,
+    /// Publier une version du paramétrage du lettrage automatique.
+    ParametrerRegles,
+    /// Propositions de lettrage automatique d'un compte, par page de tiers.
+    Proposer,
+    /// Application automatique des propositions d'une page (si le dossier l'autorise).
+    Appliquer,
 }
 
 /// Tranche du module.
@@ -134,6 +147,30 @@ pub const ROUTES: &[Route] = &[
         Action::ConsulterEditionsTiers,
         Cas::LireCompte,
     ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/lettrage/regles",
+        Action::ConsulterEditionsTiers,
+        Cas::LireRegles,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/lettrage/regles",
+        Action::ParametrerLettrage,
+        Cas::ParametrerRegles,
+    ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/lettrage/comptes/{compte}/propositions",
+        Action::Lettrer,
+        Cas::Proposer,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/lettrage/comptes/{compte}/application",
+        Action::Lettrer,
+        Cas::Appliquer,
+    ),
 ];
 
 /// Lignes au plus dans un lettrage (borne de la requête, F2.16 ; une écriture a au plus 200
@@ -144,8 +181,11 @@ pub const LIGNES_LUES_MAX: usize = 5_000;
 /// Lignes par page de lecture sans paramètre `limite`.
 pub const LIGNES_LUES_DEFAUT: usize = 1_000;
 
-/// Rôles admis à lettrer et dé-lettrer (spec §20 « Lettrer / délettrer »).
+/// Rôles admis à lettrer et dé-lettrer (spec §20 « Lettrer / délettrer »), à demander et à
+/// appliquer des propositions (`roles/lettrage.cedar`).
 const ROLES_LETTRAGE: &[Role] = &[Role::Administrateur, Role::Valideur, Role::Collaborateur];
+/// Rôles admis à paramétrer le lettrage automatique (`ParametrerLettrage`, comme « Paramétrer »).
+const ROLES_PARAMETRAGE: &[Role] = &[Role::Administrateur, Role::Valideur];
 /// Rôles admis à lire (comme « Consulter éditions et états »).
 pub(crate) const ROLES_LECTURE: &[Role] = &[
     Role::Administrateur,
@@ -178,6 +218,22 @@ pub(crate) async fn executer(
         Cas::LireCompte => {
             exiger_role(tx, ROLES_LECTURE).await?;
             lire_compte(tx, &dossier, requete).await
+        }
+        Cas::LireRegles => {
+            exiger_role(tx, ROLES_LECTURE).await?;
+            automatique::lire_regles(tx, &dossier, requete).await
+        }
+        Cas::ParametrerRegles => {
+            exiger_role(tx, ROLES_PARAMETRAGE).await?;
+            automatique::parametrer(tx, &dossier, requete).await
+        }
+        Cas::Proposer => {
+            exiger_role(tx, ROLES_LETTRAGE).await?;
+            automatique::proposer(tx, &dossier, requete).await
+        }
+        Cas::Appliquer => {
+            exiger_role(tx, ROLES_LETTRAGE).await?;
+            automatique::appliquer(tx, &dossier, requete).await
         }
     }
 }
@@ -416,12 +472,24 @@ pub(crate) async fn lire_charge(
 
 /// Reconstruit le registre du compte `numero` des données relues (calcul pur, sans base) :
 /// lignes, puis opérations rejouées par rang d'opération.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn rebatir(
     lue: ChargeLue,
     tenue: DeviseTenue,
     numero: &NumeroCompte,
     echeances: &BTreeMap<RefLigne, Date>,
+) -> Result<Charge, ErreurApi> {
+    rebatir_avec_references(lue, tenue, numero, echeances, &BTreeMap::new())
+}
+
+/// [`rebatir`], chaque ligne portant sa référence de rapprochement (règle 1 du lettrage
+/// automatique ; absente : aucune référence).
+#[allow(clippy::too_many_lines)]
+fn rebatir_avec_references(
+    lue: ChargeLue,
+    tenue: DeviseTenue,
+    numero: &NumeroCompte,
+    echeances: &BTreeMap<RefLigne, Date>,
+    references: &BTreeMap<RefLigne, String>,
 ) -> Result<Charge, ErreurApi> {
     let ChargeLue {
         lignes,
@@ -455,7 +523,8 @@ pub(crate) fn rebatir(
             })
             .transpose()?;
         let echeance = echeances.get(&l.reference()).copied();
-        let lettrable = LigneLettrable::nouvelle(id, &ligne, l.date, resolu, echeance, None)
+        let reference = references.get(&l.reference()).map(String::as_str);
+        let lettrable = LigneLettrable::nouvelle(id, &ligne, l.date, resolu, echeance, reference)
             .map_err(|_| donnee())?;
         registre.ajouter_ligne(lettrable).map_err(|e| refus(&e))?;
         ids.insert(l.reference(), id);
@@ -508,30 +577,41 @@ pub(crate) fn rebatir(
 
 /// Échéance effective à la date `date` (ADR 0033 : initiale copiée à la validation, puis
 /// révisions) de chaque ligne de tiers de `lignes` ; une ligne sans tiers n'a pas d'échéance
-/// (l'imputation prend alors sa date comptable).
+/// (l'imputation prend alors sa date comptable). Deux requêtes pour toutes les écritures
+/// (`base::editions_tiers::echeances`), jamais une par écriture.
 async fn echeances_effectives(
     tx: &mut TransactionTenant,
     lignes: &[LigneLue],
     date: Date,
 ) -> Result<BTreeMap<RefLigne, Date>, ErreurApi> {
-    let ecritures: BTreeSet<Uuid> = lignes
+    let ecritures: Vec<Uuid> = lignes
         .iter()
         .filter(|l| l.tiers.is_some())
         .map(|l| l.ecriture_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    let voulues: BTreeSet<RefLigne> = lignes.iter().map(LigneLue::reference).collect();
     let mut echeances = BTreeMap::new();
-    for ecriture in ecritures {
-        let lue = crate::base::echeancier::lire_ecriture(tx, ecriture)
-            .await?
-            .ok_or_else(donnee)?;
-        for ligne in &lue.lignes {
-            if voulues.contains(&(ecriture, ligne.position)) {
-                let echeance =
-                    super::echeancier::echeance_de(lue.date_comptable, ligne, &lue.revisions)?;
-                echeances.insert((ecriture, ligne.position), echeance.effective(date));
-            }
-        }
+    if ecritures.is_empty() {
+        return Ok(echeances);
+    }
+    let lues = crate::base::editions_tiers::echeances(tx, &ecritures).await?;
+    for l in lignes {
+        let Some(tiers) = l.tiers else { continue };
+        let ligne = LigneTiersValidee {
+            position: l.position,
+            compte: l.compte.clone(),
+            sens: l.sens.clone(),
+            montant: Decimal::from_str_exact(&l.montant).map_err(|_| donnee())?,
+            tiers,
+            initiale: lues.initiales.get(&l.reference()).copied(),
+        };
+        let revisions = lues
+            .revisions
+            .get(&l.ecriture_id)
+            .map_or(&[][..], Vec::as_slice);
+        let echeance = super::echeancier::echeance_de(l.date, &ligne, revisions)?;
+        echeances.insert(l.reference(), echeance.effective(date));
     }
     Ok(echeances)
 }
@@ -713,11 +793,15 @@ struct CorpsLigne {
     position: u16,
 }
 
-/// Corps du lettrage : les lignes à lettrer ensemble (ordre indifférent).
+/// Corps du lettrage : les lignes à lettrer ensemble (ordre indifférent) ; `proposition` : la
+/// sélection est une proposition du lettrage automatique que l'utilisateur valide (origine
+/// `proposition_validee`, vérifiée sous les verrous).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CorpsLettrage {
     lignes: Vec<CorpsLigne>,
+    #[serde(default)]
+    proposition: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -751,6 +835,115 @@ fn refs_du_corps(c: &CorpsLettrage) -> Result<Vec<RefLigne>, ErreurApi> {
         .collect()
 }
 
+/// Lettrage inscrit par [`inscrire`].
+struct Inscription {
+    id: Uuid,
+    lettre: Lettre,
+    /// Liens persistés : (débit, crédit, montant en décimal exact).
+    liens: Vec<(RefLigne, RefLigne, String)>,
+    trace: Trace,
+}
+
+/// Inscription d'un lettrage des lignes `selection` du compte `compte_id`, **commune** au
+/// lettrage manuel, à la proposition validée et à l'application automatique (mêmes contrôles de
+/// `compta-core`, même déclencheur) : l'appelant a pris les verrous (compte et tiers, puis
+/// `compteur`) et rebâti `charge` après eux. Imputation, lettre et rang tirés du compteur, rejeu
+/// de contrôle, insertion, compteur avancé (relu en mémoire pour l'inscription suivante), trace
+/// sans valeur personnelle.
+#[allow(clippy::too_many_arguments)]
+async fn inscrire(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    charge: &mut Charge,
+    compteur: &mut Compteur,
+    compte_id: Uuid,
+    selection: &[IdLigne],
+    origine: Origine,
+    date: Date,
+    instant: time::OffsetDateTime,
+) -> Result<Inscription, ErreurApi> {
+    let liens = charge.registre.imputer(selection).map_err(|e| refus(&e))?;
+    let lettre = match &compteur.derniere_lettre {
+        None => Lettre::premiere(),
+        Some(t) => Lettre::parse(t)
+            .map_err(|_| donnee())?
+            .suivante()
+            .map_err(|_| donnee())?,
+    };
+    let rang = compteur.dernier_rang.checked_add(1).ok_or_else(donnee)?;
+    charge
+        .registre
+        .rejouer([(
+            u64::try_from(rang).map_err(|_| donnee())?,
+            Operation::Lettrage {
+                lettre,
+                date,
+                origine,
+                liens: liens.clone(),
+            },
+        )])
+        .map_err(|e| refus(&e))?;
+
+    let id = Uuid::new_v4();
+    let lettre_texte = lettre.to_string();
+    let persistes: Vec<(RefLigne, RefLigne, String)> = liens
+        .iter()
+        .map(|k| {
+            Ok((
+                charge.reference(k.debit())?,
+                charge.reference(k.credit())?,
+                texte_decimal(k.montant()),
+            ))
+        })
+        .collect::<Result<_, ErreurApi>>()?;
+    base::inserer_lettrage(
+        tx,
+        &NouveauLettrage {
+            id,
+            compte_id,
+            lettre: &lettre_texte,
+            rang,
+            date,
+            origine: nom_origine(origine),
+            instant,
+            liens: &persistes,
+        },
+    )
+    .await?;
+    *compteur = Compteur {
+        derniere_lettre: Some(lettre_texte.clone()),
+        dernier_rang: rang,
+    };
+    base::avancer_compteur(tx, compte_id, compteur).await?;
+
+    let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "lettrage", id);
+    trace.donnees.push(("compte", compte_id.to_string()));
+    trace.donnees.push(("lettre", lettre_texte));
+    trace.donnees.push(("rang", rang.to_string()));
+    trace
+        .donnees
+        .push(("origine", nom_origine(origine).to_owned()));
+    trace.donnees.push(("liens", persistes.len().to_string()));
+    trace.donnees.push(("lignes", selection.len().to_string()));
+    Ok(Inscription {
+        id,
+        lettre,
+        liens: persistes,
+        trace,
+    })
+}
+
+fn vues_liens(liens: &[(RefLigne, RefLigne, String)]) -> Vec<VueLien> {
+    liens
+        .iter()
+        .map(|(d, c, m)| VueLien {
+            debit: vue_ref(*d),
+            credit: vue_ref(*c),
+            montant: m.clone(),
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_lines)]
 async fn lettrer(
     tx: &mut TransactionTenant,
@@ -779,114 +972,75 @@ async fn lettrer(
     if !officiel()?.est_lettrable(&numero) {
         return Err(validation(MotifValidation::LettrageCompteNonLettrable));
     }
+    // Proposition validée : le groupe (compte, tiers résolu) de la sélection, dont toutes les
+    // lignes ouvertes sont relues pour refaire le calcul des propositions.
+    let groupe = if c.proposition {
+        Some(automatique::groupe_de_selection(tx, &lues).await?)
+    } else {
+        None
+    };
 
     // 2. Verrous : compte puis tiers `FOR SHARE` (rang 3), compteur du compte (rang 7).
-    let tiers: Vec<Uuid> = lues.iter().filter_map(|l| l.tiers).collect();
+    let mut tiers: Vec<Uuid> = lues.iter().filter_map(|l| l.tiers).collect();
+    if let Some(g) = &groupe {
+        tiers.extend(g.a_verrouiller());
+    }
     verrouiller_comptes_et_tiers(tx, std::slice::from_ref(&compte), &tiers).await?;
-    let compteur = base::verrouiller_compteur(tx, compte_id).await?;
+    let mut compteur = base::verrouiller_compteur(tx, compte_id).await?;
 
     // 3. Relecture après les verrous : lettrages qui citent les lignes, tiers résolus, échéances
     // effectives au jour de l'opération (ordre d'imputation, ADR 0032 point 1).
     let date = jour_du_dossier(dossier, requete)?;
-    let echeances = echeances_effectives(tx, &lues, date).await?;
-    let mut charge = charger(tx, &tenue, &numero, compte_id, lues, &echeances).await?;
+    let (initiales, references) = match &groupe {
+        None => (lues, BTreeMap::new()),
+        Some(g) => automatique::lignes_du_groupe(tx, g, compte_id, lues).await?,
+    };
+    let echeances = echeances_effectives(tx, &initiales, date).await?;
+    let lue = lire_charge(tx, compte_id, initiales).await?;
+    let charge = rebatir_avec_references(lue, tenue, &numero, &echeances, &references)?;
     controler_compteur(&compteur, &charge)?;
     let selection: Vec<IdLigne> = refs
         .iter()
         .map(|r| charge.id(r))
         .collect::<Result<_, _>>()?;
-    let liens = charge.registre.imputer(&selection).map_err(|e| refus(&e))?;
-
-    // 4. Lettre et rang tirés du compteur ; inscription contrôlée par le rejeu de `compta-core`.
-    let lettre = match &compteur.derniere_lettre {
-        None => Lettre::premiere(),
-        Some(t) => Lettre::parse(t)
-            .map_err(|_| donnee())?
-            .suivante()
-            .map_err(|_| donnee())?,
+    // Contrôles du lettrage manuel d'abord (refus précis), puis la proposition.
+    charge.registre.imputer(&selection).map_err(|e| refus(&e))?;
+    let (mut charge, origine) = match &groupe {
+        None => (charge, Origine::Manuelle),
+        Some(g) => (
+            automatique::verifier_proposition(charge, g, &selection).await?,
+            Origine::PropositionValidee,
+        ),
     };
-    let rang = compteur.dernier_rang.checked_add(1).ok_or_else(donnee)?;
-    charge
-        .registre
-        .rejouer([(
-            u64::try_from(rang).map_err(|_| donnee())?,
-            Operation::Lettrage {
-                lettre,
-                date,
-                origine: Origine::Manuelle,
-                liens: liens.clone(),
-            },
-        )])
-        .map_err(|e| refus(&e))?;
 
-    let id = Uuid::new_v4();
-    let lettre_texte = lettre.to_string();
-    let persistes: Vec<(RefLigne, RefLigne, String)> = liens
-        .iter()
-        .map(|k| {
-            Ok((
-                charge.reference(k.debit())?,
-                charge.reference(k.credit())?,
-                texte_decimal(k.montant()),
-            ))
-        })
-        .collect::<Result<_, ErreurApi>>()?;
-    base::inserer_lettrage(
+    // 4. Inscription commune.
+    let inscrit = inscrire(
         tx,
-        &NouveauLettrage {
-            id,
-            compte_id,
-            lettre: &lettre_texte,
-            rang,
-            date,
-            origine: nom_origine(Origine::Manuelle),
-            instant: requete.horloge.maintenant(),
-            liens: &persistes,
-        },
-    )
-    .await?;
-    base::avancer_compteur(
-        tx,
+        dossier,
+        &mut charge,
+        &mut compteur,
         compte_id,
-        &Compteur {
-            derniere_lettre: Some(lettre_texte.clone()),
-            dernier_rang: rang,
-        },
+        &selection,
+        origine,
+        date,
+        requete.horloge.maintenant(),
     )
     .await?;
-
     let mut avertissements = Vec::new();
     if base::dans_un_exercice_clos(tx, date).await? {
         avertissements.push("lettrage_non_rompable");
     }
-    let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "lettrage", id);
-    trace.donnees.push(("compte", compte_id.to_string()));
-    trace.donnees.push(("lettre", lettre_texte.clone()));
-    trace.donnees.push(("rang", rang.to_string()));
-    trace
-        .donnees
-        .push(("origine", nom_origine(Origine::Manuelle).to_owned()));
-    trace.donnees.push(("liens", persistes.len().to_string()));
-    trace.donnees.push(("lignes", refs.len().to_string()));
-
     let vue = VueLettrageCree {
-        id: id.to_string(),
+        id: inscrit.id.to_string(),
         compte: VueReferenceCompte {
             id: compte_id.to_string(),
             numero: numero.to_string(),
         },
-        lettre: lettre_texte,
+        lettre: inscrit.lettre.to_string(),
         date: interne::date(date),
-        origine: nom_origine(Origine::Manuelle),
-        total: charge.registre.est_total(lettre),
-        liens: persistes
-            .iter()
-            .map(|(d, c, m)| VueLien {
-                debit: vue_ref(*d),
-                credit: vue_ref(*c),
-                montant: m.clone(),
-            })
-            .collect(),
+        origine: nom_origine(origine),
+        total: charge.registre.est_total(inscrit.lettre),
+        liens: vues_liens(&inscrit.liens),
         lignes: refs
             .iter()
             .map(|r| vue_ligne(&charge, *r))
@@ -895,7 +1049,7 @@ async fn lettrer(
     };
     Ok(Resultat {
         reponse: (StatusCode::CREATED, Json(vue)).into_response(),
-        traces: vec![trace],
+        traces: vec![inscrit.trace],
     })
 }
 
@@ -1233,6 +1387,7 @@ mod tests {
         assert!(
             refs_du_corps(&CorpsLettrage {
                 lignes: vec![ligne(1), ligne(200)],
+                proposition: false,
             })
             .is_ok()
         );
@@ -1240,6 +1395,7 @@ mod tests {
             assert_eq!(
                 refs_du_corps(&CorpsLettrage {
                     lignes: vec![ligne(position)],
+                    proposition: false,
                 }),
                 Err(ErreurApi::RequeteInvalide)
             );
@@ -1247,6 +1403,7 @@ mod tests {
         assert_eq!(
             refs_du_corps(&CorpsLettrage {
                 lignes: (0..=LIGNES_MAX).map(|_| ligne(1)).collect(),
+                proposition: false,
             }),
             Err(validation(MotifValidation::LettrageTropDeLignes))
         );
@@ -1256,6 +1413,7 @@ mod tests {
                     ecriture: "pas-un-uuid".to_owned(),
                     position: 1,
                 }],
+                proposition: false,
             }),
             Err(ErreurApi::RequeteInvalide)
         );

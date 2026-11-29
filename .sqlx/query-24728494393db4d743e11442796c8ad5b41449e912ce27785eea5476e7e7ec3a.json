@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH imputes AS (\n               SELECT x.ecriture_id, x.position, sum(x.montant) AS montant\n                 FROM lettrage t\n                 JOIN lettrage_lien k\n                   ON k.cabinet_id = t.cabinet_id AND k.dossier_id = t.dossier_id\n                  AND k.lettrage_id = t.id\n                CROSS JOIN LATERAL (VALUES (k.debit_ecriture_id, k.debit_position, k.montant),\n                                           (k.credit_ecriture_id, k.credit_position, k.montant))\n                      AS x (ecriture_id, position, montant)\n                WHERE t.cabinet_id = $1 AND t.dossier_id = $2 AND t.compte_id = $3\n                  AND NOT EXISTS (SELECT 1 FROM lettrage_rupture r\n                                   WHERE r.cabinet_id = t.cabinet_id\n                                     AND r.dossier_id = t.dossier_id AND r.lettrage_id = t.id)\n                GROUP BY x.ecriture_id, x.position)\n           SELECT DISTINCT l.tiers_id\n             FROM compte c\n             JOIN ecriture_validee_ligne l\n               ON l.cabinet_id = c.cabinet_id AND l.dossier_id = c.dossier_id\n              AND l.compte_numero = c.numero\n             LEFT JOIN imputes i ON i.ecriture_id = l.ecriture_id AND i.position = l.position\n            WHERE c.cabinet_id = $1 AND c.dossier_id = $2 AND c.id = $3\n              AND l.montant > COALESCE(i.montant, 0)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tiers_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee_ligne",
+            "name": "tiers_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "24728494393db4d743e11442796c8ad5b41449e912ce27785eea5476e7e7ec3a"
+}

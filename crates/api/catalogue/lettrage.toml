@@ -30,3 +30,12 @@ nom = "lettrage_rupture"
 justification = """
 Dé-lettrage (ADR 0032 point 5, B2) : rupture datée, avec auteur et motif, au plus une par \
 lettrage. Ni UPDATE ni DELETE : une rupture ne s'annule pas, on re-lettre."""
+
+# Migration 0530 (PR 9b, L3-19) : paramétrage du lettrage automatique, versionné en ajout seul.
+
+[[ajout_seul]]
+nom = "regle_lettrage"
+justification = """
+Paramétrage du lettrage automatique du dossier (ADR 0032 point 7) : combinaison active, bornes, \
+application automatique. Versionné en ajout seul comme `regle_releve` : une version publiée ne \
+change jamais, la dernière fait foi ; ni UPDATE ni DELETE pour le rôle applicatif."""

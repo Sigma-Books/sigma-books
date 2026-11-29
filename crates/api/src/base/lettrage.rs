@@ -95,8 +95,18 @@ macro_rules! ligne_lue {
     };
 }
 
+pub mod automatique;
+
 /// Lignes validées désignées par `refs`, dans le dossier du contexte (une référence d'un autre
 /// dossier ou inexistante ne rend rien), par rang de chaîne puis position.
+///
+/// Plan **imposé** (PR 9b) : pour chaque référence, la ligne, son écriture et son compte sont lus
+/// par la clé primaire ou la clé unique, dans des sous-requêtes latérales que `OFFSET 0` empêche
+/// d'aplatir (les références extérieures y deviennent des paramètres d'index). La jointure
+/// ordinaire laissait le planificateur, sur des statistiques absentes ou périmées (`compte` non
+/// analysée), rescanner les 10 000 références pour chacune des 20 000 lignes du dossier, ou tout
+/// le plan comptable pour chaque ligne : 6,4 s à 13 s selon les statistiques, contre moins de
+/// 0,1 s ici dans tous les cas (test ignoré `mesure_lecture_de_10000_lignes`).
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
@@ -112,15 +122,19 @@ pub async fn lignes(
                   l.devise, l.montant_devise::text AS montant_devise, l.cours::text AS cours,
                   l.tiers_id
              FROM (SELECT DISTINCT * FROM unnest($3::uuid[], $4::int2[])) AS r (ecriture_id, position)
-             JOIN ecriture_validee_ligne l
-               ON l.cabinet_id = $1 AND l.dossier_id = $2
-              AND l.ecriture_id = r.ecriture_id AND l.position = r.position
-             JOIN ecriture_validee e
-               ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id
-              AND e.id = l.ecriture_id
-             JOIN compte c
-               ON c.cabinet_id = l.cabinet_id AND c.dossier_id = l.dossier_id
-              AND c.numero = l.compte_numero
+            CROSS JOIN LATERAL (
+                SELECT * FROM ecriture_validee_ligne l
+                 WHERE l.cabinet_id = $1 AND l.dossier_id = $2
+                   AND l.ecriture_id = r.ecriture_id AND l.position = r.position
+                OFFSET 0) AS l
+            CROSS JOIN LATERAL (
+                SELECT e.rang, e.numero, e.date_comptable FROM ecriture_validee e
+                 WHERE e.cabinet_id = $1 AND e.dossier_id = $2 AND e.id = l.ecriture_id
+                OFFSET 0) AS e
+            CROSS JOIN LATERAL (
+                SELECT c.id FROM compte c
+                 WHERE c.cabinet_id = $1 AND c.dossier_id = $2 AND c.numero = l.compte_numero
+                OFFSET 0) AS c
             ORDER BY e.rang, l.position"#,
         cabinet,
         dossier,
@@ -550,8 +564,9 @@ pub struct NouveauLettrage<'a> {
     pub liens: &'a [(RefLigne, RefLigne, String)],
 }
 
-/// Inscrit un lettrage et ses liens ; l'auteur est l'utilisateur du contexte. Chaque lien passe
-/// par le déclencheur `lettrage_lien_controle` (seconde barrière).
+/// Inscrit un lettrage et ses liens ; l'auteur est l'utilisateur du contexte, aucun pour
+/// l'origine `automatique` (acteur `systeme`, ADR 0032 point 7 : contrainte de `0520`). Chaque lien
+/// passe par le déclencheur `lettrage_lien_controle` (seconde barrière).
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL (contrainte, déclencheur).
@@ -560,7 +575,7 @@ pub async fn inserer_lettrage(
     n: &NouveauLettrage<'_>,
 ) -> Result<(), ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
-    let auteur = tx.contexte().id_utilisateur().uuid();
+    let auteur = (n.origine != "automatique").then(|| tx.contexte().id_utilisateur().uuid());
     sqlx::query!(
         "INSERT INTO lettrage (cabinet_id, dossier_id, id, compte_id, lettre, rang, \
          date_operation, origine, auteur, cree_le) \

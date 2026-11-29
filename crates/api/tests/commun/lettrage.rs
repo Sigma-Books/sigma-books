@@ -14,7 +14,8 @@ use uuid::Uuid;
 /// Corps d'exemple des mutations du module `lettrage` (`commun::serveur::corps_de`). Le lettrage
 /// cite deux lignes **inexistantes** : refusé (422 `lettrage_ligne_inconnue`) pour qui a le droit,
 /// sans rien écrire ; les tests qui lettrent vraiment passent leurs lignes. La rupture donne un
-/// motif.
+/// motif. Le paramétrage (PR 9b) autorise l'application automatique ; l'application porte sur le
+/// compte du chemin.
 pub fn corps(cas: api::serveur::routes::lettrage::Cas) -> &'static str {
     use api::serveur::routes::lettrage::Cas;
     match cas {
@@ -22,7 +23,12 @@ pub fn corps(cas: api::serveur::routes::lettrage::Cas) -> &'static str {
             r#"{"lignes":[{"ecriture":"7a1d0000-0000-4000-8000-000000000001","position":1},{"ecriture":"7a1d0000-0000-4000-8000-000000000001","position":2}]}"#
         }
         Cas::Rompre => r#"{"motif":"Règlement imputé sur la mauvaise facture"}"#,
-        Cas::LireTiers | Cas::LireCompte => "",
+        // Paramétrage complet, application automatique autorisée (PR 9b).
+        Cas::ParametrerRegles => {
+            r#"{"combinaison":true,"lignes_max":6,"budget":100000,"application_automatique":true}"#
+        }
+        Cas::Appliquer => "{}",
+        Cas::LireTiers | Cas::LireCompte | Cas::LireRegles | Cas::Proposer => "",
     }
 }
 

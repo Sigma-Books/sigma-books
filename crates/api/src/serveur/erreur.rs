@@ -294,11 +294,22 @@ pub enum MotifConflit {
     AucunePropositionPrelevement,
     /// Nombre maximal de versions du paramétrage de prélèvement d'une règle atteint (PR 14).
     ReglePrelevementVersionsMax,
+    /// Nombre maximal de versions du paramétrage du lettrage automatique atteint (100, PR 9b).
+    LettrageReglesVersionsMax,
+    /// Application automatique demandée alors que le paramètre du dossier ne l'autorise pas
+    /// (désactivée par défaut, spec §10.1 ; ADR 0032 point 7).
+    LettrageAutomatiqueDesactive,
+    /// Lettrage demandé comme proposition validée, mais la sélection n'est plus une proposition
+    /// des règles du dossier (lignes lettrées entre-temps, règles changées) : relire.
+    LettragePropositionPerimee,
+    /// Trop de lignes ouvertes à examiner pour une page de propositions (F2.16) : réduire la
+    /// page (`limite`) ou filtrer par tiers.
+    LettrageTropVolumineux,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 69] = [
+    pub const TOUS: [Self; 73] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -368,6 +379,10 @@ impl MotifConflit {
         Self::ComptePrelevementNonDesigne,
         Self::AucunePropositionPrelevement,
         Self::ReglePrelevementVersionsMax,
+        Self::LettrageReglesVersionsMax,
+        Self::LettrageAutomatiqueDesactive,
+        Self::LettragePropositionPerimee,
+        Self::LettrageTropVolumineux,
     ];
 
     /// Code du corps de la réponse.
@@ -443,6 +458,10 @@ impl MotifConflit {
             Self::ComptePrelevementNonDesigne => "prelevement_compte_non_designe",
             Self::AucunePropositionPrelevement => "prelevement_aucune_proposition",
             Self::ReglePrelevementVersionsMax => "prelevement_regle_versions_max",
+            Self::LettrageReglesVersionsMax => "lettrage_regles_versions_max",
+            Self::LettrageAutomatiqueDesactive => "lettrage_automatique_desactive",
+            Self::LettragePropositionPerimee => "lettrage_proposition_perimee",
+            Self::LettrageTropVolumineux => "lettrage_trop_volumineux",
         }
     }
 }
@@ -744,6 +763,9 @@ pub enum MotifValidation {
     LettrageMotifInvalide,
     /// Lettrage de trop de lignes en un appel.
     LettrageTropDeLignes,
+    /// Paramétrage du lettrage automatique hors des bornes admises (combinaison de 2 à 6 lignes,
+    /// budget de 1 à 100 000 évaluations ; ADR 0032 point 7).
+    LettrageReglesInvalides,
     /// Éditions de tiers : bornes de tranches vides, nulles, non strictement croissantes ou
     /// trop nombreuses (ADR 0033, amendement du 2026-11-28).
     BornesInvalides,
@@ -751,7 +773,7 @@ pub enum MotifValidation {
 
 impl MotifValidation {
     /// Tous les motifs.
-    pub const TOUS: [Self; 64] = [
+    pub const TOUS: [Self; 65] = [
         Self::PeriodeVerrouillee,
         Self::PeriodeCloturee,
         Self::ExerciceCloture,
@@ -815,6 +837,7 @@ impl MotifValidation {
         Self::LettrageDeviseEtrangere,
         Self::LettrageMotifInvalide,
         Self::LettrageTropDeLignes,
+        Self::LettrageReglesInvalides,
         Self::BornesInvalides,
     ];
 
@@ -902,6 +925,7 @@ impl MotifValidation {
             Self::LettrageDeviseEtrangere => "lettrage_devise_etrangere",
             Self::LettrageMotifInvalide => "lettrage_motif_invalide",
             Self::LettrageTropDeLignes => "lettrage_trop_de_lignes",
+            Self::LettrageReglesInvalides => "lettrage_regles_invalides",
             Self::BornesInvalides => "bornes_invalides",
         }
     }
