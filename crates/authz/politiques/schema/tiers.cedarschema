@@ -28,6 +28,8 @@ namespace Sigma {
   action RompreFusionTiers appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // Anonymiser un tiers, sous délai de rétention (ADR 0031 point 7) ; ré-authentification.
   action AnonymiserTiers appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  // Aperçu d'une fusion (lecture, sans effet) : les avertissements que la fusion rendrait.
+  action ApercevoirFusionTiers appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // Créer, modifier les conditions de règlement du dossier (ADR 0033 ; comme le paramétrage).
   action ParametrerConditionsReglement appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // Réviser l'échéance d'une ligne de tiers validée (révision en ajout seul, ADR 0033 point 2).

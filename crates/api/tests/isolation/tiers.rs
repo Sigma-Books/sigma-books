@@ -42,6 +42,7 @@ fn liste(m: &Monde, dossier: IdDossier) -> Resultat {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
     use Resultat::{Cree, Ressource, Statut};
     let (a, b) = (&m.a, &m.b);
@@ -134,6 +135,31 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
                 attendu(m.multi, a.cabinet, a.autre_dossier, admis()),
                 attendu(b.administrateur, b.cabinet, b.dossier, admis()),
                 // Tiers d'un autre dossier dans le chemin : absent, même pour l'administrateur.
+                attendu_croise(a.administrateur, a.cabinet, a.dossier, b.dossier, absent()),
+                attendu_croise(
+                    a.administrateur,
+                    a.cabinet,
+                    a.dossier,
+                    a.autre_dossier,
+                    absent(),
+                ),
+                attendu_croise(m.multi, a.cabinet, a.autre_dossier, a.dossier, absent()),
+            ]
+        }
+        // Aperçu d'une fusion (lecture) : administrateur seul, comme la fusion. Appelé sans
+        // `cible` : 400 pour l'administrateur, **après** avoir trouvé la source de son dossier
+        // (celle d'un autre dossier : 404) ; les aperçus réussis sont dans `tests/tiers_fusion.rs`.
+        Cas::ApercevoirFusion => {
+            let requete_invalide = || Statut(StatusCode::BAD_REQUEST);
+            vec![
+                attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+                attendu(a.collaborateur, a.cabinet, a.dossier, interdit()),
+                attendu(m.valideur, a.cabinet, a.dossier, interdit()),
+                attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+                attendu(m.multi, b.cabinet, b.dossier, interdit()),
+                attendu(a.administrateur, a.cabinet, a.dossier, requete_invalide()),
+                attendu(m.multi, a.cabinet, a.autre_dossier, requete_invalide()),
+                attendu(b.administrateur, b.cabinet, b.dossier, requete_invalide()),
                 attendu_croise(a.administrateur, a.cabinet, a.dossier, b.dossier, absent()),
                 attendu_croise(
                     a.administrateur,
