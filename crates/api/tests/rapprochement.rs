@@ -407,6 +407,15 @@ async fn propositions_validees_pointees_par_route_explicite() {
     assert_eq!(r.statut, StatusCode::NOT_FOUND);
 }
 
+/// Import du relevé fixe du compte de trésorerie.
+async fn import_du_compte(b: &Banc, caisse: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM releve_import WHERE compte_tresorerie_id = $1 LIMIT 1")
+        .bind(caisse)
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap()
+}
+
 /// Ajoute au relevé fixe une ligne de libellé `libelle`, de montant `montant`, datée du `jour` de
 /// décembre (super-utilisateur ; empreinte quelconque, rang 1), avec l'alerte `libelle_formule`.
 async fn ligne_ajoutee(
@@ -623,8 +632,9 @@ async fn concurrence_et_ordre_des_verrous() {
     });
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
 
-    // 3. Rupture et repointage concurrents de la même ligne : le compteur les ordonne ; jamais de
-    // dépassement du montant de la ligne.
+    // 3. Rupture puis repointage concurrents de la même ligne, dans un ordre fixé : la rupture
+    // attend la première sur le compteur, le pointage ensuite (file d'attente du verrou) ; au
+    // relâchement, la rupture passe, puis le pointage trouve la ligne libérée.
     let pointage = pointe(&b, caisse, &corps_pointer(&[(l1, None)], &[(ea, 2, None)])).await["id"]
         .as_str()
         .unwrap()
@@ -635,18 +645,48 @@ async fn concurrence_et_ordre_des_verrous() {
         .unwrap();
     let (x, y, ()) = tokio::join!(
         rompre(&b, &pointage, MOTIF),
-        pointer(&b, caisse, &cb),
+        async {
+            attendre_bloques(&b, pid, 1).await;
+            pointer(&b, caisse, &cb).await
+        },
         async {
             attendre_bloques(&b, pid, 2).await;
             h.confirmer().await.unwrap();
         }
     );
     assert_eq!(x.statut, StatusCode::CREATED, "{}", x.texte());
-    assert!(
-        y.statut == StatusCode::CREATED || code(&y) == "pointage_ligne_deja_pointee",
-        "{}",
+    assert_eq!(y.statut, StatusCode::CREATED, "{}", y.texte());
+
+    // 4. Deux pointages **partiels** concurrents dont la somme dépasse la ligne (600 + 600 sur
+    // 1 000) : un seul passe, l'autre relit le résiduel (400) et est refusé.
+    let import = import_du_compte(&b, caisse).await;
+    let l4 = ligne_ajoutee(&b, caisse, import, "Remise partagée", "1000", 4).await;
+    let (e6, e7) = (ecriture(&b, 600, 4).await, ecriture(&b, 600, 4).await);
+    let (mut h, pid) = transaction(&b).await;
+    api::base::rapprochement::verrouiller_compteur(&mut h, caisse)
+        .await
+        .unwrap();
+    let (c6, c7) = (
+        corps_pointer(&[(l4, Some("600"))], &[(e6, 2, None)]),
+        corps_pointer(&[(l4, Some("600"))], &[(e7, 2, None)]),
+    );
+    let (x, y, ()) = tokio::join!(pointer(&b, caisse, &c6), pointer(&b, caisse, &c7), async {
+        attendre_bloques(&b, pid, 2).await;
+        h.confirmer().await.unwrap();
+    });
+    assert_eq!(
+        tries(&x, &y),
+        [StatusCode::CREATED, StatusCode::CONFLICT],
+        "{} / {}",
+        x.texte(),
         y.texte()
     );
+    let perdant = if x.statut == StatusCode::CONFLICT {
+        &x
+    } else {
+        &y
+    };
+    assert_eq!(code(perdant), "pointage_residuel_depasse");
     let depasses: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM ligne_releve l WHERE l.dossier_id = $1 AND abs(l.montant) < \
          abs((SELECT COALESCE(sum(k.montant), 0) FROM pointage_releve k \
@@ -747,6 +787,68 @@ async fn rls_et_seconde_barriere_avec_le_role_applicatif() {
     .await
     .unwrap_err();
     assert!(e.to_string().contains("déséquilibré"), "{e}");
+    // Lien ajouté seul, dans une autre transaction, à un pointage équilibré (montant admis par le
+    // contrôle avant insertion) : l'équilibre est recontrôlé à la validation (`0584`).
+    let e = essai(
+        "INSERT INTO pointage_releve (cabinet_id, dossier_id, pointage_id, \
+         compte_tresorerie_id, ligne_releve_id, montant) VALUES ($1, $2, $3, $4, $5, -1)",
+        vec![cab, dos, pointage, caisse, l2],
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("déséquilibré"), "{e}");
+    // Rangs d'opération (`0584`) : un pointage équilibré au rang 10, écrit à la main, passe ; une
+    // rupture d'un rang antérieur au pointage rompu, ou d'un rang déjà pris, est refusée.
+    let brut = Uuid::new_v4();
+    let mut tx = ouvrir_transaction(&b.env.application, contexte)
+        .await
+        .unwrap();
+    for (requete, liaisons) in [
+        (
+            "INSERT INTO pointage (cabinet_id, dossier_id, id, compte_tresorerie_id, rang, \
+             date_operation, origine, auteur, cree_le) \
+             VALUES ($1, $2, $3, $4, 10, current_date, 'manuelle', $5, now())",
+            vec![cab, dos, brut, caisse, u.uuid()],
+        ),
+        (
+            "INSERT INTO pointage_releve (cabinet_id, dossier_id, pointage_id, \
+             compte_tresorerie_id, ligne_releve_id, montant) VALUES ($1, $2, $3, $4, $5, -1)",
+            vec![cab, dos, brut, caisse, l2],
+        ),
+        (
+            "INSERT INTO pointage_ecriture (cabinet_id, dossier_id, pointage_id, \
+             compte_tresorerie_id, ecriture_id, position, montant) \
+             VALUES ($1, $2, $3, $4, $5, 2, -1)",
+            vec![cab, dos, brut, caisse, e2],
+        ),
+    ] {
+        let mut q = sqlx::query(requete);
+        for l in liaisons {
+            q = q.bind(l);
+        }
+        q.execute(tx.connexion()).await.unwrap();
+    }
+    tx.confirmer().await.unwrap();
+    for (rang, attendu) in [(5, "antérieur"), (1, "déjà pris"), (10, "déjà pris")] {
+        let requete = format!(
+            "INSERT INTO pointage_rupture (cabinet_id, dossier_id, id, pointage_id, \
+             compte_tresorerie_id, rang, date_operation, motif, auteur, cree_le) \
+             VALUES ($1, $2, gen_random_uuid(), $3, $4, {rang}, current_date, 'Essai', $5, now())"
+        );
+        let mut tx = ouvrir_transaction(&b.env.application, contexte)
+            .await
+            .unwrap();
+        let e = sqlx::query(sqlx::AssertSqlSafe(requete))
+            .bind(cab)
+            .bind(dos)
+            .bind(brut)
+            .bind(caisse)
+            .bind(u.uuid())
+            .execute(tx.connexion())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains(attendu), "{rang} : {e}");
+    }
     // Ligne écrite sous le dossier de l'autre : refusée par la politique (`WITH CHECK`).
     let e = essai(
         "INSERT INTO pointage (cabinet_id, dossier_id, id, compte_tresorerie_id, rang, \
@@ -849,4 +951,81 @@ async fn audit_chaine_sans_valeur() {
     .await;
     assert_eq!(rep.statut, StatusCode::OK, "{}", rep.texte());
     assert_eq!(rep.json()["integre"], true);
+}
+
+/// Mesure (hors CI : `--ignored --nocapture`) du coût des suggestions sur un compte chargé :
+/// 20 000 écritures de caisse et 200 lignes de relevé ouvertes, une page de 200 lignes.
+#[tokio::test]
+#[ignore = "mesure de performance, lancée à la main"]
+async fn mesure_suggestions() {
+    let b = banc().await;
+    let (caisse, import, _) = pret(&b).await;
+    let caisse_numero = commun::referentiel::comptes().caisse.to_string();
+    let autre = commun::referentiel::sous_compte_fixe().to_string();
+    sqlx::query(
+        "INSERT INTO ecriture_validee (cabinet_id, dossier_id, id, journal_id, exercice_id, \
+         sequence, numero, date_comptable, libelle, format, contenu_canonique, empreinte, \
+         empreinte_precedente, rang, valide_par, date_validation, valide_le) \
+         SELECT $1, $2, gen_random_uuid(), j.id, x.id, base.s + g, \
+                $3 || '-' || x.code || '-' || lpad((base.s + g)::text, 6, '0'), \
+                make_date(extract(year FROM current_date)::int, 12, 1) - (g % 300), \
+                'Mouvement ' || g, 1, 'fictif', decode(repeat('03', 32), 'hex'), \
+                decode(repeat('00', 32), 'hex'), base.r + g, $4, \
+                make_date(extract(year FROM current_date)::int, 12, 1) - (g % 300), now() \
+           FROM generate_series(1, 20000) g, \
+                (SELECT id FROM journal WHERE dossier_id = $2 AND code = $3) j, \
+                (SELECT id, code FROM exercice WHERE dossier_id = $2 ORDER BY debut LIMIT 1) x, \
+                (SELECT COALESCE(max(rang), 0) r, COALESCE(max(sequence), 0) s \
+                   FROM ecriture_validee WHERE dossier_id = $2) base",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(commun::brouillard::journal_de_saisie())
+    .bind(b.c.administrateur.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ecriture_validee_ligne (cabinet_id, dossier_id, ecriture_id, position, \
+         compte_numero, sens, montant) \
+         SELECT e.cabinet_id, e.dossier_id, e.id, p.position, \
+                CASE p.position WHEN 1 THEN $2 ELSE $3 END, \
+                CASE p.position WHEN 1 THEN 'credit' ELSE 'debit' END, 1000 + e.rang % 5000 \
+           FROM ecriture_validee e, (VALUES (1::int2), (2::int2)) p (position) \
+          WHERE e.dossier_id = $1 AND e.libelle LIKE 'Mouvement %'",
+    )
+    .bind(b.c.dossier.uuid())
+    .bind(&autre)
+    .bind(&caisse_numero)
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ligne_releve (cabinet_id, dossier_id, id, import_id, compte_tresorerie_id, \
+         ligne, date, libelle, montant, brut, empreinte, rang, confirmee) \
+         SELECT $1, $2, gen_random_uuid(), $3, $4, 1000 + g, \
+                make_date(extract(year FROM current_date)::int, 12, 1) - (g % 200), \
+                'Remise ' || g, 1000 + g * 7, 'brut', \
+                decode(md5(g::text || 'a') || md5(g::text || 'b'), 'hex'), 1, false \
+           FROM generate_series(1, 200) g",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(import)
+    .bind(caisse)
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE").execute(&b.env.admin).await.unwrap();
+    for essai in 1..=3 {
+        let debut = std::time::Instant::now();
+        let v = lire_json(&b, &format!("/comptes/{caisse}/suggestions?limite=200")).await;
+        let duree = debut.elapsed();
+        assert_eq!(v["lignes"].as_array().unwrap().len(), 200);
+        println!(
+            "mesure suggestions (essai {essai}) : {} ms, candidats tronqués : {}",
+            duree.as_millis(),
+            v["candidats_tronques"]
+        );
+    }
 }
