@@ -6,9 +6,9 @@
 # (tables en ajout seul du modèle de données de `docs/lots/L3.md`, avec leur justification), sans
 # éditer le fichier d'une autre voie.
 #
-# PR 13a (migrations `0580` à `0583`) : `0580` ajoute la colonne `dernier_rang` au compteur de
+# PR 13a (migrations `0580` à `0584`) : `0580` ajoute la colonne `dernier_rang` au compteur de
 # pointage (état dérivé de la PR 12b, `UPDATE` de ses seules colonnes de compteur) et la clé
-# candidate `ligne_releve_compte` ; les fonctions de déclencheur de `0583` sont ordinaires (droits
+# candidate `ligne_releve_compte` ; les fonctions de déclencheur de `0583` et `0584` sont ordinaires (droits
 # de l'appelant, sous RLS), sans `SECURITY DEFINER`, `EXECUTE` retiré à PUBLIC.
 
 [[ajout_seul]]
