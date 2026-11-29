@@ -856,9 +856,10 @@ d'opération** persisté, `imputer`, `rompre`).
   lettrable selon les données de `syscohada`, même tiers résolu, au moins un débit et un crédit,
   non soldées ; aucun contrôle de période au lettrage. Un appel lettre N lignes (200 au plus),
   imputées du plus ancien au plus récent.
-- **Dé-lettrage** : rupture en ajout seul, refusée (409 `lettrage_exercice_clos`) si la date de
-  l'opération de lettrage tombe dans un exercice clos (B2, option 1) ; un lettrage fait dans un
-  exercice déjà clos reçoit l'avertissement `lettrage_non_rompable`. Une rupture ne précède jamais
+- **Dé-lettrage** : rupture en ajout seul, refusée (409 `lettrage_exercice_clos`) si une ligne
+  liée appartient à un exercice clos, quelle que soit la date de l'opération (B2 ; ADR 0032,
+  amendement du 2026-11-29) ; un lettrage dont une ligne est déjà dans un exercice clos reçoit
+  l'avertissement `lettrage_non_rompable`. Une rupture ne précède jamais
   son lettrage (date recadrée sur celle du lettrage, jour du dossier gardé dans l'audit).
 - **Verrous** (ADR 0032 point 8) : lettrage, compte puis tiers `FOR SHARE` puis compteur ;
   rupture, calendrier `FOR SHARE` puis compteur. Seconde barrière **autonome** : le déclencheur

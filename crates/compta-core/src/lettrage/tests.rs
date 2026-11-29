@@ -484,6 +484,60 @@ fn rupture_en_ajout_seul() {
     assert_eq!(b.to_string(), "B");
 }
 
+/// Amendement du 2026-11-29 : l'exercice des **lignes** décide, pas la date de l'opération.
+#[test]
+fn rupture_selon_l_exercice_des_lignes_liees() {
+    // Lignes de 2026 (jours 0 à 2) et de 2027 (jours 400 à 402).
+    let mut r = registre([
+        ligne(1, Sens::Debit, 100, None, 0),
+        ligne(2, Sens::Credit, 100, None, 1),
+        ligne(3, Sens::Debit, 50, None, 400),
+        ligne(4, Sens::Credit, 50, None, 401),
+        ligne(5, Sens::Debit, 70, None, 2),
+        ligne(6, Sens::Credit, 70, None, 402),
+    ]);
+    // Lettrage récent (opération en 2027) de pièces de 2026.
+    let anciennes = r
+        .lettrer(&[id(1), id(2)], jour(410), Origine::Manuelle)
+        .unwrap()
+        .lettre();
+    // Opération datée en 2026 (fuseau ou saisie tardive), pièces toutes de 2027.
+    let ouvertes = r
+        .lettrer(&[id(3), id(4)], jour(300), Origine::Manuelle)
+        .unwrap()
+        .lettre();
+    // Mélange : une pièce de 2026, une de 2027.
+    let melange = r
+        .lettrer(&[id(5), id(6)], jour(410), Origine::Manuelle)
+        .unwrap()
+        .lettre();
+    let mut ex = exercices_ouverts();
+    ex.ouvrir_suivant().unwrap();
+    let code = CodeExercice::parse("2026").unwrap();
+    ex.passer_en_cloture(&code).unwrap();
+    for l in [anciennes, ouvertes, melange] {
+        assert_eq!(r.rompable(l, &ex), Ok(true), "en clôture : admis");
+    }
+    ex.cloturer(&code, []).unwrap();
+    assert_eq!(r.rompable(anciennes, &ex), Ok(false));
+    assert_eq!(r.rompable(ouvertes, &ex), Ok(true));
+    assert_eq!(r.rompable(melange, &ex), Ok(false));
+    assert_eq!(
+        r.clone().rompre(anciennes, jour(420), motif(), &ex),
+        Err(ErreurLettrage::ExerciceClos(anciennes))
+    );
+    assert_eq!(
+        r.clone().rompre(melange, jour(420), motif(), &ex),
+        Err(ErreurLettrage::ExerciceClos(melange))
+    );
+    assert!(r.rompre(ouvertes, jour(420), motif(), &ex).is_ok());
+    let inconnue = Lettre::parse("Z").unwrap();
+    assert_eq!(
+        r.rompable(inconnue, &ex),
+        Err(ErreurLettrage::LettreInconnue(inconnue))
+    );
+}
+
 #[test]
 fn rupture_refusee_apres_cloture_de_l_exercice_du_lettrage() {
     let mut r = registre([

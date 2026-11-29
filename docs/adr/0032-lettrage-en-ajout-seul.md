@@ -112,6 +112,11 @@ Chaque référence ci-dessous a été rouverte dans `references/` ; elles corrig
 - **Point 8** : propositions et application prennent aussi les **tiers résolus** `FOR SHARE` (rang 3), en plus des tiers des lignes : aucune fusion ne modifie un groupe pendant le calcul.
 - **Point 6, écart de règlement** : non livré par la PR 9b (la forme de la désignation reste à fixer, point 6).
 
+### Amendement du 2026-11-29 (point 5, B2 ; décision du mainteneur)
+- **Le refus du dé-lettrage porte sur l'exercice des pièces liées**, pas sur la date de l'opération : un lettrage dont **au moins une ligne** appartient à un exercice au statut clos (`cloture` ; `en_cloture` ne bloque pas) ne se rompt pas (409 `lettrage_exercice_clos`) ; une erreur se corrige par un **nouveau lettrage** dans l'exercice ouvert. L'avertissement `lettrage_non_rompable` suit la même règle (une ligne déjà dans un exercice clos au moment du lettrage).
+- **Choix Sigma** décidé par le mainteneur : aucun moteur ne contrôle la période au dé-lettrage. Tryton exclut `reconciliation` du contrôle de modification d'une ligne comptabilisée (`account/move.py:1074-1075`, `_check_modify_exclude`) ; Odoo autorise le dé-lettrage et date l'extourne des écritures de change ou de TVA sur encaissement après la date de verrouillage (`account_partial_reconcile.py:152-162`). La raison de B2 est propre à OHADA : les à-nouveaux de N+1 sont détaillés par tiers et les lettrages ouverts y restent rapprochables (spec §15.3) ; rompre un lettrage de pièces d'un exercice clos désynchroniserait ces à-nouveaux, quelle que soit la date de l'opération.
+- Remplace, au point 5, « si la date du **lettrage à rompre** tombe dans un exercice au statut clos » et le « cas limite » d'un lettrage daté dans un exercice déjà clos. La spec §10.1 n'est pas modifiée.
+
 ## Conséquences
 - `compta-core` porte le lettrage pur (PR 3a) : invariants, résiduels, imputation, propositions ; propriétés `proptest` : un lettrage ne change aucun solde, débits imputés = crédits imputés, le dé-lettrage rétablit les résiduels, lettrer puis rompre puis relettrer redonne les mêmes résiduels, les propositions sont déterministes.
 - Le tiers « résolu » est lu en un seul endroit (ADR 0031) ; la balance âgée et le lettrage s'accordent (ADR 0033).

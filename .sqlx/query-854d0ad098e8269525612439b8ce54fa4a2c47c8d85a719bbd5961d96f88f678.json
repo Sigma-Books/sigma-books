@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM exercice x, unnest($3::date[]) AS d (jour)\n                           WHERE x.cabinet_id = $1 AND x.dossier_id = $2\n                             AND x.debut <= d.jour AND x.fin >= d.jour\n                             AND x.statut = 'cloture') AS \"clos!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "clos!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "DateArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "854d0ad098e8269525612439b8ce54fa4a2c47c8d85a719bbd5961d96f88f678"
+}

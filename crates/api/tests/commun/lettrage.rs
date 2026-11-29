@@ -51,6 +51,20 @@ pub async fn ecriture_lettrable(
     tiers: Uuid,
     sens: &str,
 ) -> Uuid {
+    let jour = super::brouillard::aujourd_hui();
+    ecriture_lettrable_datee(admin, cabinet, dossier, utilisateur, tiers, sens, jour).await
+}
+
+/// [`ecriture_lettrable`] datée du jour `jour`, dans l'exercice qui le contient.
+pub async fn ecriture_lettrable_datee(
+    admin: &PgPool,
+    cabinet: IdCabinet,
+    dossier: IdDossier,
+    utilisateur: IdUtilisateur,
+    tiers: Uuid,
+    sens: &str,
+    jour: time::Date,
+) -> Uuid {
     let id = Uuid::new_v4();
     let code = super::brouillard::journal_de_saisie();
     let journal: Uuid =
@@ -61,9 +75,10 @@ pub async fn ecriture_lettrable(
             .await
             .unwrap();
     let (exercice, annee): (Uuid, String) = sqlx::query_as(
-        "SELECT id, code FROM exercice WHERE dossier_id = $1 ORDER BY debut LIMIT 1",
+        "SELECT id, code FROM exercice WHERE dossier_id = $1 AND debut <= $2 AND fin >= $2",
     )
     .bind(dossier.uuid())
+    .bind(jour)
     .fetch_one(admin)
     .await
     .unwrap();
@@ -89,7 +104,7 @@ pub async fn ecriture_lettrable(
     .bind(exercice)
     .bind(sequence)
     .bind(format!("{code}-{annee}-{sequence:06}"))
-    .bind(super::brouillard::aujourd_hui())
+    .bind(jour)
     .bind(vec![2u8; 32])
     .bind(vec![0u8; 32])
     .bind(rang)

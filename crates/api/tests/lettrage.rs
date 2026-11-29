@@ -526,7 +526,7 @@ async fn delettrage_refuse_apres_cloture_de_l_exercice_du_lettrage() {
     let r2 = reglement(&b, t, "400").await;
     let a = lettrer(&b, &[(f, 1), (r, 1)]).await;
     let id = a["id"].as_str().unwrap().to_owned();
-    // Exercice de la date de l'opération clos (B2, option 1 ; spec §10.1).
+    // Exercice des pièces (et de l'opération) clos (B2 ; spec §10.1).
     b.sql(&format!(
         "UPDATE periode SET statut = 'cloturee', statut_par = '{}', statut_le = now() \
          WHERE dossier_id = $1",
@@ -544,6 +544,83 @@ async fn delettrage_refuse_apres_cloture_de_l_exercice_du_lettrage() {
     let bb = lettrer(&b, &[(f2, 1), (r2, 1)]).await;
     assert_eq!(bb["lettre"], "B");
     assert_eq!(bb["avertissements"], json!(["lettrage_non_rompable"]));
+}
+
+/// Amendement du 2026-11-29 (ADR 0032 point 5) : l'exercice des **pièces** décide, pas la date
+/// de l'opération. N est clos, N+1 ouvert ; toutes les opérations sont datées du jour (dans N).
+#[tokio::test]
+async fn rupture_selon_l_exercice_des_pieces_liees() {
+    let b = banc().await;
+    let t = b.f.tiers;
+    // Pièces de N, validées par les routes.
+    let f = facture(&b, t, "1000").await;
+    let r = reglement(&b, t, "1000").await;
+    let m = facture(&b, t, "1000").await;
+    // Exercice N+1 ouvert, trois pièces lettrables datées dedans.
+    let rep = envoyer(
+        &b.routeur,
+        &format!(
+            "/api/cabinets/{}/dossiers/{}/exercices/suivant",
+            b.c.cabinet, b.c.dossier
+        ),
+        Some(b.c.administrateur),
+        "{}",
+        Some(10),
+    )
+    .await;
+    assert_eq!(rep.statut, StatusCode::CREATED, "{}", rep.texte());
+    let debut_suivant: time::Date = sqlx::query_scalar(
+        "SELECT debut FROM exercice WHERE dossier_id = $1 ORDER BY debut DESC LIMIT 1",
+    )
+    .bind(b.c.dossier.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    let mut suivantes = Vec::new();
+    for sens in ["credit", "debit", "credit"] {
+        suivantes.push(
+            commun::lettrage::ecriture_lettrable_datee(
+                &b.env.admin,
+                b.c.cabinet,
+                b.c.dossier,
+                b.c.administrateur,
+                t,
+                sens,
+                debut_suivant + time::Duration::days(14),
+            )
+            .await,
+        );
+    }
+    // N clos (comme `delettrage_refuse_apres_cloture_de_l_exercice_du_lettrage`).
+    b.sql(&format!(
+        "UPDATE periode SET statut = 'cloturee', statut_par = '{}', statut_le = now() \
+         WHERE dossier_id = $1 AND debut < '{debut_suivant}'",
+        b.c.administrateur
+    ))
+    .await;
+    b.sql(&format!(
+        "UPDATE exercice SET statut = 'cloture' WHERE dossier_id = $1 \
+         AND debut < '{debut_suivant}'"
+    ))
+    .await;
+    // Pièces de N, lettrées après la clôture : accepté, averti, jamais rompu.
+    let a = lettrer(&b, &[(f, 1), (r, 1)]).await;
+    assert_eq!(a["avertissements"], json!(["lettrage_non_rompable"]));
+    let rep = rompre(&b, a["id"].as_str().unwrap()).await;
+    assert_eq!(rep.statut, StatusCode::CONFLICT, "{}", rep.texte());
+    assert_eq!(code(&rep), "lettrage_exercice_clos");
+    // Mélange (une pièce de N, une de N+1) : idem.
+    let x = lettrer(&b, &[(m, 1), (suivantes[0], 1)]).await;
+    assert_eq!(x["avertissements"], json!(["lettrage_non_rompable"]));
+    let rep = rompre(&b, x["id"].as_str().unwrap()).await;
+    assert_eq!(code(&rep), "lettrage_exercice_clos");
+    // Pièces toutes de N+1, ouvert : rompable sans avertissement, bien que l'opération soit
+    // datée dans N, clos (l'ancienne règle la refusait).
+    let o = lettrer(&b, &[(suivantes[1], 1), (suivantes[2], 1)]).await;
+    assert_eq!(o["avertissements"], json!([]));
+    let rep = rompre(&b, o["id"].as_str().unwrap()).await;
+    assert_eq!(rep.statut, StatusCode::CREATED, "{}", rep.texte());
+    assert_eq!(b.compter("lettrage_rupture").await, 1);
 }
 
 #[tokio::test]

@@ -18,11 +18,12 @@
 //! Une ligne en devise étrangère n'est lettrée que dans le cas admis par `compta-core` (422
 //! `lettrage_devise_etrangere` sinon : écarts de change en L6).
 //!
-//! # Dé-lettrage (B2, option 1 ; spec §10.1)
-//! Refusé (409 `lettrage_exercice_clos`) si la **date de l'opération** de lettrage tombe dans un
-//! exercice clos : choix Sigma documenté (ADR 0032 point 5), aucun moteur ne contrôle la période.
-//! Un lettrage fait alors que son exercice était déjà clos est **accepté** (aucun contrôle de
-//! période au lettrage) avec l'avertissement `lettrage_non_rompable` (cas limite du point 5).
+//! # Dé-lettrage (B2 ; spec §10.1 ; ADR 0032, amendement du 2026-11-29)
+//! Refusé (409 `lettrage_exercice_clos`) si **une ligne liée** (une pièce) appartient à un
+//! exercice clos, quelle que soit la date de l'opération : choix Sigma décidé par le mainteneur,
+//! aucun moteur ne contrôle la période. Un lettrage dont une ligne est déjà dans un exercice clos
+//! est **accepté** (aucun contrôle de période au lettrage) avec l'avertissement
+//! `lettrage_non_rompable` : une erreur se corrige par un nouveau lettrage.
 //!
 //! # Date, lettre, rang (ADR 0032 points 3 et 4)
 //! La date d'une opération est le jour du dossier dans son fuseau (ADR 0027), lu **après** les
@@ -1026,8 +1027,16 @@ async fn lettrer(
         requete.horloge.maintenant(),
     )
     .await?;
+    // Une ligne d'un exercice déjà clos : le lettrage ne pourra pas être rompu (amendement du
+    // 2026-11-29 de l'ADR 0032, point 5).
+    let dates: Vec<Date> = refs
+        .iter()
+        .map(|r| charge.lignes.get(r).map(|l| l.date).ok_or_else(donnee))
+        .collect::<Result<BTreeSet<_>, _>>()?
+        .into_iter()
+        .collect();
     let mut avertissements = Vec::new();
-    if base::dans_un_exercice_clos(tx, date).await? {
+    if base::dans_un_exercice_clos(tx, &dates).await? {
         avertissements.push("lettrage_non_rompable");
     }
     let vue = VueLettrageCree {

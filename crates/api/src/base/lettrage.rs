@@ -664,23 +664,24 @@ pub async fn inserer_rupture(
     Ok(())
 }
 
-/// Vrai si `date` tombe dans un exercice clos du dossier du contexte (lecture simple, pour un
-/// avertissement).
+/// Vrai si l'une des `dates` tombe dans un exercice clos du dossier du contexte (lecture simple,
+/// pour un avertissement).
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
 pub async fn dans_un_exercice_clos(
     tx: &mut TransactionTenant,
-    date: Date,
+    dates: &[Date],
 ) -> Result<bool, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
     Ok(sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM exercice
-                           WHERE cabinet_id = $1 AND dossier_id = $2
-                             AND debut <= $3 AND fin >= $3 AND statut = 'cloture') AS "clos!""#,
+        r#"SELECT EXISTS (SELECT 1 FROM exercice x, unnest($3::date[]) AS d (jour)
+                           WHERE x.cabinet_id = $1 AND x.dossier_id = $2
+                             AND x.debut <= d.jour AND x.fin >= d.jour
+                             AND x.statut = 'cloture') AS "clos!""#,
         cabinet,
         dossier,
-        date,
+        dates,
     )
     .fetch_one(tx.connexion())
     .await?)
