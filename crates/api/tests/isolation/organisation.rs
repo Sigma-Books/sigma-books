@@ -12,6 +12,7 @@ pub(super) const CAS: CasModule = CasModule {
 
 /// Cas d'isolation propres à chaque route, dont le membre des deux cabinets, qui n'agit que
 /// selon son rôle dans le cabinet du chemin. `None` : route sans cas, le test échoue.
+#[allow(clippy::too_many_lines)]
 fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
     use Resultat::{Cree, Liste, Ressource, Statut};
     let (a, b) = (&m.a, &m.b);
@@ -97,7 +98,8 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             attendu(m.multi, a.cabinet, a.dossier, Statut(StatusCode::CONFLICT)),
             attendu(m.multi, b.cabinet, b.dossier, interdit()),
         ],
-        // Pack pays : mêmes droits que la création d'un dossier, jamais le cabinet d'autrui.
+        // Pack pays (données publiques du produit, aucune donnée d'un dossier) : les quatre
+        // rôles du cabinet (`AccederCabinet`), jamais le cabinet d'autrui (cas génériques).
         "/api/cabinets/{cabinet}/pays" => vec![
             attendu(
                 a.administrateur,
@@ -106,10 +108,15 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
                 Statut(StatusCode::OK),
             ),
             attendu(m.valideur, a.cabinet, a.dossier, Statut(StatusCode::OK)),
-            attendu(a.collaborateur, a.cabinet, a.dossier, interdit()),
-            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(
+                a.collaborateur,
+                a.cabinet,
+                a.dossier,
+                Statut(StatusCode::OK),
+            ),
+            attendu(m.auditeur, a.cabinet, a.dossier, Statut(StatusCode::OK)),
             attendu(m.multi, a.cabinet, a.dossier, Statut(StatusCode::OK)),
-            attendu(m.multi, b.cabinet, b.dossier, interdit()),
+            attendu(m.multi, b.cabinet, b.dossier, Statut(StatusCode::OK)),
         ],
         _ => return None,
     })

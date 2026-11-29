@@ -467,14 +467,30 @@ async fn le_pack_pays_est_lu_par_la_route() {
         .find(|d| d["code"] == "CDF")
         .unwrap();
     assert_eq!(cdf["decimales"], 2);
-    // Un collaborateur ne crée pas de dossier : il ne lit pas le pack.
+    // Types d'identifiants bancaires des tiers, lus du pack (jamais en dur).
+    let bancaires: Vec<&str> = v["identifiants_bancaires"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["code"].as_str().unwrap())
+        .collect();
+    let attendus: Vec<&str> = syscohada::PackPays::officiel()
+        .unwrap()
+        .identifiants_bancaires()
+        .iter()
+        .map(syscohada::TypeIdentifiant::code)
+        .collect();
+    assert_ne!(bancaires.len(), 0);
+    assert_eq!(bancaires, attendus);
+    // Un collaborateur, qui tient la fiche des tiers, lit le pack (types d'identifiants) ; il ne
+    // crée toujours pas de dossier.
     let r = lire(
         &b.routeur,
         &format!("/api/cabinets/{}/pays", b.c.cabinet),
         Some(b.c.collaborateur),
     )
     .await;
-    assert_eq!(r.statut, StatusCode::FORBIDDEN);
+    assert_eq!(r.statut, StatusCode::OK);
 }
 
 #[tokio::test]
