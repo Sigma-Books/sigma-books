@@ -23,7 +23,8 @@
 //! devise lue diffère de celle du compte n'est pas pointée (422 `pointage_devise_differente` :
 //! écarts de change en L6, comme les propositions de la PR 12b). Un compte de trésorerie
 //! **archivé** reste pointable : pointer ne comptabilise rien (seule la comptabilisation y est
-//! refusée, Odoo `account/models/account_move.py:5702-5706`).
+//! refusée : par **analogie** avec Odoo, qui refuse de comptabiliser dans un **journal** archivé,
+//! `account/models/account_move.py:5702-5706`).
 //!
 //! # Rupture (B3)
 //! Ajoutée, jamais une suppression, avec un motif (400 octets au plus) ; ses lignes retrouvent
@@ -92,6 +93,7 @@ use crate::base::tresorerie::{self, CompteTresorerieLu};
 use crate::base::validation::verrouiller_calendrier;
 use crate::pieces::interne;
 use crate::serveur::audit::Trace;
+use crate::serveur::config::{Environnement, ErreurConfiguration};
 use crate::serveur::erreur::{
     CategorieErreur, CorpsUniforme, ErreurApi, MotifConflit, MotifValidation,
 };
@@ -171,21 +173,116 @@ pub const ROUTES: &[Route] = &[
     ),
 ];
 
-/// Lignes au plus de chaque côté d'un pointage (borne de la requête, F2.16).
-pub const LIGNES_MAX: usize = 200;
-/// Pointages par page de lecture, par défaut et au plus.
-const POINTAGES_PAR_DEFAUT: usize = 100;
-const POINTAGES_MAX: usize = 500;
-/// Lignes de relevé par page de suggestions, par défaut et au plus.
-const SUGGESTIONS_PAR_DEFAUT: usize = 50;
-const SUGGESTIONS_MAX: usize = 200;
-/// Candidats rendus au plus par ligne de relevé.
-const CANDIDATS_PAR_LIGNE: usize = 5;
-/// Lignes d'écriture ouvertes lues au plus comme candidats (au-delà : `candidats_tronques`).
-const CANDIDATS_LUS_MAX: usize = 20_000;
-/// Lignes d'écriture par page, par défaut et au plus.
-const ECRITURES_PAR_DEFAUT: usize = 1_000;
-const ECRITURES_MAX: usize = 5_000;
+/// Réglages d'instance du rapprochement (L3-23) : bornes des requêtes (F2.16) et critères des
+/// suggestions. Les critères viennent de la spec §9.4 (« date ± 30 jours », « montant ± 1 % »),
+/// produit commun à tous les pays : ce sont des valeurs par défaut que l'instance peut ajuster
+/// (`SIGMA_RAPPROCHEMENT_*`, [`configurer`]) ; aucune n'est un paramètre fiscal ni un numéro de
+/// compte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReglagesRapprochement {
+    /// Lignes au plus de chaque côté d'un pointage (200).
+    pub lignes_max: usize,
+    /// Pointages par page de lecture, par défaut (100) et au plus (500).
+    pub pointages_par_defaut: usize,
+    /// Pointages par page de lecture, au plus.
+    pub pointages_max: usize,
+    /// Lignes de relevé par page de suggestions, par défaut (50) et au plus (200).
+    pub suggestions_par_defaut: usize,
+    /// Lignes de relevé par page de suggestions, au plus.
+    pub suggestions_max: usize,
+    /// Candidats rendus au plus par ligne de relevé (5).
+    pub candidats_par_ligne: usize,
+    /// Lignes d'écriture ouvertes lues au plus comme candidats (20 000 ; au-delà :
+    /// `candidats_tronques`).
+    pub candidats_max: usize,
+    /// Fenêtre de dates des candidats autour des lignes de relevé de la page, en jours (366) :
+    /// pré-filtre de la lecture (au-delà, une ligne d'écriture n'est pas proposée).
+    pub fenetre_candidats_jours: i64,
+    /// Écart de dates au plus d'un candidat « probable » (spec §9.4 : 30 jours).
+    pub jours_probable: i64,
+    /// Écart de montant au plus d'un candidat « possible », en pour cent du résiduel de la ligne
+    /// de relevé (spec §9.4 : 1).
+    pub ecart_possible_pourcent: Decimal,
+    /// Lignes d'écriture par page, par défaut (1 000) et au plus (5 000).
+    pub ecritures_par_defaut: usize,
+    /// Lignes d'écriture par page, au plus.
+    pub ecritures_max: usize,
+}
+
+impl Default for ReglagesRapprochement {
+    fn default() -> Self {
+        Self {
+            lignes_max: 200,
+            pointages_par_defaut: 100,
+            pointages_max: 500,
+            suggestions_par_defaut: 50,
+            suggestions_max: 200,
+            candidats_par_ligne: 5,
+            candidats_max: 20_000,
+            fenetre_candidats_jours: 366,
+            jours_probable: 30,
+            ecart_possible_pourcent: Decimal::ONE,
+            ecritures_par_defaut: 1_000,
+            ecritures_max: 5_000,
+        }
+    }
+}
+
+/// Lit les réglages facultatifs du rapprochement : `SIGMA_RAPPROCHEMENT_JOURS_PROBABLE` (0 à
+/// 366), `SIGMA_RAPPROCHEMENT_ECART_POSSIBLE_POURCENT` (décimal de 0 à 10),
+/// `SIGMA_RAPPROCHEMENT_FENETRE_CANDIDATS_JOURS` (1 à 3 660), `SIGMA_RAPPROCHEMENT_CANDIDATS_MAX`
+/// (1 à 100 000), `SIGMA_RAPPROCHEMENT_LIGNES_MAX` (1 à 1 000).
+///
+/// # Errors
+/// [`ErreurConfiguration::Invalide`] si une valeur est hors bornes ou illisible.
+pub fn configurer(
+    env: &Environnement<'_>,
+    r: &mut ReglagesRapprochement,
+) -> Result<(), ErreurConfiguration> {
+    const ECART: &str = "SIGMA_RAPPROCHEMENT_ECART_POSSIBLE_POURCENT";
+    fn entier(
+        env: &Environnement<'_>,
+        nom: &'static str,
+        bornes: std::ops::RangeInclusive<i64>,
+    ) -> Result<Option<i64>, ErreurConfiguration> {
+        env.facultative(nom)
+            .map(|v| {
+                v.trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| bornes.contains(n))
+                    .ok_or(ErreurConfiguration::Invalide(nom))
+            })
+            .transpose()
+    }
+    let taille = |n: i64, nom| usize::try_from(n).map_err(|_| ErreurConfiguration::Invalide(nom));
+    if let Some(n) = entier(env, "SIGMA_RAPPROCHEMENT_JOURS_PROBABLE", 0..=366)? {
+        r.jours_probable = n;
+    }
+    if let Some(n) = entier(env, "SIGMA_RAPPROCHEMENT_FENETRE_CANDIDATS_JOURS", 1..=3660)? {
+        r.fenetre_candidats_jours = n;
+    }
+    if let Some(n) = entier(env, "SIGMA_RAPPROCHEMENT_CANDIDATS_MAX", 1..=100_000)? {
+        r.candidats_max = taille(n, "SIGMA_RAPPROCHEMENT_CANDIDATS_MAX")?;
+    }
+    if let Some(n) = entier(env, "SIGMA_RAPPROCHEMENT_LIGNES_MAX", 1..=1000)? {
+        r.lignes_max = taille(n, "SIGMA_RAPPROCHEMENT_LIGNES_MAX")?;
+    }
+    if let Some(v) = env.facultative(ECART) {
+        let v = v.trim();
+        let d: Decimal = if v.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            v.parse()
+                .map_err(|_| ErreurConfiguration::Invalide(ECART))?
+        } else {
+            return Err(ErreurConfiguration::Invalide(ECART));
+        };
+        if d > Decimal::TEN {
+            return Err(ErreurConfiguration::Invalide(ECART));
+        }
+        r.ecart_possible_pourcent = d;
+    }
+    Ok(())
+}
 
 /// Rôles admis à pointer et à rompre (comme « Saisir, corriger dans le brouillard », plan C6).
 const ROLES_POINTAGE: &[Role] = &[Role::Administrateur, Role::Valideur, Role::Collaborateur];
@@ -690,8 +787,8 @@ fn montant_signe(
 }
 
 /// Contrôle du corps avant toute lecture : bornes, côtés non vides, lignes distinctes.
-fn controler_corps(c: &CorpsPointage) -> Result<(), ErreurApi> {
-    if c.releve.len() > LIGNES_MAX || c.ecritures.len() > LIGNES_MAX {
+fn controler_corps(c: &CorpsPointage, lignes_max: usize) -> Result<(), ErreurApi> {
+    if c.releve.len() > lignes_max || c.ecritures.len() > lignes_max {
         return Err(validation(MotifValidation::PointageTropDeLignes));
     }
     if c.releve.is_empty() || c.ecritures.is_empty() {
@@ -821,7 +918,7 @@ async fn pointer(
 ) -> Result<Resultat, ErreurApi> {
     sans_parametres(requete)?;
     let c: CorpsPointage = corps(requete.corps)?;
-    controler_corps(&c)?;
+    controler_corps(&c, requete.rapprochement.lignes_max)?;
     let tenue = dossier.contexte().tenue()?;
     let compte = compte_du_chemin(tx, requete).await?;
 
@@ -1063,6 +1160,16 @@ async fn pointer_propositions(
             ignorees.push(ignorer("proposition_non_validee"));
             continue;
         };
+        // Même contrôle que le pointage manuel : une ligne en devise lue autre que celle du
+        // compte n'est pas pointée (devise étrangère hors de L3, ADR 0034 point 1).
+        if charge.releve.get(&p.ligne).is_some_and(|(_, l)| {
+            l.devise
+                .as_deref()
+                .is_some_and(|d| !d.trim().eq_ignore_ascii_case(&compte.devise))
+        }) {
+            ignorees.push(ignorer("devise_differente"));
+            continue;
+        }
         let r = match par_ecriture.get(&ecriture).map(Vec::as_slice) {
             Some([r]) => *r,
             Some([]) | None => {
@@ -1336,7 +1443,11 @@ async fn lister_pointages(
     tx: &mut TransactionTenant,
     requete: &Requete<'_>,
 ) -> Result<Resultat, ErreurApi> {
-    let (apres, limite) = page(requete.parametres, POINTAGES_PAR_DEFAUT, POINTAGES_MAX)?;
+    let (apres, limite) = page(
+        requete.parametres,
+        requete.rapprochement.pointages_par_defaut,
+        requete.rapprochement.pointages_max,
+    )?;
     let apres: i64 = match apres {
         None => 0,
         Some(v) => v
@@ -1425,18 +1536,46 @@ async fn suggerer(
     tx: &mut TransactionTenant,
     requete: &Requete<'_>,
 ) -> Result<Resultat, ErreurApi> {
-    let (apres, limite) = page(requete.parametres, SUGGESTIONS_PAR_DEFAUT, SUGGESTIONS_MAX)?;
+    let (apres, limite) = page(
+        requete.parametres,
+        requete.rapprochement.suggestions_par_defaut,
+        requete.rapprochement.suggestions_max,
+    )?;
     let apres = curseur_suggestions(apres)?;
     let compte = compte_du_chemin(tx, requete).await?;
     let mut lignes =
         base::lignes_releve_ouvertes(tx, compte.id, apres, limite_sql(limite)?).await?;
     let suite = lignes.len() > limite;
     lignes.truncate(limite);
-    let mut candidats =
-        base::lignes_ecriture_ouvertes(tx, &compte.compte, (0, 0), limite_sql(CANDIDATS_LUS_MAX)?)
-            .await?;
-    let tronques = candidats.len() > CANDIDATS_LUS_MAX;
-    candidats.truncate(CANDIDATS_LUS_MAX);
+    let reglages = requete.rapprochement;
+    // Pré-filtre (performance) : candidats datés dans la fenêtre réglable autour des lignes de la
+    // page ; aucune ligne de relevé ouverte : aucun candidat à lire.
+    let fenetre = time::Duration::days(reglages.fenetre_candidats_jours);
+    let bornes = lignes
+        .iter()
+        .map(|l| l.date)
+        .min()
+        .zip(lignes.iter().map(|l| l.date).max())
+        .map(|(debut, fin)| (debut.saturating_sub(fenetre), fin.saturating_add(fenetre)));
+    let mut candidats = match bornes {
+        None => Vec::new(),
+        Some(b) => {
+            base::lignes_ecriture_ouvertes(
+                tx,
+                &compte.compte,
+                (0, 0),
+                Some(b),
+                limite_sql(reglages.candidats_max)?,
+            )
+            .await?
+        }
+    };
+    let tronques = candidats.len() > reglages.candidats_max;
+    candidats.truncate(reglages.candidats_max);
+    let criteres = suggestions::Criteres {
+        jours_probable: reglages.jours_probable,
+        ecart_possible_pourcent: reglages.ecart_possible_pourcent,
+    };
 
     // Tiers, résolus (ADR 0031) : ceux des lignes de relevé et ceux des écritures candidates.
     let ids: Vec<Uuid> = lignes.iter().map(|l| l.id).collect();
@@ -1455,30 +1594,30 @@ async fn suggerer(
         .iter()
         .map(|c| decimal(&c.residuel))
         .collect::<Result<_, _>>()?;
-    let candidats_purs: Vec<suggestions::Candidat<'_>> = candidats
+    // Textes normalisés une seule fois par candidat (et une fois par ligne de relevé).
+    let candidats_purs: Vec<suggestions::Candidat> = candidats
         .iter()
         .zip(&residuels)
-        .map(
-            |(c, r): (&LigneEcritureLue, &Decimal)| suggestions::Candidat {
-                numero: &c.numero,
-                libelle: &c.libelle,
-                date: c.date,
-                residuel: *r,
-                tiers: resoudre(c.tiers),
-            },
-        )
+        .map(|(c, r): (&LigneEcritureLue, &Decimal)| {
+            suggestions::Candidat::nouveau(&c.numero, &c.libelle, c.date, *r, resoudre(c.tiers))
+        })
         .collect();
     let mut vues = Vec::with_capacity(lignes.len());
     for l in &lignes {
         let tiers = resoudre(tiers_lignes.get(&l.id).copied());
-        let regardee = suggestions::Regardee {
-            libelle: &l.libelle,
-            reference: l.reference.as_deref(),
-            date: l.date,
-            residuel: decimal(&l.residuel)?,
+        let regardee = suggestions::Regardee::nouvelle(
+            &l.libelle,
+            l.reference.as_deref(),
+            l.date,
+            decimal(&l.residuel)?,
             tiers,
-        };
-        let s = suggestions::suggerer(&regardee, &candidats_purs, CANDIDATS_PAR_LIGNE);
+        );
+        let s = suggestions::suggerer(
+            &regardee,
+            &candidats_purs,
+            &criteres,
+            reglages.candidats_par_ligne,
+        );
         let niveau = s
             .first()
             .map_or(suggestions::A_JUSTIFIER, |x| x.niveau.code());
@@ -1554,7 +1693,11 @@ async fn lignes_ecriture(
     tx: &mut TransactionTenant,
     requete: &Requete<'_>,
 ) -> Result<Resultat, ErreurApi> {
-    let (apres, limite) = page(requete.parametres, ECRITURES_PAR_DEFAUT, ECRITURES_MAX)?;
+    let (apres, limite) = page(
+        requete.parametres,
+        requete.rapprochement.ecritures_par_defaut,
+        requete.rapprochement.ecritures_max,
+    )?;
     let apres: (i64, i16) = match apres {
         None => (0, 0),
         Some(v) => {
@@ -1569,7 +1712,8 @@ async fn lignes_ecriture(
     };
     let compte = compte_du_chemin(tx, requete).await?;
     let mut lues =
-        base::lignes_ecriture_ouvertes(tx, &compte.compte, apres, limite_sql(limite)?).await?;
+        base::lignes_ecriture_ouvertes(tx, &compte.compte, apres, None, limite_sql(limite)?)
+            .await?;
     let suite = lues.len() > limite;
     lues.truncate(limite);
     let suivant = if suite {
@@ -1680,46 +1824,61 @@ mod tests {
             montant: None,
         };
         assert!(
-            controler_corps(&CorpsPointage {
-                releve: vec![r()],
-                ecritures: vec![e(1)],
-            })
+            controler_corps(
+                &CorpsPointage {
+                    releve: vec![r()],
+                    ecritures: vec![e(1)],
+                },
+                200
+            )
             .is_ok()
         );
         assert_eq!(
-            controler_corps(&CorpsPointage {
-                releve: vec![],
-                ecritures: vec![e(1)],
-            }),
+            controler_corps(
+                &CorpsPointage {
+                    releve: vec![],
+                    ecritures: vec![e(1)],
+                },
+                200
+            ),
             Err(validation(MotifValidation::PointageSelectionVide))
         );
         assert_eq!(
-            controler_corps(&CorpsPointage {
-                releve: (0..=LIGNES_MAX).map(|_| r()).collect(),
-                ecritures: vec![e(1)],
-            }),
+            controler_corps(
+                &CorpsPointage {
+                    releve: (0..=200).map(|_| r()).collect(),
+                    ecritures: vec![e(1)],
+                },
+                200
+            ),
             Err(validation(MotifValidation::PointageTropDeLignes))
         );
         let x = r();
         assert_eq!(
-            controler_corps(&CorpsPointage {
-                releve: vec![
-                    CorpsLienReleve {
-                        ligne: x.ligne,
-                        montant: None
-                    },
-                    x
-                ],
-                ecritures: vec![e(1)],
-            }),
+            controler_corps(
+                &CorpsPointage {
+                    releve: vec![
+                        CorpsLienReleve {
+                            ligne: x.ligne,
+                            montant: None
+                        },
+                        x
+                    ],
+                    ecritures: vec![e(1)],
+                },
+                200
+            ),
             Err(validation(MotifValidation::PointageLigneEnDouble))
         );
         for position in [0, u16::MAX] {
             assert_eq!(
-                controler_corps(&CorpsPointage {
-                    releve: vec![r()],
-                    ecritures: vec![e(position)],
-                }),
+                controler_corps(
+                    &CorpsPointage {
+                        releve: vec![r()],
+                        ecritures: vec![e(position)],
+                    },
+                    200
+                ),
                 Err(ErreurApi::RequeteInvalide)
             );
         }

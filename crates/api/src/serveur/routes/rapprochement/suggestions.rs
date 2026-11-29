@@ -29,8 +29,25 @@ use rust_decimal::Decimal;
 use time::Date;
 use uuid::Uuid;
 
-/// Écart de dates au plus d'un candidat probable (spec §9.4 : « date ± 30 jours »).
-pub(super) const JOURS_PROBABLE: i64 = 30;
+/// Critères réglables (spec §9.4 : « date ± 30 jours », « montant ± 1 % » ; réglages d'instance,
+/// [`super::ReglagesRapprochement`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Criteres {
+    /// Écart de dates au plus d'un candidat probable, en jours.
+    pub(super) jours_probable: i64,
+    /// Écart de montant au plus d'un candidat possible, en pour cent du résiduel de la ligne.
+    pub(super) ecart_possible_pourcent: Decimal,
+}
+
+#[cfg(test)]
+impl Default for Criteres {
+    fn default() -> Self {
+        Self {
+            jours_probable: 30,
+            ecart_possible_pourcent: Decimal::ONE,
+        }
+    }
+}
 
 /// Niveau d'une suggestion (spec §9.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,26 +73,68 @@ impl Niveau {
 /// Code d'une ligne sans candidat (spec §9.4, point 4).
 pub(super) const A_JUSTIFIER: &str = "a_justifier";
 
-/// Ligne de relevé regardée.
-#[derive(Debug, Clone)]
-pub(super) struct Regardee<'a> {
-    pub(super) libelle: &'a str,
-    pub(super) reference: Option<&'a str>,
-    pub(super) date: Date,
-    pub(super) residuel: Decimal,
-    /// Tiers résolu, s'il est connu.
-    pub(super) tiers: Option<Uuid>,
+/// Texte comparé sans casse ni espaces de bord, **normalisé une seule fois** (à la construction
+/// d'une ligne ou d'un candidat), jamais à chaque paire comparée.
+fn normaliser(texte: &str) -> String {
+    texte.trim().to_lowercase()
 }
 
-/// Ligne d'écriture candidate.
+/// Ligne de relevé regardée (textes normalisés).
 #[derive(Debug, Clone)]
-pub(super) struct Candidat<'a> {
-    pub(super) numero: &'a str,
-    pub(super) libelle: &'a str,
-    pub(super) date: Date,
-    pub(super) residuel: Decimal,
+pub(super) struct Regardee {
+    libelle: String,
+    reference: Option<String>,
+    date: Date,
+    residuel: Decimal,
+    /// Tiers résolu, s'il est connu.
+    tiers: Option<Uuid>,
+}
+
+impl Regardee {
+    pub(super) fn nouvelle(
+        libelle: &str,
+        reference: Option<&str>,
+        date: Date,
+        residuel: Decimal,
+        tiers: Option<Uuid>,
+    ) -> Self {
+        Self {
+            libelle: normaliser(libelle),
+            reference: reference.map(normaliser).filter(|r| !r.is_empty()),
+            date,
+            residuel,
+            tiers,
+        }
+    }
+}
+
+/// Ligne d'écriture candidate (textes normalisés).
+#[derive(Debug, Clone)]
+pub(super) struct Candidat {
+    numero: String,
+    libelle: String,
+    date: Date,
+    residuel: Decimal,
     /// Tiers résolu de l'écriture, s'il est unique.
-    pub(super) tiers: Option<Uuid>,
+    tiers: Option<Uuid>,
+}
+
+impl Candidat {
+    pub(super) fn nouveau(
+        numero: &str,
+        libelle: &str,
+        date: Date,
+        residuel: Decimal,
+        tiers: Option<Uuid>,
+    ) -> Self {
+        Self {
+            numero: normaliser(numero),
+            libelle: normaliser(libelle),
+            date,
+            residuel,
+            tiers,
+        }
+    }
 }
 
 /// Suggestion : indice du candidat, niveau et montant proposé (signé).
@@ -86,18 +145,22 @@ pub(super) struct Suggestion {
     pub(super) montant: Decimal,
 }
 
+/// `motif` (normalisé) figure dans `texte` (normalisé) ; un motif vide ne figure nulle part.
 fn contient(texte: &str, motif: &str) -> bool {
-    let motif = motif.trim();
-    !motif.is_empty() && texte.to_lowercase().contains(&motif.to_lowercase())
+    !motif.is_empty() && texte.contains(motif)
 }
 
-fn reference_trouvee(l: &Regardee<'_>, c: &Candidat<'_>) -> bool {
-    contient(l.libelle, c.numero)
-        || l.reference.is_some_and(|r| contient(r, c.numero))
-        || l.reference.is_some_and(|r| contient(c.libelle, r))
+fn reference_trouvee(l: &Regardee, c: &Candidat) -> bool {
+    contient(&l.libelle, &c.numero)
+        || l.reference
+            .as_deref()
+            .is_some_and(|r| contient(r, &c.numero))
+        || l.reference
+            .as_deref()
+            .is_some_and(|r| contient(&c.libelle, r))
 }
 
-fn meme_tiers(l: &Regardee<'_>, c: &Candidat<'_>) -> bool {
+fn meme_tiers(l: &Regardee, c: &Candidat) -> bool {
     l.tiers.is_none() || l.tiers == c.tiers
 }
 
@@ -107,7 +170,7 @@ fn ecart_jours(a: Date, b: Date) -> i64 {
 
 /// Niveau d'un candidat sans la règle d'unicité du niveau « certain » : `Some(Certain)` signifie
 /// « référence trouvée ».
-fn niveau_brut(l: &Regardee<'_>, c: &Candidat<'_>) -> Option<Niveau> {
+fn niveau_brut(l: &Regardee, c: &Candidat, k: &Criteres) -> Option<Niveau> {
     if l.residuel.is_zero()
         || c.residuel.is_zero()
         || l.residuel.is_sign_negative() != c.residuel.is_sign_negative()
@@ -118,38 +181,41 @@ fn niveau_brut(l: &Regardee<'_>, c: &Candidat<'_>) -> Option<Niveau> {
     if reference_trouvee(l, c) {
         return Some(Niveau::Certain);
     }
-    if c.residuel == l.residuel && ecart_jours(l.date, c.date) <= JOURS_PROBABLE {
+    if c.residuel == l.residuel && ecart_jours(l.date, c.date) <= k.jours_probable {
         return Some(Niveau::Probable);
     }
-    // ± 1 % du résiduel de la ligne de relevé, en décimal exact : 100 × |écart| ≤ |résiduel|.
+    // ± p % du résiduel de la ligne de relevé, en décimal exact : 100 × |écart| ≤ p × |résiduel|.
     let ecart = (c.residuel - l.residuel).abs();
-    if ecart.checked_mul(Decimal::ONE_HUNDRED)? <= l.residuel.abs() {
+    if ecart.checked_mul(Decimal::ONE_HUNDRED)?
+        <= l.residuel.abs().checked_mul(k.ecart_possible_pourcent)?
+    {
         return Some(Niveau::Possible);
     }
     None
 }
 
 /// Niveau quand la référence n'est pas retenue (candidat « certain » non unique).
-fn niveau_sans_reference(l: &Regardee<'_>, c: &Candidat<'_>) -> Option<Niveau> {
+fn niveau_sans_reference(l: &Regardee, c: &Candidat, k: &Criteres) -> Option<Niveau> {
     let sans = Candidat {
-        numero: "",
-        libelle: "",
+        numero: String::new(),
+        libelle: String::new(),
         ..c.clone()
     };
     let l = Regardee {
         reference: None,
         ..l.clone()
     };
-    niveau_brut(&l, &sans)
+    niveau_brut(&l, &sans, k)
 }
 
 /// Suggestions pour la ligne `l` parmi `candidats`, `max` au plus, dans l'ordre de présentation.
 pub(super) fn suggerer(
-    l: &Regardee<'_>,
-    candidats: &[Candidat<'_>],
+    l: &Regardee,
+    candidats: &[Candidat],
+    k: &Criteres,
     max: usize,
 ) -> Vec<Suggestion> {
-    let bruts: Vec<Option<Niveau>> = candidats.iter().map(|c| niveau_brut(l, c)).collect();
+    let bruts: Vec<Option<Niveau>> = candidats.iter().map(|c| niveau_brut(l, c, k)).collect();
     let certains = bruts
         .iter()
         .filter(|n| **n == Some(Niveau::Certain))
@@ -159,7 +225,7 @@ pub(super) fn suggerer(
         .enumerate()
         .filter_map(|(i, n)| match n {
             Some(Niveau::Certain) if certains == 1 => Some((i, Niveau::Certain)),
-            Some(Niveau::Certain) => niveau_sans_reference(l, &candidats[i]).map(|n| (i, n)),
+            Some(Niveau::Certain) => niveau_sans_reference(l, &candidats[i], k).map(|n| (i, n)),
             Some(n) => Some((i, *n)),
             None => None,
         })
@@ -199,24 +265,18 @@ mod tests {
         s.parse().unwrap()
     }
 
-    fn ligne<'a>(libelle: &'a str, reference: Option<&'a str>, montant: &str) -> Regardee<'a> {
-        Regardee {
-            libelle,
-            reference,
-            date: date!(2026 - 03 - 10),
-            residuel: d(montant),
-            tiers: None,
-        }
+    fn ligne(libelle: &str, reference: Option<&str>, montant: &str) -> Regardee {
+        Regardee::nouvelle(libelle, reference, date!(2026 - 03 - 10), d(montant), None)
     }
 
-    fn candidat<'a>(numero: &'a str, libelle: &'a str, montant: &str, jour: u8) -> Candidat<'a> {
-        Candidat {
+    fn candidat(numero: &str, libelle: &str, montant: &str, jour: u8) -> Candidat {
+        Candidat::nouveau(
             numero,
             libelle,
-            date: date!(2026 - 03 - 01).replace_day(jour).unwrap(),
-            residuel: d(montant),
-            tiers: None,
-        }
+            date!(2026 - 03 - 01).replace_day(jour).unwrap(),
+            d(montant),
+            None,
+        )
     }
 
     fn niveaux(s: &[Suggestion]) -> Vec<(usize, &'static str)> {
@@ -234,19 +294,19 @@ mod tests {
         // Le numéro dans le libellé : certain (même avec 1 % d'écart) ; le montant égal à ± 30
         // jours : probable ; le signe contraire n'est jamais candidat.
         assert_eq!(
-            niveaux(&suggerer(&l, &c, 5)),
+            niveaux(&suggerer(&l, &c, &Criteres::default(), 5)),
             vec![(0, "certain"), (1, "probable")]
         );
         // Deux références trouvées : aucune n'est certaine ; elles retombent sur le montant.
         let l = ligne("BQ1-2026-000012 BQ1-2026-000013", None, "1000");
         assert_eq!(
-            niveaux(&suggerer(&l, &c, 5)),
+            niveaux(&suggerer(&l, &c, &Criteres::default(), 5)),
             vec![(1, "probable"), (0, "possible")]
         );
         // Référence de la ligne dans le libellé de l'écriture (sens d'OCA), sans casse.
         let l = ligne("VIREMENT", Some("fac-77"), "250");
         let c = [candidat("OD-2026-000001", "Règlement FAC-77", "100", 2)];
-        let s = suggerer(&l, &c, 5);
+        let s = suggerer(&l, &c, &Criteres::default(), 5);
         assert_eq!(niveaux(&s), vec![(0, "certain")]);
         // Montant proposé : le plus petit des résiduels (pointage partiel).
         assert_eq!(s[0].montant, d("100"));
@@ -264,16 +324,38 @@ mod tests {
         ];
         let mut lointain = c[0].clone();
         lointain.date = date!(2026 - 02 - 28);
-        let s = suggerer(&l, &c, 5);
+        let s = suggerer(&l, &c, &Criteres::default(), 5);
         assert_eq!(
             niveaux(&s),
             vec![(0, "probable"), (1, "probable"), (2, "possible")]
         );
         // Au-delà de 30 jours, le même montant n'est que possible (écart nul ≤ 1 %).
-        let s = suggerer(&l, &[lointain], 5);
+        let s = suggerer(&l, &[lointain], &Criteres::default(), 5);
         assert_eq!(niveaux(&s), vec![(0, "possible")]);
         // Borne du nombre de suggestions.
-        assert_eq!(suggerer(&l, &c, 1).len(), 1);
+        assert_eq!(suggerer(&l, &c, &Criteres::default(), 1).len(), 1);
+    }
+
+    #[test]
+    fn criteres_reglables_par_l_instance() {
+        let l = ligne("Remise", None, "-500");
+        let c = [
+            candidat("A-1", "", "-490", 2),
+            candidat("A-2", "", "-500", 1),
+        ];
+        // Par défaut (spec §9.4) : 2 % d'écart n'est pas « possible » ; 9 jours restent « probable ».
+        assert_eq!(
+            niveaux(&suggerer(&l, &c, &Criteres::default(), 5)),
+            vec![(1, "probable")]
+        );
+        let large = Criteres {
+            jours_probable: 3,
+            ecart_possible_pourcent: Decimal::TWO,
+        };
+        assert_eq!(
+            niveaux(&suggerer(&l, &c, &large, 5)),
+            vec![(0, "possible"), (1, "possible")]
+        );
     }
 
     #[test]
@@ -281,24 +363,52 @@ mod tests {
         let t = Uuid::new_v4();
         let mut c = candidat("X", "", "10", 10);
         let l = ligne("", None, "10");
-        assert_eq!(suggerer(&l, std::slice::from_ref(&c), 5).len(), 1);
+        assert_eq!(
+            suggerer(&l, std::slice::from_ref(&c), &Criteres::default(), 5).len(),
+            1
+        );
         let l = Regardee {
             tiers: Some(t),
             ..ligne("", None, "10")
         };
-        assert_eq!(suggerer(&l, std::slice::from_ref(&c), 5).len(), 0);
+        assert_eq!(
+            suggerer(&l, std::slice::from_ref(&c), &Criteres::default(), 5).len(),
+            0
+        );
         c.tiers = Some(t);
-        assert_eq!(suggerer(&l, std::slice::from_ref(&c), 5).len(), 1);
+        assert_eq!(
+            suggerer(&l, std::slice::from_ref(&c), &Criteres::default(), 5).len(),
+            1
+        );
         c.tiers = Some(Uuid::new_v4());
-        assert_eq!(suggerer(&l, std::slice::from_ref(&c), 5).len(), 0);
+        assert_eq!(
+            suggerer(&l, std::slice::from_ref(&c), &Criteres::default(), 5).len(),
+            0
+        );
     }
 
     #[test]
     fn rien_a_suggerer() {
         let l = ligne("Frais", None, "-5");
-        assert_eq!(suggerer(&l, &[candidat("OD-1", "", "-7", 10)], 5), []);
-        assert_eq!(suggerer(&l, &[], 5), []);
+        assert_eq!(
+            suggerer(
+                &l,
+                &[candidat("OD-1", "", "-7", 10)],
+                &Criteres::default(),
+                5
+            ),
+            []
+        );
+        assert_eq!(suggerer(&l, &[], &Criteres::default(), 5), []);
         let nul = ligne("", None, "0");
-        assert_eq!(suggerer(&nul, &[candidat("OD-1", "", "0", 10)], 5), []);
+        assert_eq!(
+            suggerer(
+                &nul,
+                &[candidat("OD-1", "", "0", 10)],
+                &Criteres::default(),
+                5
+            ),
+            []
+        );
     }
 }

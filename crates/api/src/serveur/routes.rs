@@ -401,6 +401,8 @@ pub struct Requete<'a> {
     pub releves: &'a releves::ReglagesReleves,
     /// Limites du lettrage automatique (L3-19, réglage d'instance).
     pub lettrage: &'a lettrage::ReglagesLettrage,
+    /// Bornes et critères du rapprochement bancaire (L3-23, réglage d'instance).
+    pub rapprochement: &'a rapprochement::ReglagesRapprochement,
 }
 
 impl Requete<'_> {

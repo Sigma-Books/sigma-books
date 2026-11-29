@@ -236,7 +236,8 @@ pub struct LigneEcritureLue {
 }
 
 /// Lignes d'écriture validées du compte `numero` dont le résiduel n'est pas nul, par rang de
-/// chaîne puis position, strictement après `apres`, `limite` au plus.
+/// chaîne puis position, strictement après `apres`, datées entre les bornes `dates` si elles sont
+/// données (pré-filtre par l'index des dates, avant le calcul des résiduels), `limite` au plus.
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
@@ -244,6 +245,7 @@ pub async fn lignes_ecriture_ouvertes(
     tx: &mut TransactionTenant,
     numero: &str,
     apres: (i64, i16),
+    dates: Option<(Date, Date)>,
     limite: i64,
 ) -> Result<Vec<LigneEcritureLue>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
@@ -274,7 +276,8 @@ pub async fn lignes_ecriture_ouvertes(
                        ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id
                       AND e.id = l.ecriture_id
                     WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.compte_numero = $3
-                      AND (e.rang, l.position) > ($4, $5)) x
+                      AND (e.rang, l.position) > ($4, $5)
+                      AND ($7::date IS NULL OR e.date_comptable BETWEEN $7 AND $8)) x
             WHERE x.residuel <> 0
             ORDER BY x.rang, x.position
             LIMIT $6"#,
@@ -284,6 +287,8 @@ pub async fn lignes_ecriture_ouvertes(
         apres.0,
         apres.1,
         limite,
+        dates.map(|d| d.0),
+        dates.map(|d| d.1),
     )
     .fetch_all(tx.connexion())
     .await?;
