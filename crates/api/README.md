@@ -584,7 +584,7 @@ Code : `src/contexte_dossier.rs` (pur : valeurs par défaut du pays, contrôles,
 
 - **Création** (`POST …/dossiers`) : `pays` obligatoire (ISO 3166-1, États du pack) ; facultatifs `devise` (ISO 4217, table du pack ; défaut : celle du pays), `fuseau` (IANA, table du pack), `langue` (BCP 47), `forme_juridique` (1 à 100 caractères), `identifiants_legaux` (`[{"type","valeur"}]`, 10 au plus, un par type, type du pays, valeur de 1 à 64 caractères, aucun format imposé). Refus 422 : `pays_inconnu`, `devise_tenue_inconnue`, `fuseau_inconnu`, `contexte_dossier_invalide`. Les décimales de la devise de tenue sont **copiées** du pack à la création ; pays et devise (donc échelle) se figent à la première écriture validée.
 - **Modification** (`POST …/dossiers/{dossier}/contexte`, action Cedar `ModifierContexteDossier` : administrateur du cabinet) : champs absents conservés, `"forme_juridique":null` l'efface. Fuseau, langue, forme juridique : à tout moment. **Pays et devise de tenue** : session fraîche (403 sinon), et seulement tant que le dossier n'a ni écriture validée (409 `dossier_deja_ecritures`) ni brouillon (409 `dossier_brouillard_non_vide`) ; l'échelle suit le pack ; un changement de pays exige que les identifiants légaux inscrits restent admis (422). `identifiants_legaux` (liste complète) **remplace** les identifiants tant qu'aucune écriture validée n'existe (409 `dossier_deja_ecritures` ensuite) ; avec un changement de pays, la liste (fournie ou existante) doit rester admise par le nouveau pays (422). Verrous : tête de chaîne, puis ligne du dossier en `FOR NO KEY UPDATE` (jamais `FOR UPDATE` : les clés étrangères prennent `KEY SHARE` sur cette ligne), qui attend les saisies de brouillon en cours (elles tiennent `FOR SHARE` sur la même ligne jusqu'à leur validation en base) ; chaque brouillon porte la devise et l'échelle de sa saisie, et la validation refuse un brouillon d'une autre devise de tenue (409 `brouillon_devise_tenue_perimee`, dans les deux sens) ; la validation relit la devise après le verrou de la tête (409 `contexte_dossier_modifie`) ; déclencheur `dossier_contexte_fige` en seconde barrière ; trace d'audit au journal du dossier.
-- **Lecture** (`GET …/dossiers[/{dossier}]`, création) : `id`, `nom`, `pays`, `devise`, `decimales`, `fuseau`, `langue`, `forme_juridique`, et `identifiants_legaux` (lecture d'un dossier et création, pas la liste). `GET /api/cabinets/{cabinet}/pays` rend le pack (action Cedar `CreerDossier`).
+- **Lecture** (`GET …/dossiers[/{dossier}]`, création) : `id`, `nom`, `pays`, `devise`, `decimales`, `fuseau`, `langue`, `forme_juridique`, et `identifiants_legaux` (lecture d'un dossier et création, pas la liste). `GET /api/cabinets/{cabinet}/pays` rend le pack, types d'identifiants bancaires des tiers compris (`identifiants_bancaires`), à tout rôle du cabinet (action Cedar `AccederCabinet` : données publiques du produit, aucune donnée d'un dossier ; la fiche d'un tiers en lit les types d'identifiants).
 - **Devise de tenue** : passée à `compta-core` (`DeviseTenue`, via `Contexte::tenue` et les lignes) ; la saisie refuse plus de décimales que l'échelle (422 `montant_echelle_devise_tenue`), la validation aussi (`validation_montant_echelle_devise_tenue`) ; la relecture n'impose aucune échelle. Dossier XOF : formats canoniques v1 à v3 et export v3 ou v4 comme avant ; autre devise : écriture v4 et export v5 (`docs/integrite/format-v5.md`).
 - **Date du jour** (validation, lot, contre-passation, alertes, ouverture d'un dossier) : celle du fuseau du dossier, jamais celle d'UTC.
 - **Tests** : `tests/contexte_dossier.rs` (dossiers XOF, XAF et CDF de bout en bout, isolation entre cabinets).
@@ -877,7 +877,7 @@ d'opération** persisté, `imputer`, `rompre`).
 |---|---|
 | `POST …/lettrage/lettrages` : `{"lignes":[{"ecriture":…,"position":…},…],"proposition"?:true}` | `Lettrer` |
 | `POST …/lettrage/lettrages/{lettrage}/rupture` : `{"motif":…}` | `Delettrer` |
-| `GET …/lettrage/tiers/{tiers}`, `GET …/lettrage/comptes/{compte}` `[?apres=<rang>-<position>&limite=<1…5000>]` : lignes (page de 1 000 par défaut, curseur `suivant`), résiduels, lettres, lettrages et ruptures | `ConsulterEditionsTiers` |
+| `GET …/lettrage/tiers/{tiers}`, `GET …/lettrage/comptes/{compte}` `[?apres=<rang>-<position>&limite=<1…5000>&ouvertes=true\|false]` : lignes (page de 1 000 par défaut, curseur `suivant` ; `ouvertes=true` : résiduel non nul seulement, filtré en SQL par l'agrégat de `residuels`), chacune avec le `libelle` de son écriture et son `echeance` effective au jour du dossier (`null` sans tiers), résiduels, lettres, lettrages et ruptures | `ConsulterEditionsTiers` |
 
 ### Lettrage automatique (L3-19, PR 9b ; ADR 0032 point 7)
 
@@ -1017,8 +1017,16 @@ Code : `src/serveur/routes/tiers.rs` (routes, contrôles de forme, différences,
 profondeur).
 
 - `GET …/tiers` (`ConsulterTiers`, quatre rôles) : liste paginée (`apres`, `limite` ≤ 200), triée
-  par nom ; `GET …/tiers/{tiers}` : fiche (en-tête, identifiants, adresses, contacts,
-  `avertissements`), **sans** coordonnées bancaires.
+  par nom ; filtres facultatifs `q` (texte encodé en URL, 1 à 200 caractères sans caractère de
+  contrôle ni de format, cherché sans casse comme sous-chaîne littérale dans le **code ou le nom**
+  seulement), `actif` (`true`, `false`), `type` ; requête paramétrée, curseur conservé.
+  `GET …/tiers/{tiers}` : fiche (en-tête, identifiants, adresses, contacts, `avertissements`,
+  `fusion` `{id, cible}` si le tiers est la source d'une fusion non rompue, `sources_fusion`,
+  `anonymisation` : étapes faites), **sans** coordonnées bancaires.
+- `GET …/comptes` (référentiel) : chaque compte dit s'il est `lettrable` (marque `lettrable` de
+  `syscohada`, prédicat des routes du lettrage) et, s'il est collectif, ses `types_tiers` admis
+  (marque `tiers` du référentiel copié ; vide sinon) : la fiche n'offre que les comptes qui
+  admettent le type choisi.
 - `POST …/tiers` (`CreerTiers` : administrateur, valideur, collaborateur) : `nom`, `type`, `compte_collectif`
   (contrôle croisé du référentiel, comme en L2 : 400), `code` facultatif (`A-Z 0-9 . _ -`, 1 à 20 ;
   tiré d'office `T` et six chiffres ; unique : 409 `tiers_code_deja_utilise` ; suite épuisée par un
@@ -1071,6 +1079,10 @@ et déclencheur `tiers_fusion_motif_efface` ; anonymisation complète, VP17). Ac
   base). Avertissements non bloquants, comme Tryton : `noms_differents`,
   `identifiants_differents` (par type). Verrous `FOR UPDATE` des deux tiers par identifiant
   croissant (un lettrage prend leur ligne `FOR SHARE`).
+- `GET …/tiers/{source}/fusion/apercu?cible=<uuid>` (`ApercevoirFusionTiers` : administrateur,
+  sans session fraîche) : **aperçu sans effet** (ni verrou, ni écriture, ni trace) des
+  avertissements que la fusion rendrait, avant l'action (Tryton `party/party.py:1191-1225`) ;
+  mêmes refus que la fusion (400, 404, 409 `fusion_chainee`).
 - `POST …/tiers/{source}/fusion/rupture` `{motif}` : ligne de rupture ; aucune fusion non rompue :
   409 `aucun_changement` ; un lettrage non rompu lie des lignes de la source à celles d'un autre
   tiers (la cible ou une autre source de la même cible) : 409 `fusion_non_rompable`. La source
@@ -1126,6 +1138,11 @@ Code : `src/serveur/routes/echeancier.rs` (routes, modèles d'usage, conversions
   initiale, révisions, échéance effective à `au` (défaut : jour du dossier ; repli sur la date
   comptable), résiduel, `statut` (`ouverte`, `partiellement_reglee`, `soldee`) et `situation`
   (`a_echoir`, `echue` avec `retard_jours`, `soldee`), calculés.
+- **Échéancier d'un tiers** `GET …/echeances/tiers/{tiers}[?au=&ouvertes=true|false&apres=<rang>-<position>&limite=<1…1000>]` :
+  lignes validées du tiers **et des sources de ses fusions non rompues** (tiers résolu), dans
+  l'ordre de la chaîne (curseur `suivant`, page de 200 par défaut), chacune avec son écriture
+  (`ecriture`, `numero`, `date_comptable`, `libelle`) et les mêmes champs calculés que
+  l'échéancier d'une écriture ; `ouvertes=true` : résiduel non nul seulement.
 - **Révision** `POST …/echeances/{ecriture}/revisions` `{position, nouvelle_echeance, motif}` :
   ajout seul (`echeance_report`, rang suivant), motif obligatoire de 400 octets au plus sans
   caractère de contrôle ni de format (422 `echeance_motif_invalide`), ligne sans tiers : 422
@@ -1144,7 +1161,7 @@ Code : `src/serveur/routes/echeancier.rs` (routes, modèles d'usage, conversions
 | `GET …/conditions-reglement`, `GET …/conditions-reglement/{condition}` | `ConsulterTiers` |
 | `POST …/conditions-reglement`, `POST …/conditions-reglement/{condition}/modification` | `ParametrerConditionsReglement` |
 | `GET …/conditions-reglement/{condition}/echeances` (assistant) | `SaisirBrouillard` |
-| `GET …/echeances/{ecriture}` | `ConsulterEditionsTiers` |
+| `GET …/echeances/{ecriture}`, `GET …/echeances/tiers/{tiers}` | `ConsulterEditionsTiers` |
 | `POST …/echeances/{ecriture}/revisions` | `ReviserEcheance` |
 
 ## Paramètres fiscaux par pays (ADR 0030)
