@@ -543,7 +543,6 @@ export const MOTIFS_TIERS = [
 	['tiers_code_deja_utilise', 409],
 	['tiers_code_tirage_impossible', 409],
 	['fusion_chainee', 409],
-	['fusion_incompatible', 409],
 	['fusion_non_rompable', 409],
 	['tiers_non_archive', 409],
 	['tiers_solde_non_nul', 409],
