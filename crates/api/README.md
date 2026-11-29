@@ -762,6 +762,8 @@ Code : `src/serveur/routes/releves/{import,regles,propositions}.rs` (cas d'usage
   doublon : 422 `releve_confirmation_invalide`.
 - **Soldes** : déclarés (les deux) ou lus sur toutes les lignes, contrôlés (422
   `releve_soldes_incoherents`, avec la ligne pour un solde lu) ; inconnus : aucun contrôle.
+  Sens du fichier déduit des soldes lus, sinon des dates ; s'il reste indéterminable, soldes lus
+  non retenus et avertissement `releve_soldes_ambigus` (ADR 0034, précision du 2026-11-29).
   Rupture avec le relevé précédent du compte : avertissement `releve_rupture_solde`.
 - **Verrous** (ordre de l'ADR 0032 point 8) : import : compte de trésorerie `FOR SHARE` (rang 3),
   pièce `FOR SHARE` (rang 4 : écart concurrent vu), `compteur_pointage` `FOR UPDATE` (rang 8)
