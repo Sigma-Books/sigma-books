@@ -65,6 +65,11 @@
 			<a href={resolve(`editions/?cabinet=${membre.id}&dossier=${dossier.id}`)}>Éditions</a>
 		</li>
 		<li>
+			<a href={resolve(`editions-tiers/?cabinet=${membre.id}&dossier=${dossier.id}`)}>
+				Éditions de tiers
+			</a>
+		</li>
+		<li>
 			<a href={resolve(`tiers/?cabinet=${membre.id}&dossier=${dossier.id}`)}>Tiers</a>
 		</li>
 		<li>

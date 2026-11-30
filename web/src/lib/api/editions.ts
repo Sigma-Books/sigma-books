@@ -300,8 +300,9 @@ export const FILTRE_VIDE: FiltreEdition = {
 /** Nombre maximal d'éléments d'une liste de filtre (`LISTE_MAX` du serveur). */
 export const LISTE_MAX = 50;
 
-const MOTIF_COMPTE = /^[1-9][0-9A-Za-z-]{0,31}$/;
-const MOTIF_EXERCICE = /^\d{4}$/;
+/** Forme d'un numéro de compte et d'un code d'exercice (confort : le serveur valide). */
+export const MOTIF_COMPTE = /^[1-9][0-9A-Za-z-]{0,31}$/;
+export const MOTIF_EXERCICE = /^\d{4}$/;
 
 /** Éléments d'une liste saisie (virgules et espaces), sans doublon, dans l'ordre. */
 export function lireListe(saisie: string): string[] {

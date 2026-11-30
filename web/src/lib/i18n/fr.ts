@@ -575,7 +575,55 @@ export const fr = {
 	'saisie.motif.tiers_brouillon_en_cours':
 		'Anonymisation refusée : un brouillon cite encore ce tiers (ou un tiers fusionné dans lui). Validez-le ou supprimez-le d’abord.',
 	'saisie.motif.anonymisation_delai_non_ecoule':
-		'Anonymisation complète refusée : la durée de conservation depuis la dernière écriture du tiers n’est pas écoulée.'
+		'Anonymisation complète refusée : la durée de conservation depuis la dernière écriture du tiers n’est pas écoulée.',
+
+	// Éditions de tiers (balance âgée, grand livre et balance auxiliaires, relevé de compte).
+	'edition_tiers.nature.balance-agee': 'Balance âgée',
+	'edition_tiers.nature.grand-livre': 'Grand livre auxiliaire',
+	'edition_tiers.nature.balance': 'Balance auxiliaire',
+	'edition_tiers.nature.releve': 'Relevé de compte d’un tiers',
+	'edition_tiers.contenu.activite': 'Activité de la période',
+	'edition_tiers.contenu.ouvertes': 'Lignes ouvertes à une date',
+	'edition_tiers.tranche.non_echu': 'Non échu',
+	'edition_tiers.tranche.bornee': '{de} à {a} jours',
+	'edition_tiers.tranche.au_dela': 'Plus de {borne} jours',
+	'edition_tiers.statut.ouverte': 'Ouverte',
+	'edition_tiers.statut.partiellement_reglee': 'Partiellement réglée',
+	'edition_tiers.statut.soldee': 'Soldée',
+	'edition_tiers.lettre_posterieure': '{lettre} (lettrage postérieur à la date)',
+	'edition_tiers.legende_posterieure':
+		'* Lettrage dont une ligne est postérieure à la date de l’édition : il ne solde pas la ligne à cette date.',
+	'edition_tiers.provisoire': 'provisoire',
+	'edition_tiers.tiers_inconnu': 'Tiers {ref}',
+	'edition_tiers.avertissement.lettrage_hors_perimetre':
+		'{nombre} lien(s) de lettrage rattachent une ligne de cette édition à une ligne antérieure au périmètre lu (à-nouveaux) : les tranches peuvent différer du solde du compte auxiliaire.',
+	'edition_tiers.avertissement.inconnu': 'Avertissement du serveur « {code} » ({nombre}).',
+	'edition_tiers.lignes_sans_tiers':
+		'{nombre} ligne(s) sans tiers de comptes collectifs sont écartées de cette édition : elles ne figurent qu’aux éditions générales.',
+	'edition_tiers.incomplete':
+		'Édition incomplète : seules les pages chargées sont affichées. Les totaux généraux portent sur toute l’édition.',
+	'edition_tiers.bornes_refusees':
+		'Le serveur a refusé les bornes des tranches. Corrigez-les, ou videz le champ pour utiliser les bornes par défaut du serveur.',
+	'filtre_tiers.date': 'La date de l’édition n’est pas une date valide.',
+	'filtre_tiers.bornes':
+		'Les bornes sont des nombres entiers de jours, séparés par des virgules (par exemple 30, 60, 90).',
+	'filtre_tiers.trop_de_bornes': 'Au plus {max} valeurs dans la liste des bornes.',
+	'filtre_tiers.tiers': 'Un tiers du filtre est illisible.',
+	'filtre_tiers.trop_de_tiers': 'Au plus {max} tiers dans le filtre.',
+	'filtre_tiers.tiers_releve': 'Choisissez le tiers du relevé.',
+	'csv.code_tiers': 'Code du tiers',
+	'csv.echeance': 'Échéance',
+	'csv.residuel': 'Résiduel',
+	'csv.statut': 'Statut',
+	'csv.lettres': 'Lettres',
+	'csv.retard': 'Retard (jours)',
+	'csv.date_edition': 'Date de l’édition',
+	'csv.perimetre_depuis': 'Lignes lues depuis le',
+	'csv.lignes_sans_tiers': 'Lignes sans tiers écartées',
+	'csv.soldes_debiteurs': 'Soldes débiteurs',
+	'csv.soldes_crediteurs': 'Soldes créditeurs',
+	'csv.bornes': 'Bornes des tranches (jours)',
+	'csv.contenu': 'Contenu'
 } as const;
 
 /** Clé d'un message du catalogue. */

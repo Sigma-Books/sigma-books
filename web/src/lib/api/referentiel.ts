@@ -2,7 +2,7 @@
 // Simple affichage et aide à la frappe : le serveur contrôle seul les comptes et tiers admis.
 
 import type { ClientApi } from './client.ts';
-import { chaines, curseurOuNul, estId, estObjet, tableauDe } from './gardes.ts';
+import { chaineFacultative, chaines, curseurOuNul, estId, estObjet, tableauDe } from './gardes.ts';
 import type { Garde, Uuid } from './types.ts';
 
 export interface Compte {
@@ -37,6 +37,8 @@ export interface Tiers {
 	id: Uuid;
 	nom: string;
 	actif: boolean;
+	/** Code auxiliaire (unique, immuable), rendu par la liste de l'API. */
+	code?: string;
 }
 
 export interface Periode {
@@ -72,7 +74,11 @@ const estJournal = (v: unknown): v is Journal =>
 	estObjet(v) && estId(v.id) && chaines(v, ['code', 'intitule']);
 
 const estTiers = (v: unknown): v is Tiers =>
-	estObjet(v) && estId(v.id) && typeof v.nom === 'string' && typeof v.actif === 'boolean';
+	estObjet(v) &&
+	estId(v.id) &&
+	typeof v.nom === 'string' &&
+	typeof v.actif === 'boolean' &&
+	chaineFacultative(v, 'code');
 
 const estPeriode = (v: unknown): v is Periode =>
 	estObjet(v) && estId(v.id) && chaines(v, ['debut', 'fin', 'statut']);
