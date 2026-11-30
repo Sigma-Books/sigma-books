@@ -7,6 +7,13 @@
 	lui-même ses pages (curseur du serveur) et se relit après chaque mutation.
 	Sources d'ergonomie : voir la description de la PR (Tryton move.py:2073-2181, OCA
 	account_account_reconcile.py:50-98 et :146-198, Odoo account_move_views.xml:188-191 et :348).
+
+	Le filtre « lignes ouvertes » est celui du SERVEUR (`ouvertes=true`, résiduel non nul : Odoo
+	`account_move_views.xml:348`, « With residual ») ; les lettrages rendus sont ceux des lignes
+	rendues, donc un lettrage dont toutes les lignes sont soldées (lettrage total) ne se voit, et ne
+	se rompt, qu'avec « Afficher aussi les lignes soldées » (choix Sigma). Libellé et échéance de
+	chaque ligne viennent de l'API (Tryton `move_line_list_reconcile.xml:8-10` : `description_used`,
+	`maturity_date` ; Odoo `account_move_views.xml:188` : `date_maturity`).
 -->
 <script lang="ts">
 	import { resolve } from '$app/paths';
@@ -34,7 +41,6 @@
 		cleLigne,
 		ecartSelection,
 		fusionnerPages,
-		lignesAffichees,
 		lignesChoisies,
 		LIGNES_PAR_PAGE,
 		refsDe,
@@ -73,14 +79,24 @@
 	let zoneMessage = $state<HTMLElement>();
 
 	const toutes = $derived(comptes.flatMap((c) => c.lignes));
+
+	/** Le filtre change : la lecture repart de la première page (les lignes et lettrages rendus changent). */
+	async function changerFiltre(soldees: boolean): Promise<void> {
+		avecSoldees = soldees;
+		await relire();
+	}
 	const choisies = $derived(lignesChoisies(toutes, selection));
 	const ecart = $derived(ecartSelection(choisies));
 	const nomDuTiers = (id: string | null): string =>
 		id === null ? '' : (noms.get(id) ?? `${id.slice(0, 8)}…`);
 
 	function lire(apres?: string): Promise<LectureLettrage> {
-		const page =
-			apres === undefined ? { limite: LIGNES_PAR_PAGE } : { limite: LIGNES_PAR_PAGE, apres };
+		// Seules les lignes ouvertes, filtrées par le serveur, sauf demande contraire.
+		const page = {
+			limite: LIGNES_PAR_PAGE,
+			ouvertes: !avecSoldees,
+			...(apres === undefined ? {} : { apres })
+		};
 		return cible.nature === 'tiers'
 			? lireLettrageTiers(api, cabinet, dossier, cible.id, page)
 			: lireLettrageCompte(api, cabinet, dossier, cible.id, page);
@@ -208,7 +224,12 @@
 
 	<div class="barre-actions">
 		<label class="choix-bom">
-			<input type="checkbox" bind:checked={avecSoldees} />
+			<input
+				type="checkbox"
+				checked={avecSoldees}
+				disabled={enCours}
+				onchange={(e) => changerFiltre(e.currentTarget.checked)}
+			/>
 			Afficher aussi les lignes soldées
 		</label>
 	</div>
@@ -255,11 +276,15 @@
 	{/if}
 
 	{#if comptes.length === 0}
-		<p>Aucune ligne validée sur un compte lettrable pour cette sélection.</p>
+		<p>
+			{avecSoldees
+				? 'Aucune ligne validée sur un compte lettrable pour cette sélection.'
+				: 'Aucune ligne ouverte pour cette sélection. Cochez « Afficher aussi les lignes soldées » pour voir les lignes soldées et leurs lettrages (le dé-lettrage s’y trouve).'}
+		</p>
 	{/if}
 
 	{#each comptes as c (c.compte.id)}
-		{@const affichees = lignesAffichees(c.lignes, avecSoldees)}
+		{@const affichees = c.lignes}
 		{@const cles = affichees.map(cleLigne)}
 		<div class="defilement" role="region" aria-label={`Lignes du compte ${c.compte.numero}`}>
 			<table class="table-edition">
@@ -281,6 +306,7 @@
 						<th scope="col">Date</th>
 						<th scope="col">Écriture</th>
 						<th scope="col">N°</th>
+						<th scope="col">Libellé</th>
 						{#if cible.nature === 'compte'}<th scope="col">Tiers</th>{/if}
 						<th scope="col" class="num">Débit</th>
 						<th scope="col" class="num">Crédit</th>
@@ -306,16 +332,24 @@
 							<td>{afficherDate(l.date, regional)}</td>
 							<td><a class="mono" href={lienEcriture(l.ecriture)}>{l.numero}</a></td>
 							<td>{l.position}</td>
+							<td><bdi>{l.libelle}</bdi></td>
 							{#if cible.nature === 'compte'}<td>{nomDuTiers(l.tiers)}</td>{/if}
 							<td class="num">{l.sens === 'debit' ? afficherMontant(l.montant, regional) : ''}</td>
 							<td class="num">{l.sens === 'credit' ? afficherMontant(l.montant, regional) : ''}</td>
 							<td class="num">{afficherMontant(l.residuel, regional)}</td>
 							<td class="mono">{l.lettres.join(', ')}</td>
-							<td><a href={lienEcheances(l.ecriture)}>Voir l’échéance</a></td>
+							<td>
+								{#if l.echeance !== null}
+									{afficherDate(l.echeance, regional)}
+									<a href={lienEcheances(l.ecriture)}>Détail</a>
+								{:else}
+									<span class="aide">—</span>
+								{/if}
+							</td>
 						</tr>
 					{:else}
 						<tr>
-							<td colspan="9">Aucune ligne ouverte sur ce compte dans les pages lues.</td>
+							<td colspan="10">Aucune ligne à afficher sur ce compte dans les pages lues.</td>
 						</tr>
 					{/each}
 				</tbody>
@@ -342,9 +376,6 @@
 				Charger la suite des lignes
 			</button>
 		</p>
-		<p class="aide">
-			Les lignes sont lues par pages. Le serveur ne filtre pas les lignes ouvertes : une page peut
-			contenir surtout des lignes soldées.
-		</p>
+		<p class="aide">Les lignes sont lues par pages, dans l'ordre de la chaîne.</p>
 	{/if}
 </section>

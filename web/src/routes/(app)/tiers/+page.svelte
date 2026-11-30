@@ -27,15 +27,19 @@
 		actif="tiers"
 		role={contexte.membre.role}
 	/>
-	{#if !valeur.ok}
-		<MessageErreur erreur={valeur.erreur} contexte="La liste des tiers n’a pas pu être chargée." />
+	{#if !valeur.premiere.ok}
+		<MessageErreur
+			erreur={valeur.premiere.erreur}
+			contexte="La liste des tiers n’a pas pu être chargée."
+		/>
 	{:else}
 		<!-- Une liste par dossier : les pages chargées d'un autre dossier ne se mélangent jamais. -->
 		{#key `${contexte.cabinet}/${contexte.dossier}`}
 			<ListeTiers
 				cabinet={contexte.cabinet}
 				dossier={contexte.dossier}
-				premiere={valeur.valeur}
+				premiere={valeur.premiere.valeur}
+				comptes={valeur.comptes.ok ? valeur.comptes.valeur : null}
 				peutCreer={ROLES_TIERS_CREATION.includes(contexte.membre.role)}
 			/>
 		{/key}

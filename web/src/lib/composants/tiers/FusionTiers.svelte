@@ -6,18 +6,30 @@
 	une rupture, jamais par une suppression (ADR 0031 point 6).
 
 	Choix repris de Tryton (`replace_ask_form.xml:5-8` : tiers à remplacer, tiers qui le remplace ;
-	avertissement si les noms ou identifiants diffèrent, `party/party.py:1191-1216`). Les cibles
-	proposées viennent de la liste paginée de l'API (aucune recherche côté serveur) : simple aide au
-	choix, le serveur contrôle seul la compatibilité.
+	avertissement si les noms ou identifiants diffèrent, `party/party.py:1191-1216`, levé AVANT de
+	remplacer, `:1218-1225`). Ces avertissements sont lus par l'aperçu en lecture seule de l'API
+	(`GET …/fusion/apercu`, sans effet ni trace) et affichés avant la confirmation : « Continuer »
+	appelle l'aperçu, la confirmation les montre. Les cibles proposées viennent de la recherche
+	SERVEUR de la liste (code ou nom, tiers actifs) : simple aide au choix, le serveur contrôle seul
+	la compatibilité. L'état « fusionné » vient de la fiche (`fusion`, `sources_fusion`) : seule une
+	source de fusion non rompue se rompt, et un tiers engagé dans une fusion ne se fusionne pas
+	(profondeur 1, ADR 0031 point 6). Le texte cherché (un nom) n'entre jamais dans l'adresse.
 -->
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { ErreurApi } from '#lib/api/erreurs.ts';
 	import { resolve } from '$app/paths';
 	import { ActionSensible } from '#lib/action-tiers.ts';
+	import type { TypeIdentifiant } from '#lib/api/pays.ts';
 	import {
+		apercevoirFusionTiers,
 		fusionnerTiers,
 		listerPageTiers,
+		RECHERCHE_TIERS_MAX,
 		rompreFusionTiers,
+		TAILLE_PAGE_TIERS,
+		type ApercuFusion,
+		type EnteteTiers,
 		type FicheTiers,
 		type ResultatFusion
 	} from '#lib/api/tiers.ts';
@@ -31,7 +43,9 @@
 		candidatsFusion,
 		diagnostiquerMotif,
 		libelleTypeTiers,
-		messageProbleme
+		messageProbleme,
+		messageTiers,
+		rechercheAdmissible
 	} from '#lib/tiers.ts';
 	import AvertissementsTiers from './AvertissementsTiers.svelte';
 	import MessagesAction from './MessagesAction.svelte';
@@ -41,22 +55,40 @@
 		cabinet: Uuid;
 		dossier: Uuid;
 		fiche: FicheTiers;
+		/** Types d'identifiants légaux du pays (pack), pour nommer ceux qui diffèrent. */
+		typesIdentifiants: readonly TypeIdentifiant[] | null;
 		/** Relit la fiche après une action (ne doit pas faire échouer l'action). */
 		onrelire: () => Promise<void>;
 	}
 
-	let { cabinet, dossier, fiche, onrelire }: Props = $props();
+	let { cabinet, dossier, fiche, typesIdentifiants, onrelire }: Props = $props();
+
+	/** Pause de frappe avant d'interroger le serveur. */
+	const DELAI_FRAPPE_MS = 300;
 
 	// --- Fusion de ce tiers dans un autre ---
 	let recherche = $state('');
+	// Texte appliqué aux pages déjà lues : la page suivante suit la même recherche.
+	let rechercheAppliquee = $state.raw('');
 	let cibleId = $state('');
+	// Cible choisie : gardée même si une nouvelle recherche ne la liste plus.
+	let cibleChoisie = $state.raw<EnteteTiers | null>(null);
+	let apercu = $state.raw<ApercuFusion | null>(null);
+	let erreurApercu = $state.raw<ErreurApi | null>(null);
+	let apercuEnCours = $state(false);
 	let motif = $state('');
 	let tente = $state(false);
 	let zoneFusion = $state<HTMLElement>();
 	let titreConfirmation = $state<HTMLElement>();
 
 	const chargeur = new ChargeurTiers(
-		{ lirePage: (apres) => listerPageTiers(api, cabinet, dossier, apres) },
+		{
+			lirePage: (apres) =>
+				listerPageTiers(api, cabinet, dossier, apres, TAILLE_PAGE_TIERS, {
+					actif: true,
+					...(rechercheAppliquee === '' ? {} : { q: rechercheAppliquee })
+				})
+		},
 		() => (liste = chargeur.vue)
 	);
 	let liste = $state(chargeur.vue);
@@ -96,8 +128,37 @@
 		rupture.detruire();
 	});
 
-	const candidats = $derived(candidatsFusion(liste.tiers, fiche, recherche));
-	const cible = $derived(liste.tiers.find((t) => t.id === cibleId) ?? null);
+	const candidats = $derived(candidatsFusion(liste.tiers, fiche));
+	const options = $derived(
+		cibleChoisie !== null && !candidats.some((t) => t.id === cibleChoisie?.id)
+			? [cibleChoisie, ...candidats]
+			: candidats
+	);
+	const cible = $derived(
+		cibleChoisie !== null && cibleChoisie.id === cibleId ? cibleChoisie : null
+	);
+	const rechercheOk = $derived(rechercheAdmissible(recherche));
+
+	// Chaque changement de la recherche (saisie valide) relit la liste depuis la première page.
+	let premierPassage = true;
+	$effect(() => {
+		const saisie = recherche.trim();
+		if (premierPassage) {
+			premierPassage = false;
+			return;
+		}
+		if (!candidatsDemandes || !rechercheAdmissible(saisie)) return;
+		const minuteur = setTimeout(() => {
+			rechercheAppliquee = saisie;
+			chargeur.recommencer();
+			void chargeur.charger();
+		}, DELAI_FRAPPE_MS);
+		return () => clearTimeout(minuteur);
+	});
+
+	function choisirCible(): void {
+		cibleChoisie = options.find((t) => t.id === cibleId) ?? null;
+	}
 	const problemeMotif = $derived(tente ? diagnostiquerMotif(motif) : null);
 	const problemeRupture = $derived(tenteRupture ? diagnostiquerMotif(motifRupture) : null);
 
@@ -116,7 +177,21 @@
 	async function continuerFusion(evenement: SubmitEvent): Promise<void> {
 		evenement.preventDefault();
 		tente = true;
-		if (cible === null || diagnostiquerMotif(motif) !== null) return;
+		if (cible === null || diagnostiquerMotif(motif) !== null || apercuEnCours) return;
+		// Les avertissements (noms ou identifiants différents) sont lus AVANT la confirmation, sans
+		// effet ni trace ; sans eux, la confirmation n'est pas proposée (même refus que la fusion).
+		apercuEnCours = true;
+		erreurApercu = null;
+		apercu = null;
+		try {
+			apercu = await apercevoirFusionTiers(api, cabinet, dossier, fiche.id, cible.id);
+		} catch (e) {
+			if (!(e instanceof ErreurApi)) throw e;
+			erreurApercu = e;
+			return;
+		} finally {
+			apercuEnCours = false;
+		}
 		fusion.preparer();
 		await tick();
 		titreConfirmation?.focus();
@@ -137,6 +212,7 @@
 	}
 
 	async function modifierFusion(): Promise<void> {
+		apercu = null;
 		fusion.retour();
 		await focaliser('fusion-motif');
 	}
@@ -147,6 +223,9 @@
 	}
 
 	async function autreFusion(): Promise<void> {
+		apercu = null;
+		cibleChoisie = null;
+		cibleId = '';
 		fusion.recommencer();
 		await focaliser('titre-fusion');
 	}
@@ -201,6 +280,31 @@
 		<button type="button" class="bouton bouton-secondaire" onclick={autreFusion}>
 			Faire une autre fusion
 		</button>
+	{:else if fiche.fusion !== null}
+		<!-- État lu de la fiche (Tryton `replaced_by`, `party/party.py:76-78`) : aucune nouvelle fusion. -->
+		<div class="message message-avertissement" role="status">
+			<p>
+				Ce tiers est <strong>fusionné</strong> dans un autre tiers (voir le haut de la fiche) : il ne
+				peut pas être fusionné à nouveau. La fusion se défait par une rupture, ci-dessous.
+			</p>
+		</div>
+	{:else if fiche.sources_fusion.length > 0}
+		<div class="message message-avertissement" role="status">
+			<p>
+				{fiche.sources_fusion.length}
+				{fiche.sources_fusion.length > 1 ? 'tiers sont fusionnés' : 'tiers est fusionné'} dans ce tiers
+				: il ne peut donc pas être fusionné lui-même (une fusion n’est jamais chaînée).
+			</p>
+			<ul>
+				{#each fiche.sources_fusion as source, n (source)}
+					<li>
+						<a href={resolve(`tiers/fiche/?cabinet=${cabinet}&dossier=${dossier}&tiers=${source}`)}>
+							Ouvrir la fiche du tiers fusionné ({n + 1})
+						</a>
+					</li>
+				{/each}
+			</ul>
+		</div>
 	{:else if vueFusion.phase === 'confirmation' && cible !== null}
 		<div class="message message-avertissement" role="alert">
 			<p id="titre-confirmation-fusion" tabindex="-1" bind:this={titreConfirmation}>
@@ -218,6 +322,18 @@
 				</li>
 				<li>Motif : <bdi>{motif.trim()}</bdi></li>
 			</ul>
+			{#if apercu !== null && apercu.cible === cible.id}
+				{#if apercu.avertissements.length === 0}
+					<p>Aucune différence de nom ni d’identifiant légal entre les deux tiers.</p>
+				{:else}
+					<AvertissementsTiers
+						avertissements={apercu.avertissements}
+						{typesIdentifiants}
+						{cabinet}
+						{dossier}
+					/>
+				{/if}
+			{/if}
 			<p>
 				Les écritures déjà validées ne sont pas réécrites. La fusion se défait par une rupture
 				(refusée si un lettrage depuis la fusion associe des lignes des deux tiers), jamais par une
@@ -247,12 +363,27 @@
 				</button>
 			{:else}
 				<div class="champ">
-					<label for="fusion-recherche">Chercher parmi les tiers chargés (code ou nom)</label>
-					<input id="fusion-recherche" type="search" autocomplete="off" bind:value={recherche} />
-					<span class="aide">
-						Sont proposés les tiers actifs de même type et de même compte collectif. L’API ne
-						cherche pas : la recherche porte sur les {liste.tiers.length} tiers chargés.
+					<label for="fusion-recherche">Chercher le tiers cible (code ou nom)</label>
+					<input
+						id="fusion-recherche"
+						type="search"
+						autocomplete="off"
+						maxlength={RECHERCHE_TIERS_MAX}
+						aria-invalid={!rechercheOk}
+						aria-describedby="fusion-recherche-aide"
+						bind:value={recherche}
+					/>
+					<span id="fusion-recherche-aide" class="aide">
+						Sont proposés les tiers actifs, quels que soient leur type et leur compte collectif ; la
+						recherche porte sur tous les tiers du dossier ({liste.tiers.length} chargé(s)). Le serveur
+						contrôle la fusion.
 					</span>
+					{#if !rechercheOk}
+						<span class="erreur-champ" role="alert">
+							La recherche ne peut contenir ni caractère de contrôle ni plus de {RECHERCHE_TIERS_MAX}
+							caractères.
+						</span>
+					{/if}
 				</div>
 				{#if liste.erreur}
 					<div class="message message-erreur" role="alert">
@@ -267,9 +398,10 @@
 						aria-describedby={tente && cible === null ? 'fusion-cible-erreur' : undefined}
 						aria-invalid={tente && cible === null}
 						bind:value={cibleId}
+						onchange={choisirCible}
 					>
 						<option value="">Choisir…</option>
-						{#each candidats as t (t.id)}
+						{#each options as t (t.id)}
 							<option value={t.id}>{t.code} — {t.nom}</option>
 						{/each}
 					</select>
@@ -291,7 +423,7 @@
 				{:else if liste.enCours}
 					<p class="aide" role="status">Chargement des tiers…</p>
 				{:else if candidats.length === 0}
-					<p class="aide">Aucun tiers actif de même type et de même compte collectif.</p>
+					<p class="aide">Aucun autre tiers actif ne correspond.</p>
 				{/if}
 				<div class="champ">
 					<label for="fusion-motif">Motif de la fusion</label>
@@ -311,77 +443,92 @@
 						</span>
 					{/if}
 				</div>
-				<button type="submit" class="bouton">Continuer</button>
+				{#if erreurApercu}
+					<div class="message message-erreur" role="alert">
+						<p>
+							Les différences entre les deux tiers n’ont pas pu être vérifiées.
+							{messageTiers(erreurApercu, 'fusion')}
+						</p>
+					</div>
+				{/if}
+				<button type="submit" class="bouton" disabled={apercuEnCours}>
+					{apercuEnCours ? 'Vérification…' : 'Continuer'}
+				</button>
 			{/if}
 		</form>
 	{/if}
 </section>
 
-<section aria-labelledby="titre-rupture">
-	<h2 id="titre-rupture" tabindex="-1">Rompre la fusion de ce tiers</h2>
-	<p class="aide">{traduire('tiers.fusion.rupture_explication')}</p>
+<!-- Seule la source d'une fusion non rompue se rompt (lu de la fiche) ; la rupture faite reste affichée. -->
+{#if fiche.fusion !== null || vueRupture.phase === 'fait'}
+	<section aria-labelledby="titre-rupture">
+		<h2 id="titre-rupture" tabindex="-1">Rompre la fusion de ce tiers</h2>
+		<p class="aide">{traduire('tiers.fusion.rupture_explication')}</p>
 
-	<MessagesAction
-		vue={vueRupture}
-		contexte="rupture"
-		echec="La rupture n’a pas été faite."
-		reauthAnnulee={traduire('tiers.fusion.reauth_annulee')}
-		incertaine={traduire('tiers.fusion.incertaine')}
-		bind:zone={zoneRupture}
-	/>
+		<MessagesAction
+			vue={vueRupture}
+			contexte="rupture"
+			echec="La rupture n’a pas été faite."
+			reauthAnnulee={traduire('tiers.fusion.reauth_annulee')}
+			incertaine={traduire('tiers.fusion.incertaine')}
+			bind:zone={zoneRupture}
+		/>
 
-	{#if vueRupture.phase === 'fait'}
-		{#if vueRupture.resultat}
-			<div class="message message-succes" role="status">
-				<p>{traduire('tiers.fusion.rupture_faite')}</p>
+		{#if vueRupture.phase === 'fait'}
+			{#if vueRupture.resultat}
+				<div class="message message-succes" role="status">
+					<p>{traduire('tiers.fusion.rupture_faite')}</p>
+				</div>
+			{/if}
+			<button type="button" class="bouton bouton-secondaire" onclick={fermerRupture}>
+				Fermer
+			</button>
+		{:else if vueRupture.phase === 'confirmation'}
+			<div class="message message-avertissement" role="alert">
+				<p id="rupture-confirmation" tabindex="-1">
+					<strong>Confirmer la rupture de la fusion de ce tiers.</strong>
+				</p>
+				<p>{traduire('tiers.fusion.rupture_effets')}</p>
+				<p>Motif : <bdi>{motifRupture.trim()}</bdi></p>
 			</div>
+			<div class="barre-actions">
+				<button type="button" class="bouton" disabled={vueRupture.enCours} onclick={lancerRupture}>
+					Rompre la fusion
+				</button>
+				<button
+					type="button"
+					class="bouton bouton-secondaire"
+					disabled={vueRupture.enCours}
+					onclick={modifierRupture}
+				>
+					Modifier
+				</button>
+			</div>
+		{:else}
+			<form onsubmit={continuerRupture} novalidate>
+				<div class="champ">
+					<label for="rupture-motif">Motif de la rupture</label>
+					<input
+						id="rupture-motif"
+						type="text"
+						autocomplete="off"
+						required
+						maxlength={BORNES.motif}
+						aria-describedby={problemeRupture ? 'rupture-motif-erreur' : undefined}
+						aria-invalid={problemeRupture !== null}
+						bind:value={motifRupture}
+					/>
+					{#if problemeRupture}
+						<span id="rupture-motif-erreur" class="erreur-champ" role="alert">
+							{messageProbleme(problemeRupture)}
+						</span>
+					{/if}
+				</div>
+				<button type="submit" class="bouton bouton-secondaire">Continuer</button>
+			</form>
 		{/if}
-		<button type="button" class="bouton bouton-secondaire" onclick={fermerRupture}> Fermer </button>
-	{:else if vueRupture.phase === 'confirmation'}
-		<div class="message message-avertissement" role="alert">
-			<p id="rupture-confirmation" tabindex="-1">
-				<strong>Confirmer la rupture de la fusion de ce tiers.</strong>
-			</p>
-			<p>{traduire('tiers.fusion.rupture_effets')}</p>
-			<p>Motif : <bdi>{motifRupture.trim()}</bdi></p>
-		</div>
-		<div class="barre-actions">
-			<button type="button" class="bouton" disabled={vueRupture.enCours} onclick={lancerRupture}>
-				Rompre la fusion
-			</button>
-			<button
-				type="button"
-				class="bouton bouton-secondaire"
-				disabled={vueRupture.enCours}
-				onclick={modifierRupture}
-			>
-				Modifier
-			</button>
-		</div>
-	{:else}
-		<form onsubmit={continuerRupture} novalidate>
-			<div class="champ">
-				<label for="rupture-motif">Motif de la rupture</label>
-				<input
-					id="rupture-motif"
-					type="text"
-					autocomplete="off"
-					required
-					maxlength={BORNES.motif}
-					aria-describedby={problemeRupture ? 'rupture-motif-erreur' : undefined}
-					aria-invalid={problemeRupture !== null}
-					bind:value={motifRupture}
-				/>
-				{#if problemeRupture}
-					<span id="rupture-motif-erreur" class="erreur-champ" role="alert">
-						{messageProbleme(problemeRupture)}
-					</span>
-				{/if}
-			</div>
-			<button type="submit" class="bouton bouton-secondaire">Continuer</button>
-		</form>
-	{/if}
-</section>
+	</section>
+{/if}
 
 <style>
 	.erreur-champ {

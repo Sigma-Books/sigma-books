@@ -4,7 +4,8 @@
 // Garanties : une demande pendant une lecture en cours est ignorée ; un tiers déjà reçu n'est pas
 // doublé (un curseur rejoué par une reprise réseau ne duplique rien) ; une erreur garde ce qui est
 // déjà chargé et permet de réessayer ; un chargeur détruit (écran quitté, autre dossier) n'écrit
-// plus rien.
+// plus rien ; un changement de filtre (`recommencer`) repart de zéro et la réponse tardive d'une
+// lecture faite avec l'ancien filtre est jetée (jamais mêlée à la liste du nouveau filtre).
 
 import { ErreurApi } from './api/erreurs.ts';
 import type { EnteteTiers, PageTiers } from './api/tiers.ts';
@@ -26,6 +27,8 @@ export class ChargeurTiers {
 	vue: VueChargeur;
 
 	private actif = true;
+	/** Change à chaque `recommencer` : une lecture démarrée avant ne s'applique plus. */
+	private generation = 0;
 	private readonly d: DependancesChargeur;
 	private readonly surChangement: () => void;
 
@@ -51,6 +54,15 @@ export class ChargeurTiers {
 		this.actif = false;
 	}
 
+	/**
+	 * Le filtre a changé : vide la liste, abandonne la lecture en cours et repart de la première
+	 * page (à lire avec `charger`).
+	 */
+	recommencer(): void {
+		this.generation += 1;
+		this.maj({ tiers: [], suite: null, enCours: false, erreur: null });
+	}
+
 	/** Vrai s'il reste des pages à lire. */
 	get aSuite(): boolean {
 		return this.vue.suite !== null;
@@ -61,9 +73,11 @@ export class ChargeurTiers {
 		if (this.vue.enCours || !this.actif) return;
 		const apres = this.vue.suite;
 		if (apres === null && this.vue.tiers.length > 0) return;
+		const generation = this.generation;
 		this.maj({ enCours: true, erreur: null });
 		try {
 			const page = await this.d.lirePage(apres);
+			if (generation !== this.generation) return;
 			const connus = new Set(this.vue.tiers.map((t) => t.id));
 			this.maj({
 				tiers: [...this.vue.tiers, ...page.tiers.filter((t) => !connus.has(t.id))],
@@ -72,6 +86,7 @@ export class ChargeurTiers {
 			});
 		} catch (e) {
 			if (!(e instanceof ErreurApi)) throw e;
+			if (generation !== this.generation) return;
 			this.maj({ erreur: e, enCours: false });
 		}
 	}

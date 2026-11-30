@@ -99,7 +99,8 @@
 							dossier={contexte.dossier}
 							regional={contexte.regional}
 							tiers={valeur.cible.id}
-							lecture={lue.lettrage}
+							noms={new Map(valeur.tiers.map((t) => [t.id as string, t.nom]))}
+							lecture={lue.echeances}
 							peutReviser={ROLES_SAISIE.includes(contexte.membre.role)}
 						/>
 					{/if}

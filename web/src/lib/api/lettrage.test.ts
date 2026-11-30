@@ -9,6 +9,7 @@ import {
 	corpsRupture,
 	estLectureLettrage,
 	estLettrageCree,
+	estLigneLue,
 	estMontantCanonique,
 	estRuptureCreee,
 	lettrer,
@@ -40,6 +41,8 @@ const LIGNE = {
 	lettres: [],
 	tiers: TIERS
 };
+/** Ligne d'une lecture : la ligne plus le libellé de l'écriture et l'échéance effective. */
+const LIGNE_LUE = { ...LIGNE, libelle: 'Facture de vente (exemple)', echeance: '2026-04-30' };
 const COMPTE = { id: DOSSIER, numero: '411000' };
 const LIEN = {
 	debit: { ecriture: ECRITURE, position: 1 },
@@ -59,7 +62,7 @@ const LETTRAGE_LU = {
 };
 const LECTURE = {
 	id: TIERS,
-	comptes: [{ compte: COMPTE, lignes: [LIGNE], lettrages: [LETTRAGE_LU] }],
+	comptes: [{ compte: COMPTE, lignes: [LIGNE_LUE], lettrages: [LETTRAGE_LU] }],
 	suivant: '12-3'
 };
 
@@ -73,7 +76,7 @@ describe('gardes du lettrage', () => {
 	it('un montant non canonique, un sens ou un curseur inattendu est refusé', () => {
 		const avec = (ligne: Record<string, unknown>) => ({
 			...LECTURE,
-			comptes: [{ compte: COMPTE, lignes: [{ ...LIGNE, ...ligne }], lettrages: [] }]
+			comptes: [{ compte: COMPTE, lignes: [{ ...LIGNE_LUE, ...ligne }], lettrages: [] }]
 		});
 		assert.equal(estLectureLettrage(avec({ residuel: '1E3' })), false);
 		assert.equal(estLectureLettrage(avec({ residuel: '1500.50' })), false);
@@ -82,6 +85,30 @@ describe('gardes du lettrage', () => {
 		assert.equal(estLectureLettrage(avec({ sens: 'dr' })), false);
 		assert.equal(estLectureLettrage(avec({ position: 0 })), false);
 		assert.equal(estLectureLettrage({ ...LECTURE, suivant: '../x' }), false);
+	});
+
+	it('une ligne lue porte libellé et échéance ; sans tiers, l’échéance est nulle', () => {
+		const avec = (ligne: Record<string, unknown>) => ({
+			...LECTURE,
+			comptes: [{ compte: COMPTE, lignes: [{ ...LIGNE_LUE, ...ligne }], lettrages: [] }]
+		});
+		assert.equal(estLectureLettrage(avec({ echeance: null, tiers: null })), true);
+		assert.equal(estLectureLettrage(avec({ libelle: '' })), true);
+		const sans = { ...LIGNE_LUE } as Record<string, unknown>;
+		delete sans.libelle;
+		assert.equal(
+			estLectureLettrage({
+				...LECTURE,
+				comptes: [{ compte: COMPTE, lignes: [sans], lettrages: [] }]
+			}),
+			false
+		);
+		assert.equal(estLectureLettrage(avec({ libelle: 12 })), false);
+		assert.equal(estLectureLettrage(avec({ echeance: '2026-13-45' })), false);
+		assert.equal(estLectureLettrage(avec({ echeance: undefined })), false);
+		// Les lignes d'un lettrage et d'une rupture n'ont ni libellé ni échéance (réponses inchangées).
+		assert.equal(estLigneLue(LIGNE), false);
+		assert.equal(estLigneLue(LIGNE_LUE), true);
 	});
 
 	it('montants : forme canonique stricte, zéro admis', () => {
@@ -166,16 +193,27 @@ describe('corps et adresses', () => {
 		assert.throws(() => parametresPage({ limite: 0 }), TypeError);
 	});
 
+	it('les lignes ouvertes se demandent au serveur, le défaut garde le contrat d’avant', () => {
+		assert.equal(parametresPage({ ouvertes: true }), '?ouvertes=true');
+		assert.equal(
+			parametresPage({ limite: 200, ouvertes: true, apres: '12-3' }),
+			'?limite=200&apres=12-3&ouvertes=true'
+		);
+		assert.equal(parametresPage({ ouvertes: false }), '');
+	});
+
 	it('lit un tiers, un compte, lettre et rompt par les bons chemins', async () => {
 		const lecture = client(() => json(LECTURE));
 		await lireLettrageTiers(lecture.api, CABINET, DOSSIER, TIERS, { limite: 200 });
 		await lireLettrageCompte(lecture.api, CABINET, DOSSIER, DOSSIER, { apres: '12-3' });
+		await lireLettrageTiers(lecture.api, CABINET, DOSSIER, TIERS, { ouvertes: true });
 		const base = `/api/cabinets/${CABINET}/dossiers/${DOSSIER}/lettrage`;
 		assert.deepEqual(
 			lecture.appels.map((a) => [a.methode, a.chemin]),
 			[
 				['GET', `${base}/tiers/${TIERS}?limite=200`],
-				['GET', `${base}/comptes/${DOSSIER}?apres=12-3`]
+				['GET', `${base}/comptes/${DOSSIER}?apres=12-3`],
+				['GET', `${base}/tiers/${TIERS}?ouvertes=true`]
 			]
 		);
 

@@ -8,7 +8,7 @@
 
 import { estDateIso } from '../dates.ts';
 import type { ClientApi } from './client.ts';
-import { entier, estId, estObjet, tableauDe } from './gardes.ts';
+import { curseurOuNul, entier, estId, estObjet, tableauDe } from './gardes.ts';
 import { estMontantCanonique } from './lettrage.ts';
 import { lireUuid, type Garde, type Uuid } from './types.ts';
 
@@ -94,6 +94,28 @@ export interface EcheancesEcriture {
 	lignes: LigneEcheance[];
 }
 
+/**
+ * Ligne de l'échéancier d'un tiers : son écriture (identifiant, numéro, date comptable, libellé),
+ * puis la ligne comme dans l'échéancier d'une écriture. Le libellé est un texte libre à afficher en
+ * `<bdi>`.
+ */
+export interface LigneEcheanceTiers extends LigneEcheance {
+	ecriture: Uuid;
+	numero: string;
+	date_comptable: string;
+	libelle: string;
+}
+
+/** Réponse de `GET …/echeances/tiers/{tiers}` : une page, dans l'ordre de la chaîne. */
+export interface EcheancesTiers {
+	/** Tiers lu. */
+	id: Uuid;
+	au: string;
+	lignes: LigneEcheanceTiers[];
+	/** Curseur de la page suivante (`apres`), absent sur la dernière page. */
+	suivant: string | null;
+}
+
 // --- Gardes -----------------------------------------------------------------------------------
 
 const estDate = (v: unknown): v is string => typeof v === 'string' && estDateIso(v);
@@ -170,6 +192,29 @@ function estLigneEcheance(v: unknown): v is LigneEcheance {
 		tableauDe(v.revisions, estRevision)
 	);
 }
+
+function estLigneEcheanceTiers(v: unknown): v is LigneEcheanceTiers {
+	if (!estLigneEcheance(v)) return false;
+	const o = v as LigneEcheance & Record<string, unknown>;
+	return (
+		estId(o.ecriture) && estTexte(o.numero) && estDate(o.date_comptable) && estTexte(o.libelle)
+	);
+}
+
+export const estEcheancesTiers: Garde<EcheancesTiers> = (v): v is EcheancesTiers => {
+	if (
+		!estObjet(v) ||
+		!estId(v.id) ||
+		!estDate(v.au) ||
+		!tableauDe(v.lignes, estLigneEcheanceTiers) ||
+		!curseurOuNul(v.suivant)
+	) {
+		return false;
+	}
+	// Absent, `null` : dernière page.
+	v.suivant = v.suivant ?? null;
+	return true;
+};
 
 export const estEcheancesEcriture: Garde<EcheancesEcriture> = (v): v is EcheancesEcriture =>
 	estObjet(v) &&
@@ -285,6 +330,60 @@ export function lireEcheances(
 	return api.lire(
 		`${base(cabinet, dossier)}/echeances/${identifiant(ecriture)}${suite}`,
 		estEcheancesEcriture
+	);
+}
+
+/** Lignes par page de l'échéancier d'un tiers : défaut du serveur (`ECHEANCES_LUES_DEFAUT`), au plus 1 000. */
+export const ECHEANCES_PAR_PAGE = 200;
+const ECHEANCES_LUES_MAX = 1_000;
+const CURSEUR = /^[0-9]{1,19}-[0-9]{1,5}$/;
+
+/** Page demandée de l'échéancier d'un tiers. */
+export interface PageEcheances {
+	/** Curseur rendu par la page précédente (`suivant`). */
+	apres?: string;
+	limite?: number;
+	/** `true` : seulement les lignes de résiduel non nul, filtrées par le serveur. */
+	ouvertes?: boolean;
+	/** Date de calcul des situations `AAAA-MM-JJ` ; absente : le jour du dossier. */
+	au?: string;
+}
+
+/** Paramètres de la requête, vérifiés avant de former l'adresse (un curseur inattendu n'est jamais recopié). */
+export function parametresEcheances(page: PageEcheances): string {
+	const paires: string[] = [];
+	if (page.au !== undefined) {
+		if (!estDateIso(page.au)) throw new TypeError('date invalide');
+		paires.push(`au=${page.au}`);
+	}
+	if (page.ouvertes === true) paires.push('ouvertes=true');
+	if (page.limite !== undefined) {
+		if (!Number.isSafeInteger(page.limite) || page.limite < 1 || page.limite > ECHEANCES_LUES_MAX) {
+			throw new TypeError('limite');
+		}
+		paires.push(`limite=${page.limite}`);
+	}
+	if (page.apres !== undefined) {
+		if (!CURSEUR.test(page.apres)) throw new TypeError('curseur');
+		paires.push(`apres=${page.apres}`);
+	}
+	return paires.length === 0 ? '' : `?${paires.join('&')}`;
+}
+
+/**
+ * Échéances des lignes d'un tiers **et des sources de ses fusions non rompues**, page par page
+ * (statut, situation et retard calculés par le serveur). Remplace la lecture écriture par écriture.
+ */
+export function lireEcheancesTiers(
+	api: ClientApi,
+	cabinet: Uuid,
+	dossier: Uuid,
+	tiers: string,
+	page: PageEcheances = {}
+): Promise<EcheancesTiers> {
+	return api.lire(
+		`${base(cabinet, dossier)}/echeances/tiers/${identifiant(tiers)}${parametresEcheances(page)}`,
+		estEcheancesTiers
 	);
 }
 

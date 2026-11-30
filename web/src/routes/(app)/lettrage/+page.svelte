@@ -74,16 +74,16 @@
 			}}
 		>
 			<div class="champ">
-				<label for="choix-compte">Compte (585, compte d’attente…)</label>
+				<label for="choix-compte">Compte lettrable (compte d’attente…)</label>
 				<select id="choix-compte" bind:value={compteChoisi} aria-describedby="aide-compte">
 					<option value="">— Choisir un compte —</option>
-					{#each valeur.comptes.filter((c) => c.actif && c.mouvement) as c (c.id)}
+					{#each valeur.comptes.filter((c) => c.actif && c.mouvement && c.lettrable) as c (c.id)}
 						<option value={c.id}>{c.numero} — {c.intitule}</option>
 					{/each}
 				</select>
 				<span id="aide-compte" class="aide">
-					La liste ne dit pas quels comptes sont lettrables : le serveur refuse un compte qui ne
-					l’est pas.
+					Seuls les comptes que l’API déclare lettrables sont proposés ; le serveur contrôle le
+					lettrage.
 				</span>
 			</div>
 			<button class="bouton bouton-secondaire" type="submit" disabled={compteChoisi === ''}>

@@ -9,11 +9,14 @@ import {
 	estCalcul,
 	estCondition,
 	estEcheancesEcriture,
+	estEcheancesTiers,
 	lireEcheances,
+	lireEcheancesTiers,
 	listerConditions,
 	modifierCondition,
 	MOTIF_REVISION_CONCURRENTE,
 	MOTIFS_ECHEANCIER,
+	parametresEcheances,
 	reviserEcheance
 } from './echeancier.ts';
 import { ErreurApi, traduireReponse } from './erreurs.ts';
@@ -60,6 +63,15 @@ const LIGNE = {
 		}
 	]
 };
+/** Ligne de l'échéancier d'un tiers : son écriture, puis les champs de l'échéancier d'une écriture. */
+const LIGNE_TIERS = {
+	ecriture: ECRITURE,
+	numero: 'VT-2026-000001',
+	date_comptable: '2026-03-01',
+	libelle: 'Facture de vente (exemple)',
+	...LIGNE
+};
+const ECHEANCES_TIERS = { id: TIERS, au: '2026-04-27', lignes: [LIGNE_TIERS], suivant: '12-3' };
 const ECHEANCES = { id: ECRITURE, date_comptable: '2026-03-01', au: '2026-04-27', lignes: [LIGNE] };
 
 describe('gardes de l’échéancier', () => {
@@ -98,6 +110,65 @@ describe('gardes de l’échéancier', () => {
 		assert.equal(estEcheancesEcriture(ligne({ situation: 'bientot' })), false);
 		assert.equal(estEcheancesEcriture(ligne({ residuel: '15.0' })), false);
 		assert.equal(estEcheancesEcriture(ligne({ echeance: '2026-02-30' })), false);
+	});
+});
+
+describe('échéancier d’un tiers', () => {
+	it('une page complète est reconnue, la dernière page n’a pas de curseur', () => {
+		assert.equal(estEcheancesTiers(ECHEANCES_TIERS), true);
+		assert.equal(estEcheancesTiers({ ...ECHEANCES_TIERS, suivant: null, lignes: [] }), true);
+		const sansCurseur: Record<string, unknown> = { ...ECHEANCES_TIERS };
+		delete sansCurseur.suivant;
+		assert.equal(estEcheancesTiers(sansCurseur), true);
+		assert.equal((sansCurseur as { suivant: unknown }).suivant, null);
+	});
+
+	it('une ligne sans écriture, numéro, libellé ou aux champs inattendus est refusée', () => {
+		const avec = (ligne: Record<string, unknown>) => ({
+			...ECHEANCES_TIERS,
+			lignes: [{ ...LIGNE_TIERS, ...ligne }]
+		});
+		assert.equal(estEcheancesTiers(avec({ ecriture: 'x' })), false);
+		assert.equal(estEcheancesTiers(avec({ numero: 1 })), false);
+		assert.equal(estEcheancesTiers(avec({ libelle: undefined })), false);
+		assert.equal(estEcheancesTiers(avec({ date_comptable: '2026-02-30' })), false);
+		assert.equal(estEcheancesTiers(avec({ statut: 'inconnu' })), false);
+		assert.equal(estEcheancesTiers(avec({ residuel: '1E3' })), false);
+		assert.equal(estEcheancesTiers({ ...ECHEANCES_TIERS, suivant: '../x' }), false);
+		assert.equal(estEcheancesTiers({ ...ECHEANCES_TIERS, au: 'demain' }), false);
+	});
+
+	it('les paramètres sont vérifiés avant de former l’adresse', () => {
+		assert.equal(parametresEcheances({}), '');
+		assert.equal(parametresEcheances({ ouvertes: true }), '?ouvertes=true');
+		assert.equal(parametresEcheances({ ouvertes: false }), '');
+		assert.equal(
+			parametresEcheances({ au: '2026-03-31', ouvertes: true, limite: 200, apres: '4-2' }),
+			'?au=2026-03-31&ouvertes=true&limite=200&apres=4-2'
+		);
+		assert.throws(() => parametresEcheances({ limite: 0 }), TypeError);
+		assert.throws(() => parametresEcheances({ limite: 1001 }), TypeError);
+		assert.throws(() => parametresEcheances({ apres: '4-2&x=1' }), TypeError);
+		assert.throws(() => parametresEcheances({ apres: '../..' }), TypeError);
+		assert.throws(() => parametresEcheances({ au: '2026-13-01' }), TypeError);
+	});
+
+	it('lit les échéances d’un tiers par la route du tiers, jamais écriture par écriture', async () => {
+		const lecture = client(() => json(ECHEANCES_TIERS));
+		const page = await lireEcheancesTiers(lecture.api, CABINET, DOSSIER, TIERS, {
+			ouvertes: true,
+			limite: 200
+		});
+		assert.equal(page.lignes[0]?.libelle, 'Facture de vente (exemple)');
+		await lireEcheancesTiers(lecture.api, CABINET, DOSSIER, TIERS, { apres: '12-3' });
+		assert.deepEqual(
+			lecture.appels.map((a) => [a.methode, a.chemin]),
+			[
+				['GET', `${BASE}/echeances/tiers/${TIERS}?ouvertes=true&limite=200`],
+				['GET', `${BASE}/echeances/tiers/${TIERS}?apres=12-3`]
+			]
+		);
+		assert.throws(() => lireEcheancesTiers(lecture.api, CABINET, DOSSIER, '../x'), TypeError);
 	});
 });
 

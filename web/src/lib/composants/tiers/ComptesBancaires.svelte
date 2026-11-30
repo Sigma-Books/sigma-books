@@ -251,8 +251,9 @@
 				{#if peutModifier}
 					{#if typesBancaires === null}
 						<p class="aide">
-							La liste des types de coordonnées n’est pas rendue par l’API : vous pouvez modifier ou
-							retirer les coordonnées existantes, mais pas en ajouter.
+							La liste des types de coordonnées n’a pas pu être lue (pack pays) : vous pouvez
+							modifier ou retirer les coordonnées existantes, mais pas en ajouter. Rechargez la
+							page.
 						</p>
 					{/if}
 					<div class="barre-actions">
