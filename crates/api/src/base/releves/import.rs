@@ -158,6 +158,9 @@ pub struct NouvelImport<'a> {
     pub derniere_date: Option<Date>,
     /// Lignes lues, importées, ignorées, confirmées.
     pub lignes: (i32, i32, i32, i32),
+    /// Soldes lus écartés, le sens du fichier étant indéterminable (`releve_soldes_ambigus` ;
+    /// conservé pour l'alerte de la PR 15 de L3, migration `0590`).
+    pub soldes_ambigus: bool,
     /// Instant.
     pub importe_le: OffsetDateTime,
 }
@@ -181,9 +184,9 @@ pub async fn inserer_import(
         INSERT INTO releve_import (cabinet_id, dossier_id, id, compte_tresorerie_id, depot_id,
             profil_id, profil_version, empreinte_fichier, rang, solde_debut, solde_fin,
             source_soldes, premiere_date, derniere_date, lignes_lues, lignes_importees,
-            lignes_ignorees, lignes_confirmees, importe_par, importe_le)
+            lignes_ignorees, lignes_confirmees, importe_par, importe_le, soldes_ambigus)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::numeric, $11::text::numeric, $12,
-                $13, $14, $15, $16, $17, $18, $19, $20)
+                $13, $14, $15, $16, $17, $18, $19, $20, $21)
         "#,
         cabinet,
         dossier,
@@ -205,6 +208,7 @@ pub async fn inserer_import(
         i.lignes.3,
         auteur,
         i.importe_le,
+        i.soldes_ambigus,
     )
     .execute(tx.connexion())
     .await?;

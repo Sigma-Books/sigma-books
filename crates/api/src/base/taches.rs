@@ -11,6 +11,11 @@
 //!
 //! Les instants des tâches créées par un tenant sont ceux de l'horloge de la base (`now()`), ceux
 //! du travailleur viennent de l'horloge de l'application (injectable en test).
+//!
+//! Alertes de L3 (PR 15, migration `0590`) : nature `surveillance` (une par dossier,
+//! [`planifier_surveillance`], [`TransactionTravailleur::planifier_surveillances`]) et alertes de
+//! dossier ([`signaler_alerte_dossier`], [`TransactionTravailleur::resoudre_alertes`]), traitées
+//! par [`crate::alertes`].
 
 use sqlx::postgres::PgConnection;
 use sqlx::{Postgres, Transaction};
@@ -80,6 +85,25 @@ pub enum SujetNotification {
     /// Coordonnée bancaire d'un tiers ajoutée, modifiée ou retirée (ADR 0031 point 3, F1.26) ;
     /// dossier : celui du tiers. Aucune donnée du tiers.
     CoordonneesBancairesTiers,
+    // Alertes de dossier de L3 (PR 15, migration `0590`, ADR 0025 amendé le 2026-11-30) :
+    // constatées par la surveillance du dossier ([`crate::alertes`]), une seule non terminée par
+    // dossier et par sujet, destinataires établis par Cedar à l'envoi.
+    /// Ligne de tiers non soldée dont l'échéance effective est dépassée (ADR 0033).
+    EcheanceEnRetard,
+    /// Compte de trésorerie sans état de rapprochement figé pour un mois échu (B3).
+    EtatRapprochementAbsent,
+    /// Caisse ou portefeuille au solde créditeur (D2).
+    TresorerieSoldeCrediteur,
+    /// Caisse au-delà du plafond fixé par le dossier (D2).
+    CaissePlafondDepasse,
+    /// Compte de virements internes (585) au solde non nul (spec §9.3).
+    VirementInterneNonSolde,
+    /// Relevé importé aux soldes ambigus, non couvert par un état figé (ADR 0034 point 7).
+    ReleveSoldesAmbigus,
+    /// Lignes de relevé d'un mois échu non entièrement pointées.
+    ReleveLignesEnAttente,
+    /// Pointage pris dans un état figé puis rompu, sans nouvel état à la même date (ADR 0034).
+    PointageFigeRompu,
 }
 
 impl SujetNotification {
@@ -100,11 +124,37 @@ impl SujetNotification {
             Self::ConnexionSecours => "connexion_secours",
             Self::CodeRecuperationUtilise => "code_recuperation_utilise",
             Self::CoordonneesBancairesTiers => "coordonnees_bancaires_tiers",
+            Self::EcheanceEnRetard => "echeance_en_retard",
+            Self::EtatRapprochementAbsent => "etat_rapprochement_absent",
+            Self::TresorerieSoldeCrediteur => "tresorerie_solde_crediteur",
+            Self::CaissePlafondDepasse => "caisse_plafond_depasse",
+            Self::VirementInterneNonSolde => "virement_interne_non_solde",
+            Self::ReleveSoldesAmbigus => "releve_soldes_ambigus",
+            Self::ReleveLignesEnAttente => "releve_lignes_en_attente",
+            Self::PointageFigeRompu => "pointage_fige_rompu",
         }
     }
 
+    /// Alertes de dossier de L3, constatées par la surveillance (ordre de constat).
+    pub const DOSSIER_L3: [Self; 8] = [
+        Self::EcheanceEnRetard,
+        Self::EtatRapprochementAbsent,
+        Self::TresorerieSoldeCrediteur,
+        Self::CaissePlafondDepasse,
+        Self::VirementInterneNonSolde,
+        Self::ReleveSoldesAmbigus,
+        Self::ReleveLignesEnAttente,
+        Self::PointageFigeRompu,
+    ];
+
+    /// Vrai pour une alerte de dossier de L3 : destinataires par Cedar, plafond par dossier.
+    #[must_use]
+    pub fn est_alerte_de_dossier_l3(self) -> bool {
+        Self::DOSSIER_L3.contains(&self)
+    }
+
     /// Tous les sujets.
-    pub const TOUS: [Self; 13] = [
+    pub const TOUS: [Self; 21] = [
         Self::ExportAuditCabinet,
         Self::ExportAuditDossier,
         Self::ExportIntegrite,
@@ -118,6 +168,14 @@ impl SujetNotification {
         Self::ConnexionSecours,
         Self::CodeRecuperationUtilise,
         Self::CoordonneesBancairesTiers,
+        Self::EcheanceEnRetard,
+        Self::EtatRapprochementAbsent,
+        Self::TresorerieSoldeCrediteur,
+        Self::CaissePlafondDepasse,
+        Self::VirementInterneNonSolde,
+        Self::ReleveSoldesAmbigus,
+        Self::ReleveLignesEnAttente,
+        Self::PointageFigeRompu,
     ];
 
     /// Relit un nom stocké.
@@ -206,6 +264,76 @@ pub async fn alerter(
     .execute(tx.connexion())
     .await?;
     Ok(())
+}
+
+/// Planifie la **surveillance** du dossier du contexte (alertes de L3, [`crate::alertes`]), due
+/// tout de suite, dans la transaction de l'action qui la motive (création d'un compte de
+/// trésorerie). Une surveillance non terminée existe déjà : rien n'est ajouté (`false`).
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn planifier_surveillance(tx: &mut TransactionTenant) -> Result<bool, ErreurBase> {
+    let dossier = tx
+        .contexte()
+        .id_dossier()
+        .ok_or(ErreurBase::Donnee("surveillance hors d'un dossier"))?;
+    let cabinet = tx.contexte().id_cabinet();
+    let n = sqlx::query!(
+        "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, etat, cree_le, \
+                            prochaine_tentative) \
+         VALUES ($1, 'surveillance', 'dossier', $2, $3, 'en_attente', now(), now()) \
+         ON CONFLICT DO NOTHING",
+        Uuid::new_v4(),
+        cabinet.uuid(),
+        dossier.uuid(),
+    )
+    .execute(tx.connexion())
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+
+/// Crée l'alerte de dossier de L3 `sujet` pour le dossier du contexte, dans la transaction de la
+/// surveillance qui l'a constatée, **sauf** si une alerte du même sujet n'est pas terminée
+/// (index unique de `0590`) ou a été créée depuis moins de `rappel` (ADR 0025 amendé : une alerte
+/// par dossier et par sujet et par période de rappel, quel que soit l'état de la précédente).
+/// Rend l'identifiant de l'alerte créée.
+///
+/// # Errors
+/// Contexte sans dossier, sujet qui n'est pas une alerte de dossier de L3, erreur de PostgreSQL.
+pub async fn signaler_alerte_dossier(
+    tx: &mut TransactionTenant,
+    sujet: SujetNotification,
+    instant: OffsetDateTime,
+    rappel: time::Duration,
+) -> Result<Option<Uuid>, ErreurBase> {
+    if !sujet.est_alerte_de_dossier_l3() {
+        return Err(ErreurBase::Donnee("sujet d'alerte de dossier inconnu"));
+    }
+    let dossier = tx
+        .contexte()
+        .id_dossier()
+        .ok_or(ErreurBase::Donnee("alerte de dossier hors d'un dossier"))?;
+    let cabinet = tx.contexte().id_cabinet();
+    Ok(sqlx::query_scalar!(
+        "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, etat, cree_le, \
+                            prochaine_tentative) \
+         SELECT $1, 'notification', $2, $3, $4, 'en_attente', $5, $5 \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM tache t \
+             WHERE t.nature = 'notification' AND t.sujet = $2 \
+               AND t.cabinet_cible = $3 AND t.dossier_cible = $4 AND t.cree_le > $6) \
+         ON CONFLICT DO NOTHING \
+         RETURNING id",
+        Uuid::new_v4(),
+        sujet.nom(),
+        cabinet.uuid(),
+        dossier.uuid(),
+        instant,
+        instant - rappel,
+    )
+    .fetch_optional(tx.connexion())
+    .await?)
 }
 
 /// Sujet d'un courriel de la file : le lien à remettre.
@@ -366,6 +494,19 @@ pub struct TachePrise {
     pub sujet: SujetHorodatage,
     /// Tentatives déjà faites (celle-ci non comprise).
     pub tentatives: i32,
+    /// Jeton de cette prise : lui seul termine ou reporte la tâche.
+    pub prise: Uuid,
+}
+
+/// Surveillance d'un dossier prise par le travailleur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurveillancePrise {
+    /// Identifiant de la tâche.
+    pub id: Uuid,
+    /// Cabinet visé.
+    pub cabinet: Uuid,
+    /// Dossier visé.
+    pub dossier: Uuid,
     /// Jeton de cette prise : lui seul termine ou reporte la tâche.
     pub prise: Uuid,
 }
@@ -559,6 +700,139 @@ impl TransactionTravailleur {
             .collect()
     }
 
+    /// Planifie la surveillance (alertes de L3) de chaque dossier qui a une tâche d'horodatage
+    /// non terminée, donc une validation depuis le dernier jeton (ADR 0022 point 3 : la
+    /// validation planifie, sans parcours des dossiers ; seule la table `tache` est lue), si
+    /// aucune surveillance n'a été créée pour lui depuis cette tâche. Rend le nombre de
+    /// surveillances planifiées.
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL.
+    pub async fn planifier_surveillances(
+        &mut self,
+        maintenant: OffsetDateTime,
+    ) -> Result<u64, ErreurBase> {
+        Ok(sqlx::query!(
+            "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, etat, cree_le, \
+                                prochaine_tentative) \
+             SELECT gen_random_uuid(), 'surveillance', 'dossier', h.cabinet_cible, \
+                    h.dossier_cible, 'en_attente', GREATEST($1::timestamptz, now()), $1 \
+             FROM tache h \
+             WHERE h.nature = 'horodatage' AND h.etat <> 'terminee' \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM tache s \
+                   WHERE s.nature = 'surveillance' AND s.cabinet_cible = h.cabinet_cible \
+                     AND s.dossier_cible = h.dossier_cible \
+                     AND (s.etat <> 'terminee' OR s.cree_le >= h.cree_le)) \
+             GROUP BY h.cabinet_cible, h.dossier_cible \
+             ON CONFLICT DO NOTHING",
+            maintenant,
+        )
+        .execute(self.connexion())
+        .await?
+        .rows_affected())
+    }
+
+    /// Prend au plus `limite` surveillances échues, comme [`Self::prendre_notifications`].
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL ou ligne incohérente.
+    pub async fn prendre_surveillances(
+        &mut self,
+        maintenant: OffsetDateTime,
+        bail: time::Duration,
+        limite: i64,
+    ) -> Result<Vec<SurveillancePrise>, ErreurBase> {
+        let jusqua = maintenant + bail;
+        let prise = Uuid::new_v4();
+        let lignes = sqlx::query!(
+            "WITH choisies AS MATERIALIZED ( \
+                 SELECT id FROM tache \
+                 WHERE nature = 'surveillance' \
+                   AND ((etat = 'en_attente' AND prochaine_tentative <= GREATEST($1::timestamptz, now())) \
+                        OR (etat = 'en_cours' AND reserve_jusqua <= $1)) \
+                 ORDER BY prochaine_tentative, id LIMIT $3 FOR UPDATE SKIP LOCKED) \
+             UPDATE tache SET etat = 'en_cours', reserve_jusqua = $2, prise = $4, \
+                              tentatives = tache.tentatives + 1 \
+             FROM choisies WHERE tache.id = choisies.id \
+             RETURNING tache.id, tache.cabinet_cible, tache.dossier_cible AS \"dossier_cible!\"",
+            maintenant,
+            jusqua,
+            limite,
+            prise,
+        )
+        .fetch_all(self.connexion())
+        .await?;
+        Ok(lignes
+            .into_iter()
+            .map(|l| SurveillancePrise {
+                id: l.id,
+                cabinet: l.cabinet_cible,
+                dossier: l.dossier_cible,
+                prise,
+            })
+            .collect())
+    }
+
+    /// **Résolution automatique** : termine (`resolue`) les alertes de dossier de L3 des sujets
+    /// `sujets` encore **en attente** pour ce dossier, la surveillance ayant constaté que leur
+    /// cause a disparu. Une alerte en cours d'envoi n'est pas touchée. Rend leur nombre.
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL.
+    pub async fn resoudre_alertes(
+        &mut self,
+        cabinet: Uuid,
+        dossier: Uuid,
+        sujets: &[SujetNotification],
+        maintenant: OffsetDateTime,
+    ) -> Result<u64, ErreurBase> {
+        let noms: Vec<String> = sujets
+            .iter()
+            .filter(|s| s.est_alerte_de_dossier_l3())
+            .map(|s| s.nom().to_owned())
+            .collect();
+        Ok(sqlx::query!(
+            "UPDATE tache SET etat = 'terminee', termine_le = $4, derniere_issue = 'resolue' \
+             WHERE nature = 'notification' AND etat = 'en_attente' \
+               AND cabinet_cible = $1 AND dossier_cible = $2 AND sujet = ANY($3::text[])",
+            cabinet,
+            dossier,
+            &noms,
+            maintenant,
+        )
+        .execute(self.connexion())
+        .await?
+        .rows_affected())
+    }
+
+    /// Nombre d'alertes du sujet déjà **envoyées** pour ce dossier depuis `depuis` : base du
+    /// plafond d'envoi des alertes de dossier de L3, **par dossier** (ADR 0025 amendé : un
+    /// plafond par cabinet tairait les dossiers au-delà du dixième).
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL.
+    pub async fn compter_alertes_envoyees_dossier(
+        &mut self,
+        cabinet: Uuid,
+        dossier: Uuid,
+        sujet: SujetNotification,
+        depuis: OffsetDateTime,
+    ) -> Result<i64, ErreurBase> {
+        Ok(sqlx::query_scalar!(
+            "SELECT count(*) AS \"n!\" FROM tache \
+             WHERE nature = 'notification' AND cabinet_cible = $1 AND dossier_cible = $2 \
+               AND sujet = $3 AND etat = 'terminee' AND derniere_issue = 'envoye' \
+               AND termine_le > $4",
+            cabinet,
+            dossier,
+            sujet.nom(),
+            depuis,
+        )
+        .fetch_one(self.connexion())
+        .await?)
+    }
+
     /// Termine une tâche prise, avec le code de son issue. Sans effet (`false`) si la prise n'est
     /// plus celle de l'appelant : son bail a expiré et un autre travailleur a repris la tâche.
     ///
@@ -701,14 +975,15 @@ impl TransactionTravailleur {
         .await?)
     }
 
-    /// Supprime les tâches d'horodatage, d'envoi de courriel et de notification terminées avant
-    /// `avant`. Rend leur nombre.
+    /// Supprime les tâches d'horodatage, d'envoi de courriel, de notification et de surveillance
+    /// terminées avant `avant`. Rend leur nombre.
     ///
     /// # Errors
     /// Erreur de PostgreSQL.
     pub async fn purger(&mut self, avant: OffsetDateTime) -> Result<u64, ErreurBase> {
         Ok(sqlx::query!(
-            "DELETE FROM tache WHERE nature IN ('horodatage', 'courriel', 'notification') \
+            "DELETE FROM tache WHERE nature IN ('horodatage', 'courriel', 'notification', \
+                                                'surveillance') \
                                  AND etat = 'terminee' AND termine_le < $1",
             avant,
         )

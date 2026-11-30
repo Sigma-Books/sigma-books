@@ -807,6 +807,7 @@ pub(super) async fn importer(
                 nombre(ignorees)?,
                 nombre(confirmees)?,
             ),
+            soldes_ambigus,
             importe_le: super::instant(requete),
         },
     )
