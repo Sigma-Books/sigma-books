@@ -563,8 +563,11 @@ describe('recherche : aucune donnée personnelle hors de la requête à l’API'
 
 	it('les écrans de recherche ne naviguent, ne stockent ni ne journalisent', () => {
 		for (const [fichier, source] of sources) {
-			// Les commentaires (qui expliquent la règle) ne comptent pas.
-			const code = source.replace(/<!--[\s\S]*?-->/g, '').replace(/\/\/[^\n]*/g, '');
+			// Aucun nettoyage par expression régulière : on examine le source à partir de la première
+			// balise `<script` (le commentaire d'en-tête, qui explique la règle, la précède).
+			const debut = source.indexOf('<script');
+			assert.notEqual(debut, -1, fichier);
+			const code = source.slice(debut);
 			for (const interdit of [
 				'goto(',
 				'localStorage',
