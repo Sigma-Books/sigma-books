@@ -25,8 +25,10 @@ fn contenu() -> ContenuEtat {
         date: date!(2026 - 11 - 30),
         depart: Some(date!(2026 - 11 - 02)),
         rang_registre: 7,
+        rang_imports: 2,
+        rang_chaine: 31,
         auteur: u(4),
-        instant: datetime!(2026-12-01 08:30:00.000001 UTC),
+        calcule_le: datetime!(2026-12-01 08:30:00.000001 UTC),
         ouverture_releve: d("1000"),
         source_ouverture: SourceOuverture::Declare,
         ouverture_comptable: d("1000"),
@@ -72,6 +74,12 @@ fn aller_retour_et_lecture_stricte() {
         texte.replace("devise=XTS", "devise=xts"),
         texte.replace("rang_registre=7", "rang_registre=07"),
         texte.replace("rang_registre=7", "rang_registre=+7"),
+        texte.replace("rang_chaine=31\n", ""),
+        texte.replace("calcule_le=", "instant="),
+        texte.replace(
+            "solde_releve=148500",
+            "solde_releve=12345678901234567890123456789",
+        ),
         texte.replace(".000001Z", ".000001+00:00"),
         texte.replace(
             "qualite_releve=importe-non-certifie",
@@ -146,7 +154,20 @@ fn listes_et_champs_refuses() {
     c.compte = "CPT 1".to_owned();
     assert_eq!(EtatFige::new(c), Err(ErreurEtatFige::ChampInvalide));
     let mut c = contenu();
-    c.instant = datetime!(2026-12-01 08:30:00.0000001 UTC);
+    c.calcule_le = datetime!(2026-12-01 08:30:00.0000001 UTC);
+    assert_eq!(EtatFige::new(c), Err(ErreurEtatFige::ChampInvalide));
+    // 28 chiffres admis, 29 refusés (le décimal en porterait 29).
+    let mut c = contenu();
+    c.ouverture_releve = d("1234567890123456789012345678");
+    c.ouverture_comptable = c.ouverture_releve;
+    c.solde_releve = d("1");
+    c.solde_comptable = d("0.5");
+    c.non_pointe_releve = d("-2500");
+    c.non_pointe_comptable = d("-3499.5");
+    c.ecart = c.solde_comptable - c.non_pointe_comptable - (c.solde_releve - c.non_pointe_releve);
+    c.ouverture_comptable = c.ouverture_releve + c.ecart;
+    assert!(EtatFige::new(c.clone()).is_ok());
+    c.suspens_releve[0].montant = d("-12345678901234567890123456789");
     assert_eq!(EtatFige::new(c), Err(ErreurEtatFige::ChampInvalide));
 }
 

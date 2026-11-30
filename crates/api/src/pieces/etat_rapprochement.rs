@@ -1,12 +1,14 @@
 //! Pièce interne : état de rapprochement figé (spec §9.5 ; ADR 0034 point 9 et précisions de la
 //! PR 13b), sous forme canonique **figée**, version 1 : `docs/integrite/etat-rapprochement-v1.md`.
 //!
-//! Le serveur sérialise l'état ([`EtatFige::serialiser`]), en calcule la SHA-256 et le stocke
+//! L'état est un **instantané** de ce qui a été calculé à `calcule_le`, sur les opérations,
+//! imports et écritures de rang au plus ses bornes (`rang_registre`, `rang_imports`,
+//! `rang_chaine`) : il n'est pas promis au rejeu. Le serveur le sérialise ([`EtatFige::serialiser`]), en calcule la SHA-256 et le stocke
 //! comme toute pièce interne (stockage WORM, ADR 0015). La lecture ([`EtatFige::lire`]) est
 //! stricte : un texte n'est admis que s'il est **exactement** la sérialisation de l'état qu'il
 //! décrit, et que ses montants sont **cohérents** (totaux des suspens, formule de l'écart et
 //! identité du rapprochement : `écart = ouverture comptable − ouverture du relevé`). Fonctions
-//! pures : ni horloge, ni aléa (instant et identifiants en paramètre). Les formats `v1` à `v5` du
+//! pures : ni horloge, ni aléa (instant du calcul et identifiants en paramètre). Les formats `v1` à `v5` du
 //! journal et `piece-interne-v1` ne changent pas.
 
 use std::fmt::Write as _;
@@ -122,10 +124,14 @@ pub struct ContenuEtat {
     pub depart: Option<Date>,
     /// Dernier rang d'opération du registre de pointage pris en compte (0 : aucune opération).
     pub rang_registre: u64,
+    /// Dernier rang d'import de relevé du compte pris en compte (0 : aucun).
+    pub rang_imports: u64,
+    /// Dernier rang de la chaîne des écritures validées du dossier pris en compte (0 : aucune).
+    pub rang_chaine: u64,
     /// Auteur du figement.
     pub auteur: Uuid,
-    /// Instant du figement (UTC, à la microseconde).
-    pub instant: OffsetDateTime,
+    /// Instant UTC du calcul (et du figement), à la microseconde.
+    pub calcule_le: OffsetDateTime,
     /// Solde d'ouverture du relevé.
     pub ouverture_releve: Decimal,
     /// Origine du solde d'ouverture du relevé.
@@ -164,16 +170,39 @@ fn symbole(t: &str) -> bool {
             .all(|o| o.is_ascii_alphanumeric() || matches!(o, b'.' | b'_' | b'-'))
 }
 
+/// Chiffres au plus d'un montant (mantisse normalisée : partie entière et décimales ensemble,
+/// sans les zéros de tête) ; le décimal de `rust_decimal` en porterait 29.
+pub const CHIFFRES_MAX: usize = 28;
+
 /// Décimal canonique : `-?(0|[1-9][0-9]*)(\.[0-9]*[1-9])?`, sans `-0`.
 #[must_use]
 pub fn decimal(d: Decimal) -> String {
     d.normalize().to_string()
 }
 
+/// Montant d'au plus [`CHIFFRES_MAX`] chiffres.
+fn chiffres_admis(d: Decimal) -> bool {
+    d.normalize().mantissa().unsigned_abs().to_string().len() <= CHIFFRES_MAX
+}
+
 fn lire_decimal(t: &str) -> Result<Decimal, ErreurEtatFige> {
     let d: Decimal = t.parse().map_err(|_| ErreurEtatFige::NonCanonique)?;
-    if decimal(d) == t {
+    if decimal(d) == t && chiffres_admis(d) {
         Ok(d)
+    } else {
+        Err(ErreurEtatFige::NonCanonique)
+    }
+}
+
+/// Entier décimal sans signe ni zéro de tête (`0` admis).
+fn lire_entier(t: &str) -> Result<u64, ErreurEtatFige> {
+    let n: u64 = if !t.is_empty() && t.bytes().all(|o| o.is_ascii_digit()) {
+        t.parse().map_err(|_| ErreurEtatFige::NonCanonique)?
+    } else {
+        return Err(ErreurEtatFige::NonCanonique);
+    };
+    if n.to_string() == t {
+        Ok(n)
     } else {
         Err(ErreurEtatFige::NonCanonique)
     }
@@ -211,8 +240,31 @@ impl EtatFige {
     /// # Errors
     /// [`ErreurEtatFige`] si un contrôle échoue.
     pub fn new(mut c: ContenuEtat) -> Result<Self, ErreurEtatFige> {
-        c.instant = c.instant.to_offset(UtcOffset::UTC);
-        if !(0..=9999).contains(&c.instant.year()) || !c.instant.nanosecond().is_multiple_of(1000) {
+        c.calcule_le = c.calcule_le.to_offset(UtcOffset::UTC);
+        if !(0..=9999).contains(&c.calcule_le.year())
+            || !c.calcule_le.nanosecond().is_multiple_of(1000)
+        {
+            return Err(ErreurEtatFige::ChampInvalide);
+        }
+        let montants = [
+            c.ouverture_releve,
+            c.ouverture_comptable,
+            c.solde_releve,
+            c.solde_comptable,
+            c.non_pointe_releve,
+            c.non_pointe_comptable,
+            c.ecart,
+        ];
+        if !montants.into_iter().all(chiffres_admis)
+            || !c
+                .suspens_releve
+                .iter()
+                .all(|l| chiffres_admis(l.montant) && chiffres_admis(l.non_pointe))
+            || !c
+                .suspens_comptable
+                .iter()
+                .all(|l| chiffres_admis(l.montant) && chiffres_admis(l.non_pointe))
+        {
             return Err(ErreurEtatFige::ChampInvalide);
         }
         if !symbole(&c.compte)
@@ -221,6 +273,8 @@ impl EtatFige {
             || !dans_les_bornes(c.date)
             || c.depart.is_some_and(|d| !dans_les_bornes(d))
             || i64::try_from(c.rang_registre).is_err()
+            || i64::try_from(c.rang_imports).is_err()
+            || i64::try_from(c.rang_chaine).is_err()
             || !c.avertissements.iter().all(|a| symbole(a))
         {
             return Err(ErreurEtatFige::ChampInvalide);
@@ -314,8 +368,10 @@ impl EtatFige {
             let _ = writeln!(s, "depart={}", date(d));
         }
         let _ = writeln!(s, "rang_registre={}", c.rang_registre);
+        let _ = writeln!(s, "rang_imports={}", c.rang_imports);
+        let _ = writeln!(s, "rang_chaine={}", c.rang_chaine);
         let _ = writeln!(s, "auteur={}", c.auteur.hyphenated());
-        let _ = writeln!(s, "instant={}", instant(c.instant));
+        let _ = writeln!(s, "calcule_le={}", instant(c.calcule_le));
         let _ = writeln!(s, "ouverture_releve={}", decimal(c.ouverture_releve));
         let _ = writeln!(s, "ouverture_releve_source={}", c.source_ouverture.nom());
         let _ = writeln!(s, "ouverture_comptable={}", decimal(c.ouverture_comptable));
@@ -391,13 +447,11 @@ impl EtatFige {
         let mut suivante = |cle: &str| -> Result<&str, ErreurEtatFige> {
             lignes.next().and_then(|l| l.strip_prefix(cle)).ok_or(nc)
         };
-        let rang = suivante("rang_registre=")?;
-        if rang.is_empty() || !rang.bytes().all(|o| o.is_ascii_digit()) {
-            return Err(nc);
-        }
-        let rang_registre: u64 = rang.parse().map_err(|_| nc)?;
+        let rang_registre = lire_entier(suivante("rang_registre=")?)?;
+        let rang_imports = lire_entier(suivante("rang_imports=")?)?;
+        let rang_chaine = lire_entier(suivante("rang_chaine=")?)?;
         let auteur = uuid_canonique(suivante("auteur=")?)?;
-        let instant_lu = lire_instant(suivante("instant=")?).map_err(|_| nc)?;
+        let calcule_le = lire_instant(suivante("calcule_le=")?).map_err(|_| nc)?;
         let ouverture_releve = lire_decimal(suivante("ouverture_releve=")?)?;
         let source_ouverture =
             SourceOuverture::depuis_nom(suivante("ouverture_releve_source=")?).ok_or(nc)?;
@@ -420,8 +474,10 @@ impl EtatFige {
             date: date_etat,
             depart,
             rang_registre,
+            rang_imports,
+            rang_chaine,
             auteur,
-            instant: instant_lu,
+            calcule_le,
             ouverture_releve,
             source_ouverture,
             ouverture_comptable,
