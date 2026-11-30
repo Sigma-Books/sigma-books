@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, etat, cree_le, prochaine_tentative) SELECT gen_random_uuid(), 'surveillance', 'dossier', h.cabinet_cible, h.dossier_cible, 'en_attente', GREATEST($1::timestamptz, now()), $1 FROM tache h WHERE h.nature = 'horodatage' AND h.etat <> 'terminee' AND NOT EXISTS ( SELECT 1 FROM tache s WHERE s.nature = 'surveillance' AND s.cabinet_cible = h.cabinet_cible AND s.dossier_cible = h.dossier_cible AND (s.etat <> 'terminee' OR s.cree_le >= h.cree_le)) GROUP BY h.cabinet_cible, h.dossier_cible ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c801d26590730803a4e62170323540277a67823ca1720dccb1425c523426b6de"
+}

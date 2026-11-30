@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n             SELECT 1\n               FROM compte_tresorerie t\n               JOIN compte c\n                 ON c.cabinet_id = t.cabinet_id AND c.dossier_id = t.dossier_id\n                AND c.id = t.compte_id\n              CROSS JOIN LATERAL (\n                  SELECT LEAST(\n                      ((t.cree_le AT TIME ZONE 'UTC') + make_interval(secs => $5))::date,\n                      (SELECT min(e.date_comptable)\n                         FROM ecriture_validee_ligne l\n                         JOIN ecriture_validee e\n                           ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id\n                          AND e.id = l.ecriture_id\n                        WHERE l.cabinet_id = t.cabinet_id AND l.dossier_id = t.dossier_id\n                          AND l.compte_numero = c.numero)) AS debut) d\n              CROSS JOIN LATERAL generate_series(date_trunc('month', d.debut),\n                                                 $3::date::timestamp,\n                                                 interval '1 month') AS m(mois)\n              WHERE t.cabinet_id = $1 AND t.dossier_id = $2 AND NOT t.archive\n                AND (m.mois + interval '1 month' - interval '1 day')::date + $4::int < $3\n                AND NOT EXISTS (\n                    SELECT 1 FROM etat_rapprochement r\n                     WHERE r.cabinet_id = t.cabinet_id AND r.dossier_id = t.dossier_id\n                       AND r.compte_tresorerie_id = t.id\n                       AND r.date_etat = (m.mois + interval '1 month' - interval '1 day')::date)\n           ) AS \"existe!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "existe!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Date",
+        "Int4",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2d626fdacf77cfdab27f8e0d14043ea6a3418de71015ba63e2a3777d7e37c86b"
+}

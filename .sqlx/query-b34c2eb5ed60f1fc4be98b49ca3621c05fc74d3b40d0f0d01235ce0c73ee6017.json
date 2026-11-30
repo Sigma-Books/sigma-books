@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT separation_taches FROM cabinet WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "separation_taches",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cabinet",
+            "name": "separation_taches"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b34c2eb5ed60f1fc4be98b49ca3621c05fc74d3b40d0f0d01235ce0c73ee6017"
+}

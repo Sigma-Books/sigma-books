@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod alertes;
 pub mod base;
 pub mod contexte_dossier;
 pub mod courriel;

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (EXISTS (SELECT 1 FROM compte_tresorerie\n                            WHERE cabinet_id = $1 AND dossier_id = $2 AND NOT archive)\n                   OR EXISTS (SELECT 1 FROM ecriture_validee_ligne\n                               WHERE cabinet_id = $1 AND dossier_id = $2\n                                 AND tiers_id IS NOT NULL)) AS \"oui!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "oui!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4b943fcf116f732254cdeead6dd804b057969a454b8923b3ca88b8324ad612ff"
+}

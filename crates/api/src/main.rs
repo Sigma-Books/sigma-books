@@ -105,6 +105,7 @@ async fn demarrer() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     let pool_expediteur = pool.clone();
+    let pool_surveillant = pool.clone();
     let travailleur = Travailleur::new(
         pool.clone(),
         Arc::new(client),
@@ -146,6 +147,10 @@ async fn demarrer() -> Result<(), String> {
         "serveur démarré"
     );
     let boucle = tokio::spawn(async move { travailleur.superviser().await });
+    // Alertes de L3 (PR 15 de L3) : surveillance des dossiers par la file de tâches.
+    let surveillant =
+        api::alertes::Surveillant::new(pool_surveillant, Arc::new(HorlogeSysteme), config.alertes);
+    let boucle_alertes = tokio::spawn(async move { surveillant.superviser().await });
     // Voie authentification (PR 9b) : envoi des liens par courriel, si un relais SMTP est
     // configuré (TLS obligatoire). Sans relais, les envois attendent : avertissement.
     let boucle_courriels = if let Some(smtp) = &config.smtp {
@@ -174,6 +179,7 @@ async fn demarrer() -> Result<(), String> {
     })
     .await;
     boucle.abort();
+    boucle_alertes.abort();
     if let Some(b) = boucle_courriels {
         b.abort();
     }

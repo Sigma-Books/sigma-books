@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n             SELECT 1\n               FROM ligne_releve l\n               JOIN compte_tresorerie t\n                 ON t.cabinet_id = l.cabinet_id AND t.dossier_id = l.dossier_id\n                AND t.id = l.compte_tresorerie_id\n              WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND NOT t.archive\n                AND (date_trunc('month', l.date) + interval '1 month' - interval '1 day')::date\n                    + $4::int < $3\n                AND l.montant <> COALESCE((\n                      SELECT sum(p.montant) FROM pointage_releve p\n                       WHERE p.cabinet_id = l.cabinet_id AND p.dossier_id = l.dossier_id\n                         AND p.ligne_releve_id = l.id\n                         AND NOT EXISTS (\n                             SELECT 1 FROM pointage_rupture u\n                              WHERE u.cabinet_id = p.cabinet_id AND u.dossier_id = p.dossier_id\n                                AND u.pointage_id = p.pointage_id)), 0)\n           ) AS \"existe!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "existe!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Date",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d1b687e78afa8a121231a4d8ddfc74fb4440f1b60814a3b30607ed4ebbf02578"
+}

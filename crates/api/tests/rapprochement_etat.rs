@@ -975,3 +975,46 @@ async fn mesure_etat() {
         println!("mesure état (essai {essai}) : {} ms", duree.as_millis());
     }
 }
+
+/// Alertes de L3 (PR 15) : rompre un pointage pris dans un état figé fait constater
+/// `pointage_fige_rompu` par la surveillance du dossier ; figer de nouveau l'état à la même date
+/// résout la situation. Un pointage postérieur à l'état ne compte pas.
+#[tokio::test]
+async fn la_surveillance_constate_un_pointage_fige_rompu_jusqu_au_nouveau_figement() {
+    use api::alertes::{Reglages, constater};
+    use api::base::taches::SujetNotification as S;
+    let (b, h) = banc_en_janvier().await;
+    let (caisse, _, [l1, l2, _]) = pret(&b).await;
+    let (e1, e2) = (
+        ecriture(&b, 150_000, decembre(2)).await,
+        ecriture(&b, -2_500, decembre(3)).await,
+    );
+    let p1 = pointe(&b, caisse, &corps_pointer(&[(l1, None)], &[(e1, 2, None)])).await;
+    fige(&b, caisse, &texte_date(decembre(31))).await;
+    let p2 = pointe(&b, caisse, &corps_pointer(&[(l2, None)], &[(e2, 2, None)])).await;
+    let constat = || async {
+        use api::serveur::Horloge;
+        constater(
+            &b.env.application,
+            &Reglages::default(),
+            b.c.cabinet.uuid(),
+            b.c.dossier.uuid(),
+            h.maintenant(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    assert!(constat().await.absents.contains(&S::PointageFigeRompu));
+    // Rupture du pointage postérieur à l'état : rien.
+    let r = rompre(&b, p2["id"].as_str().unwrap()).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert!(constat().await.absents.contains(&S::PointageFigeRompu));
+    // Rupture du pointage figé : constatée, l'alerte est créée.
+    let r = rompre(&b, p1["id"].as_str().unwrap()).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert!(constat().await.presents.contains(&S::PointageFigeRompu));
+    // Figer de nouveau l'état au 31 décembre : résolu.
+    fige(&b, caisse, &texte_date(decembre(31))).await;
+    assert!(constat().await.absents.contains(&S::PointageFigeRompu));
+}

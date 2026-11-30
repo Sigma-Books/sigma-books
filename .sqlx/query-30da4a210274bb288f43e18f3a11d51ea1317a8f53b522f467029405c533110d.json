@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO releve_import (cabinet_id, dossier_id, id, compte_tresorerie_id, depot_id,\n            profil_id, profil_version, empreinte_fichier, rang, solde_debut, solde_fin,\n            source_soldes, premiere_date, derniere_date, lignes_lues, lignes_importees,\n            lignes_ignorees, lignes_confirmees, importe_par, importe_le, soldes_ambigus)\n        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::numeric, $11::text::numeric, $12,\n                $13, $14, $15, $16, $17, $18, $19, $20, $21)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Bytea",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Date",
+        "Date",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Uuid",
+        "Timestamptz",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "30da4a210274bb288f43e18f3a11d51ea1317a8f53b522f467029405c533110d"
+}

@@ -1,0 +1,101 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.id, a.utilisateur_id, a.role, u.nom, u.courriel,\n                  ad.id AS \"acces?\", ad.validation_deleguee AS \"deleguee?\"\n             FROM appartenance a\n             JOIN utilisateur u ON u.id = a.utilisateur_id\n             LEFT JOIN acces_dossier ad\n               ON ad.cabinet_id = a.cabinet_id AND ad.utilisateur_id = a.utilisateur_id\n              AND ad.dossier_id = $2\n            WHERE a.cabinet_id = $1 AND a.actif\n            ORDER BY u.nom, u.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "appartenance",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "utilisateur_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "appartenance",
+            "name": "utilisateur_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "appartenance",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "nom",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "utilisateur",
+            "name": "nom"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "courriel",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "utilisateur",
+            "name": "courriel"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "acces?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "acces_dossier",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "deleguee?",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "acces_dossier",
+            "name": "validation_deleguee"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "8972fd31fe609e8c2b336611f7820180f4348f77c84ba4d9902801635a20ec75"
+}
