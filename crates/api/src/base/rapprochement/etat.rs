@@ -34,6 +34,7 @@ pub struct PremierReleve {
 pub async fn premier_releve(
     tx: &mut TransactionTenant,
     compte_tresorerie: Uuid,
+    rang_imports: i64,
 ) -> Result<Option<PremierReleve>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
     let lu = sqlx::query!(
@@ -44,13 +45,14 @@ pub async fn premier_releve(
                               AND l.import_id = i.id) AS depart
                      FROM releve_import i
                     WHERE i.cabinet_id = $1 AND i.dossier_id = $2
-                      AND i.compte_tresorerie_id = $3) x
+                      AND i.compte_tresorerie_id = $3 AND i.rang <= $4) x
             WHERE x.depart IS NOT NULL
             ORDER BY x.depart, x.rang
             LIMIT 1"#,
         cabinet,
         dossier,
         compte_tresorerie,
+        rang_imports,
     )
     .fetch_optional(tx.connexion())
     .await?;
@@ -83,8 +85,37 @@ pub async fn dernier_rang(
     .unwrap_or(0))
 }
 
-/// Lignes de relevé du compte de trésorerie datées au plus tard `au`, par date puis identifiant,
-/// `limite` au plus.
+/// Bornes de ce qu'un état lit : dernier rang d'import du compte et dernier rang de la chaîne des
+/// écritures validées du dossier (0 sans compteur ni écriture). Lues après le verrou du compteur
+/// (figement) ou dans un instantané (lecture) : un import ou une écriture de rang supérieur n'est
+/// pas lu ; une validation concurrente prend un rang supérieur (tête de chaîne `FOR UPDATE`, ADR
+/// 0020) et n'est donc jamais lue à moitié.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn bornes(
+    tx: &mut TransactionTenant,
+    compte_tresorerie: Uuid,
+) -> Result<(i64, i64), ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    let b = sqlx::query!(
+        r#"SELECT
+             COALESCE((SELECT imports FROM compteur_pointage
+                        WHERE cabinet_id = $1 AND dossier_id = $2
+                          AND compte_tresorerie_id = $3), 0)::int8 AS "imports!",
+             COALESCE((SELECT max(rang) FROM ecriture_validee
+                        WHERE cabinet_id = $1 AND dossier_id = $2), 0)::int8 AS "chaine!""#,
+        cabinet,
+        dossier,
+        compte_tresorerie,
+    )
+    .fetch_one(tx.connexion())
+    .await?;
+    Ok((b.imports, b.chaine))
+}
+
+/// Lignes de relevé du compte de trésorerie datées au plus tard `au`, des imports de rang au plus
+/// `rang_imports`, par date puis identifiant, `limite` au plus.
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
@@ -92,6 +123,7 @@ pub async fn lignes_releve_au(
     tx: &mut TransactionTenant,
     compte_tresorerie: Uuid,
     au: Date,
+    rang_imports: i64,
     limite: i64,
 ) -> Result<Vec<LigneReleveLue>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
@@ -108,8 +140,11 @@ pub async fn lignes_releve_au(
                                             AND r.pointage_id = k.pointage_id)), 0))::text
                       AS "residuel!"
              FROM ligne_releve l
+             JOIN releve_import i
+               ON i.cabinet_id = l.cabinet_id AND i.dossier_id = l.dossier_id
+              AND i.id = l.import_id
             WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.compte_tresorerie_id = $3
-              AND l.date <= $4
+              AND l.date <= $4 AND i.rang <= $6
             ORDER BY l.date, l.id
             LIMIT $5"#,
         cabinet,
@@ -117,6 +152,7 @@ pub async fn lignes_releve_au(
         compte_tresorerie,
         au,
         limite,
+        rang_imports,
     )
     .fetch_all(tx.connexion())
     .await?;
@@ -133,8 +169,7 @@ pub async fn lignes_releve_au(
 pub async fn lignes_comptables_au(
     tx: &mut TransactionTenant,
     numero: &str,
-    au: Date,
-    depart: Option<Date>,
+    (au, depart, rang_chaine): (Date, Option<Date>, i64),
     limite: i64,
 ) -> Result<Vec<LigneLue>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
@@ -154,7 +189,7 @@ pub async fn lignes_comptables_au(
                ON c.cabinet_id = l.cabinet_id AND c.dossier_id = l.dossier_id
               AND c.numero = l.compte_numero
             WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.compte_numero = $3
-              AND e.date_comptable <= $4
+              AND e.date_comptable <= $4 AND e.rang <= $7
               AND ((j.type <> 'a_nouveaux'
                     AND ($5::date IS NULL OR e.date_comptable >= $5))
                    OR EXISTS (SELECT 1 FROM pointage_ecriture k
@@ -172,6 +207,7 @@ pub async fn lignes_comptables_au(
         au,
         depart,
         limite,
+        rang_chaine,
     )
     .fetch_all(tx.connexion())
     .await?;
@@ -200,51 +236,75 @@ pub async fn lignes_comptables_au(
         .collect())
 }
 
-/// Solde (débit positif, décimal canonique) des lignes d'écriture validées du compte `numero`
-/// datées au plus tard `au` **non confiées** au registre (complément exact de
-/// [`lignes_comptables_au`]) : à-nouveaux et lignes antérieures au départ, non pointées.
+/// Lignes d'écriture **hors registre** (complément exact de [`lignes_comptables_au`]) : leur solde
+/// et la présence d'à-nouveaux ou de lignes d'un exercice antérieur à celui de la date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HorsRegistre {
+    /// Solde (débit positif, décimal canonique).
+    pub solde: String,
+    /// Une ligne au moins vient d'un journal d'à-nouveaux.
+    pub a_nouveaux: bool,
+    /// Une ligne au moins est datée avant le début de l'exercice qui contient la date.
+    pub exercice_anterieur: bool,
+}
+
+/// Lignes d'écriture validées du compte `numero` datées au plus tard `au`, de rang de chaîne au
+/// plus `rang_chaine`, **non confiées** au registre (à-nouveaux et lignes antérieures au départ,
+/// non pointées) : voir [`HorsRegistre`].
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
-pub async fn solde_hors_registre(
+pub async fn hors_registre(
     tx: &mut TransactionTenant,
     numero: &str,
-    au: Date,
-    depart: Option<Date>,
-) -> Result<String, ErreurBase> {
+    (au, depart, rang_chaine): (Date, Option<Date>, i64),
+) -> Result<HorsRegistre, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
-    let solde = sqlx::query_scalar!(
-        r#"SELECT COALESCE(sum(CASE WHEN l.sens = 'debit' THEN l.montant ELSE -l.montant END), 0)
-                  ::text AS "solde!"
-             FROM ecriture_validee_ligne l
-             JOIN ecriture_validee e
-               ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id
-              AND e.id = l.ecriture_id
-             JOIN journal j
-               ON j.cabinet_id = e.cabinet_id AND j.dossier_id = e.dossier_id
-              AND j.id = e.journal_id
-            WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.compte_numero = $3
-              AND e.date_comptable <= $4
-              AND NOT ((j.type <> 'a_nouveaux'
-                        AND ($5::date IS NULL OR e.date_comptable >= $5))
-                       OR EXISTS (SELECT 1 FROM pointage_ecriture k
-                                   WHERE k.cabinet_id = l.cabinet_id
-                                     AND k.dossier_id = l.dossier_id
-                                     AND k.ecriture_id = l.ecriture_id
-                                     AND k.position = l.position
-                                     AND NOT EXISTS (SELECT 1 FROM pointage_rupture r
-                                                      WHERE r.cabinet_id = k.cabinet_id
-                                                        AND r.dossier_id = k.dossier_id
-                                                        AND r.pointage_id = k.pointage_id)))"#,
+    let h = sqlx::query!(
+        r#"SELECT COALESCE(sum(CASE WHEN x.sens = 'debit' THEN x.montant ELSE -x.montant END), 0)
+                  ::text AS "solde!",
+                  COALESCE(bool_or(x.a_nouveaux), false) AS "a_nouveaux!",
+                  COALESCE(bool_or(x.date_comptable < (
+                      SELECT min(f.debut) FROM exercice f
+                       WHERE f.cabinet_id = $1 AND f.dossier_id = $2
+                         AND f.debut <= $4 AND f.fin >= $4)), false) AS "anterieur!"
+             FROM (SELECT l.sens, l.montant, e.date_comptable,
+                          (j.type = 'a_nouveaux') AS a_nouveaux
+                     FROM ecriture_validee_ligne l
+                     JOIN ecriture_validee e
+                       ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id
+                      AND e.id = l.ecriture_id
+                     JOIN journal j
+                       ON j.cabinet_id = e.cabinet_id AND j.dossier_id = e.dossier_id
+                      AND j.id = e.journal_id
+                    WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.compte_numero = $3
+                      AND e.date_comptable <= $4 AND e.rang <= $6
+                      AND NOT ((j.type <> 'a_nouveaux'
+                                AND ($5::date IS NULL OR e.date_comptable >= $5))
+                               OR EXISTS (SELECT 1 FROM pointage_ecriture k
+                                           WHERE k.cabinet_id = l.cabinet_id
+                                             AND k.dossier_id = l.dossier_id
+                                             AND k.ecriture_id = l.ecriture_id
+                                             AND k.position = l.position
+                                             AND NOT EXISTS (
+                                                 SELECT 1 FROM pointage_rupture r
+                                                  WHERE r.cabinet_id = k.cabinet_id
+                                                    AND r.dossier_id = k.dossier_id
+                                                    AND r.pointage_id = k.pointage_id)))) x"#,
         cabinet,
         dossier,
         numero,
         au,
         depart,
+        rang_chaine,
     )
     .fetch_one(tx.connexion())
     .await?;
-    Ok(decimal_canonique(&solde))
+    Ok(HorsRegistre {
+        solde: decimal_canonique(&h.solde),
+        a_nouveaux: h.a_nouveaux,
+        exercice_anterieur: h.anterieur,
+    })
 }
 
 /// Empreintes (SHA-256) des fichiers des relevés du compte qui ont au moins une ligne datée au
@@ -256,12 +316,13 @@ pub async fn empreintes_releves_au(
     tx: &mut TransactionTenant,
     compte_tresorerie: Uuid,
     au: Date,
+    rang_imports: i64,
 ) -> Result<Vec<Vec<u8>>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
     Ok(sqlx::query_scalar!(
         "SELECT DISTINCT i.empreinte_fichier FROM releve_import i \
          WHERE i.cabinet_id = $1 AND i.dossier_id = $2 AND i.compte_tresorerie_id = $3 \
-           AND EXISTS (SELECT 1 FROM ligne_releve l \
+           AND i.rang <= $5 AND EXISTS (SELECT 1 FROM ligne_releve l \
                         WHERE l.cabinet_id = i.cabinet_id AND l.dossier_id = i.dossier_id \
                           AND l.import_id = i.id AND l.date <= $4) \
          ORDER BY i.empreinte_fichier",
@@ -269,6 +330,7 @@ pub async fn empreintes_releves_au(
         dossier,
         compte_tresorerie,
         au,
+        rang_imports,
     )
     .fetch_all(tx.connexion())
     .await?)
@@ -285,6 +347,10 @@ pub struct NouvelEtat<'a> {
     pub date: Date,
     /// Dernier rang du registre pris en compte (celui du compteur, verrouillé).
     pub rang_registre: i64,
+    /// Dernier rang d'import du compte pris en compte.
+    pub rang_imports: i64,
+    /// Dernier rang de la chaîne des écritures validées pris en compte.
+    pub rang_chaine: i64,
     /// Soldes d'ouverture du relevé et comptable.
     pub ouverture: (&'a str, &'a str),
     /// Soldes du relevé et comptable.
@@ -316,10 +382,10 @@ pub async fn inserer_etat(
         "INSERT INTO etat_rapprochement (cabinet_id, dossier_id, id, compte_tresorerie_id, \
          date_etat, rang_registre, ouverture_releve, ouverture_comptable, solde_releve, \
          solde_comptable, non_pointe_releve, non_pointe_comptable, ecart, suspens_releve, \
-         suspens_comptable, piece_id, fige_par, fige_le) \
+         suspens_comptable, piece_id, fige_par, fige_le, rang_imports, rang_chaine) \
          VALUES ($1, $2, $3, $4, $5, $6, $7::text::numeric, $8::text::numeric, \
          $9::text::numeric, $10::text::numeric, $11::text::numeric, $12::text::numeric, \
-         $13::text::numeric, $14, $15, $16, $17, $18)",
+         $13::text::numeric, $14, $15, $16, $17, $18, $19, $20)",
         cabinet,
         dossier,
         n.id,
@@ -338,6 +404,8 @@ pub async fn inserer_etat(
         n.piece,
         auteur,
         n.instant,
+        n.rang_imports,
+        n.rang_chaine,
     )
     .execute(tx.connexion())
     .await?;
@@ -353,6 +421,10 @@ pub struct EtatLu {
     pub date: Date,
     /// Dernier rang du registre pris en compte.
     pub rang_registre: i64,
+    /// Dernier rang d'import du compte pris en compte.
+    pub rang_imports: i64,
+    /// Dernier rang de la chaîne des écritures validées pris en compte.
+    pub rang_chaine: i64,
     /// Soldes d'ouverture du relevé et comptable.
     pub ouverture: (String, String),
     /// Soldes du relevé et comptable.
@@ -386,7 +458,7 @@ pub async fn etats(
 ) -> Result<Vec<EtatLu>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
     let lus = sqlx::query!(
-        r#"SELECT e.id, e.date_etat, e.rang_registre,
+        r#"SELECT e.id, e.date_etat, e.rang_registre, e.rang_imports, e.rang_chaine,
                   e.ouverture_releve::text AS "ouverture_releve!",
                   e.ouverture_comptable::text AS "ouverture_comptable!",
                   e.solde_releve::text AS "solde_releve!",
@@ -418,6 +490,8 @@ pub async fn etats(
             id: e.id,
             date: e.date_etat,
             rang_registre: e.rang_registre,
+            rang_imports: e.rang_imports,
+            rang_chaine: e.rang_chaine,
             ouverture: (
                 decimal_canonique(&e.ouverture_releve),
                 decimal_canonique(&e.ouverture_comptable),

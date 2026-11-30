@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT l.id, l.compte_tresorerie_id, l.date, l.libelle, l.reference,\n                  l.montant::text AS \"montant!\", l.devise, l.alertes,\n                  (l.montant - COALESCE((\n                      SELECT sum(k.montant) FROM pointage_releve k\n                       WHERE k.cabinet_id = l.cabinet_id AND k.dossier_id = l.dossier_id\n                         AND k.ligne_releve_id = l.id\n                         AND NOT EXISTS (SELECT 1 FROM pointage_rupture r\n                                          WHERE r.cabinet_id = k.cabinet_id\n                                            AND r.dossier_id = k.dossier_id\n                                            AND r.pointage_id = k.pointage_id)), 0))::text\n                      AS \"residuel!\"\n             FROM ligne_releve l\n            WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.compte_tresorerie_id = $3\n              AND l.date <= $4\n            ORDER BY l.date, l.id\n            LIMIT $5",
+  "query": "SELECT l.id, l.compte_tresorerie_id, l.date, l.libelle, l.reference,\n                  l.montant::text AS \"montant!\", l.devise, l.alertes,\n                  (l.montant - COALESCE((\n                      SELECT sum(k.montant) FROM pointage_releve k\n                       WHERE k.cabinet_id = l.cabinet_id AND k.dossier_id = l.dossier_id\n                         AND k.ligne_releve_id = l.id\n                         AND NOT EXISTS (SELECT 1 FROM pointage_rupture r\n                                          WHERE r.cabinet_id = k.cabinet_id\n                                            AND r.dossier_id = k.dossier_id\n                                            AND r.pointage_id = k.pointage_id)), 0))::text\n                      AS \"residuel!\"\n             FROM ligne_releve l\n             JOIN releve_import i\n               ON i.cabinet_id = l.cabinet_id AND i.dossier_id = l.dossier_id\n              AND i.id = l.import_id\n            WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.compte_tresorerie_id = $3\n              AND l.date <= $4 AND i.rang <= $6\n            ORDER BY l.date, l.id\n            LIMIT $5",
   "describe": {
     "columns": [
       {
@@ -99,6 +99,7 @@
         "Uuid",
         "Uuid",
         "Date",
+        "Int8",
         "Int8"
       ]
     },
@@ -114,5 +115,5 @@
       null
     ]
   },
-  "hash": "cd260947b8d2d478a6d4efb8f2e5c1d921e8675b63b4d7768775f27e0046d5b8"
+  "hash": "0a979c572528e82032874b77b84ade2158aaee80b4e906a29bdd43e5ec421590"
 }

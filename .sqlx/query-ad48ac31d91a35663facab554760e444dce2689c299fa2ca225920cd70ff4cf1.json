@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT x.depart AS \"depart!\", x.solde_debut, x.source_soldes\n             FROM (SELECT i.rang, i.solde_debut::text AS solde_debut, i.source_soldes,\n                          (SELECT min(l.date) FROM ligne_releve l\n                            WHERE l.cabinet_id = i.cabinet_id AND l.dossier_id = i.dossier_id\n                              AND l.import_id = i.id) AS depart\n                     FROM releve_import i\n                    WHERE i.cabinet_id = $1 AND i.dossier_id = $2\n                      AND i.compte_tresorerie_id = $3 AND i.rang <= $4) x\n            WHERE x.depart IS NOT NULL\n            ORDER BY x.depart, x.rang\n            LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "depart!",
+        "type_info": "Date",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "solde_debut",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "source_soldes",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "source_soldes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      true
+    ]
+  },
+  "hash": "ad48ac31d91a35663facab554760e444dce2689c299fa2ca225920cd70ff4cf1"
+}

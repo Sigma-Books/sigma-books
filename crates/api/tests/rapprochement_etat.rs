@@ -239,6 +239,11 @@ async fn etat_a_date_ouvertures_suspens_et_ecart_nul() {
     assert_eq!(v["ouverture"]["comptable"], "700");
     assert_eq!(v["ecart"], "-300");
     assert_eq!(v["ecart_nul"], false);
+    // Écart sans suspens qui l'explique ; à-nouveaux dans l'ouverture (limite avant L6).
+    assert_eq!(
+        v["avertissements"],
+        serde_json::json!(["a_nouveaux_presents", "ouvertures_discordantes"])
+    );
     assert_eq!(v["qualite_releve"], "importe-non-certifie");
     let ids = |v: &Value, cote: &str, cle: &str| -> Vec<String> {
         v[cote]
@@ -273,7 +278,10 @@ async fn etat_a_date_ouvertures_suspens_et_ecart_nul() {
     assert_eq!(v["suspens_releve"][0]["ligne"], l3.to_string());
     assert_eq!(v["suspens_releve"][0]["non_pointe"], "12345.5");
     assert_eq!(v["suspens_comptable"][0]["ecriture"], e3.to_string());
-    assert_eq!(v["avertissements"], serde_json::json!([]));
+    assert_eq!(
+        v["avertissements"],
+        serde_json::json!(["a_nouveaux_presents"])
+    );
 
     // 3. Au 3 décembre, le pointage du chèque enjambe la date (encaissement le 4) : il ne compte
     // pas ; le chèque est un suspens (chevauchement de dates, fiche 52), l'écart reste nul.
@@ -444,6 +452,47 @@ async fn figement_piece_canonique_ajout_seul_et_lecture_paginee() {
     assert_eq!(suite["etats"][0]["id"], f3["id"]);
     assert_eq!(suite["suivant"], Value::Null);
     assert_eq!(etats[0]["empreinte"].as_str().unwrap().len(), 64);
+}
+
+#[tokio::test]
+async fn la_piece_est_un_instantane_borne_de_son_calcul() {
+    let (b, _h) = banc_en_janvier().await;
+    let (caisse, _, _) = pret(&b).await;
+    ecriture(&b, 150_000, decembre(2)).await;
+    let fin = texte_date(decembre(31));
+    let avant = time::OffsetDateTime::now_utc();
+    let f = fige(&b, caisse, &fin).await;
+    let texte = contenu_piece(&b, f["piece"].as_str().unwrap()).await;
+    let etat = EtatFige::lire(&texte).unwrap();
+    let chaine: i64 =
+        sqlx::query_scalar("SELECT max(rang) FROM ecriture_validee WHERE dossier_id = $1")
+            .bind(b.c.dossier.uuid())
+            .fetch_one(&b.env.admin)
+            .await
+            .unwrap();
+    // Bornes : la chaîne et les imports visibles à l'instant du calcul ; `calcule_le` est cet
+    // instant (horloge de l'application, avancée au 10 janvier).
+    assert_eq!(etat.contenu().rang_chaine, u64::try_from(chaine).unwrap());
+    assert_eq!(etat.contenu().rang_imports, 1);
+    assert_eq!(f["rang_chaine"], chaine);
+    assert_eq!(
+        f["calcule_le"].as_str().unwrap(),
+        api::pieces::interne::instant(etat.contenu().calcule_le)
+    );
+    assert!(etat.contenu().calcule_le > avant);
+    // Une écriture validée ensuite mais datée au plus tard D change l'état recalculé, pas la
+    // pièce : l'état figé est un instantané, non une promesse de rejeu.
+    ecriture(&b, -700, decembre(10)).await;
+    let v = lire_json(&b, &format!("/comptes/{caisse}/etat?date={fin}")).await;
+    assert_eq!(v["rang_chaine"], chaine + 1);
+    assert_ne!(
+        v["solde_comptable"].as_str().unwrap(),
+        f["solde_comptable"].as_str().unwrap()
+    );
+    assert_eq!(contenu_piece(&b, f["piece"].as_str().unwrap()).await, texte);
+    let liste = lire_json(&b, &format!("/comptes/{caisse}/etats")).await;
+    assert_eq!(liste["etats"][0]["rang_chaine"], chaine);
+    assert_eq!(liste["etats"][0]["rang_imports"], 1);
 }
 
 #[tokio::test]
@@ -642,13 +691,25 @@ async fn rls_seconde_barriere_et_ajout_seul_avec_le_role_applicatif() {
     let inserer = "INSERT INTO etat_rapprochement (cabinet_id, dossier_id, id, \
          compte_tresorerie_id, date_etat, rang_registre, ouverture_releve, ouverture_comptable, \
          solde_releve, solde_comptable, non_pointe_releve, non_pointe_comptable, ecart, \
-         suspens_releve, suspens_comptable, piece_id, fige_par, fige_le) \
+         suspens_releve, suspens_comptable, piece_id, fige_par, fige_le, rang_imports, \
+         rang_chaine) \
          VALUES ($1, $2, gen_random_uuid(), $3, current_date, $4, 0, 0, 0, 0, 0, 0, 0, 0, 0, \
-         $5, $6, now())"
+         $5, $6, now(), COALESCE((SELECT imports FROM compteur_pointage \
+                                   WHERE compte_tresorerie_id = $3), 0), 0)"
         .to_owned();
     let dos = b.c.dossier.uuid();
     // Registre périmé (rang différent du compteur) : refusé par le déclencheur.
     let e = essai(inserer.clone(), dos, 7, piece).await.unwrap_err();
+    assert!(e.to_string().contains("périmé"), "{e}");
+    // Imports périmés (rang d'import différent du compteur) : refusé de même.
+    let e = essai(
+        inserer.replace("COALESCE((SELECT imports", "99 + COALESCE((SELECT imports"),
+        dos,
+        0,
+        piece,
+    )
+    .await
+    .unwrap_err();
     assert!(e.to_string().contains("périmé"), "{e}");
     // Pièce externe (le relevé) : refusée.
     let externe: Uuid = sqlx::query_scalar(
@@ -670,15 +731,12 @@ async fn rls_seconde_barriere_et_ajout_seul_avec_le_role_applicatif() {
     .await
     .unwrap_err();
     assert!(e.to_string().contains("check"), "{e}");
-    // Écrit sous le dossier de l'autre : refusé (le déclencheur, qui lit sous RLS, n'y voit pas la
-    // pièce ; la politique `WITH CHECK` refuserait ensuite).
+    // Écrit sous le dossier de l'autre : le déclencheur s'en remet à la politique, que seul
+    // `WITH CHECK` refuse.
     let e = essai(inserer, b.c.autre_dossier.uuid(), 0, piece)
         .await
         .unwrap_err();
-    assert!(
-        e.to_string().contains("row-level security") || e.to_string().contains("pièce interne"),
-        "{e}"
-    );
+    assert!(e.to_string().contains("row-level security"), "{e}");
     // Ajout seul : ni modification ni suppression.
     for requete in [
         "UPDATE etat_rapprochement SET ecart = 0 WHERE id = $1",
@@ -755,4 +813,108 @@ async fn audit_du_figement_sans_valeur() {
     .await;
     assert_eq!(rep.statut, StatusCode::OK, "{}", rep.texte());
     assert_eq!(rep.json()["integre"], true);
+}
+
+/// Mesure (hors CI : `--ignored --nocapture`) du coût de l'état à une date sur un compte chargé :
+/// 20 000 écritures de caisse de décembre, chacune pointée avec sa ligne de relevé (20 000
+/// pointages, registre de 40 000 lignes), plus les 3 lignes de relevé du jeu fixe en suspens.
+/// Relevé le 2026-11-30 (compilation de développement) : 7,4 à 7,6 s avec la recherche linéaire
+/// des lignes ajoutées par `charger`, 0,9 à 1,0 s avec la table construite une fois.
+#[tokio::test]
+#[ignore = "mesure de performance, lancée à la main"]
+async fn mesure_etat() {
+    let (b, _h) = banc_en_janvier().await;
+    let (caisse, import, _) = pret(&b).await;
+    let caisse_numero = commun::referentiel::comptes().caisse.to_string();
+    let autre = commun::referentiel::sous_compte_fixe().to_string();
+    let mut tx = b.env.admin.begin().await.unwrap();
+    // Mise en place seulement : les déclencheurs de contrôle (différés, un par lien) sont
+    // suspendus pour cette transaction du super-utilisateur ; les données sont cohérentes par
+    // construction (un pointage équilibré par ligne, rangs continus).
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO ecriture_validee (cabinet_id, dossier_id, id, journal_id, exercice_id, \
+         sequence, numero, date_comptable, libelle, format, contenu_canonique, empreinte, \
+         empreinte_precedente, rang, valide_par, date_validation, valide_le) \
+         SELECT $1, $2, gen_random_uuid(), j.id, x.id, base.s + g, \
+                $3 || '-' || x.code || '-' || lpad((base.s + g)::text, 6, '0'), \
+                make_date(extract(year FROM current_date)::int, 12, 2) + (g % 29), \
+                'Mouvement ' || g, 1, 'fictif', decode(repeat('03', 32), 'hex'), \
+                decode(repeat('00', 32), 'hex'), base.r + g, $4, \
+                make_date(extract(year FROM current_date)::int, 12, 2) + (g % 29), now() \
+           FROM generate_series(1, 20000) g, \
+                (SELECT id FROM journal WHERE dossier_id = $2 AND code = $3) j, \
+                (SELECT id, code FROM exercice WHERE dossier_id = $2 ORDER BY debut LIMIT 1) x, \
+                (SELECT COALESCE(max(rang), 0) r, COALESCE(max(sequence), 0) s \
+                   FROM ecriture_validee WHERE dossier_id = $2) base",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(commun::brouillard::journal_de_saisie())
+    .bind(b.c.administrateur.uuid())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ecriture_validee_ligne (cabinet_id, dossier_id, ecriture_id, position, \
+         compte_numero, sens, montant) \
+         SELECT e.cabinet_id, e.dossier_id, e.id, p.position, \
+                CASE p.position WHEN 1 THEN $2 ELSE $3 END, \
+                CASE p.position WHEN 1 THEN 'credit' ELSE 'debit' END, 1000 + e.rang % 5000 \
+           FROM ecriture_validee e, (VALUES (1::int2), (2::int2)) p (position) \
+          WHERE e.dossier_id = $1 AND e.libelle LIKE 'Mouvement %'",
+    )
+    .bind(b.c.dossier.uuid())
+    .bind(&autre)
+    .bind(&caisse_numero)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    // Une ligne de relevé et un pointage par écriture (montants égaux, rangs 1 à 20 000).
+    for requete in [
+        "CREATE TEMP TABLE m ON COMMIT DROP AS \
+         SELECT row_number() OVER (ORDER BY e.rang) AS n, l.ecriture_id, l.position, l.montant, \
+                e.date_comptable AS jour, gen_random_uuid() AS lr, gen_random_uuid() AS p \
+           FROM ecriture_validee_ligne l JOIN ecriture_validee e ON e.id = l.ecriture_id \
+          WHERE l.dossier_id = $2 AND l.position = 2 AND e.libelle LIKE 'Mouvement %'",
+        "INSERT INTO ligne_releve (cabinet_id, dossier_id, id, import_id, compte_tresorerie_id, \
+         ligne, date, libelle, montant, brut, empreinte, rang, confirmee) \
+         SELECT $1, $2, lr, $3, $4, 1000 + n, jour, 'Remise ' || n, montant, 'brut', \
+                decode(md5(n::text || 'a') || md5(n::text || 'b'), 'hex'), 1, false FROM m",
+        "INSERT INTO pointage (cabinet_id, dossier_id, id, compte_tresorerie_id, rang, \
+         date_operation, origine, auteur, cree_le) \
+         SELECT $1, $2, p, $4, n, current_date, 'manuelle', $5, now() FROM m",
+        "INSERT INTO pointage_releve (cabinet_id, dossier_id, pointage_id, compte_tresorerie_id, \
+         ligne_releve_id, montant) SELECT $1, $2, p, $4, lr, montant FROM m",
+        "INSERT INTO pointage_ecriture (cabinet_id, dossier_id, pointage_id, \
+         compte_tresorerie_id, ecriture_id, position, montant) \
+         SELECT $1, $2, p, $4, ecriture_id, position, montant FROM m",
+        "UPDATE compteur_pointage SET dernier_rang = 20000 \
+          WHERE dossier_id = $2 AND compte_tresorerie_id = $4 AND $1::uuid IS NOT NULL \
+            AND $3::uuid IS NOT NULL AND $5::uuid IS NOT NULL",
+    ] {
+        sqlx::query(requete)
+            .bind(b.c.cabinet.uuid())
+            .bind(b.c.dossier.uuid())
+            .bind(import)
+            .bind(caisse)
+            .bind(b.c.administrateur.uuid())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    sqlx::query("ANALYZE").execute(&b.env.admin).await.unwrap();
+    let fin = texte_date(decembre(31));
+    for essai in 1..=3 {
+        let debut = std::time::Instant::now();
+        let v = lire_json(&b, &format!("/comptes/{caisse}/etat?date={fin}")).await;
+        let duree = debut.elapsed();
+        assert_eq!(v["suspens_releve"].as_array().unwrap().len(), 3);
+        assert_eq!(v["rang_registre"], 20_000);
+        println!("mesure état (essai {essai}) : {} ms", duree.as_millis());
+    }
 }

@@ -850,14 +850,18 @@ Routes du module `rapprochement` (`src/serveur/routes/rapprochement/etat.rs`), s
   les ouvertures (relevé : solde de début du premier relevé, `declare`, `lu` ou `inconnu` ;
   comptable : à-nouveaux et lignes antérieures au départ non pointées), les soldes, les sommes non
   pointées, l'écart, **`ecart_nul` et les listes de suspens** des deux côtés, les empreintes des
-  relevés et la mention `qualite_releve: importe-non-certifie` (D3) ; avertissements
-  `aucun_releve`, `ouverture_releve_inconnue`.
+  relevés, les bornes lues (`rang_registre`, `rang_imports`, `rang_chaine`) et la mention
+  `qualite_releve: importe-non-certifie` (D3) ; avertissements `aucun_releve`,
+  `ouverture_releve_inconnue`, `ouvertures_discordantes` (écart non nul : issue, importer le
+  relevé antérieur), `a_nouveaux_presents` (à-nouveaux ou exercice antérieur dans l'ouverture
+  comptable : double compte possible, limite connue avant L6).
 - `POST …/etats` `{"date": "AAAA-MM-JJ"}` (`FigerRapprochement` : administrateur et valideur) :
   compte de trésorerie `FOR SHARE` (rang 3) puis compteur de pointage `FOR UPDATE` (rang 8) ;
-  date au plus tard le jour du dossier (sinon 422 `etat_rapprochement_date_future`) ; pièce
+  date au plus tard le jour du dossier (sinon 422 `etat_rapprochement_date_future`, choix
+  Sigma) ; **instantané** de l'instant `calcule_le`, non une promesse de rejeu ; pièce
   interne `etat-rapprochement-v1` (`docs/integrite/etat-rapprochement-v1.md`) et ligne de
-  `etat_rapprochement` en **ajout seul** (`0585` ; le déclencheur exige le rang du compteur et
-  une pièce interne non écartée). 201 avec l'état, la pièce et son empreinte.
+  `etat_rapprochement` en **ajout seul** (`0585` ; le déclencheur exige les rangs du compteur
+  et une pièce interne non écartée). 201 avec l'état, la pièce et son empreinte.
 - `GET …/etats?apres=<date>_<id>&limite=n` : états figés, dates décroissantes (50 par défaut,
   200 au plus) ; la pièce, téléchargeable par la route des pièces, fait foi.
 - Rupture d'un pointage pris dans un état figé (rang au plus `rang_registre` de l'état, lignes

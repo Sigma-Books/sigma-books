@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT e.id, e.date_etat, e.rang_registre,\n                  e.ouverture_releve::text AS \"ouverture_releve!\",\n                  e.ouverture_comptable::text AS \"ouverture_comptable!\",\n                  e.solde_releve::text AS \"solde_releve!\",\n                  e.solde_comptable::text AS \"solde_comptable!\",\n                  e.non_pointe_releve::text AS \"non_pointe_releve!\",\n                  e.non_pointe_comptable::text AS \"non_pointe_comptable!\",\n                  e.ecart::text AS \"ecart!\", e.suspens_releve, e.suspens_comptable, e.piece_id,\n                  encode(p.empreinte, 'hex') AS \"empreinte!\", e.fige_par, e.fige_le\n             FROM etat_rapprochement e\n             JOIN piece p\n               ON p.cabinet_id = e.cabinet_id AND p.dossier_id = e.dossier_id\n              AND p.id = e.piece_id\n            WHERE e.cabinet_id = $1 AND e.dossier_id = $2 AND e.compte_tresorerie_id = $3\n              AND ($4::date IS NULL OR (e.date_etat, e.id) < ($4, $5))\n            ORDER BY e.date_etat DESC, e.id DESC\n            LIMIT $6",
+  "query": "SELECT e.id, e.date_etat, e.rang_registre, e.rang_imports, e.rang_chaine,\n                  e.ouverture_releve::text AS \"ouverture_releve!\",\n                  e.ouverture_comptable::text AS \"ouverture_comptable!\",\n                  e.solde_releve::text AS \"solde_releve!\",\n                  e.solde_comptable::text AS \"solde_comptable!\",\n                  e.non_pointe_releve::text AS \"non_pointe_releve!\",\n                  e.non_pointe_comptable::text AS \"non_pointe_comptable!\",\n                  e.ecart::text AS \"ecart!\", e.suspens_releve, e.suspens_comptable, e.piece_id,\n                  encode(p.empreinte, 'hex') AS \"empreinte!\", e.fige_par, e.fige_le\n             FROM etat_rapprochement e\n             JOIN piece p\n               ON p.cabinet_id = e.cabinet_id AND p.dossier_id = e.dossier_id\n              AND p.id = e.piece_id\n            WHERE e.cabinet_id = $1 AND e.dossier_id = $2 AND e.compte_tresorerie_id = $3\n              AND ($4::date IS NULL OR (e.date_etat, e.id) < ($4, $5))\n            ORDER BY e.date_etat DESC, e.id DESC\n            LIMIT $6",
   "describe": {
     "columns": [
       {
@@ -38,48 +38,70 @@
       },
       {
         "ordinal": 3,
+        "name": "rang_imports",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "etat_rapprochement",
+            "name": "rang_imports"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "rang_chaine",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "etat_rapprochement",
+            "name": "rang_chaine"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
         "name": "ouverture_releve!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 4,
+        "ordinal": 6,
         "name": "ouverture_comptable!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 5,
+        "ordinal": 7,
         "name": "solde_releve!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 6,
+        "ordinal": 8,
         "name": "solde_comptable!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 7,
+        "ordinal": 9,
         "name": "non_pointe_releve!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 8,
+        "ordinal": 10,
         "name": "non_pointe_comptable!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 9,
+        "ordinal": 11,
         "name": "ecart!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 10,
+        "ordinal": 12,
         "name": "suspens_releve",
         "type_info": "Int4",
         "origin": {
@@ -90,7 +112,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 13,
         "name": "suspens_comptable",
         "type_info": "Int4",
         "origin": {
@@ -101,7 +123,7 @@
         }
       },
       {
-        "ordinal": 12,
+        "ordinal": 14,
         "name": "piece_id",
         "type_info": "Uuid",
         "origin": {
@@ -112,13 +134,13 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 15,
         "name": "empreinte!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 14,
+        "ordinal": 16,
         "name": "fige_par",
         "type_info": "Uuid",
         "origin": {
@@ -129,7 +151,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 17,
         "name": "fige_le",
         "type_info": "Timestamptz",
         "origin": {
@@ -154,6 +176,8 @@
       false,
       false,
       false,
+      false,
+      false,
       null,
       null,
       null,
@@ -169,5 +193,5 @@
       false
     ]
   },
-  "hash": "35e974354ed072efadaad3ac88ed8be52a6a506c3f41bf909cfb88c3b9717054"
+  "hash": "052295bee82c262536c14aac9fa972170cf23beb543f962bcdfc6671241e380d"
 }

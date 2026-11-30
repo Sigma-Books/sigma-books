@@ -22,7 +22,14 @@
 //!   `base::tresorerie::soldes`).
 //! - L'**écart** égale `ouverture comptable − ouverture du relevé` ; l'écart nul signifie « les
 //!   ouvertures concordent et chaque suspens est listé » : la réponse rend `ecart_nul` **et** les
-//!   listes de suspens.
+//!   listes de suspens. Écart non nul : avertissement `ouvertures_discordantes` (aucun suspens ne
+//!   l'explique ; issue : importer le relevé antérieur, ADR 0034, précision du 2026-11-30).
+//! - À-nouveaux ou lignes d'un exercice antérieur dans l'ouverture comptable : avertissement
+//!   `a_nouveaux_presents` (le solde cumulé depuis l'origine peut les compter deux fois : limite
+//!   connue avant L6).
+//! - **Bornes** : le calcul ne lit que les imports de rang au plus `rang_imports` et les écritures
+//!   de rang de chaîne au plus `rang_chaine`, lus d'abord ; l'état figé est un **instantané** de
+//!   son instant (`calcule_le`), non une promesse de rejeu.
 //!
 //! # Figement (`FigerRapprochement` : administrateur et valideur)
 //! Compte de trésorerie `FOR SHARE` (rang 3), compteur de pointage `FOR UPDATE` (rang 8, ADR 0032
@@ -39,7 +46,7 @@
 //! nombres de suspens, drapeau `ecart_nul`, codes d'avertissement ; jamais un montant ni un
 //! libellé.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -75,6 +82,9 @@ use crate::serveur::routes::{Requete, Resultat};
 struct Calcul {
     etat: EtatRapprochement,
     charge: Charge,
+    /// Bornes lues : dernier rang d'import du compte, dernier rang de la chaîne des écritures.
+    rang_imports: i64,
+    rang_chaine: i64,
     depart: Option<Date>,
     source: SourceOuverture,
     releves: Vec<Empreinte>,
@@ -104,8 +114,8 @@ fn borne(max: usize) -> Result<i64, ErreurApi> {
     i64::try_from(max.saturating_add(1)).map_err(|_| donnee())
 }
 
-/// Calcule l'état du compte à la date `date` sur le registre visible de `tx` (instantané ou
-/// compteur verrouillé).
+/// Calcule l'état du compte à la date `date` sur ce qui est visible de `tx` (instantané, ou
+/// compteur verrouillé), borné par les rangs d'import et de chaîne lus d'abord.
 async fn calculer(
     tx: &mut TransactionTenant,
     tenue: DeviseTenue,
@@ -113,18 +123,24 @@ async fn calculer(
     date: Date,
     max: usize,
 ) -> Result<Calcul, ErreurApi> {
-    let premier = base_etat::premier_releve(tx, compte.id).await?;
+    let (rang_imports, rang_chaine) = base_etat::bornes(tx, compte.id).await?;
+    let premier = base_etat::premier_releve(tx, compte.id, rang_imports).await?;
     let depart = premier.as_ref().map(|p| p.depart);
-    let lues_r = base_etat::lignes_releve_au(tx, compte.id, date, borne(max)?).await?;
-    let lues_e =
-        base_etat::lignes_comptables_au(tx, &compte.compte, date, depart, borne(max)?).await?;
+    let lues_r =
+        base_etat::lignes_releve_au(tx, compte.id, date, rang_imports, borne(max)?).await?;
+    let lues_e = base_etat::lignes_comptables_au(
+        tx,
+        &compte.compte,
+        (date, depart, rang_chaine),
+        borne(max)?,
+    )
+    .await?;
     if lues_r.len() > max || lues_e.len() > max {
         return Err(conflit(MotifConflit::EtatRapprochementTropVolumineux));
     }
-    let initiales: Vec<RefLigne> = lues_e.iter().map(LigneLue::reference).collect();
-    let hors_registre =
-        decimal(&base_etat::solde_hors_registre(tx, &compte.compte, date, depart).await?)?;
-    let releves = base_etat::empreintes_releves_au(tx, compte.id, date)
+    let initiales: BTreeSet<RefLigne> = lues_e.iter().map(LigneLue::reference).collect();
+    let hors = base_etat::hors_registre(tx, &compte.compte, (date, depart, rang_chaine)).await?;
+    let releves = base_etat::empreintes_releves_au(tx, compte.id, date, rang_imports)
         .await?
         .into_iter()
         .map(|o| {
@@ -136,20 +152,24 @@ async fn calculer(
     let charge = charger(tx, tenue, compte, lues_r, lues_e).await?;
 
     // Lignes ajoutées au registre par `charger` (citées seulement par des pointages rompus) et
-    // datées au plus tard D : elles sont dans le solde hors registre, qu'elles quittent.
+    // datées au plus tard D : elles sont dans le solde hors registre, qu'elles quittent. Une
+    // table des identifiants, bâtie une fois (le registre peut compter 50 000 lignes, sous le
+    // verrou du compteur).
+    let refs: BTreeMap<IdLigneEcriture, RefLigne> = charge
+        .ecritures
+        .iter()
+        .map(|(r, (id, _))| (*id, *r))
+        .collect();
     let mut ajoutees = Decimal::ZERO;
     for l in charge.registre.lignes_comptables() {
-        let r = charge
-            .ecritures
-            .iter()
-            .find(|(_, (id, _))| *id == l.id())
-            .map(|(r, _)| *r)
-            .ok_or_else(donnee)?;
-        if l.date() <= date && !initiales.contains(&r) {
+        let r = refs.get(&l.id()).ok_or_else(donnee)?;
+        if l.date() <= date && !initiales.contains(r) {
             ajoutees = ajoutees.checked_add(l.montant()).ok_or_else(donnee)?;
         }
     }
-    let ouverture_comptable = hors_registre.checked_sub(ajoutees).ok_or_else(donnee)?;
+    let ouverture_comptable = decimal(&hors.solde)?
+        .checked_sub(ajoutees)
+        .ok_or_else(donnee)?;
     let mut avertissements = Vec::new();
     let (ouverture_releve, source) = match &premier {
         None => {
@@ -166,6 +186,11 @@ async fn calculer(
             _ => return Err(donnee()),
         },
     };
+    // À-nouveaux ou lignes d'un exercice antérieur dans l'ouverture comptable : le solde cumulé
+    // depuis l'origine peut les compter deux fois (limite connue avant L6, ADR 0034).
+    if hors.a_nouveaux || hors.exercice_anterieur {
+        avertissements.push("a_nouveaux_presents");
+    }
     let etat = charge
         .registre
         .etat(
@@ -173,9 +198,17 @@ async fn calculer(
             Ouverture::nouvelle(ouverture_releve, ouverture_comptable),
         )
         .map_err(|_| donnee())?;
+    // Écart non nul : les ouvertures ne concordent pas, aucun suspens ne l'explique (identité du
+    // rapprochement) ; la clôture le refusera (spec §15.1).
+    if !etat.ecart_nul() {
+        avertissements.push("ouvertures_discordantes");
+    }
+    avertissements.sort_unstable();
     Ok(Calcul {
         etat,
         charge,
+        rang_imports,
+        rang_chaine,
         depart,
         source,
         releves,
@@ -223,6 +256,10 @@ struct VueEtat {
     date: String,
     depart: Option<String>,
     rang_registre: i64,
+    /// Dernier rang d'import du compte lu par le calcul.
+    rang_imports: i64,
+    /// Dernier rang de la chaîne des écritures validées lu par le calcul.
+    rang_chaine: i64,
     ouverture: VueOuverture,
     solde_releve: String,
     solde_comptable: String,
@@ -284,6 +321,8 @@ fn vue_etat(c: &Calcul, compte: &CompteTresorerieLu, rang: i64) -> Result<VueEta
         date: interne::date(e.date()),
         depart: c.depart.map(interne::date),
         rang_registre: rang,
+        rang_imports: c.rang_imports,
+        rang_chaine: c.rang_chaine,
         ouverture: VueOuverture {
             releve: texte(e.ouverture().releve()),
             releve_source: c.source.nom(),
@@ -364,7 +403,8 @@ struct VueFigement {
     piece: String,
     /// SHA-256 de la pièce `etat-rapprochement-v1`.
     empreinte: String,
-    fige_le: String,
+    /// Instant UTC du calcul et du figement (`calcule_le` de la pièce).
+    calcule_le: String,
     #[serde(flatten)]
     etat: VueEtat,
 }
@@ -376,7 +416,7 @@ fn contenu(
     tx: &TransactionTenant,
     compte: &CompteTresorerieLu,
     rang: i64,
-    instant: time::OffsetDateTime,
+    calcule_le: time::OffsetDateTime,
 ) -> Result<EtatFige, ErreurApi> {
     let e = &c.etat;
     let (par_r, par_e) = (c.uuid_releve(), c.ref_ecriture());
@@ -409,9 +449,7 @@ fn contenu(
     // `compta-core` trie par (date, rang de chaîne, position) ; le format, par (date, écriture,
     // position) : identifiants stables, indépendants de la chaîne.
     suspens_comptable.sort_by_key(|s| (s.date, s.ecriture, s.position));
-    let mut avertissements: Vec<String> =
-        c.avertissements.iter().map(|a| (*a).to_owned()).collect();
-    avertissements.sort();
+    let avertissements: Vec<String> = c.avertissements.iter().map(|a| (*a).to_owned()).collect();
     let contexte = tx.contexte();
     EtatFige::new(ContenuEtat {
         cabinet: contexte.id_cabinet().uuid(),
@@ -422,8 +460,10 @@ fn contenu(
         date: e.date(),
         depart: c.depart,
         rang_registre: rang_u64(rang)?,
+        rang_imports: rang_u64(c.rang_imports)?,
+        rang_chaine: rang_u64(c.rang_chaine)?,
         auteur: contexte.id_utilisateur().uuid(),
-        instant,
+        calcule_le,
         ouverture_releve: e.ouverture().releve(),
         source_ouverture: c.source,
         ouverture_comptable: e.ouverture().comptable(),
@@ -465,6 +505,8 @@ pub(super) async fn figer(
         .await?
         .ok_or_else(donnee)?;
     let rang = base::verrouiller_compteur(tx, compte.id).await?;
+    // Date après le jour du dossier : refusée (choix Sigma, sans source moteur : aucun moteur n'a
+    // d'état figé ; un instantané daté d'un jour à venir ne prouverait rien).
     if date > jour_du_dossier(dossier, requete)? {
         return Err(validation(MotifValidation::EtatRapprochementDateFuture));
     }
@@ -512,6 +554,8 @@ pub(super) async fn figer(
             compte_tresorerie_id: compte.id,
             date,
             rang_registre: rang,
+            rang_imports: calcul.rang_imports,
+            rang_chaine: calcul.rang_chaine,
             ouverture: (&montants[0], &montants[1]),
             soldes: (&montants[2], &montants[3]),
             non_pointe: (&montants[4], &montants[5]),
@@ -551,7 +595,7 @@ pub(super) async fn figer(
         id: id.to_string(),
         piece: piece.id.to_string(),
         empreinte: piece.empreinte.to_string(),
-        fige_le: interne::instant(instant),
+        calcule_le: interne::instant(instant),
         etat: vue_etat(&calcul, &compte, rang)?,
     };
     Ok(Resultat {
@@ -567,6 +611,8 @@ struct VueEtatFige {
     id: String,
     date: String,
     rang_registre: i64,
+    rang_imports: i64,
+    rang_chaine: i64,
     ouverture_releve: String,
     ouverture_comptable: String,
     solde_releve: String,
@@ -625,6 +671,8 @@ pub(super) async fn lister(
                 id: e.id.to_string(),
                 date: interne::date(e.date),
                 rang_registre: e.rang_registre,
+                rang_imports: e.rang_imports,
+                rang_chaine: e.rang_chaine,
                 ecart_nul: decimal(&e.ecart)?.is_zero(),
                 ouverture_releve: e.ouverture.0,
                 ouverture_comptable: e.ouverture.1,
