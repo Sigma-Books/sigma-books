@@ -1,0 +1,27 @@
+sigma-books etat-rapprochement v1
+cabinet=0193e0c2-7d1a-4c4e-9f00-1a2b3c4d5e6f
+dossier=0193e0c3-1111-4a2b-8c3d-000000000001
+compte_tresorerie=0193e0c5-2222-4c3d-9e4f-000000000001
+compte=CPT-1
+devise=XTS
+date=2026-12-31
+depart=2026-11-02
+rang_registre=42
+rang_imports=2
+rang_chaine=1250
+auteur=0193e0c4-aaaa-4bbb-8ccc-000000000001
+calcule_le=2027-01-10T08:30:00.000001Z
+ouverture_releve=1000
+ouverture_releve_source=declare
+ouverture_comptable=1000
+solde_releve=160545.5
+solde_comptable=143200
+non_pointe_releve=12345.5
+non_pointe_comptable=-5000
+ecart=0
+qualite_releve=importe-non-certifie
+releve=29819e699db56f71eb97bd99b02a906e65c7a3843377c3fc67308d4c2d77f197
+suspens_releve=0193e0c6-3333-4d4e-8f50-000000000003;2026-12-05;12345.5;12345.5
+suspens_comptable=0193e0c7-4444-4e5f-9a61-000000000006;2;2026-12-06;-5000;-5000
+releve=aecb46cd37292c9fddc932559990fbb9137d2902c647886680ed00ba932da8c0
+fin

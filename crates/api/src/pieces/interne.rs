@@ -249,7 +249,11 @@ pub fn lire_date(texte: &str) -> Result<Date, ErreurNoteOd> {
     Date::from_calendar_date(annee, mois, jour).map_err(|_| ErreurNoteOd::DateInvalide)
 }
 
-fn lire_instant(texte: &str) -> Result<OffsetDateTime, ErreurNoteOd> {
+/// Lit un instant `AAAA-MM-JJTHH:MM:SS.ffffffZ` (forme exacte).
+///
+/// # Errors
+/// [`ErreurNoteOd::NonCanonique`].
+pub fn lire_instant(texte: &str) -> Result<OffsetDateTime, ErreurNoteOd> {
     let invalide = ErreurNoteOd::NonCanonique;
     let o = texte.as_bytes();
     if o.len() != 27 || o[10] != b'T' || o[13] != b':' || o[16] != b':' || o[19] != b'.' {

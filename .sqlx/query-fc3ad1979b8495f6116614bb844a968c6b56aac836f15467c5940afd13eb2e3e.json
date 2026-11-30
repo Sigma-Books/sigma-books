@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT i.empreinte_fichier FROM releve_import i WHERE i.cabinet_id = $1 AND i.dossier_id = $2 AND i.compte_tresorerie_id = $3 AND i.rang <= $5 AND EXISTS (SELECT 1 FROM ligne_releve l WHERE l.cabinet_id = i.cabinet_id AND l.dossier_id = i.dossier_id AND l.import_id = i.id AND l.date <= $4) ORDER BY i.empreinte_fichier",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "empreinte_fichier",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "releve_import",
+            "name": "empreinte_fichier"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Date",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "fc3ad1979b8495f6116614bb844a968c6b56aac836f15467c5940afd13eb2e3e"
+}

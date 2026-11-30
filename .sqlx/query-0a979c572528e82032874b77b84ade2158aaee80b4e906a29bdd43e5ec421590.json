@@ -1,0 +1,119 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT l.id, l.compte_tresorerie_id, l.date, l.libelle, l.reference,\n                  l.montant::text AS \"montant!\", l.devise, l.alertes,\n                  (l.montant - COALESCE((\n                      SELECT sum(k.montant) FROM pointage_releve k\n                       WHERE k.cabinet_id = l.cabinet_id AND k.dossier_id = l.dossier_id\n                         AND k.ligne_releve_id = l.id\n                         AND NOT EXISTS (SELECT 1 FROM pointage_rupture r\n                                          WHERE r.cabinet_id = k.cabinet_id\n                                            AND r.dossier_id = k.dossier_id\n                                            AND r.pointage_id = k.pointage_id)), 0))::text\n                      AS \"residuel!\"\n             FROM ligne_releve l\n             JOIN releve_import i\n               ON i.cabinet_id = l.cabinet_id AND i.dossier_id = l.dossier_id\n              AND i.id = l.import_id\n            WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.compte_tresorerie_id = $3\n              AND l.date <= $4 AND i.rang <= $6\n            ORDER BY l.date, l.id\n            LIMIT $5",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "compte_tresorerie_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "compte_tresorerie_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "date",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "date"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "libelle",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "libelle"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "reference",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "reference"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "montant!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "devise",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "devise"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "alertes",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "alertes"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "residuel!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Date",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "0a979c572528e82032874b77b84ade2158aaee80b4e906a29bdd43e5ec421590"
+}

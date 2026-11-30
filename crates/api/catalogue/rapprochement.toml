@@ -37,3 +37,13 @@ nom = "pointage_rupture"
 justification = """
 Rupture d'un pointage (ADR 0034 point 9, décision B3, migration 0582) : date, auteur, motif. Le \
 dé-pointage est une ligne ajoutée, jamais une suppression ; au plus une par pointage."""
+
+# PR 13b (migration `0585`) : la fonction du déclencheur `etat_rapprochement_controle` est
+# ordinaire (droits de l'appelant, sous RLS), sans `SECURITY DEFINER`, `EXECUTE` retiré à PUBLIC.
+
+[[ajout_seul]]
+nom = "etat_rapprochement"
+justification = """
+État de rapprochement figé (ADR 0034 point 9, décision B3, migration 0585) : un figement s'ajoute, \
+l'ancien reste ; sa pièce interne `etat-rapprochement-v1` (WORM) fait foi. Le modifier ou le \
+supprimer effacerait la preuve d'un rapprochement (F11.7)."""

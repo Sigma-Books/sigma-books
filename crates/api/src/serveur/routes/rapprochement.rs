@@ -1,7 +1,7 @@
-//! Rapprochement bancaire, partie 1/2 (L3-23, PR 13a de `docs/lots/L3.md` ; ADR 0034 point 9,
+//! Rapprochement bancaire (L3-23, PR 13a et 13b de `docs/lots/L3.md` ; ADR 0034 point 9,
 //! amendements et précisions du 2026-11-28 ; spec §9.4, §9.5, §20) : pointage manuel, pointage
-//! partiel, rupture, pointage des propositions validées, suggestions. L'état à date, le figement
-//! et la pièce `etat-rapprochement-v1` sont de la PR 13b.
+//! partiel, rupture, pointage des propositions validées, suggestions (PR 13a) ; état à une date,
+//! figement en pièce interne `etat-rapprochement-v1`, lecture des états figés (PR 13b, [`etat`]).
 //!
 //! # Principe : ajout seul, règles de `compta-core`
 //! Aucune écriture validée ni ligne de relevé n'est modifiée (règle absolue 5) : un pointage
@@ -29,8 +29,9 @@
 //! # Rupture (B3)
 //! Ajoutée, jamais une suppression, avec un motif (400 octets au plus) ; ses lignes retrouvent
 //! leur part. **Jamais de refus** pour un pointage pris dans un état figé (aucun moteur ne
-//! verrouille un rapprochement) : avertissement `pointage_fige`, qui se calcule sur les états
-//! figés de la PR 13b (table `etat_rapprochement`) et que cette PR y branche ; avertissement
+//! verrouille un rapprochement) : avertissement `pointage_fige` quand un état figé du compte
+//! couvre le pointage (son registre le contenait et toutes ses lignes sont datées au plus tard la
+//! date de l'état : table `etat_rapprochement`, PR 13b) ; avertissement
 //! `pointage_exercice_clos` si une ligne d'écriture du pointage est datée dans un exercice clos
 //! (l'état de clôture, L6, en dépend).
 //!
@@ -51,8 +52,9 @@
 //!
 //! # Défense en profondeur (ADR 0011)
 //! Chaque cas relit le dossier **visible** et le rôle de l'appartenance active en base, en plus de
-//! Cedar (`PointerReleve`, `RomprePointage` : administrateur, valideur, collaborateur ; lecture
-//! `ConsulterTresorerie` : les quatre rôles). Un compte de trésorerie ou un pointage d'un autre
+//! Cedar (`PointerReleve`, `RomprePointage` : administrateur, valideur, collaborateur ;
+//! `FigerRapprochement` : administrateur et valideur ; lecture `ConsulterTresorerie` : les quatre
+//! rôles). Un compte de trésorerie ou un pointage d'un autre
 //! dossier est absent (404) ; une ligne d'un autre dossier est inconnue (422).
 //!
 //! # Audit (ADR 0034 point 11)
@@ -60,6 +62,7 @@
 //! trésorerie), rang, origine, nombres de liens, drapeau « partiel », codes d'avertissement ;
 //! jamais un montant, un libellé ni le motif.
 
+mod etat;
 mod suggestions;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,6 +117,12 @@ pub enum Cas {
     Suggestions,
     /// Lignes d'écriture du compte non entièrement pointées.
     LignesEcriture,
+    /// État de rapprochement calculé à une date (PR 13b).
+    Etat,
+    /// Figer l'état à une date : pièce interne `etat-rapprochement-v1`, ajout seul (PR 13b).
+    Figer,
+    /// États figés du compte de trésorerie, paginés (PR 13b).
+    ListerEtats,
 }
 
 /// Tranche du module.
@@ -171,6 +180,24 @@ pub const ROUTES: &[Route] = &[
         Action::ConsulterTresorerie,
         Cas::LignesEcriture,
     ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/rapprochement/comptes/{compte_tresorerie}/etat",
+        Action::ConsulterTresorerie,
+        Cas::Etat,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/rapprochement/comptes/{compte_tresorerie}/etats",
+        Action::FigerRapprochement,
+        Cas::Figer,
+    ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/rapprochement/comptes/{compte_tresorerie}/etats",
+        Action::ConsulterTresorerie,
+        Cas::ListerEtats,
+    ),
 ];
 
 /// Réglages d'instance du rapprochement (L3-23) : bornes des requêtes (F2.16) et critères des
@@ -207,6 +234,13 @@ pub struct ReglagesRapprochement {
     pub ecritures_par_defaut: usize,
     /// Lignes d'écriture par page, au plus.
     pub ecritures_max: usize,
+    /// Lignes lues au plus de chaque côté pour un état à une date (50 000 ; au-delà : 409
+    /// `etat_rapprochement_trop_volumineux`).
+    pub etat_lignes_max: usize,
+    /// États figés par page de lecture, par défaut (50).
+    pub etats_par_defaut: usize,
+    /// États figés par page de lecture, au plus (200).
+    pub etats_max: usize,
 }
 
 impl Default for ReglagesRapprochement {
@@ -224,6 +258,9 @@ impl Default for ReglagesRapprochement {
             ecart_possible_pourcent: Decimal::ONE,
             ecritures_par_defaut: 1_000,
             ecritures_max: 5_000,
+            etat_lignes_max: 50_000,
+            etats_par_defaut: 50,
+            etats_max: 200,
         }
     }
 }
@@ -231,7 +268,8 @@ impl Default for ReglagesRapprochement {
 /// Lit les réglages facultatifs du rapprochement : `SIGMA_RAPPROCHEMENT_JOURS_PROBABLE` (0 à
 /// 366), `SIGMA_RAPPROCHEMENT_ECART_POSSIBLE_POURCENT` (décimal de 0 à 10),
 /// `SIGMA_RAPPROCHEMENT_FENETRE_CANDIDATS_JOURS` (1 à 3 660), `SIGMA_RAPPROCHEMENT_CANDIDATS_MAX`
-/// (1 à 100 000), `SIGMA_RAPPROCHEMENT_LIGNES_MAX` (1 à 1 000).
+/// (1 à 100 000), `SIGMA_RAPPROCHEMENT_LIGNES_MAX` (1 à 1 000),
+/// `SIGMA_RAPPROCHEMENT_ETAT_LIGNES_MAX` (1 à 500 000).
 ///
 /// # Errors
 /// [`ErreurConfiguration::Invalide`] si une valeur est hors bornes ou illisible.
@@ -268,6 +306,9 @@ pub fn configurer(
     if let Some(n) = entier(env, "SIGMA_RAPPROCHEMENT_LIGNES_MAX", 1..=1000)? {
         r.lignes_max = taille(n, "SIGMA_RAPPROCHEMENT_LIGNES_MAX")?;
     }
+    if let Some(n) = entier(env, "SIGMA_RAPPROCHEMENT_ETAT_LIGNES_MAX", 1..=500_000)? {
+        r.etat_lignes_max = taille(n, "SIGMA_RAPPROCHEMENT_ETAT_LIGNES_MAX")?;
+    }
     if let Some(v) = env.facultative(ECART) {
         let v = v.trim();
         let d: Decimal = if v.chars().all(|c| c.is_ascii_digit() || c == '.') {
@@ -286,6 +327,9 @@ pub fn configurer(
 
 /// Rôles admis à pointer et à rompre (comme « Saisir, corriger dans le brouillard », plan C6).
 const ROLES_POINTAGE: &[Role] = &[Role::Administrateur, Role::Valideur, Role::Collaborateur];
+
+/// Rôles admis à figer un état (valideur, et l'administrateur : spec §20, plan C6).
+const ROLES_FIGEMENT: &[Role] = &[Role::Administrateur, Role::Valideur];
 
 /// Exécute un cas d'usage du module dans la transaction du pipeline.
 pub(crate) async fn executer(
@@ -319,6 +363,18 @@ pub(crate) async fn executer(
         Cas::LignesEcriture => {
             exiger_role(tx, ROLES_LECTURE).await?;
             lignes_ecriture(tx, requete).await
+        }
+        Cas::Etat => {
+            exiger_role(tx, ROLES_LECTURE).await?;
+            etat::etat_a_date(tx, &dossier, requete).await
+        }
+        Cas::Figer => {
+            exiger_role(tx, ROLES_FIGEMENT).await?;
+            etat::figer(tx, &dossier, requete).await
+        }
+        Cas::ListerEtats => {
+            exiger_role(tx, ROLES_LECTURE).await?;
+            etat::lister(tx, requete).await
         }
     }
 }
@@ -1304,6 +1360,12 @@ async fn rompre(
     let lues_r = base::lignes_releve(tx, &ids_r).await?;
     let lues_e = lettrage::lignes(tx, &refs_e).await?;
     let dates: BTreeSet<Date> = lues_e.iter().map(|l| l.date).collect();
+    let date_max = lues_r
+        .iter()
+        .map(|l| l.date)
+        .chain(dates.iter().copied())
+        .max()
+        .ok_or_else(donnee)?;
     let mut charge = charger(tx, tenue, &compte, lues_r, lues_e).await?;
     controler_compteur(dernier_rang, &charge)?;
     // Une rupture ne précède jamais son pointage (fuseau du dossier changé entre-temps) : elle
@@ -1338,9 +1400,12 @@ async fn rompre(
     .await?;
     base::avancer_compteur(tx, compte.id, rang).await?;
 
-    // Avertissements (jamais des refus, B3), lus sous le verrou du calendrier. `pointage_fige`
-    // (pointage pris dans un état figé) se calcule sur les états figés de la PR 13b.
+    // Avertissements (jamais des refus, B3), lus sous le verrou du calendrier et du compteur :
+    // `pointage_fige` si un état figé du compte couvre le pointage (PR 13b).
     let mut avertissements = Vec::new();
+    if base::etat::pointage_fige(tx, compte.id, lu.rang, date_max).await? {
+        avertissements.push("pointage_fige");
+    }
     let dates: Vec<Date> = dates.into_iter().collect();
     if lettrage::dans_un_exercice_clos(tx, &dates).await? {
         avertissements.push("pointage_exercice_clos");
