@@ -181,7 +181,7 @@ Chaque module lit ses variables et les documente dans une table de sa documentat
 | `SIGMA_PIECES_S3_POINT_ACCES`, `SIGMA_PIECES_S3_COMPARTIMENT`, `SIGMA_PIECES_S3_CLE`, `SIGMA_PIECES_S3_SECRET` | oui | pièces (`src/pieces/config.rs`) |
 | `SIGMA_PIECES_S3_HTTP_ASSUME` | oui (point d'accès `http://`) | pièces (`src/pieces/config.rs`) |
 | `SIGMA_PIECES_S3_REGION`, `SIGMA_PIECES_S3_STYLE`, `SIGMA_PIECES_TAILLE_MAX`, `SIGMA_PIECES_RETENTION_ANS`, `SIGMA_PIECES_DELAI_DEPOT` | non | pièces (`src/pieces/config.rs`) |
-| `SIGMA_ALERTES_FREQUENCE_HEURES`, `SIGMA_ALERTES_RAPPEL_JOURS`, `SIGMA_ALERTES_ECHEANCE_GRACE_JOURS`, `SIGMA_ALERTES_FIN_DE_MOIS_DELAI_JOURS` | non | alertes de L3 (`src/alertes.rs`) |
+| `SIGMA_ALERTES_FREQUENCE_HEURES`, `SIGMA_ALERTES_RAPPEL_JOURS`, `SIGMA_ALERTES_ECHEANCE_GRACE_JOURS`, `SIGMA_ALERTES_FIN_DE_MOIS_DELAI_JOURS`, `SIGMA_ALERTES_TENTATIVES_MAX`, `SIGMA_ALERTES_DELAI_REQUETE_SECONDES` | non | alertes de L3 (`src/alertes.rs`) |
 
 Un module qui ajoute des variables crée sa structure et sa lecture, documente leur table dans
 son module, ajoute une ligne à cet index et branche sa lecture dans `Configuration`, à
