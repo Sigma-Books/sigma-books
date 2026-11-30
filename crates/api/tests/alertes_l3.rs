@@ -914,3 +914,229 @@ async fn un_virement_interne_non_solde_est_constate_puis_resolu_quand_il_revient
             .contains(&S::VirementInterneNonSolde)
     );
 }
+
+/// État, issue, tentatives et échéance (en secondes depuis maintenant) de la surveillance.
+async fn surveillance(b: &Banc, dossier: IdDossier) -> (String, Option<String>, i32, f64) {
+    sqlx::query_as(
+        "SELECT etat, derniere_issue, tentatives, \
+                extract(epoch FROM prochaine_tentative - now())::float8 \
+         FROM tache WHERE nature = 'surveillance' AND dossier_cible = $1 \
+         ORDER BY cree_le DESC LIMIT 1",
+    )
+    .bind(dossier.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap()
+}
+
+async fn echoir(b: &Banc, dossier: IdDossier) {
+    sqlx::query(
+        "UPDATE tache SET prochaine_tentative = now() - interval '1 second' \
+         WHERE nature = 'surveillance' AND dossier_cible = $1 AND etat = 'en_attente'",
+    )
+    .bind(dossier.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn une_surveillance_en_echec_repete_est_reportee_puis_abandonnee() {
+    let _verrou = FILE.lock().await;
+    let b = banc().await;
+    vider_la_file(&b.env.admin).await;
+    lignes_echues(&b, b.c.dossier, 1, jour(-3)).await;
+    // Fuseau absent du pack : le constat échoue (code `donnee`), à chaque passage.
+    sqlx::query("UPDATE dossier SET fuseau = 'Zz/Inconnu' WHERE id = $1")
+        .bind(b.c.dossier.uuid())
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    planifier(&b, b.c.dossier).await;
+    let s = Surveillant::new(
+        b.env.application.clone(),
+        Arc::new(HorlogeTest::default()),
+        Reglages {
+            tentatives_max: 3,
+            ..Reglages::default()
+        },
+    );
+    // Premier échec : reporté d'une minute ; second : de deux (délai doublé).
+    for (attendu, delai) in [(1, 60.0), (2, 120.0)] {
+        let bilan = s.passer().await.unwrap();
+        assert_eq!((bilan.prises, bilan.erreurs), (1, 1));
+        let (etat, issue, tentatives, dans) = surveillance(&b, b.c.dossier).await;
+        assert_eq!(
+            (etat.as_str(), issue.as_deref()),
+            ("en_attente", Some("donnee"))
+        );
+        assert_eq!(tentatives, attendu);
+        assert!(dans > delai - 30.0 && dans <= delai + 1.0, "{dans}");
+        // Rien n'est repris avant le délai.
+        assert_eq!(s.passer().await.unwrap().prises, 0);
+        echoir(&b, b.c.dossier).await;
+    }
+    // Troisième échec : abandon, plus aucune reprise.
+    assert_eq!(s.passer().await.unwrap().erreurs, 1);
+    let (etat, issue, _, _) = surveillance(&b, b.c.dossier).await;
+    assert_eq!(
+        (etat.as_str(), issue.as_deref()),
+        ("terminee", Some("abandon"))
+    );
+    assert_eq!(s.passer().await.unwrap().prises, 0);
+    assert_eq!(
+        alertes(&b.env.admin, b.c.dossier, S::EcheanceEnRetard).await,
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn une_surveillance_aboutie_remet_ses_echecs_a_zero() {
+    let _verrou = FILE.lock().await;
+    let b = banc().await;
+    vider_la_file(&b.env.admin).await;
+    lignes_echues(&b, b.c.dossier, 1, jour(-3)).await;
+    planifier(&b, b.c.dossier).await;
+    sqlx::query(
+        "UPDATE tache SET tentatives = 5 WHERE nature = 'surveillance' AND dossier_cible = $1",
+    )
+    .bind(b.c.dossier.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    surveillant(&b).passer().await.unwrap();
+    let (etat, issue, tentatives, _) = surveillance(&b, b.c.dossier).await;
+    assert_eq!(
+        (etat.as_str(), issue.as_deref(), tentatives),
+        ("en_attente", Some("surveillee"), 0)
+    );
+}
+
+#[tokio::test]
+async fn la_surveillance_continue_tant_qu_un_horodatage_attend() {
+    let _verrou = FILE.lock().await;
+    let b = banc().await;
+    vider_la_file(&b.env.admin).await;
+    // Rien à surveiller, mais une validation attend son horodatage : une ligne de tiers validée
+    // ensuite ne créerait pas d'autre tâche d'horodatage, donc ne replanifierait rien.
+    sqlx::query(
+        "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, etat, cree_le, \
+                            prochaine_tentative) \
+         VALUES ($1, 'horodatage', 'quotidien', $2, $3, 'en_attente', now(), now() + interval '1 day')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.autre_dossier.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    let s = surveillant(&b);
+    assert_eq!(s.passer().await.unwrap().prises, 1);
+    let (etat, issue, _, _) = surveillance(&b, b.c.autre_dossier).await;
+    assert_eq!(
+        (etat.as_str(), issue.as_deref()),
+        ("en_attente", Some("surveillee"))
+    );
+    // L'horodatage fait, plus rien n'attend : la surveillance se termine.
+    sqlx::query(
+        "UPDATE tache SET etat = 'terminee', termine_le = now() \
+         WHERE nature = 'horodatage' AND dossier_cible = $1",
+    )
+    .bind(b.c.autre_dossier.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    echoir(&b, b.c.autre_dossier).await;
+    s.passer().await.unwrap();
+    let (etat, issue, _, _) = surveillance(&b, b.c.autre_dossier).await;
+    assert_eq!(
+        (etat.as_str(), issue.as_deref()),
+        ("terminee", Some("sans_objet"))
+    );
+}
+
+async fn surveillances(b: &Banc, dossier: IdDossier) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE etat <> 'terminee'), count(*) FROM tache \
+         WHERE nature = 'surveillance' AND dossier_cible = $1",
+    )
+    .bind(dossier.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn ouvrir_un_dossier_existant_amorce_sa_surveillance_une_seule_fois() {
+    let _verrou = FILE.lock().await;
+    let b = banc().await;
+    vider_la_file(&b.env.admin).await;
+    let chemin = format!("/api/cabinets/{}/dossiers/{}", b.c.cabinet, b.c.dossier);
+    // Deux lectures concurrentes par des membres autorisés : une seule surveillance.
+    let (r1, r2) = tokio::join!(
+        commun::serveur::lire(&b.routeur, &chemin, Some(b.c.administrateur)),
+        commun::serveur::lire(&b.routeur, &chemin, Some(b.c.collaborateur)),
+    );
+    assert_eq!(
+        (r1.statut.as_u16(), r2.statut.as_u16()),
+        (200, 200),
+        "{}",
+        r2.texte()
+    );
+    assert_eq!(surveillances(&b, b.c.dossier).await, (1, 1));
+    // L'autre dossier, non lu, n'est pas planifié (aucune énumération).
+    assert_eq!(surveillances(&b, b.c.autre_dossier).await, (0, 0));
+    // Terminée récemment : une nouvelle lecture ne replanifie pas avant l'intervalle.
+    vider_la_file(&b.env.admin).await;
+    commun::serveur::lire(&b.routeur, &chemin, Some(b.c.administrateur)).await;
+    assert_eq!(surveillances(&b, b.c.dossier).await, (0, 1));
+    sqlx::query(
+        "UPDATE tache SET cree_le = cree_le - interval '25 hours', \
+                          termine_le = termine_le - interval '25 hours' \
+         WHERE nature = 'surveillance' AND dossier_cible = $1",
+    )
+    .bind(b.c.dossier.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    commun::serveur::lire(&b.routeur, &chemin, Some(b.c.administrateur)).await;
+    assert_eq!(surveillances(&b, b.c.dossier).await, (1, 2));
+    // Un membre d'un autre cabinet : 404, rien de planifié.
+    let autre = banc().await;
+    let chemin = format!(
+        "/api/cabinets/{}/dossiers/{}",
+        b.c.cabinet, b.c.autre_dossier
+    );
+    let r = commun::serveur::lire(&b.routeur, &chemin, Some(autre.c.administrateur)).await;
+    assert_eq!(r.statut.as_u16(), 404);
+    assert_eq!(surveillances(&b, b.c.autre_dossier).await, (0, 0));
+}
+
+#[tokio::test]
+async fn deux_constats_concurrents_ne_creent_qu_une_alerte() {
+    let _verrou = FILE.lock().await;
+    let b = banc().await;
+    vider_la_file(&b.env.admin).await;
+    lignes_echues(&b, b.c.dossier, 50, jour(-3)).await;
+    let (premier, second) = tokio::join!(constat(&b, b.c.dossier), constat(&b, b.c.dossier));
+    assert_eq!(premier.creees.len() + second.creees.len(), 1);
+    assert_eq!(
+        alertes(&b.env.admin, b.c.dossier, S::EcheanceEnRetard).await,
+        (1, 1)
+    );
+    let audit: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_dossier WHERE dossier_id = $1 \
+         AND contenu LIKE '%SignalerAlerte%'",
+    )
+    .bind(b.c.dossier.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(audit, 1);
+    // Deux surveillants : la surveillance n'est prise qu'une fois (`SKIP LOCKED`).
+    vider_la_file(&b.env.admin).await;
+    planifier(&b, b.c.dossier).await;
+    let (s1, s2) = (surveillant(&b), surveillant(&b));
+    let (un, deux) = tokio::join!(s1.passer(), s2.passer());
+    assert_eq!(un.unwrap().prises + deux.unwrap().prises, 1);
+}

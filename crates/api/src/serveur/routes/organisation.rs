@@ -325,6 +325,11 @@ pub(crate) async fn executer(
                 .ok_or(ErreurApi::Introuvable)?;
             let autorise = garde.dossier_du_chemin(dossier)?;
             let identifiants = lire_identifiants_legaux(tx).await?;
+            // Alertes de L3 (PR 15) : amorçage de la surveillance du dossier ouvert par un membre
+            // autorisé, sous le contexte de ce seul dossier (jamais une énumération des dossiers),
+            // si aucune n'a tourné depuis l'intervalle d'amorçage.
+            crate::base::taches::amorcer_surveillance(tx, crate::alertes::AMORCAGE_INTERVALLE)
+                .await?;
             let vue = VueDossier::de(&autorise, Some(identifiants));
             Ok(Resultat::lecture(Json(vue).into_response()))
         }

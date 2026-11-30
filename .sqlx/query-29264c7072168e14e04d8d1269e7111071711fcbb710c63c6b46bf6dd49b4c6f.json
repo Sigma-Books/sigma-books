@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tache SET etat = 'en_attente', prochaine_tentative = $4, tentatives = 0, reserve_jusqua = NULL, prise = NULL, derniere_issue = $3 WHERE id = $1 AND nature = 'surveillance' AND etat = 'en_cours' AND prise = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "29264c7072168e14e04d8d1269e7111071711fcbb710c63c6b46bf6dd49b4c6f"
+}

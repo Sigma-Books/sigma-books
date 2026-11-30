@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n             SELECT 1\n               FROM ecriture_validee_ligne l\n               JOIN ecriture_validee e\n                 ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id\n                AND e.id = l.ecriture_id\n              WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND e.date_comptable <= $3\n                AND EXISTS (SELECT 1 FROM unnest($4::text[]) AS r(racine)\n                             WHERE starts_with(l.compte_numero, r.racine))\n              GROUP BY l.compte_numero\n             HAVING sum(CASE WHEN l.sens = 'debit' THEN l.montant ELSE -l.montant END) <> 0\n           ) AS \"existe!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "existe!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Date",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "bf4fa3fe6f0a47e7461df8c8d839b6f021ccf22b5340909b1421e506bfb27488"
+}

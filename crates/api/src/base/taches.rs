@@ -293,6 +293,47 @@ pub async fn planifier_surveillance(tx: &mut TransactionTenant) -> Result<bool, 
     Ok(n == 1)
 }
 
+/// **Amorçage** de la surveillance du dossier du contexte, à la lecture du dossier par un membre
+/// autorisé : planifiée tout de suite si aucune surveillance n'est en cours et si aucune n'a été
+/// créée ni terminée depuis `intervalle`. Couvre les dossiers existants sans validation récente,
+/// **sans** énumérer les dossiers (le seul dossier de la requête, sous sa RLS). Deux lectures
+/// concurrentes ne planifient qu'une surveillance (index unique de `0590`). Rend vrai si une
+/// surveillance a été planifiée.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn amorcer_surveillance(
+    tx: &mut TransactionTenant,
+    intervalle: time::Duration,
+) -> Result<bool, ErreurBase> {
+    let dossier = tx
+        .contexte()
+        .id_dossier()
+        .ok_or(ErreurBase::Donnee("surveillance hors d'un dossier"))?;
+    let cabinet = tx.contexte().id_cabinet();
+    #[allow(clippy::cast_precision_loss)] // Secondes d'un intervalle de quelques jours au plus.
+    let secondes = intervalle.whole_seconds() as f64;
+    let n = sqlx::query!(
+        "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, etat, cree_le, \
+                            prochaine_tentative) \
+         SELECT $1, 'surveillance', 'dossier', $2, $3, 'en_attente', now(), now() \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM tache s \
+             WHERE s.nature = 'surveillance' AND s.cabinet_cible = $2 AND s.dossier_cible = $3 \
+               AND (s.etat <> 'terminee' \
+                    OR GREATEST(s.cree_le, s.termine_le) > now() - make_interval(secs => $4))) \
+         ON CONFLICT DO NOTHING",
+        Uuid::new_v4(),
+        cabinet.uuid(),
+        dossier.uuid(),
+        secondes,
+    )
+    .execute(tx.connexion())
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+
 /// Crée l'alerte de dossier de L3 `sujet` pour le dossier du contexte, dans la transaction de la
 /// surveillance qui l'a constatée, **sauf** si une alerte du même sujet n'est pas terminée
 /// (index unique de `0590`) ou a été créée depuis moins de `rappel` (ADR 0025 amendé : une alerte
@@ -507,6 +548,9 @@ pub struct SurveillancePrise {
     pub cabinet: Uuid,
     /// Dossier visé.
     pub dossier: Uuid,
+    /// Échecs consécutifs déjà subis (cette prise non comprise) : remis à zéro par une
+    /// surveillance aboutie ([`TransactionTravailleur::replanifier`]).
+    pub tentatives: i32,
     /// Jeton de cette prise : lui seul termine ou reporte la tâche.
     pub prise: Uuid,
 }
@@ -755,7 +799,8 @@ impl TransactionTravailleur {
              UPDATE tache SET etat = 'en_cours', reserve_jusqua = $2, prise = $4, \
                               tentatives = tache.tentatives + 1 \
              FROM choisies WHERE tache.id = choisies.id \
-             RETURNING tache.id, tache.cabinet_cible, tache.dossier_cible AS \"dossier_cible!\"",
+             RETURNING tache.id, tache.cabinet_cible, tache.dossier_cible AS \"dossier_cible!\", \
+                       tache.tentatives - 1 AS \"avant!\"",
             maintenant,
             jusqua,
             limite,
@@ -769,9 +814,60 @@ impl TransactionTravailleur {
                 id: l.id,
                 cabinet: l.cabinet_cible,
                 dossier: l.dossier_cible,
+                tentatives: l.avant,
                 prise,
             })
             .collect())
+    }
+
+    /// Remet une surveillance **aboutie** en attente jusqu'à `prochaine`, compteur d'échecs remis
+    /// à zéro (les tentatives d'une surveillance comptent ses échecs consécutifs). Sans effet
+    /// (`false`) si la prise n'est plus celle de l'appelant.
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL.
+    pub async fn replanifier(
+        &mut self,
+        id: Uuid,
+        prise: Uuid,
+        issue: &str,
+        prochaine: OffsetDateTime,
+    ) -> Result<bool, ErreurBase> {
+        Ok(sqlx::query!(
+            "UPDATE tache SET etat = 'en_attente', prochaine_tentative = $4, tentatives = 0, \
+                              reserve_jusqua = NULL, prise = NULL, derniere_issue = $3 \
+             WHERE id = $1 AND nature = 'surveillance' AND etat = 'en_cours' AND prise = $2",
+            id,
+            prise,
+            issue,
+            prochaine,
+        )
+        .execute(self.connexion())
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
+    /// Vrai si le dossier a une tâche d'horodatage non terminée, donc une validation que la
+    /// planification par l'horodatage ([`Self::planifier_surveillances`]) ne reverrait pas : sa
+    /// surveillance ne se termine pas tant qu'elle existe.
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL.
+    pub async fn horodatage_en_cours(
+        &mut self,
+        cabinet: Uuid,
+        dossier: Uuid,
+    ) -> Result<bool, ErreurBase> {
+        Ok(sqlx::query_scalar!(
+            "SELECT EXISTS (SELECT 1 FROM tache \
+                            WHERE nature = 'horodatage' AND etat <> 'terminee' \
+                              AND cabinet_cible = $1 AND dossier_cible = $2) AS \"oui!\"",
+            cabinet,
+            dossier,
+        )
+        .fetch_one(self.connexion())
+        .await?)
     }
 
     /// **Résolution automatique** : termine (`resolue`) les alertes de dossier de L3 des sujets

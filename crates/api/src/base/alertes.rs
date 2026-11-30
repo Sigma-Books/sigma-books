@@ -189,6 +189,41 @@ pub async fn soldes_de_tresorerie(
         .collect()
 }
 
+/// Vrai si un compte **descendant** d'une des `racines` (comptes de la liste officielle marqués
+/// `virement_interne`, 585 : un descendant est un numéro dont la racine est un préfixe, comme
+/// `syscohada::Referentiel::est_virement_interne`) a un solde non nul sur les écritures validées
+/// de date comptable au plus `jour` (spec §9.3). Un seul agrégat SQL, sans charger le plan.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn virement_interne_non_solde(
+    tx: &mut TransactionTenant,
+    jour: Date,
+    racines: &[String],
+) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+             SELECT 1
+               FROM ecriture_validee_ligne l
+               JOIN ecriture_validee e
+                 ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id
+                AND e.id = l.ecriture_id
+              WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND e.date_comptable <= $3
+                AND EXISTS (SELECT 1 FROM unnest($4::text[]) AS r(racine)
+                             WHERE starts_with(l.compte_numero, r.racine))
+              GROUP BY l.compte_numero
+             HAVING sum(CASE WHEN l.sens = 'debit' THEN l.montant ELSE -l.montant END) <> 0
+           ) AS "existe!""#,
+        cabinet,
+        dossier,
+        jour,
+        racines,
+    )
+    .fetch_one(tx.connexion())
+    .await?)
+}
+
 /// Vrai si un import de relevé d'un compte non archivé a des **soldes ambigus** (sens du fichier
 /// indéterminable, ADR 0034 point 7, précision du 2026-11-29) et qu'**aucun état figé** du compte
 /// ne le couvre encore (rang d'import lu par l'état au moins le sien, date de l'état au moins sa

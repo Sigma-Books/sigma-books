@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT set_config('statement_timeout', $1, true) AS \"delai!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "delai!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "bfd786f4aa9896b863f98382d6e394b9f594d779ce85d3cc26cc6d0676193750"
+}
