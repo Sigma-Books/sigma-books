@@ -716,6 +716,9 @@ async fn creer(
         },
     )
     .await?;
+    // Alertes de L3 (PR 15) : le compte est surveillé (état de rapprochement mensuel, solde
+    // créditeur, plafond) dès sa création, dans la transaction de celle-ci.
+    crate::base::taches::planifier_surveillance(tx).await?;
     let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "compte_tresorerie", id);
     trace.donnees.push(("compte", compte_id.to_string()));
     trace.donnees.push(("journal", journal_id.to_string()));

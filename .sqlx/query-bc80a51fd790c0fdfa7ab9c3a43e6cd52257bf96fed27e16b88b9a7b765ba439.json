@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n             SELECT 1\n               FROM releve_import i\n               JOIN compte_tresorerie t\n                 ON t.cabinet_id = i.cabinet_id AND t.dossier_id = i.dossier_id\n                AND t.id = i.compte_tresorerie_id\n              WHERE i.cabinet_id = $1 AND i.dossier_id = $2 AND i.soldes_ambigus\n                AND NOT t.archive\n                AND NOT EXISTS (\n                    SELECT 1 FROM etat_rapprochement r\n                     WHERE r.cabinet_id = i.cabinet_id AND r.dossier_id = i.dossier_id\n                       AND r.compte_tresorerie_id = i.compte_tresorerie_id\n                       AND r.rang_imports >= i.rang\n                       AND r.date_etat >= COALESCE(i.derniere_date, r.date_etat))\n           ) AS \"existe!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "existe!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "bc80a51fd790c0fdfa7ab9c3a43e6cd52257bf96fed27e16b88b9a7b765ba439"
+}

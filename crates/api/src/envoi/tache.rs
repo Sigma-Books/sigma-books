@@ -7,7 +7,9 @@
 //! tâches désactivée, connexion par le secours ou par un code de récupération. Les destinataires
 //! et le texte sont établis **à l'envoi**, en base, sous le contexte du cabinet : la tâche ne
 //! porte que des identifiants. Un échec provisoire rejoue l'envoi à tous les destinataires (un
-//! destinataire déjà servi peut recevoir un doublon : au moins une fois).
+//! destinataire déjà servi peut recevoir un doublon : au moins une fois). Les alertes de dossier
+//! de L3 ([`crate::alertes`]) vont aux membres que Cedar autorise à traiter la situation, avec un
+//! plafond par dossier (ADR 0025 amendé le 2026-11-30).
 //!
 //! Un [`Expediteur`] repasse périodiquement : il prend les envois de courriel échus
 //! ([`crate::base::taches`], nature `courriel`), **une tâche à la fois**, et pour chacune
@@ -224,6 +226,20 @@ impl Expediteur {
     /// étapes d'une réinitialisation. Lus et composés sous le contexte du cabinet (et du dossier).
     async fn preparer_alerte(&self, tache: &NotificationPrise) -> Result<Vec<Message>, ErreurBase> {
         let cabinet = IdCabinet::depuis_uuid(tache.cabinet);
+        // Alertes de dossier de L3 : destinataires selon Cedar, sous le contexte du dossier
+        // (acteur « système », comme l'horodatage ; ADR 0025 amendé le 2026-11-30).
+        if tache.sujet.est_alerte_de_dossier_l3() {
+            let Some(dossier) = tache.dossier else {
+                return Ok(Vec::new());
+            };
+            let contexte =
+                ContexteTenant::systeme(cabinet, crate::base::IdDossier::depuis_uuid(dossier));
+            let mut tx = ouvrir_transaction(&self.pool, contexte).await?;
+            let messages =
+                crate::alertes::messages(&mut tx, tache.sujet, self.horloge.maintenant()).await?;
+            tx.confirmer().await?;
+            return Ok(messages);
+        }
         let acteur = IdUtilisateur::nouveau();
         let contexte = match tache.dossier {
             Some(d) => {
@@ -293,14 +309,20 @@ impl Expediteur {
     async fn traiter_notification(&self, tache: NotificationPrise) -> Result<Sortie, ErreurBase> {
         let maintenant = self.horloge.maintenant();
         // Plafond par cabinet et par sujet sur 24 heures : au-delà, rien n'est envoyé.
+        // Alertes de dossier de L3 : plafond **par dossier** (un plafond par cabinet tairait les
+        // dossiers au-delà du dixième ; ADR 0025 amendé le 2026-11-30).
         let mut tx = ouvrir_transaction_travailleur(&self.pool).await?;
-        let deja = tx
-            .compter_alertes_envoyees(
-                tache.cabinet,
-                tache.sujet,
-                maintenant - time::Duration::hours(24),
-            )
-            .await?;
+        let depuis = maintenant - time::Duration::hours(24);
+        let deja = match tache.dossier {
+            Some(dossier) if tache.sujet.est_alerte_de_dossier_l3() => {
+                tx.compter_alertes_envoyees_dossier(tache.cabinet, dossier, tache.sujet, depuis)
+                    .await?
+            }
+            _ => {
+                tx.compter_alertes_envoyees(tache.cabinet, tache.sujet, depuis)
+                    .await?
+            }
+        };
         tx.confirmer().await?;
         let messages = if deja >= self.reglages.alertes_max_par_sujet_24h {
             Vec::new()

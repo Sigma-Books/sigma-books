@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM tache WHERE nature = 'notification' AND cabinet_cible = $1 AND dossier_cible = $2 AND sujet = $3 AND etat = 'terminee' AND derniere_issue = 'envoye' AND termine_le > $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7e08ff7f177e2436f0eb1491a7a0c99881ee474aebd82445a7760874cee2a644"
+}

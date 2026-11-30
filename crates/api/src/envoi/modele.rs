@@ -95,6 +95,9 @@ pub enum Destinataire {
     Administrateur,
     /// Membre concerné par l'événement (réinitialisation de son accès).
     Concerne,
+    /// Membre actif autorisé par Cedar à traiter la situation d'une alerte de dossier de L3
+    /// (`crate::alertes::messages`).
+    Membre,
 }
 
 /// Ce que le témoin remis au cabinet cite : des empreintes et des nombres, jamais une donnée
@@ -181,7 +184,7 @@ pub fn alerte(
              prévenez un autre administrateur."
                 .to_owned(),
         ),
-        (S::ReinitialisationDemandee, Destinataire::Administrateur) => (
+        (S::ReinitialisationDemandee, Destinataire::Administrateur | Destinataire::Membre) => (
             "Sigma Books : réinitialisation d'un accès demandée",
             "La réinitialisation de l'accès d'un membre de votre cabinet a été demandée. Elle \
              aboutit dans 24 heures, sauf annulation par un administrateur ou par le membre. \
@@ -200,7 +203,7 @@ pub fn alerte(
              de votre cabinet."
                 .to_owned(),
         ),
-        (S::ReinitialisationAboutie, Destinataire::Administrateur) => (
+        (S::ReinitialisationAboutie, Destinataire::Administrateur | Destinataire::Membre) => (
             "Sigma Books : accès d'un membre réinitialisé",
             "Le lien de réinitialisation de l'accès d'un membre de votre cabinet vient d'être \
              utilisé : ses anciens moyens de connexion sont retirés. Si vous ne reconnaissez pas \
@@ -238,6 +241,68 @@ pub fn alerte(
             "Un membre de votre cabinet vient d'utiliser un code de récupération. Si ce n'était \
              pas lui, suspendez-le et réinitialisez son accès."
                 .to_owned(),
+        ),
+        // Alertes de dossier de L3 : une par dossier et par sujet, quel que soit le nombre de
+        // lignes en cause ; le détail reste dans l'application (F12.2).
+        (S::EcheanceEnRetard, _) => (
+            "Sigma Books : échéances dépassées",
+            format!(
+                "Un dossier que vous suivez a des échéances de tiers dépassées et non soldées. \
+                 Consultez l'échéancier et la balance âgée du dossier.{dossier_texte}"
+            ),
+        ),
+        (S::EtatRapprochementAbsent, _) => (
+            "Sigma Books : état de rapprochement à figer",
+            format!(
+                "Un compte de trésorerie d'un dossier que vous suivez n'a pas d'état de \
+                 rapprochement figé pour un mois échu. Établissez et figez l'état de fin de \
+                 mois.{dossier_texte}"
+            ),
+        ),
+        (S::TresorerieSoldeCrediteur, _) => (
+            "Sigma Books : caisse ou portefeuille créditeur",
+            format!(
+                "Une caisse ou un portefeuille de monnaie électronique d'un dossier que vous \
+                 suivez a un solde créditeur, ce qui présume une irrégularité. Vérifiez les \
+                 saisies et arrêtez la caisse.{dossier_texte}"
+            ),
+        ),
+        (S::CaissePlafondDepasse, _) => (
+            "Sigma Books : plafond de caisse dépassé",
+            format!(
+                "Une caisse d'un dossier que vous suivez dépasse le plafond fixé par le \
+                 dossier.{dossier_texte}"
+            ),
+        ),
+        (S::VirementInterneNonSolde, _) => (
+            "Sigma Books : virements internes non soldés",
+            format!(
+                "Un compte de virements internes d'un dossier que vous suivez n'est pas revenu \
+                 à zéro. Rapprochez les deux mouvements de chaque virement et lettrez-les.\
+                 {dossier_texte}"
+            ),
+        ),
+        (S::ReleveSoldesAmbigus, _) => (
+            "Sigma Books : relevé aux soldes ambigus",
+            format!(
+                "Un relevé importé dans un dossier que vous suivez a des soldes dont le sens \
+                 n'a pas pu être déterminé : ils n'ont pas été retenus. Réimportez-le avec ses \
+                 soldes déclarés, ou figez l'état de rapprochement de la période.{dossier_texte}"
+            ),
+        ),
+        (S::ReleveLignesEnAttente, _) => (
+            "Sigma Books : lignes de relevé à justifier",
+            format!(
+                "Des lignes de relevé d'un mois échu ne sont pas encore pointées dans un \
+                 dossier que vous suivez. Pointez-les ou justifiez-les.{dossier_texte}"
+            ),
+        ),
+        (S::PointageFigeRompu, _) => (
+            "Sigma Books : pointage figé rompu",
+            format!(
+                "Un pointage pris dans un état de rapprochement figé a été rompu dans un dossier \
+                 que vous suivez. Figez de nouveau l'état à la même date.{dossier_texte}"
+            ),
         ),
     };
     Some(Message {
@@ -321,7 +386,11 @@ mod tests {
         use crate::base::taches::SujetNotification as S;
         let mut sujets = std::collections::BTreeSet::new();
         for sujet in S::TOUS {
-            for qui in [Destinataire::Administrateur, Destinataire::Concerne] {
+            for qui in [
+                Destinataire::Administrateur,
+                Destinataire::Concerne,
+                Destinataire::Membre,
+            ] {
                 let m = alerte(sujet, "awa@cabinet.sn", "Awa Diop", qui, None, None).unwrap();
                 assert!(m.sujet.is_ascii() || m.sujet.chars().all(|c| !c.is_control()));
                 assert!(!m.sujet.contains('\n') && !m.sujet.contains("Awa"));

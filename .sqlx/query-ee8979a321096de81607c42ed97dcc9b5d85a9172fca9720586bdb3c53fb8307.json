@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tache SET etat = 'terminee', termine_le = $4, derniere_issue = 'resolue' WHERE nature = 'notification' AND etat = 'en_attente' AND cabinet_cible = $1 AND dossier_cible = $2 AND sujet = ANY($3::text[])",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "TextArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ee8979a321096de81607c42ed97dcc9b5d85a9172fca9720586bdb3c53fb8307"
+}

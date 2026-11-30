@@ -37,6 +37,7 @@
 //! toujours sous RLS et contexte (ADR 0014).
 
 pub mod administration;
+pub mod alertes;
 pub mod audit;
 pub mod brouillard;
 pub mod config;

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n             SELECT 1\n               FROM pointage_rupture u\n               JOIN pointage p\n                 ON p.cabinet_id = u.cabinet_id AND p.dossier_id = u.dossier_id\n                AND p.id = u.pointage_id\n               JOIN compte_tresorerie t\n                 ON t.cabinet_id = p.cabinet_id AND t.dossier_id = p.dossier_id\n                AND t.id = p.compte_tresorerie_id\n              CROSS JOIN LATERAL (\n                  SELECT GREATEST(\n                      (SELECT max(lr.date) FROM pointage_releve pr\n                         JOIN ligne_releve lr\n                           ON lr.cabinet_id = pr.cabinet_id AND lr.dossier_id = pr.dossier_id\n                          AND lr.id = pr.ligne_releve_id\n                        WHERE pr.cabinet_id = p.cabinet_id AND pr.dossier_id = p.dossier_id\n                          AND pr.pointage_id = p.id),\n                      (SELECT max(e.date_comptable) FROM pointage_ecriture pe\n                         JOIN ecriture_validee e\n                           ON e.cabinet_id = pe.cabinet_id AND e.dossier_id = pe.dossier_id\n                          AND e.id = pe.ecriture_id\n                        WHERE pe.cabinet_id = p.cabinet_id AND pe.dossier_id = p.dossier_id\n                          AND pe.pointage_id = p.id)) AS date_max) d\n               JOIN etat_rapprochement s\n                 ON s.cabinet_id = p.cabinet_id AND s.dossier_id = p.dossier_id\n                AND s.compte_tresorerie_id = p.compte_tresorerie_id\n                AND s.rang_registre >= p.rang AND s.rang_registre < u.rang\n                AND s.date_etat >= d.date_max\n              WHERE u.cabinet_id = $1 AND u.dossier_id = $2 AND NOT t.archive\n                AND NOT EXISTS (\n                    SELECT 1 FROM etat_rapprochement n\n                     WHERE n.cabinet_id = s.cabinet_id AND n.dossier_id = s.dossier_id\n                       AND n.compte_tresorerie_id = s.compte_tresorerie_id\n                       AND n.date_etat = s.date_etat AND n.rang_registre >= u.rang)\n           ) AS \"existe!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "existe!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "71603ed69da8da65da2a77823036d4e352907c41d4d5dadc6823ffa14506631d"
+}

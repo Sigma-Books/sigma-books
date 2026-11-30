@@ -16,6 +16,7 @@
 //! | facteurs | [`super::facteurs::configurer`] | `SIGMA_FICHIER_CLE_INSTANCE` ; passkeys : `SIGMA_ORIGINE` (hôte nommé) |
 //! | pièces | [`crate::pieces::config`] | `SIGMA_PIECES_*` |
 //! | rapprochement | [`super::routes::rapprochement::configurer`] | `SIGMA_RAPPROCHEMENT_*` |
+//! | alertes de L3 | [`crate::alertes::configurer`] | `SIGMA_ALERTES_*` |
 //!
 //! Variables du serveur :
 //!
@@ -98,6 +99,10 @@ pub struct Configuration {
     /// Pièces justificatives : stockage objet et réglages ([`crate::pieces::config`]).
     pub pieces: crate::pieces::config::ConfigurationPieces,
     // Voie intégrité et horodatage (PR 15) : configuration de ses modules.
+    //
+    // Voie L3, alertes (PR 15 de L3).
+    /// Surveillance des dossiers et alertes de L3 ([`crate::alertes::configurer`]).
+    pub alertes: crate::alertes::Reglages,
 }
 
 impl Configuration {
@@ -136,6 +141,9 @@ impl Configuration {
         // Voie pièces (PR 12).
         let pieces = crate::pieces::config::configuration(&env)?;
         // Voie intégrité et horodatage (PR 15).
+        //
+        // Voie L3, alertes (PR 15 de L3).
+        let alertes = crate::alertes::configurer(&env)?;
         Ok(Self {
             adresse_ecoute,
             base,
@@ -143,6 +151,7 @@ impl Configuration {
             autorites_horodatage,
             smtp,
             pieces,
+            alertes,
         })
     }
 }

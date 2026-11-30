@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, etat, cree_le, prochaine_tentative) SELECT $1, 'notification', $2, $3, $4, 'en_attente', $5, $5 WHERE NOT EXISTS ( SELECT 1 FROM tache t WHERE t.nature = 'notification' AND t.sujet = $2 AND t.cabinet_cible = $3 AND t.dossier_cible = $4 AND t.cree_le > $6) ON CONFLICT DO NOTHING RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tache",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "bf9d660a27cf97ff787dde704e36c0cf4e71a504200bbe90838ff0e017a5b429"
+}
