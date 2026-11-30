@@ -126,19 +126,34 @@ const estPageTiers: Garde<{ tiers: Tiers[]; suite?: string | null }> = (
 ): v is { tiers: Tiers[]; suite?: string | null } =>
 	estObjet(v) && tableauDe(v.tiers, estTiers) && curseurOuNul(v.suite);
 
-/** Tous les tiers du dossier, page par page (200 par page, au plus 20 pages). */
-export async function listerTiers(api: ClientApi, cabinet: Uuid, dossier: Uuid): Promise<Tiers[]> {
+/** Pages lues au plus par {@link listerTiersBorne} (200 tiers par page). */
+export const PAGES_TIERS_MAX = 20;
+
+/**
+ * Tiers du dossier, page par page (200 par page, au plus {@link PAGES_TIERS_MAX} pages) ;
+ * `tronquee` est vrai si le serveur annonçait encore une page : des tiers manquent alors à la liste.
+ */
+export async function listerTiersBorne(
+	api: ClientApi,
+	cabinet: Uuid,
+	dossier: Uuid
+): Promise<{ tiers: Tiers[]; tronquee: boolean }> {
 	const tous: Tiers[] = [];
 	let apres: string | null = null;
-	for (let page = 0; page < 20; page += 1) {
+	for (let page = 0; page < PAGES_TIERS_MAX; page += 1) {
 		const suffixe: string = apres === null ? '' : `&apres=${encodeURIComponent(apres)}`;
 		const lue = await api.lire(
 			`${base(cabinet, dossier)}/tiers?limite=200${suffixe}`,
 			estPageTiers
 		);
 		tous.push(...lue.tiers);
-		if (lue.suite === null || lue.suite === undefined) break;
+		if (lue.suite === null || lue.suite === undefined) return { tiers: tous, tronquee: false };
 		apres = lue.suite;
 	}
-	return tous;
+	return { tiers: tous, tronquee: true };
+}
+
+/** Tous les tiers du dossier (au plus 20 pages de 200 ; voir {@link listerTiersBorne} pour le savoir). */
+export async function listerTiers(api: ClientApi, cabinet: Uuid, dossier: Uuid): Promise<Tiers[]> {
+	return (await listerTiersBorne(api, cabinet, dossier)).tiers;
 }

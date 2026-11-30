@@ -240,6 +240,23 @@ describe('paramètres de la requête', () => {
 		assert.equal(q.get('apres'), `411_${T1}`);
 	});
 
+	it('une saisie non vide part telle quelle, même sans aucun nombre : le serveur tranche', () => {
+		for (const saisie of [',', ';', ' , ']) {
+			const q = new URLSearchParams(
+				parametresEditionTiers({ ...filtreTiersVide(), bornes: saisie }, 'balance-agee')
+			);
+			assert.equal(q.get('bornes'), saisie.trim(), JSON.stringify(saisie));
+		}
+		// Seule une saisie vide (ou blanche) laisse les bornes du serveur.
+		const blanche = { ...filtreTiersVide(), bornes: '  ' };
+		assert.equal(parametresEditionTiers(blanche, 'balance-agee'), '');
+		// Les bornes en nombres sont normalisées en liste séparée par des virgules.
+		const q = new URLSearchParams(
+			parametresEditionTiers({ ...filtreTiersVide(), bornes: '60 30' }, 'balance-agee')
+		);
+		assert.equal(q.get('bornes'), '60,30');
+	});
+
 	it('champs vides : aucune borne envoyée (le serveur applique les siennes), ni date', () => {
 		assert.equal(parametresEditionTiers(filtreTiersVide(), 'balance-agee'), '');
 	});

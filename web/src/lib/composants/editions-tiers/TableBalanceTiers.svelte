@@ -13,7 +13,8 @@
 	}: { balance: BalanceAuxiliaire; annuaire: Annuaire; regional: Regional } = $props();
 </script>
 
-<div class="defilement" role="region" aria-label="Balance auxiliaire" tabindex="-1">
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<div class="defilement" role="region" aria-label="Balance auxiliaire" tabindex="0">
 	<table class="table-edition">
 		<caption>Balance auxiliaire à {balance.format} colonnes</caption>
 		<thead>
@@ -39,7 +40,8 @@
 	</table>
 </div>
 
-<div class="defilement" role="region" aria-label="Totaux de toute l’édition" tabindex="-1">
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<div class="defilement" role="region" aria-label="Totaux de toute l’édition" tabindex="0">
 	<table class="table-edition">
 		<caption>Totaux de toute l’édition (tous les tiers, pages chargées ou non)</caption>
 		<thead>

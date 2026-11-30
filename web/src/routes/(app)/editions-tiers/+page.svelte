@@ -181,6 +181,12 @@
 		role={contexte.membre.role}
 	/>
 
+	{#if valeur.tiersTronque}
+		<div class="message message-avertissement" role="status">
+			<p>{traduire('edition_tiers.liste_tronquee')}</p>
+		</div>
+	{/if}
+
 	<FormulaireEditionTiers
 		bind:nature
 		bind:filtre

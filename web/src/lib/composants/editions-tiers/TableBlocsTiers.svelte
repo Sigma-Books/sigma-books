@@ -28,11 +28,12 @@
 </script>
 
 {#each blocs as bloc (`${bloc.compte}_${bloc.tiers}`)}
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 	<div
 		class="defilement"
 		role="region"
 		aria-label={`Compte ${bloc.compte}, ${libelleTiers(bloc.tiers, annuaire)}`}
-		tabindex="-1"
+		tabindex="0"
 	>
 		<table class="table-edition">
 			<caption>
@@ -63,7 +64,7 @@
 					<tr class={l.provisoire ? 'ligne-provisoire' : undefined}>
 						<td>{afficherDate(l.date, regional)}</td>
 						<td>{l.journal}</td>
-						<td>{l.numero ?? 'Brouillon'}</td>
+						<td>{l.numero ?? traduire('edition_tiers.brouillon')}</td>
 						<td><bdi>{l.libelle}</bdi></td>
 						<td>{afficherDate(l.echeance, regional)}</td>
 						<td class="num">{afficherMontant(l.debit, regional)}</td>

@@ -515,9 +515,11 @@ export function parametresEditionTiers(
 	}
 	if (f.mode === 'provisoire') p.set('mode', 'provisoire');
 	liste('comptes', lireListe(f.comptes));
-	if (nature === 'balance-agee') {
+	if (nature === 'balance-agee' && f.bornes.trim() !== '') {
+		// La saisie part telle quelle dès qu'elle n'est pas vide (même `,` ou `;`) : le serveur
+		// tranche (422 `bornes_invalides`), jamais un repli silencieux sur ses bornes par défaut.
 		const bornes = lireBornes(f.bornes);
-		if (bornes !== null) liste('bornes', bornes.map(String));
+		p.set('bornes', bornes !== null && bornes.length > 0 ? bornes.join(',') : f.bornes.trim());
 	}
 	if (nature === 'balance' && f.format !== 6) p.set('format', String(f.format));
 	if (nature === 'releve') p.set('contenu', f.contenu);

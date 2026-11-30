@@ -593,7 +593,9 @@ export const fr = {
 	'edition_tiers.lettre_posterieure': '{lettre} (lettrage postérieur à la date)',
 	'edition_tiers.legende_posterieure':
 		'* Lettrage dont une ligne est postérieure à la date de l’édition : il ne solde pas la ligne à cette date.',
-	'edition_tiers.provisoire': 'provisoire',
+	'edition_tiers.brouillon': 'Brouillon (provisoire)',
+	'edition_tiers.liste_tronquee':
+		'Liste de tiers tronquée : le dossier compte plus de tiers que l’écran n’en charge. Les tiers absents de la liste sont cités par le début de leur identifiant et ne peuvent pas être choisis ici.',
 	'edition_tiers.tiers_inconnu': 'Tiers {ref}',
 	'edition_tiers.avertissement.lettrage_hors_perimetre':
 		'{nombre} lien(s) de lettrage rattachent une ligne de cette édition à une ligne antérieure au périmètre lu (à-nouveaux) : les tranches peuvent différer du solde du compte auxiliaire.',

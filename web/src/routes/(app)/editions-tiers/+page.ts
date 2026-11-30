@@ -6,7 +6,7 @@ import {
 	listerComptes,
 	listerExercices,
 	listerJournaux,
-	listerTiers
+	listerTiersBorne
 } from '#lib/api/referentiel.ts';
 import { tenter } from '#lib/api/resultat.ts';
 import { lireUuid } from '#lib/api/types.ts';
@@ -26,13 +26,14 @@ export const load: PageLoad = async ({ url }) => {
 		const [exercices, journaux, tiers, comptes] = await Promise.all([
 			tenter(() => listerExercices(api, cabinet, dossier)),
 			tenter(() => listerJournaux(api, cabinet, dossier)),
-			tenter(() => listerTiers(api, cabinet, dossier)),
+			tenter(() => listerTiersBorne(api, cabinet, dossier)),
 			tenter(() => listerComptes(api, cabinet, dossier))
 		]);
 		return {
 			exercices: exercices.ok ? exercices.valeur : [],
 			journaux: journaux.ok ? journaux.valeur : [],
-			tiers: tiers.ok ? tiers.valeur : [],
+			tiers: tiers.ok ? tiers.valeur.tiers : [],
+			tiersTronque: tiers.ok ? tiers.valeur.tronquee : false,
 			comptes: comptes.ok ? comptes.valeur : []
 		};
 	});

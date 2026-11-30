@@ -34,7 +34,8 @@
 </script>
 
 {#each groupes as groupe (groupe.compte)}
-	<div class="defilement" role="region" aria-label={`Compte ${groupe.compte}`} tabindex="-1">
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+	<div class="defilement" role="region" aria-label={`Compte ${groupe.compte}`} tabindex="0">
 		<table class="table-edition">
 			<caption>{libelleCompte(groupe.compte, annuaire)}</caption>
 			<thead>
@@ -86,7 +87,7 @@
 											<tr class={l.provisoire ? 'ligne-provisoire' : undefined}>
 												<td class="cellule">{afficherDate(l.date, regional)}</td>
 												<td class="cellule">
-													{l.numero ?? `Brouillon (${traduire('edition_tiers.provisoire')})`}
+													{l.numero ?? traduire('edition_tiers.brouillon')}
 												</td>
 												<td class="cellule">{afficherDate(l.echeance, regional)}</td>
 												<td class="cellule num">{l.retard_jours}</td>
@@ -107,7 +108,8 @@
 	</div>
 {/each}
 
-<div class="defilement" role="region" aria-label="Totaux de toute l’édition" tabindex="-1">
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<div class="defilement" role="region" aria-label="Totaux de toute l’édition" tabindex="0">
 	<table class="table-edition">
 		<caption>Totaux de toute l’édition (tous les tiers, pages chargées ou non)</caption>
 		<thead>
