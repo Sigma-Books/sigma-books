@@ -27,6 +27,21 @@ export function messageEdition(erreur: ErreurApi): string {
 	return messageErreur(erreur);
 }
 
+/** Vrai si l'erreur est le 422 `bornes_invalides` de la balance âgée (règle décidée par le serveur). */
+export function estBornesInvalides(erreur: ErreurApi): boolean {
+	return erreur.statut === 422 && erreur.detail?.motif === 'bornes_invalides';
+}
+
+/**
+ * Message d'une erreur de lecture d'une édition de tiers : les bornes refusées par le serveur sont
+ * signalées sans en citer la règle (l'interface ne la devine pas), le reste comme les éditions.
+ */
+export function messageEditionTiers(erreur: ErreurApi): string {
+	return estBornesInvalides(erreur)
+		? traduire('edition_tiers.bornes_refusees')
+		: messageEdition(erreur);
+}
+
 /** Message d'une erreur de l'écran Intégrité (consultation, vérification, export). */
 export function messageIntegrite(erreur: ErreurApi): string {
 	if (erreur.code === 'interdit') {

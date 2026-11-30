@@ -1,4 +1,4 @@
-<!-- Navigation entre les écrans de saisie d'un dossier (saisie, brouillard, écritures validées, éditions, lettrage, échéancier, intégrité, alertes). -->
+<!-- Navigation entre les écrans de saisie d'un dossier (saisie, brouillard, écritures validées, éditions, éditions de tiers, lettrage, échéancier, intégrité, alertes). -->
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { ROLES_INTEGRITE } from '#lib/api/integrite.ts';
@@ -12,6 +12,7 @@
 			| 'brouillard'
 			| 'ecritures'
 			| 'editions'
+			| 'editions-tiers'
 			| 'tiers'
 			| 'lettrage'
 			| 'echeancier'
@@ -58,6 +59,14 @@
 				aria-current={actif === 'editions' ? 'page' : undefined}
 			>
 				Éditions
+			</a>
+		</li>
+		<li>
+			<a
+				href={resolve(`editions-tiers/?cabinet=${cabinet}&dossier=${dossier}`)}
+				aria-current={actif === 'editions-tiers' ? 'page' : undefined}
+			>
+				Éditions de tiers
 			</a>
 		</li>
 		<li>

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { client, json } from './client-de-test.ts';
 import { ErreurApi } from './erreurs.ts';
-import { listerComptes } from './referentiel.ts';
+import { listerComptes, listerTiersBorne, PAGES_TIERS_MAX } from './referentiel.ts';
 import type { Uuid } from './types.ts';
 
 const CABINET = '0b0f6c43-7c47-4a43-9d1e-2f4f6f0a1b2c' as Uuid;
@@ -59,5 +59,25 @@ describe('lecture des comptes', () => {
 				JSON.stringify(compte)
 			);
 		}
+	});
+});
+
+describe('lecture des tiers', () => {
+	const page = (suite: string | null) =>
+		json({ tiers: [{ id: ID, nom: 'Client', actif: true }], suite });
+
+	it('liste complète : pas de signal de troncature', async () => {
+		const { api, appels } = client(({ chemin }) => page(chemin.includes('apres=') ? null : 'abc'));
+		const r = await listerTiersBorne(api, CABINET, DOSSIER);
+		assert.equal(r.tronquee, false);
+		assert.equal(r.tiers.length, 2);
+		assert.equal(appels.length, 2);
+	});
+
+	it('au-delà du plafond de pages : la liste est signalée tronquée', async () => {
+		const { api, appels } = client(() => page('abc'));
+		const r = await listerTiersBorne(api, CABINET, DOSSIER);
+		assert.equal(r.tronquee, true);
+		assert.equal(appels.length, PAGES_TIERS_MAX);
 	});
 });

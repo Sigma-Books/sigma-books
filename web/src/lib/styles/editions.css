@@ -156,3 +156,29 @@ fieldset.groupe legend {
 	gap: var(--espace-2);
 	min-height: var(--cible-min);
 }
+
+/* Éditions de tiers : détail des lignes d'un tiers sous sa ligne de tranches. */
+.table-edition .detail-lignes td {
+	padding: 0 0 var(--espace-2) var(--espace-5);
+	background: var(--couleur-surface);
+}
+
+.table-edition .detail-lignes table {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: var(--taille-petite);
+}
+
+.table-edition .detail-lignes th,
+.table-edition .detail-lignes td.cellule {
+	padding: var(--espace-1) var(--espace-2);
+	border-bottom: 1px solid var(--couleur-separateur);
+}
+
+.table-edition .ligne-provisoire {
+	font-style: italic;
+}
+
+.table-edition .lettre {
+	margin-right: var(--espace-2);
+}
