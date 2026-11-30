@@ -78,9 +78,9 @@ GRANT SELECT, INSERT ON etat_rapprochement TO sigma_application;
 -- Seconde barrière, derrière l'API : l'état est inscrit **sous le compteur** du compte (rang 8 de
 -- l'ordre des verrous, ADR 0032 point 8), sur le registre et les imports de cet instant
 -- (`rang_registre` et `rang_imports` égaux aux rangs du compteur) ; sa pièce est une pièce
--- **interne** non écartée. Une ligne hors du dossier du contexte est laissée à la politique
--- (`WITH CHECK` la refuse) : le contrôle ne la lirait pas, sous RLS. Fonction ordinaire (droits
--- de l'appelant, sous RLS), `EXECUTE` retiré à PUBLIC.
+-- **interne** non écartée. Fonction ordinaire (droits de l'appelant, sous RLS : une ligne hors du
+-- dossier du contexte n'y voit pas sa pièce et est refusée ici, avant même la politique),
+-- `EXECUTE` retiré à PUBLIC.
 CREATE FUNCTION etat_rapprochement_controle() RETURNS trigger
     LANGUAGE plpgsql
     SET search_path = pg_catalog, pg_temp
@@ -89,11 +89,6 @@ DECLARE
     dernier bigint;
     imports bigint;
 BEGIN
-    IF NEW.cabinet_id IS DISTINCT FROM NULLIF(current_setting('sigma.cabinet', true), '')::uuid
-       OR NEW.dossier_id IS DISTINCT FROM NULLIF(current_setting('sigma.dossier', true), '')::uuid
-    THEN
-        RETURN NEW;
-    END IF;
     SELECT c.dernier_rang, c.imports INTO dernier, imports FROM public.compteur_pointage c
      WHERE c.cabinet_id = NEW.cabinet_id AND c.dossier_id = NEW.dossier_id
        AND c.compte_tresorerie_id = NEW.compte_tresorerie_id

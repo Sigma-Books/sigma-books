@@ -730,13 +730,70 @@ async fn rls_seconde_barriere_et_ajout_seul_avec_le_role_applicatif() {
     )
     .await
     .unwrap_err();
-    assert!(e.to_string().contains("check"), "{e}");
-    // Écrit sous le dossier de l'autre : le déclencheur s'en remet à la politique, que seul
-    // `WITH CHECK` refuse.
-    let e = essai(inserer, b.c.autre_dossier.uuid(), 0, piece)
+    assert!(e.to_string().contains("violates check constraint"), "{e}");
+    // Écrit sous le dossier de l'autre (rangs nuls : sous RLS, le déclencheur n'y voit aucun
+    // compteur) : le déclencheur n'y voit pas non plus la pièce et refuse le premier, pour cette
+    // cause précise.
+    let croise = inserer.replace(
+        "COALESCE((SELECT imports FROM compteur_pointage \
+                                   WHERE compte_tresorerie_id = $3), 0)",
+        "0",
+    );
+    assert_ne!(croise, inserer);
+    let e = essai(croise, b.c.autre_dossier.uuid(), 0, piece)
         .await
         .unwrap_err();
-    assert!(e.to_string().contains("row-level security"), "{e}");
+    assert!(e.to_string().contains("pièce interne attendue"), "{e}");
+    // `WITH CHECK` seul : PostgreSQL exécute les déclencheurs `BEFORE` avant la politique, qui
+    // n'est donc jamais la première barrière ici. Pour l'éprouver isolément **sans affaiblir la
+    // migration**, le test seul désactive le déclencheur dans une transaction du
+    // super-utilisateur, **annulée**, puis insère en rôle applicatif (`SET LOCAL ROLE`), au
+    // contexte du dossier A, une ligne du dossier B : seule la politique peut la refuser.
+    let mut tx = b.env.admin.begin().await.unwrap();
+    for (requete, valeur) in [
+        (
+            "ALTER TABLE etat_rapprochement DISABLE TRIGGER etat_rapprochement_controle",
+            None,
+        ),
+        ("SET LOCAL ROLE sigma_application", None),
+        (
+            "SELECT set_config('sigma.cabinet', $1, true)",
+            Some(b.c.cabinet.uuid().to_string()),
+        ),
+        (
+            "SELECT set_config('sigma.dossier', $1, true)",
+            Some(dos.to_string()),
+        ),
+    ] {
+        let mut q = sqlx::query(requete);
+        if let Some(v) = valeur {
+            q = q.bind(v);
+        }
+        q.execute(&mut *tx).await.unwrap();
+    }
+    let e = sqlx::query(sqlx::AssertSqlSafe(inserer))
+        .bind(b.c.cabinet.uuid())
+        .bind(b.c.autre_dossier.uuid())
+        .bind(caisse)
+        .bind(0_i64)
+        .bind(piece)
+        .bind(u.uuid())
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("new row violates row-level security policy"),
+        "{e}"
+    );
+    tx.rollback().await.unwrap();
+    let actif: String = sqlx::query_scalar(
+        "SELECT tgenabled::text FROM pg_trigger WHERE tgname = 'etat_rapprochement_controle'",
+    )
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(actif, "O", "déclencheur rétabli par l'annulation");
     // Ajout seul : ni modification ni suppression.
     for requete in [
         "UPDATE etat_rapprochement SET ecart = 0 WHERE id = $1",
