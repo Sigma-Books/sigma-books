@@ -9,8 +9,8 @@
 //! extrait qui recouvre le précédent, ligne légitime identique confirmée comme distincte, soldes
 //! cohérents), propositions de brouillon validées par un humain, pointage manuel, **partiel** et
 //! N-N, état de rapprochement à **écart nul** au dernier jour du mois avec les éléments non pointés
-//! des deux côtés, **figement** (pièce interne `etat-rapprochement-v1` hachée), prélèvement proposé
-//! en brouillon puis validé, fusion de deux tiers en doublon, anonymisation en deux étapes d'un
+//! des deux côtés, **figement** (pièce interne `etat-rapprochement-v1` hachée), prélèvement sur les
+//! paiements reçus et taxe sur les transferts proposés en brouillon puis validés, fusion de deux tiers en doublon, anonymisation en deux étapes d'un
 //! tiers archivé, alerte de rapprochement manquant constatée puis résolue, export d'intégrité vérifié
 //! par `sigma-verifier`, audit chaîné intègre et sans valeur personnelle.
 //!
@@ -23,9 +23,11 @@
 //! cite une ligne d'un dossier (clé étrangère composite).
 //!
 //! **Multi-pays** : le même scénario tourne pour le Sénégal (paquet officiel `SN`) et pour un pays
-//! factice (paquet de test `crates/fiscal/tests/fixtures/zz`, rattaché au pays `CD`, valeurs
-//! inventées, devise à deux décimales) : seuls changent les paramètres (type d'identifiant légal,
-//! taux du prélèvement, version des paramètres, devise, frais à centimes) ; aucun code ni socle.
+//! factice (paquet de test `crates/fiscal/tests/fixtures/zz`, rattaché au code `CD` pour avoir un
+//! pays du référentiel ; valeurs inventées, devise à deux décimales ; voir [`registre`]) : seuls
+//! changent les paramètres (type d'identifiant légal, taux, plafond et assiette du prélèvement et de
+//! la taxe sur les transferts, version des paramètres, durée de rétention, devise, frais à
+//! centimes) ; aucun code ni socle.
 //!
 //! Déterminisme : dossier repris sur 2025, horloge de l'application **figée** au 15 décembre 2025 à
 //! midi (UTC), jamais la date du jour (#299) ; identifiants aléatoires, aucune base partagée avec un
@@ -60,7 +62,7 @@ use commun::brouillard::journal_de_saisie;
 use commun::referentiel::{comptes, doter_repris};
 use commun::releves::corps_profil;
 use commun::serveur::{
-    AuthentificationTest, EN_TETE_UTILISATEUR, HorlogeTest, ORIGINE, Reponse, appeler,
+    AuthentificationHorlogee, EN_TETE_UTILISATEUR, HorlogeTest, ORIGINE, Reponse, appeler,
     brancher_pieces_memoire, envoyer, lire, reglages_de_test,
 };
 use commun::{CabinetTest, ajouter_affecte, code_sql, creer_cabinet, env};
@@ -73,8 +75,10 @@ use uuid::Uuid;
 const ANNEE: i32 = 2025;
 const MOIS: Month = Month::November;
 
-/// Code générique du prélèvement sur les paiements reçus (socle fiscal, ADR 0030 §7).
+/// Codes génériques du prélèvement sur les paiements reçus (art. 220 ter au Sénégal) et de la taxe
+/// sur les transferts d'argent (art. 395 au Sénégal) : socle fiscal, ADR 0030 §7.
 const PRELEVEMENT: &str = "PRELEVEMENT_PAIEMENT_RECU";
+const TAXE: &str = "TAXE_TRANSFERT_ARGENT";
 
 // --- Paramètres d'un pays -------------------------------------------------------------------------
 
@@ -117,8 +121,16 @@ const FACTICE: Pays = Pays {
 };
 
 /// Registre fiscal de la démonstration : les versions officielles du Sénégal et la version 2026.1
-/// du paquet **factice** (`crates/fiscal/tests/fixtures/zz`), rattachée au pays `CD` et rendue
-/// applicable à l'année du dossier. Aucune valeur n'est écrite ici : elles viennent des paquets.
+/// du **paquet de test factice** déclaré dans `crates/fiscal/tests/fixtures/zz` (pays `ZZ`, valeurs
+/// inventées, jamais publiées dans `data/`).
+///
+/// Ce que le test change à ce paquet, et seulement cela, par remplacement de texte (comme
+/// `tests/prelevements.rs`, `registre_factice_cd`) : le champ `pays` (`ZZ` devient `CD`) et les
+/// dates de validité (rendues applicables à l'année du dossier). Raison : un dossier ne peut être
+/// tenu que dans un pays du référentiel de `syscohada` (`crates/syscohada/data/pays.toml`, qui donne
+/// la devise CDF à deux décimales, le fuseau et les types d'identifiants communs RCCM et AUTRE) ;
+/// `ZZ` n'en est pas un. Les valeurs fiscales (taux, plafonds, assiettes, rétention) restent celles
+/// du paquet factice : elles ne sont pas celles de la RDC.
 fn registre() -> fiscal::Registre {
     let lire = |f: &str| {
         std::fs::read_to_string(format!(
@@ -152,20 +164,44 @@ fn registre() -> fiscal::Registre {
     fiscal::Registre::depuis_versions(socle, versions).unwrap()
 }
 
-/// Version des paramètres applicable au `jour` dans le pays, et taux du prélèvement qu'elle fixe.
-fn parametres_du_pays(registre: &fiscal::Registre, pays: &str, jour: Date) -> (String, Decimal) {
+/// Paramètres du pays applicables au `jour`, lus dans le registre (jamais écrits ici).
+struct ParametresPays {
+    version: String,
+    /// Durée de rétention, en années (anonymisation complète, ADR 0031 point 7).
+    retention: u16,
+}
+
+fn parametres_du_pays(registre: &fiscal::Registre, pays: &str, jour: Date) -> ParametresPays {
     let version = registre
         .versions_du_pays(pays)
         .iter()
         .rev()
         .find(|v| v.couvre(jour))
         .expect("version applicable");
-    let taux = version
-        .prelevement(PRELEVEMENT)
-        .expect("prélèvement du paquet")
-        .taux()
-        .valeur();
-    (version.identifiant().to_owned(), taux)
+    ParametresPays {
+        version: version.identifiant().to_owned(),
+        retention: version.retention().annees_min,
+    }
+}
+
+/// Taux et plafond d'un prélèvement du paquet du pays applicable au `jour`.
+fn prelevement_du_pays(
+    registre: &fiscal::Registre,
+    pays: &str,
+    jour: Date,
+    code: &str,
+) -> (Decimal, Option<Decimal>) {
+    let version = registre
+        .versions_du_pays(pays)
+        .iter()
+        .rev()
+        .find(|v| v.couvre(jour))
+        .expect("version applicable");
+    let p = version.prelevement(code).expect("prélèvement du paquet");
+    (
+        p.taux().valeur(),
+        p.plafond().map(compta_core::Montant::valeur),
+    )
 }
 
 // --- Décor ----------------------------------------------------------------------------------------
@@ -247,7 +283,9 @@ impl Demo {
             env.application.clone(),
             env.lecture_audit.clone(),
             Arc::new(Autorisation::charger().unwrap()),
-            Arc::new(AuthentificationTest::default()),
+            Arc::new(AuthentificationHorlogee {
+                horloge: horloge.clone(),
+            }),
             reglages,
             Arc::new(horloge.clone()),
         );
@@ -280,12 +318,6 @@ impl Demo {
         )
     }
 
-    /// Ancienneté (en secondes, depuis l'instant du système) d'une vérification de facteur faite
-    /// une minute avant l'instant de l'horloge figée : session « fraîche » pour l'application.
-    fn fraiche(&self) -> i64 {
-        (time::OffsetDateTime::now_utc() - self.horloge.maintenant()).whole_seconds() + 60
-    }
-
     async fn poster_par(&self, u: IdUtilisateur, chemin: &str, corps: &str) -> Reponse {
         envoyer(
             &self.b.routeur,
@@ -297,14 +329,15 @@ impl Demo {
         .await
     }
 
-    /// Mutation en session fraîche (fusion, anonymisation, export d'intégrité, contexte).
+    /// Mutation en session fraîche (fusion, anonymisation, export d'intégrité, contexte) : la
+    /// vérification de facteur est lue sur l'horloge de test (`AuthentificationHorlogee`).
     async fn poster_frais(&self, u: IdUtilisateur, chemin: &str, corps: &str) -> Reponse {
         envoyer(
             &self.b.routeur,
             &format!("{}{chemin}", self.racine()),
             Some(u),
             corps,
-            Some(self.fraiche()),
+            None,
         )
         .await
     }
@@ -424,7 +457,7 @@ impl Demo {
     /// Nombre de lignes du dossier de A dans chaque table de L3, les écritures validées et l'audit.
     async fn etat_de_a(&self) -> Vec<(String, i64)> {
         let mut v = Vec::new();
-        for table in tables_l3()
+        for table in commun::tables_l3()
             .into_iter()
             .chain(["ecriture_validee".to_owned(), "audit_dossier".to_owned()])
         {
@@ -442,41 +475,6 @@ impl Demo {
         }
         v
     }
-}
-
-/// Tables créées par les migrations du lot L3 (`0500` à `0599`), lues dans les fichiers.
-fn tables_l3() -> Vec<String> {
-    let repertoire = format!("{}/migrations", env!("CARGO_MANIFEST_DIR"));
-    let mut fichiers: Vec<_> = std::fs::read_dir(&repertoire)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.starts_with("05")
-                    && std::path::Path::new(n)
-                        .extension()
-                        .is_some_and(|e| e == "sql")
-            })
-        })
-        .collect();
-    fichiers.sort();
-    let mut tables = Vec::new();
-    for f in fichiers {
-        let texte = std::fs::read_to_string(&f).unwrap().to_lowercase();
-        for (i, _) in texte.match_indices("create table ") {
-            let reste = texte[i + "create table ".len()..].trim_start();
-            let reste = reste.strip_prefix("if not exists ").unwrap_or(reste);
-            let nom: String = reste
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if !nom.is_empty() && !tables.contains(&nom) {
-                tables.push(nom);
-            }
-        }
-    }
-    tables.sort();
-    tables
 }
 
 async fn a_colonne(admin: &sqlx::PgPool, table: &str, colonne: &str) -> bool {
@@ -548,7 +546,7 @@ async fn isoler(d: &Demo, etape: &str) {
             &format!("{inexistant}{chemin}"),
             Some(b.administrateur),
             corps,
-            Some(d.fraiche()),
+            None,
         )
         .await;
         let r = envoyer(
@@ -556,7 +554,7 @@ async fn isoler(d: &Demo, etape: &str) {
             &format!("{racine_a}{chemin}"),
             Some(b.administrateur),
             corps,
-            Some(d.fraiche()),
+            None,
         )
         .await;
         assert_eq!(r.statut, StatusCode::NOT_FOUND, "{etape} : {chemin}");
@@ -566,7 +564,7 @@ async fn isoler(d: &Demo, etape: &str) {
             &format!("{racine_b}{chemin}"),
             Some(b.administrateur),
             corps,
-            Some(d.fraiche()),
+            None,
         )
         .await;
         assert!(
@@ -1250,18 +1248,22 @@ async fn scenario(pays: &'static Pays) {
             &format!("/editions-tiers/balance-agee?date={fin}"),
         )
         .await;
+    // Au 30, tout est lettré : soldes auxiliaires nuls (oracle), aucun tiers ouvert dans la
+    // balance âgée, totaux nuls.
     for tiers in [&alpha_resolu[..], &beta_seul[..]] {
         let oracle = solde_auxiliaire(&d, tiers, jour(30)).await;
         assert_eq!(oracle, Decimal::ZERO);
-        if let Some(t) = au_30["tiers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["tiers"] == tiers[0].as_str())
-        {
-            assert_eq!(somme_colonnes(&colonnes(&t["colonnes"])), oracle);
-        }
+        assert!(
+            au_30["tiers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["tiers"] != tiers[0].as_str()),
+            "{au_30}"
+        );
     }
+    assert_eq!(au_30["totaux"]["soldes_debiteurs"], "0", "{au_30}");
+    assert_eq!(au_30["totaux"]["soldes_crediteurs"], "0", "{au_30}");
     d.chemins.push(format!(
         "/editions-tiers/releves/{alpha}?contenu=ouvertes&date={fin}"
     ));
@@ -1528,22 +1530,30 @@ async fn scenario(pays: &'static Pays) {
     ));
     isoler(&d, "11 état à écart nul").await;
 
-    // Étape 12 : portefeuille de monnaie électronique ; prélèvement sur paiements reçus reconnu,
-    // contrôlé avec les paramètres du pays à la date, proposé en brouillon, validé par un humain.
-    let (version, taux) = parametres_du_pays(&d.registre, pays.code, jour(12));
+    // Étape 12 : portefeuille de monnaie électronique ; prélèvement sur paiements reçus et taxe
+    // sur un transfert envoyé, reconnus, contrôlés avec les paramètres du pays à la date (taux et
+    // plafond lus dans le paquet), proposés en brouillon, validés par un humain.
+    let version = parametres_du_pays(&d.registre, pays.code, jour(12)).version;
+    let (taux, _) = prelevement_du_pays(&d.registre, pays.code, jour(12), PRELEVEMENT);
+    let (taux_taxe, plafond_taxe) = prelevement_du_pays(&d.registre, pays.code, jour(20), TAXE);
     let decimales = if pays.contexte.is_some() { 2 } else { 0 };
-    let preleve = |paiement: i64| {
-        (dec(paiement) * taux / dec(100))
+    let calcule = |assiette: i64, taux: Decimal| {
+        (dec(assiette) * taux / dec(100))
             .round_dp_with_strategy(decimales, RoundingStrategy::MidpointAwayFromZero)
     };
     let frais: Decimal = pays.frais_operateur.replace(',', ".").parse().unwrap();
-    let (p1, p2) = (preleve(20_000), preleve(36_000));
+    let (p1, p2) = (calcule(20_000, taux), calcule(36_000, taux));
+    let taxe = plafond_taxe.map_or(calcule(30_000, taux_taxe), |p| {
+        calcule(30_000, taux_taxe).min(p)
+    });
     let mouvements = [
         (12, "PAIEMENT MARCHAND CLIENT DEMO 1", dec(20_000)),
         (12, "PRELEVEMENT CLIENT DEMO 1", -p1),
         (12, "OPERATEUR COUT DE SERVICE", -frais),
         (19, "PAIEMENT MARCHAND CLIENT DEMO 2", dec(36_000)),
         (19, "PRELEVEMENT CLIENT DEMO 2", -p2),
+        (20, "TRANSFERT ENVOYE DEMO", dec(-30_000)),
+        (20, "TAXE TRANSFERT DEMO", -taxe),
     ];
     let mut texte = "Date;Libellé;Montant;Solde\r\n".to_owned();
     let mut solde = Decimal::ZERO;
@@ -1584,6 +1594,24 @@ async fn scenario(pays: &'static Pays) {
         &format!("/prelevements/regles/{regle}"),
         &json!({"prelevements": [{"code": PRELEVEMENT, "role": "charge_prelevement"}],
                 "compte_frais": sous["FRA"]}),
+        cree,
+    )
+    .await;
+    let regle_transferts = d
+        .ok(
+            valideur,
+            "/releves/regles",
+            &json!({"nom": "Transferts envoyés", "rang": 5, "regle": {"sens": "sortie",
+                    "libelle": {"mode": "contient", "valeur": "transfert envoye"},
+                    "effet": {"compte": sous["ACH"], "libelle": "Transfert envoyé"}}}),
+            cree,
+        )
+        .await;
+    let regle_transferts = d.id(&regle_transferts);
+    d.ok(
+        valideur,
+        &format!("/prelevements/regles/{regle_transferts}"),
+        &json!({"prelevements": [{"code": TAXE, "role": "charge_prelevement"}]}),
         cree,
     )
     .await;
@@ -1630,16 +1658,19 @@ async fn scenario(pays: &'static Pays) {
                 {"paiement": lm[0], "prelevements": [{"code": PRELEVEMENT, "ligne": lm[1]}],
                  "frais": [lm[2]]},
                 {"paiement": lm[3], "prelevements": [{"code": PRELEVEMENT, "ligne": lm[4]}]},
+                {"paiement": lm[5], "prelevements": [{"code": TAXE, "ligne": lm[6]}]},
             ]}),
             cree,
         )
         .await;
     let props = v["propositions"].as_array().unwrap().clone();
-    assert_eq!(props.len(), 2, "{v}");
+    assert_eq!(props.len(), 3, "{v}");
     let mut brouillons = Vec::new();
-    for p in &props {
+    for (i, p) in props.iter().enumerate() {
         assert_eq!(p["version_parametres"], version.as_str());
-        let attendu = if pays.assiette_connue {
+        // La taxe (dernière opération) a son assiette dans les deux paquets : calculée,
+        // conforme au relevé ; le prélèvement du paquet factice n'en a pas : non calculable.
+        let attendu = if pays.assiette_connue || i == 2 {
             "conforme"
         } else {
             "non_calculable"
@@ -1658,7 +1689,14 @@ async fn scenario(pays: &'static Pays) {
         assert_eq!(n, 0);
         d.valider_brouillon(brouillon).await;
     }
-    for (releve, brouillon) in [(&lm[0..3], &brouillons[0]), (&lm[3..5], &brouillons[1])] {
+    assert_eq!(props[2]["controles"][0]["code"], TAXE);
+    assert_eq!(props[2]["controles"][0]["taux"], api(taux_taxe));
+    assert_eq!(props[2]["controles"][0]["attendu"], api(taxe));
+    for (releve, brouillon) in [
+        (&lm[0..3], &brouillons[0]),
+        (&lm[3..5], &brouillons[1]),
+        (&lm[5..7], &brouillons[2]),
+    ] {
         let ecriture: Uuid = brouillon.parse().unwrap();
         let position = position_du_compte(&d, ecriture, &portefeuille_compte).await;
         let corps = pointer(
@@ -1821,6 +1859,35 @@ async fn scenario(pays: &'static Pays) {
     let r = anonymiser(&beta, "complete").await;
     assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
     assert_eq!(r.json()["erreur"], "anonymisation_delai_non_ecoule");
+    // La durée est un paramètre du paquet du pays (10 ans au Sénégal, autre valeur dans le paquet
+    // factice), comptée depuis la dernière écriture du fournisseur (le 27) : refusée la veille de
+    // son terme, admise le jour du terme (horloge de test avancée).
+    let retention = parametres_du_pays(&d.registre, pays.code, jour(27)).retention;
+    let derniere: Date = sqlx::query_scalar(
+        "SELECT max(e.date_comptable) FROM ecriture_validee e \
+         JOIN ecriture_validee_ligne l ON l.dossier_id = e.dossier_id AND l.ecriture_id = e.id \
+         WHERE e.dossier_id = $1 AND l.tiers_id = $2::uuid",
+    )
+    .bind(d.b.c.dossier.uuid())
+    .bind(&beta)
+    .fetch_one(&d.b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(derniere, jour(27));
+    let terme = Date::from_calendar_date(ANNEE + i32::from(retention), MOIS, 27).unwrap();
+    let midi_du = |j: Date| j.with_hms(12, 0, 0).unwrap().assume_utc();
+    d.horloge.fixer(midi_du(terme - time::Duration::days(1)));
+    let r = anonymiser(&beta, "complete").await;
+    assert_eq!(
+        r.json()["erreur"],
+        "anonymisation_delai_non_ecoule",
+        "{retention} ans"
+    );
+    d.horloge.fixer(midi_du(terme));
+    let r = anonymiser(&beta, "complete").await;
+    assert_eq!(r.statut, ok, "{retention} ans : {}", r.texte());
+    let fiche_beta = d.lu(admin, &format!("/tiers/{beta}")).await;
+    assert!(!fiche_beta.to_string().contains("Beta"), "{fiche_beta}");
     d.mutations.push((
         format!("/tiers/{delta}/anonymisation"),
         json!({"etape": "contact"}).to_string(),
@@ -2058,7 +2125,7 @@ async fn rls_des_tables_de_l3(d: &Demo, retenue: fn(&str) -> bool) {
     let admin = &d.b.env.admin;
     let app = &d.b.env.application;
     let mut exercees = Vec::new();
-    for table in tables_l3().into_iter().filter(|t| retenue(t)) {
+    for table in commun::tables_l3().into_iter().filter(|t| retenue(t)) {
         assert!(a_colonne(admin, &table, "cabinet_id").await, "{table}");
         assert!(a_colonne(admin, &table, "dossier_id").await, "{table}");
         let lignes_a: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(

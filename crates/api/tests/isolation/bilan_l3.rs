@@ -212,30 +212,6 @@ fn ligne_chemin(route: &Route) -> String {
         .to_owned()
 }
 
-/// Tables créées par les migrations de L3 (`0500` à `0599`).
-fn tables_l3() -> Vec<String> {
-    let repertoire = format!("{}/migrations", env!("CARGO_MANIFEST_DIR"));
-    let mut tables = BTreeSet::new();
-    for entree in std::fs::read_dir(repertoire).unwrap() {
-        let chemin = entree.unwrap().path();
-        let nom = chemin.file_name().unwrap().to_str().unwrap().to_owned();
-        if !(nom.starts_with("05") && chemin.extension().is_some_and(|e| e == "sql")) {
-            continue;
-        }
-        let texte = std::fs::read_to_string(&chemin).unwrap().to_lowercase();
-        for (i, _) in texte.match_indices("create table ") {
-            let reste = texte[i + "create table ".len()..].trim_start();
-            let reste = reste.strip_prefix("if not exists ").unwrap_or(reste);
-            let table: String = reste
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            tables.insert(table);
-        }
-    }
-    tables.into_iter().collect()
-}
-
 /// Tableau des tables de L3, lu dans le catalogue de la base migrée.
 #[allow(clippy::too_many_lines)]
 async fn tableau_des_tables(admin: &PgPool) -> String {
@@ -243,7 +219,7 @@ async fn tableau_des_tables(admin: &PgPool) -> String {
         "| Table | RLS activée et forcée | Politiques | `USING` et `WITH CHECK` | Clés étrangères vers un dossier (composites / total) | Droits du rôle applicatif |".to_owned(),
         "|---|---|---|---|---|---|".to_owned(),
     ];
-    let tables = tables_l3();
+    let tables = commun::tables_l3();
     for table in &tables {
         let (activee, forcee): (bool, bool) = sqlx::query_as(
             "SELECT relrowsecurity, relforcerowsecurity FROM pg_class \

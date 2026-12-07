@@ -79,6 +79,39 @@ pub fn chemin_concret(
     chemin
 }
 
+/// Tables créées par les migrations du lot L3 (`0500` à `0599`), lues dans les fichiers de
+/// migration (bilan d'isolation et démonstration de L3), triées.
+pub fn tables_l3() -> Vec<String> {
+    let repertoire = format!("{}/migrations", env!("CARGO_MANIFEST_DIR"));
+    let mut tables = std::collections::BTreeSet::new();
+    for entree in std::fs::read_dir(repertoire).expect("migrations") {
+        let chemin = entree.expect("migration").path();
+        let nom = chemin
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        if !(nom.starts_with("05") && chemin.extension().is_some_and(|e| e == "sql")) {
+            continue;
+        }
+        let texte = std::fs::read_to_string(&chemin)
+            .expect("migration lisible")
+            .to_lowercase();
+        for (i, _) in texte.match_indices("create table ") {
+            let reste = texte[i + "create table ".len()..].trim_start();
+            let reste = reste.strip_prefix("if not exists ").unwrap_or(reste);
+            let table: String = reste
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !table.is_empty() {
+                tables.insert(table);
+            }
+        }
+    }
+    tables.into_iter().collect()
+}
+
 /// Lit une variable d'environnement obligatoire.
 pub fn variable(nom: &str) -> String {
     match std::env::var(nom) {
