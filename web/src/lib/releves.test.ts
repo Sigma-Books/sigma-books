@@ -15,7 +15,7 @@ import {
 	type SaisieProfil
 } from './releves.ts';
 import { diagnostiquerMontantSigne } from './releves-montants.ts';
-import { estCanoniqueSigne, lireCanoniqueSigne } from './montants.ts';
+import { estCanoniqueSigne, lireCanoniqueSigne, versSaisie } from './montants.ts';
 
 const R = regionalDe({ decimales: 2 });
 const profil = (surcharges: Partial<SaisieProfil> = {}): SaisieProfil => ({
@@ -42,6 +42,13 @@ describe('montants signés', () => {
 		assert.equal(lireCanoniqueSigne('+5'), null);
 		assert.ok(estCanoniqueSigne('-12.5'));
 		assert.ok(!estCanoniqueSigne('-12.50'));
+	});
+
+	it('un montant prérempli repasse par le format du dossier puis se relit à l’identique', () => {
+		const fr2 = regionalDe({ decimales: 2, langue: 'fr' });
+		const saisie = versSaisie('-1500.5', fr2);
+		assert.equal(saisie, '-1500,5');
+		assert.deepEqual(diagnostiquerMontantSigne(saisie, fr2), { ok: true, montant: '-1500.5' });
 	});
 
 	it('la saisie signée suit le format du dossier', () => {

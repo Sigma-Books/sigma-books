@@ -18,6 +18,7 @@
 		creerProfil,
 		ENCODAGES_RELEVE,
 		lireProfil,
+		listerProfils,
 		versionnerProfil,
 		type ChampColonne,
 		type Profil
@@ -25,6 +26,7 @@
 	import type { Uuid } from '#lib/api/types.ts';
 	import { api } from '#lib/application.ts';
 	import MessageMetier from '#lib/composants/MessageMetier.svelte';
+	import { traduire } from '#lib/i18n/index.ts';
 	import { dateHeure } from '#lib/instants.ts';
 	import type { Regional } from '#lib/regional.ts';
 	import {
@@ -41,12 +43,42 @@
 		cabinet: Uuid;
 		dossier: Uuid;
 		profils: readonly Profil[];
+		/** Curseur de la page suivante ; `null` : la liste est complète. */
+		suivant: string | null;
 		regional: Regional;
 		peutParametrer: boolean;
 		onmaj: () => void;
 	}
 
-	let { cabinet, dossier, profils, regional, peutParametrer, onmaj }: Props = $props();
+	let { cabinet, dossier, profils, suivant, regional, peutParametrer, onmaj }: Props = $props();
+
+	// svelte-ignore state_referenced_locally
+	let lus = $state<Profil[]>([...profils]);
+	// svelte-ignore state_referenced_locally
+	let curseur = $state<string | null>(suivant);
+
+	// La page relit la liste après un changement : l'état copié suit les nouvelles données.
+	$effect(() => {
+		lus = [...profils];
+		curseur = suivant;
+	});
+
+	async function suite(): Promise<void> {
+		if (curseur === null || enCours) return;
+		enCours = true;
+		erreur = null;
+		try {
+			const p = await listerProfils(api, cabinet, dossier, curseur);
+			const vus = new Set(lus.map((x) => x.id));
+			lus = [...lus, ...p.profils.filter((x) => !vus.has(x.id))];
+			curseur = p.suivant;
+		} catch (e) {
+			if (!(e instanceof ErreurApi)) throw e;
+			erreur = e;
+		} finally {
+			enCours = false;
+		}
+	}
 
 	const TITRES_CHAMPS: Record<ChampColonne, string> = {
 		date: 'Date d’opération (obligatoire)',
@@ -155,7 +187,7 @@
 		{#if erreur}<MessageMetier {erreur} contexte="Le profil n’a pas été enregistré." />{/if}
 		{#if fait}<div class="message message-succes" role="status"><p>{fait}</p></div>{/if}
 	</div>
-	{#if profils.length === 0}
+	{#if lus.length === 0}
 		<p>Aucun profil d’import. Un profil décrit comment lire un type de fichier de relevé.</p>
 	{:else}
 		<div class="defilement" role="region" aria-label="Profils d’import">
@@ -172,7 +204,7 @@
 					</tr>
 				</thead>
 				<tbody>
-					{#each profils as p (p.id)}
+					{#each lus as p (p.id)}
 						<tr>
 							<th scope="row"><bdi>{p.nom}</bdi></th>
 							<td>{p.version}</td>
@@ -202,6 +234,14 @@
 				</tbody>
 			</table>
 		</div>
+	{/if}
+	{#if curseur !== null}
+		<p class="aide">{traduire('releve.suite_tronquee')}</p>
+		<p>
+			<button type="button" class="bouton bouton-secondaire" disabled={enCours} onclick={suite}>
+				Charger la suite des profils
+			</button>
+		</p>
 	{/if}
 	{#if detail !== null && detail.versions !== undefined}
 		<p class="aide">

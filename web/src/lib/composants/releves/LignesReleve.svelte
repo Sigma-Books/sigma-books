@@ -7,8 +7,10 @@
 	propose, le serveur écrit dans le brouillard, l'humain valide dans le brouillard.
 
 	Statut d'une ligne : à proposer, brouillon proposé, comptabilisée, à justifier. Colonnes : date, libellé,
-	montant, reliquat, comme l'origine de relevé de Tryton (`account_statement/view/statement_origin_form.xml:10-35`,
-	`amount` et `pending_amount`) et la liste de relevés d'Odoo (`account/views/account_bank_statement_views.xml:10-16`).
+	montant, solde, statut, comme l'origine de relevé de Tryton (`account_statement/view/statement_origin_form.xml:10-35` :
+	date, montant, description) et la liste de relevés d'Odoo (`account/views/account_bank_statement_views.xml:10-16`).
+	Le reliquat (`pending_amount`) n'a pas de colonne ici : une ligne importée n'a pas de montant restant à affecter
+	avant son pointage (voir le rapprochement).
 	Tryton interdit de comptabiliser tant qu'un reliquat reste (ADR 0034 point 5) : Sigma laisse la ligne « à
 	justifier » sans bloquer (choix Sigma). Les textes du fichier sont affichés comme texte.
 -->
@@ -27,13 +29,12 @@
 	import MessageMetier from '#lib/composants/MessageMetier.svelte';
 	import { afficherDate } from '#lib/dates.ts';
 	import { afficherMontant } from '#lib/editions-affichage.ts';
-	import { chercher } from '#lib/i18n/index.ts';
 	import type { Regional } from '#lib/regional.ts';
 	import { basculer } from '#lib/lettrage.ts';
 	import { fusionnerLignesReleve, lignesAProposer } from '#lib/releves.ts';
-	import { libelleStatutLigne, messageAlerteLigne } from '#lib/tresorerie.ts';
+	import { libelleStatutLigne, messageAlerteLigne, messageIgnoree } from '#lib/tresorerie.ts';
 	import '#lib/styles/editions.css';
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import TexteReleve from './TexteReleve.svelte';
 
 	interface Props {
@@ -58,6 +59,16 @@
 	// svelte-ignore state_referenced_locally
 	let curseur = $state<number | null>(suivant);
 	let selection = $state<Set<string>>(new Set());
+
+	// Les lignes sont relues par la page après une mutation faite ailleurs (une proposition de prélèvement
+	// change leur statut) : l'état copié suit les nouvelles données.
+	$effect(() => {
+		lues = [...lignes];
+		curseur = suivant;
+		const actuelle = untrack(() => selection);
+		const restantes = lignes.filter((l) => l.statut === 'a_proposer' && actuelle.has(l.id));
+		selection = new Set(restantes.map((l) => l.id));
+	});
 	let enCours = $state(false);
 	let erreur = $state<ErreurApi | null>(null);
 	let erreurLecture = $state<ErreurApi | null>(null);
@@ -122,8 +133,7 @@
 		zone?.focus();
 	}
 
-	const motifIgnore = (code: string) =>
-		chercher(`releve.ignoree.${code}`) ?? chercher(`saisie.motif.${code}`) ?? code;
+	const motifIgnore = messageIgnoree;
 	const rangDe = (id: string) => lues.find((l) => l.id === id)?.ligne;
 </script>
 

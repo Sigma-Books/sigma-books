@@ -27,7 +27,8 @@
 	import MessageMetier from '#lib/composants/MessageMetier.svelte';
 	import { afficherDate, dateDuJour } from '#lib/dates.ts';
 	import { afficherMontant } from '#lib/editions-affichage.ts';
-	import { diagnostiquerMontant } from '#lib/montants.ts';
+	import { traduire } from '#lib/i18n/index.ts';
+	import { diagnostiquerMontant, versSaisie } from '#lib/montants.ts';
 	import type { Regional } from '#lib/regional.ts';
 	import { libelleTypeTresorerie } from '#lib/tresorerie.ts';
 	import '#lib/styles/editions.css';
@@ -65,7 +66,7 @@
 	// svelte-ignore state_referenced_locally
 	let nom = $state(compte.nom);
 	// svelte-ignore state_referenced_locally
-	let plafond = $state(compte.plafond ?? '');
+	let plafond = $state(compte.plafond === null ? '' : versSaisie(compte.plafond, regional));
 	// svelte-ignore state_referenced_locally
 	let excedent = $state(compte.compte_excedent?.numero ?? '');
 	// svelte-ignore state_referenced_locally
@@ -131,6 +132,7 @@
 	let enCoursArrete = $state(false);
 	let erreurArrete = $state<ErreurApi | null>(null);
 	let resultat = $state<ArreteCree | null>(null);
+	let rechargementImpossible = $state(false);
 	let liste = $state<readonly ArreteCaisse[] | null>(null);
 	let zoneArrete = $state<HTMLElement>();
 
@@ -169,11 +171,24 @@
 			comptage = '';
 			detail = '';
 			tenteArrete = false;
-			liste = await listerArretes(api, cabinet, dossier, compte.id);
-			onmaj();
 		} catch (err) {
 			if (!(err instanceof ErreurApi)) throw err;
 			erreurArrete = err;
+			enCoursArrete = false;
+			await tick();
+			zoneArrete?.focus();
+			return;
+		}
+		// L'arrêté est enregistré : un échec de rechargement ne le contredit pas (message distinct).
+		try {
+			liste = await listerArretes(api, cabinet, dossier, compte.id);
+			rechargementImpossible = false;
+		} catch (err) {
+			if (!(err instanceof ErreurApi)) throw err;
+			rechargementImpossible = true;
+		}
+		try {
+			onmaj();
 		} finally {
 			enCoursArrete = false;
 		}
@@ -290,6 +305,11 @@
 						erreur={erreurArrete}
 						contexte="L’arrêté n’a pas été enregistré."
 					/>{/if}
+				{#if rechargementImpossible}
+					<div class="message message-avertissement" role="status">
+						<p>{traduire('tresorerie.arrete.rechargement')}</p>
+					</div>
+				{/if}
 				{#if resultat}
 					<div class="message message-succes" role="status">
 						<p>

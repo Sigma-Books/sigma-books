@@ -20,6 +20,7 @@
 	import {
 		creerRegle,
 		designerCompteAttente,
+		listerRegles,
 		MODES_LIBELLE,
 		versionnerRegle,
 		type CompteAttente,
@@ -31,6 +32,7 @@
 	import MessageErreur from '#lib/composants/MessageErreur.svelte';
 	import MessageMetier from '#lib/composants/MessageMetier.svelte';
 	import { afficherMontant } from '#lib/editions-affichage.ts';
+	import { versSaisie } from '#lib/montants.ts';
 	import { traduire } from '#lib/i18n/index.ts';
 	import type { Regional } from '#lib/regional.ts';
 	import {
@@ -46,6 +48,8 @@
 		cabinet: Uuid;
 		dossier: Uuid;
 		regles: readonly RegleReleve[];
+		/** Curseur de la page suivante ; `null` : la liste est complète. */
+		suivant: string | null;
 		compteAttente: Resultat<CompteAttente>;
 		comptes: readonly CompteTresorerie[];
 		plan: readonly Compte[];
@@ -59,6 +63,7 @@
 		cabinet,
 		dossier,
 		regles,
+		suivant,
 		compteAttente,
 		comptes,
 		plan,
@@ -67,6 +72,34 @@
 		peutParametrer,
 		onmaj
 	}: Props = $props();
+
+	// svelte-ignore state_referenced_locally
+	let lues = $state<RegleReleve[]>([...regles]);
+	// svelte-ignore state_referenced_locally
+	let curseur = $state<string | null>(suivant);
+
+	// La page relit la liste après un changement : l'état copié suit les nouvelles données.
+	$effect(() => {
+		lues = [...regles];
+		curseur = suivant;
+	});
+
+	async function suite(): Promise<void> {
+		if (curseur === null || enCours) return;
+		enCours = true;
+		erreur = null;
+		try {
+			const p = await listerRegles(api, cabinet, dossier, curseur);
+			const vues = new Set(lues.map((r) => r.id));
+			lues = [...lues, ...p.regles.filter((r) => !vues.has(r.id))];
+			curseur = p.suivant;
+		} catch (e) {
+			if (!(e instanceof ErreurApi)) throw e;
+			erreur = e;
+		} finally {
+			enCours = false;
+		}
+	}
 
 	const LIBELLES_MODE = {
 		contient: 'Contient',
@@ -116,8 +149,8 @@
 			actif: r.actif,
 			compteTresorerie: d.compte_tresorerie ?? '',
 			sens: d.sens ?? '',
-			montantMin: d.montant_min ?? '',
-			montantMax: d.montant_max ?? '',
+			montantMin: d.montant_min == null ? '' : versSaisie(d.montant_min, regional),
+			montantMax: d.montant_max == null ? '' : versSaisie(d.montant_max, regional),
 			modeLibelle: d.libelle?.mode ?? '',
 			valeurLibelle: d.libelle?.valeur ?? '',
 			compte: d.effet.compte,
@@ -236,7 +269,7 @@
 	{/if}
 
 	<h3>Règles (ordre d’application)</h3>
-	{#if regles.length === 0}
+	{#if lues.length === 0}
 		<p>Aucune règle : toutes les lignes iront sur le compte d’attente.</p>
 	{:else}
 		<div class="defilement" role="region" aria-label="Règles de suggestion">
@@ -254,7 +287,7 @@
 					</tr>
 				</thead>
 				<tbody>
-					{#each regles as r (r.id)}
+					{#each lues as r (r.id)}
 						<tr>
 							<td>{r.rang}</td>
 							<th scope="row"><bdi>{r.nom}</bdi> (v{r.version})</th>
@@ -278,6 +311,15 @@
 				</tbody>
 			</table>
 		</div>
+	{/if}
+
+	{#if curseur !== null}
+		<p class="aide">{traduire('releve.suite_tronquee')}</p>
+		<p>
+			<button type="button" class="bouton bouton-secondaire" disabled={enCours} onclick={suite}>
+				Charger la suite des règles
+			</button>
+		</p>
 	{/if}
 
 	{#if peutParametrer}

@@ -46,9 +46,12 @@ export const load: PageLoad = ({ url }) => {
 		return {
 			comptes,
 			profils: profils.profils,
+			profilsSuivant: profils.suivant,
 			depots,
 			imports: imports.imports,
+			importsSuivant: imports.suivant,
 			regles: regles.regles,
+			reglesSuivant: regles.suivant,
 			plan,
 			tiers,
 			compteAttente,

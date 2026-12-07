@@ -27,6 +27,7 @@
 	import MessageMetier from '#lib/composants/MessageMetier.svelte';
 	import { afficherDate } from '#lib/dates.ts';
 	import { afficherMontant } from '#lib/editions-affichage.ts';
+	import { chercher } from '#lib/i18n/index.ts';
 	import { dateHeure } from '#lib/instants.ts';
 	import type { Regional } from '#lib/regional.ts';
 	import { lireRangs } from '#lib/releves.ts';
@@ -252,7 +253,9 @@
 			{analyse.premiere_date !== null && analyse.derniere_date !== null
 				? `du ${afficherDate(analyse.premiere_date, regional)} au ${afficherDate(analyse.derniere_date, regional)}`
 				: ''}
-			avec la version {analyse.version} du profil. Statut : relevé importé, non certifié.
+			avec la version {analyse.version} du profil. Statut : {chercher(
+				`releve.probant.${analyse.statut_probant}`
+			) ?? analyse.statut_probant}.
 			{#if analyse.totaux.entrees !== null && analyse.totaux.sorties !== null && analyse.totaux.net !== null}
 				Entrées {afficherMontant(analyse.totaux.entrees, regional)}, sorties
 				{afficherMontant(analyse.totaux.sorties, regional)}, net {afficherMontant(
@@ -309,8 +312,10 @@
 			<p class="aide">
 				L’import écrit les lignes brutes, en ajout seul, sans aucune écriture comptable. Les
 				doublons (même compte, date, montant, libellé et référence) sont ignorés et signalés. Soldes
-				de début et de fin : à renseigner seulement si le fichier ne les porte pas ; le serveur
-				refuse un fichier dont le solde de début plus les mouvements ne donne pas le solde de fin.
+				de début et de fin : à renseigner si le fichier ne les porte pas, ou si le serveur signale
+				que le sens du fichier est ambigu (avertissement « soldes ambigus ») : des soldes déclarés
+				lèvent l’ambiguïté. Le serveur refuse un fichier dont le solde de début plus les mouvements
+				ne donne pas le solde de fin.
 			</p>
 			<div class="grille-filtre">
 				<div class="champ">
@@ -320,6 +325,8 @@
 						type="text"
 						inputmode="decimal"
 						bind:value={soldeDebut}
+						aria-invalid={tente && !soldes.ok ? 'true' : undefined}
+						aria-describedby={tente && !soldes.ok ? 'import-erreur-soldes' : undefined}
 						autocomplete="off"
 					/>
 				</div>
@@ -330,6 +337,8 @@
 						type="text"
 						inputmode="decimal"
 						bind:value={soldeFin}
+						aria-invalid={tente && !soldes.ok ? 'true' : undefined}
+						aria-describedby={tente && !soldes.ok ? 'import-erreur-soldes' : undefined}
 						autocomplete="off"
 					/>
 				</div>
@@ -337,16 +346,23 @@
 					<label for="import-confirmer">
 						Lignes à confirmer comme distinctes (rangs dans le fichier)
 					</label>
-					<input id="import-confirmer" type="text" bind:value={confirmer} autocomplete="off" />
+					<input
+						id="import-confirmer"
+						type="text"
+						bind:value={confirmer}
+						autocomplete="off"
+						aria-invalid={tente && rangs === null ? 'true' : undefined}
+						aria-describedby={tente && rangs === null ? 'import-erreur-rangs' : undefined}
+					/>
 				</div>
 			</div>
 			{#if tente && !soldes.ok}
-				<div class="message message-erreur" role="alert">
+				<div id="import-erreur-soldes" class="message message-erreur" role="alert">
 					<p>Déclarez les deux soldes, lisibles dans le format du dossier, ou aucun.</p>
 				</div>
 			{/if}
 			{#if tente && rangs === null}
-				<div class="message message-erreur" role="alert">
+				<div id="import-erreur-rangs" class="message message-erreur" role="alert">
 					<p>
 						Les lignes à confirmer sont des rangs entiers séparés par des espaces ou des virgules.
 					</p>

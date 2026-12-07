@@ -8,6 +8,7 @@ import {
 	messageAlerteLigne,
 	messageAvertissementReleve,
 	messageAvertissementTresorerie,
+	messageIgnoree,
 	texteCourt
 } from './tresorerie.ts';
 
@@ -68,6 +69,27 @@ describe('pays factice ZZ', () => {
 		assert.ok(m.includes('ZZD'));
 		assert.ok(m.includes('-12,50'));
 		assert.ok(!m.includes('XOF'));
+	});
+});
+
+describe('lignes ignorées', () => {
+	it('chaque code du serveur a son message, un inconnu le message général (jamais le code)', () => {
+		fixerLangue('fr');
+		for (const code of [
+			'montant_nul',
+			'devise_differente',
+			'deja_proposee',
+			'non_reconnue',
+			'code_hors_regle',
+			'dates_differentes',
+			'compte_frais_non_designe',
+			'montant_net_nul'
+		]) {
+			assert.ok(!messageIgnoree(code).includes('non reconnu par cette version'), code);
+		}
+		const inconnu = messageIgnoree('zzz_code');
+		assert.match(inconnu, /non reconnu/);
+		assert.ok(!inconnu.includes('zzz_code'));
 	});
 });
 

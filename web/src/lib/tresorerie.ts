@@ -76,3 +76,12 @@ export function texteCourt(texte: string, max = 200): string {
 	const caracteres = [...texte];
 	return caracteres.length <= max ? texte : `${caracteres.slice(0, max).join('')}…`;
 }
+
+/**
+ * Motif d'abandon d'une ligne ou d'une opération ignorée (code stable du serveur) ; un code inconnu donne le
+ * message général, jamais le code brut.
+ */
+export const messageIgnoree = (code: string): string =>
+	chercher(`releve.ignoree.${code}`) ??
+	chercher(`saisie.motif.${code}`) ??
+	traduire('releve.ignoree.inconnu');

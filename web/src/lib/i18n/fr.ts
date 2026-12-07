@@ -775,6 +775,12 @@ export const fr = {
 		'Le texte contient un caractère de direction d’écriture, qui peut masquer son contenu.',
 	'releve.alerte.inconnue': 'Alerte du serveur non reconnue par cette version de l’interface.',
 	'releve.sur_total': '{n} sur {total}',
+	'releve.ignoree.inconnu': 'motif non reconnu par cette version de l’interface.',
+	'releve.probant.importe_non_certifie': 'relevé importé, non certifié',
+	'tresorerie.arrete.rechargement':
+		'Arrêté enregistré, mais la liste des arrêtés n’a pas pu être rechargée : actualisez la page.',
+	'releve.suite_tronquee':
+		'La liste est limitée à la première page : chargez la suite pour voir tout le reste.',
 	'releve.ignoree.montant_nul': 'montant nul (une ligne d’écriture à zéro est refusée).',
 	'releve.ignoree.devise_differente': 'devise lue différente de celle du compte.',
 	'releve.ignoree.deja_proposee': 'une proposition de brouillon existe déjà pour cette ligne.',
@@ -783,7 +789,7 @@ export const fr = {
 	'releve.ignoree.dates_differentes': 'lignes de dates différentes : un brouillon n’a qu’une date.',
 	'releve.ignoree.compte_frais_non_designe':
 		'frais rattachés, mais aucun compte de frais n’est paramétré.',
-	'releve.ignoree.net_nul': 'net nul.',
+	'releve.ignoree.montant_net_nul': 'net nul (somme des lignes de l’opération).',
 	'releve.regle.aide':
 		'Une règle propose un brouillon, jamais une écriture : la contrepartie porte le montant entier de la ligne. Aucune formule n’est évaluée. Une règle versionnée ne se modifie pas : une nouvelle version la remplace (désactiver publie une version inactive).'
 } as const;

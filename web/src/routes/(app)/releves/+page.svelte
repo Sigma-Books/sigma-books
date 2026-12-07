@@ -71,6 +71,7 @@
 		cabinet={contexte.cabinet}
 		dossier={contexte.dossier}
 		imports={valeur.imports}
+		suivant={valeur.importsSuivant}
 		comptes={valeur.comptes}
 		regional={contexte.regional}
 		choisi={valeur.choisi}
@@ -102,6 +103,7 @@
 		cabinet={contexte.cabinet}
 		dossier={contexte.dossier}
 		profils={valeur.profils}
+		suivant={valeur.profilsSuivant}
 		regional={contexte.regional}
 		{peutParametrer}
 		onmaj={relire}
@@ -111,6 +113,7 @@
 		cabinet={contexte.cabinet}
 		dossier={contexte.dossier}
 		regles={valeur.regles}
+		suivant={valeur.reglesSuivant}
 		compteAttente={valeur.compteAttente}
 		comptes={valeur.comptes}
 		plan={valeur.plan}
