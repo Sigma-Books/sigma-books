@@ -42,12 +42,14 @@
 		ecartPointage,
 		estPartiel,
 		libelleNiveau,
+		montantsRestants,
+		selectionRestante,
 		ligneDuCandidat,
 		messageAvertissementRapprochement
 	} from '#lib/rapprochement.ts';
 	import type { Regional } from '#lib/regional.ts';
 	import '#lib/styles/editions.css';
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 
 	interface Props {
 		cabinet: Uuid;
@@ -75,6 +77,31 @@
 	let lignesEcriture = $state<LigneComptable[]>([...comptables.lignes]);
 	// svelte-ignore state_referenced_locally
 	let curseurEcriture = $state<string | null>(comptables.suivant);
+	// La page relit les deux listes après une mutation faite ailleurs (rupture, propositions validées) ou ici :
+	// l'état copié suit les nouvelles données, sans garder une ligne qui n'existe plus.
+	$effect(() => {
+		lignesReleve = [...suggestions.lignes];
+		curseurReleve = suggestions.suivant;
+		tronques = suggestions.candidats_tronques;
+		lignesEcriture = [...comptables.lignes];
+		curseurEcriture = comptables.suivant;
+		const cles = [
+			...suggestions.lignes.map((s) => s.ligne.id),
+			...comptables.lignes.map(cleEcriture)
+		];
+		selReleve = selectionRestante(
+			untrack(() => selReleve),
+			cles
+		);
+		selEcriture = selectionRestante(
+			untrack(() => selEcriture),
+			cles
+		);
+		montants = montantsRestants(
+			untrack(() => montants),
+			cles
+		);
+	});
 	let selReleve = $state<Set<string>>(new Set());
 	let selEcriture = $state<Set<string>>(new Set());
 	/** Montant de lien saisi par ligne (clé de la ligne) ; vide : tout le résiduel. */
@@ -242,7 +269,11 @@
 
 	<div bind:this={zone} tabindex="-1" aria-live="polite">
 		{#if erreur}<MessageMetier {erreur} contexte="Le pointage n’a pas été enregistré." />{/if}
-		{#if probleme}<div class="message message-erreur" role="alert"><p>{probleme}</p></div>{/if}
+		{#if probleme}
+			<div id="pointage-probleme" class="message message-erreur" role="alert">
+				<p>{probleme}</p>
+			</div>
+		{/if}
 		{#if erreurLecture}
 			<MessageMetier erreur={erreurLecture} contexte="Les lignes n’ont pas pu être relues." />
 		{/if}
@@ -394,6 +425,7 @@
 											placeholder="Tout le résiduel"
 											bind:value={montants[s.ligne.id]}
 											aria-invalid={illisible(s.ligne.id) ? 'true' : undefined}
+											aria-describedby={probleme ? 'pointage-probleme' : undefined}
 											autocomplete="off"
 										/>
 									{/if}
@@ -477,6 +509,7 @@
 											placeholder="Tout le résiduel"
 											bind:value={montants[cleEcriture(l)]}
 											aria-invalid={illisible(cleEcriture(l)) ? 'true' : undefined}
+											aria-describedby={probleme ? 'pointage-probleme' : undefined}
 											autocomplete="off"
 										/>
 									{/if}

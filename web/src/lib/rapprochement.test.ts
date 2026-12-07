@@ -13,7 +13,9 @@ import {
 	ligneDuCandidat,
 	messageAvertissementRapprochement,
 	messageIgnoree,
-	montantRetenu
+	montantRetenu,
+	montantsRestants,
+	selectionRestante
 } from './rapprochement.ts';
 
 const ID = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}` as Uuid;
@@ -69,7 +71,30 @@ describe('sélection du pointage', () => {
 		assert.equal(ecartPointage([], [{ residuel: '1' }]).equilibre, false);
 	});
 
-	it('le corps n’envoie un montant que pour un lien partiel', () => {
+	it('un montant saisi égal ou supérieur au résiduel part tel quel (le serveur tranche) et l’écart le suit', () => {
+		const corps = corpsDepuisSelection(
+			[{ ligne: releve(1, '100'), montant: '150' }],
+			[{ ligne: ecriture(3, '50'), montant: '50' }]
+		);
+		assert.deepEqual(corps.releve, [{ ligne: ID(1), montant: '150' }]);
+		assert.deepEqual(corps.ecritures, [{ ecriture: ID(3), position: 1, montant: '50' }]);
+		// L'écart indicatif utilise ce qui part : 150 d'un côté, 50 de l'autre.
+		const ecart = ecartPointage(
+			[{ residuel: '100', montant: '150' }],
+			[{ residuel: '50', montant: '50' }]
+		);
+		assert.equal(ecart.releve, '150');
+		assert.equal(ecart.difference, '100');
+		assert.equal(ecart.equilibre, false);
+	});
+
+	it('la sélection et les montants ne gardent que les lignes encore présentes après une relecture', () => {
+		const sel = selectionRestante(new Set(['a', 'b', 'c']), ['b', 'c', 'd']);
+		assert.deepEqual([...sel].sort(), ['b', 'c']);
+		assert.deepEqual(montantsRestants({ a: '1', b: '2' }, ['b']), { b: '2' });
+	});
+
+	it('le corps n’envoie un montant que s’il est lisible', () => {
 		const corps = corpsDepuisSelection(
 			[
 				{ ligne: releve(1, '100'), montant: '40' },
@@ -77,7 +102,10 @@ describe('sélection du pointage', () => {
 			],
 			[{ ligne: ecriture(3, '50') }]
 		);
-		assert.deepEqual(corps.releve, [{ ligne: ID(1), montant: '40' }, { ligne: ID(2) }]);
+		assert.deepEqual(corps.releve, [
+			{ ligne: ID(1), montant: '40' },
+			{ ligne: ID(2), montant: '10' }
+		]);
 		assert.deepEqual(corps.ecritures, [{ ecriture: ID(3), position: 1 }]);
 	});
 

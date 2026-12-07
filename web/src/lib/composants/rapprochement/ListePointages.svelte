@@ -50,6 +50,13 @@
 	let lus = $state<Pointage[]>([...pointages]);
 	// svelte-ignore state_referenced_locally
 	let curseur = $state<number | null>(suivant);
+	// La page relit la liste après une mutation (pointage fait dans l'autre section, rupture, propositions) :
+	// l'état copié suit les nouvelles données, le nouveau pointage apparaît.
+	$effect(() => {
+		lus = [...pointages];
+		curseur = suivant;
+	});
+
 	let enCours = $state(false);
 	let erreur = $state<ErreurApi | null>(null);
 	let rupture = $state<RuptureCreee | null>(null);
@@ -245,6 +252,9 @@
 												bind:value={motif}
 												autocomplete="off"
 												aria-invalid={tente && motifInvalide ? 'true' : undefined}
+												aria-describedby={tente && motifInvalide
+													? `motif-erreur-${p.id}`
+													: undefined}
 											/>
 											<span class="aide">
 												Ajout seul : la rupture ne supprime rien. Même si un état figé couvre ce
@@ -252,7 +262,7 @@
 											</span>
 										</div>
 										{#if tente && motifInvalide}
-											<div class="message message-erreur" role="alert">
+											<div id={`motif-erreur-${p.id}`} class="message message-erreur" role="alert">
 												<p>Le motif est obligatoire ({MOTIF_RUPTURE_OCTETS_MAX} octets au plus).</p>
 											</div>
 										{/if}

@@ -90,9 +90,16 @@ export const cleEcriture = (l: Pick<LigneComptable, 'ecriture' | 'position'>): s
 	`${l.ecriture}:${l.position}`;
 
 /**
- * Corps du pointage : `montant` n'est envoyé que pour un lien partiel (positif : le serveur lui donne le
- * signe de la ligne) ; sinon la ligne entre pour tout son résiduel.
+ * Corps du pointage : le `montant` saisi est envoyé TEL QUEL (positif : le serveur lui donne le signe de la
+ * ligne), même s'il atteint ou dépasse le résiduel : le serveur tranche (`pointage_residuel_depasse`), et
+ * l'écart indicatif affiché (`montantRetenu`) est celui de ce qui part. Sans montant saisi, la ligne entre
+ * pour tout son résiduel.
  */
+const envoye = (montant: string | undefined): { montant?: string } => {
+	const lu = montant === undefined ? null : lireCanonique(montant);
+	return lu === null ? {} : { montant: lu };
+};
+
 export function corpsDepuisSelection(
 	releve: readonly { ligne: LigneReleveARapprocher; montant?: string }[],
 	ecritures: readonly { ligne: LigneComptable; montant?: string }[]
@@ -100,16 +107,12 @@ export function corpsDepuisSelection(
 	return {
 		releve: releve.map(({ ligne, montant }) => ({
 			ligne: ligne.id,
-			...(montant !== undefined && estPartiel({ residuel: ligne.residuel, montant })
-				? { montant: lireCanonique(montant) ?? undefined }
-				: {})
+			...envoye(montant)
 		})),
 		ecritures: ecritures.map(({ ligne, montant }) => ({
 			ecriture: ligne.ecriture,
 			position: ligne.position,
-			...(montant !== undefined && estPartiel({ residuel: ligne.residuel, montant })
-				? { montant: lireCanonique(montant) ?? undefined }
-				: {})
+			...envoye(montant)
 		}))
 	};
 }
@@ -128,3 +131,24 @@ export function ligneDuCandidat(
 /** Module du montant signé (sans signe), pour pré-remplir un lien partiel proposé par le serveur. */
 export const absolu = (montant: string): string =>
 	montant.startsWith('-') ? montant.slice(1) : montant;
+
+/**
+ * Clés de `selection` qui existent encore parmi `presentes` : après une relecture (un pointage, une rupture
+ * ou une proposition validée ont changé les résiduels), une ligne qui a disparu ne reste pas sélectionnée.
+ */
+export function selectionRestante(
+	selection: ReadonlySet<string>,
+	presentes: readonly string[]
+): Set<string> {
+	const connues = new Set(presentes);
+	return new Set([...selection].filter((cle) => connues.has(cle)));
+}
+
+/** Montants de lien saisis qui concernent encore une ligne présente. */
+export function montantsRestants(
+	montants: Readonly<Record<string, string>>,
+	presentes: readonly string[]
+): Record<string, string> {
+	const connues = new Set(presentes);
+	return Object.fromEntries(Object.entries(montants).filter(([cle]) => connues.has(cle)));
+}
