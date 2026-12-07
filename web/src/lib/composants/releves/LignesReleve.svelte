@@ -6,10 +6,11 @@
 	première règle qui correspond, sinon du compte d'attente désigné (statut « à justifier »). L'interface
 	propose, le serveur écrit dans le brouillard, l'humain valide dans le brouillard.
 
-	Statut d'une ligne : à proposer, brouillon proposé, comptabilisée, à justifier. Tryton interdit de
-	comptabiliser tant qu'un reliquat reste (`account_statement/statement.py:605`) ; Odoo crée une écriture
-	d'attente par ligne (`account_bank_statement_line.py:635-642`) : Sigma laisse la ligne « à justifier »
-	sans bloquer (ADR 0034 point 5, choix Sigma). Les textes du fichier sont affichés comme texte.
+	Statut d'une ligne : à proposer, brouillon proposé, comptabilisée, à justifier. Colonnes : date, libellé,
+	montant, reliquat, comme l'origine de relevé de Tryton (`account_statement/view/statement_origin_form.xml:10-35`,
+	`amount` et `pending_amount`) et la liste de relevés d'Odoo (`account/views/account_bank_statement_views.xml:10-16`).
+	Tryton interdit de comptabiliser tant qu'un reliquat reste (ADR 0034 point 5) : Sigma laisse la ligne « à
+	justifier » sans bloquer (choix Sigma). Les textes du fichier sont affichés comme texte.
 -->
 <script lang="ts">
 	import { resolve } from '$app/paths';

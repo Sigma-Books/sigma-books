@@ -1,10 +1,9 @@
 <!--
 	Analyse (aperçu, rien n'est écrit) puis import des lignes d'un relevé déposé, avec un profil.
 
-	Ordre des opérations, comme le « profil d'import » de Tryton (`account_statement/statement.py:1449-1576`,
-	assistant `StatementImport`) et l'import par fichier d'OCA (`account_statement_import_file`) : on
-	choisit le fichier et le format, on voit ce qui sera lu, puis on importe (choix Sigma pour l'aperçu
-	avant écriture : l'import est en ajout seul et ne se défait pas).
+	Ordre des opérations : fichier, format (profil) et journal, comme l'assistant d'import de Tryton
+	(`account_statement/view/statement_import_start_form.xml:9-19`) ; l'aperçu avant écriture est un choix
+	Sigma (l'import est en ajout seul et ne se défait pas).
 
 	Le serveur décide : lecture par le profil, doublons (ignorés et signalés ; un fichier sans ligne nouvelle
 	est refusé, 409), soldes (début plus mouvements égale fin ; 422 `releve_soldes_incoherents`),

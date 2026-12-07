@@ -3,10 +3,11 @@
 	de pied, format de date, séparateurs, colonnes par rang ou par titre, montant signé OU débit et crédit),
 	versionnée en ajout seul : une version publiée ne change jamais, un changement publie la suivante.
 
-	Choix d'ergonomie : champs du profil de Tryton (`account_statement/statement.py:1449-1576`,
-	`StatementImportCSV` : encodage, séparateur, guillemet, lignes à sauter, format de date, séparateurs
-	décimal et de milliers, colonnes) et d'OCA (`account_statement_import_sheet_mapping.py` : colonnes par
-	titre, montant signé ou débit et crédit, signe inversé). Aucun format de banque n'est livré : le dossier
+	Choix d'ergonomie : formulaire de profil de Tryton (`account_statement/view/statement_import_csv_form.xml:8-52` :
+	encodage, lignes à sauter, délimiteur, guillemet, format de date, séparateurs, colonnes) ; OCA
+	`account_statement_import_sheet_file/models/account_statement_import_sheet_mapping.py:80-94` (colonne de
+	montant, signe inversé) et `:139` (colonne débit/crédit) pour le choix « montant signé » ou « débit et
+	crédit ». Aucun format de banque n'est livré : le dossier
 	décrit ses fichiers. Aucun défaut n'est inventé pour le délimiteur, la date et le séparateur décimal
 	(jamais la locale du navigateur ni du serveur). Le serveur valide le profil et refuse ce qui ne va pas.
 -->

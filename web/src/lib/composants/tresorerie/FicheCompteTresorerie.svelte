@@ -5,9 +5,9 @@
 
 	Choix d'ergonomie : l'arrêté d'une caisse est un procès-verbal (comptage, solde comptable, écart),
 	l'écart étant proposé en brouillon sur un compte désigné par caisse, excédent et manquant, comme
-	les comptes de gain et de perte de caisse par journal d'Odoo (`account/models/account_journal.py:234-243`) ;
-	l'interface ne calcule pas l'écart, le serveur le rend. Tryton n'a pas d'arrêté de caisse dans
-	`account_statement` (choix Sigma pour le formulaire).
+	les comptes de gain et de perte de caisse par journal d'Odoo (`account/views/account_journal_views.xml:98-99`,
+	`profit_account_id` et `loss_account_id`, types cash et bank) ; l'interface ne calcule pas l'écart, le
+	serveur le rend. Le formulaire d'arrêté est un choix Sigma (aucune vue d'arrêté dans Tryton ni Odoo).
 -->
 <script lang="ts">
 	import { ErreurApi } from '#lib/api/erreurs.ts';
