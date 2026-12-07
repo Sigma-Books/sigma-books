@@ -104,6 +104,14 @@
 				Trésorerie
 			</a>
 		</li>
+		<li>
+			<a
+				href={resolve(`releves/?cabinet=${cabinet}&dossier=${dossier}`)}
+				aria-current={actif === 'releves' ? 'page' : undefined}
+			>
+				Relevés
+			</a>
+		</li>
 		{#if avecIntegrite}
 			<li>
 				<a
