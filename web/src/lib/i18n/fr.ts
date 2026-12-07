@@ -791,7 +791,34 @@ export const fr = {
 		'frais rattachés, mais aucun compte de frais n’est paramétré.',
 	'releve.ignoree.montant_net_nul': 'net nul (somme des lignes de l’opération).',
 	'releve.regle.aide':
-		'Une règle propose un brouillon, jamais une écriture : la contrepartie porte le montant entier de la ligne. Aucune formule n’est évaluée. Une règle versionnée ne se modifie pas : une nouvelle version la remplace (désactiver publie une version inactive).'
+		'Une règle propose un brouillon, jamais une écriture : la contrepartie porte le montant entier de la ligne. Aucune formule n’est évaluée. Une règle versionnée ne se modifie pas : une nouvelle version la remplace (désactiver publie une version inactive).',
+
+	// Prélèvements (L3-29, PR 18c) : un mécanisme, aucune thèse comptable ; le serveur contrôle, ne recalcule rien.
+	'prelevement.role.charge_prelevement': 'Charge de prélèvement (le dossier le supporte)',
+	'prelevement.role.dette_collectee': 'Dette collectée (le dossier collecte et reverse)',
+	'prelevement.nature.paiement': 'Paiement',
+	'prelevement.nature.prelevement': 'Prélèvement',
+	'prelevement.nature.frais': 'Frais',
+	'prelevement.statut.calcule': 'Calculé',
+	'prelevement.statut.conforme': 'Conforme au contrôle',
+	'prelevement.statut.ecart': 'Écart avec le contrôle',
+	'prelevement.statut.exonere': 'Exonéré',
+	'prelevement.statut.non_calculable': 'Non calculable',
+	'prelevement.motif.sans_version':
+		'aucune version des paramètres fiscaux du pays ne couvre cette date.',
+	'prelevement.motif.absent_de_la_version':
+		'ce code est absent de la version des paramètres applicable à cette date.',
+	'prelevement.motif.hors_validite': 'ce code n’est pas valide à cette date.',
+	'prelevement.motif.devise_differente': 'devise de la version différente de celle de tenue.',
+	'prelevement.motif.assiette_non_trouvee': 'assiette non trouvée sur la ligne.',
+	'prelevement.motif.assiette_hors_bornes': 'assiette hors des bornes de la version.',
+	'prelevement.motif.inconnue': 'exonération inconnue de la version applicable.',
+	'prelevement.motif.seuil_depasse': 'seuil d’exonération dépassé.',
+	'prelevement.motif.autre': 'motif non reconnu par cette version de l’interface.',
+	'prelevement.fenetre':
+		'La fenêtre de temps du seuil (cumul de plusieurs opérations) n’est pas contrôlée.',
+	'prelevement.controle.aide':
+		'Le montant du relevé n’est jamais recalculé : le calcul sert de contrôle, un écart est signalé et n’empêche rien.'
 } as const;
 
 /** Clé d'un message du catalogue. */
