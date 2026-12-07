@@ -8,6 +8,8 @@
 	import DepotReleve from '#lib/composants/releves/DepotReleve.svelte';
 	import LignesReleve from '#lib/composants/releves/LignesReleve.svelte';
 	import ListeImports from '#lib/composants/releves/ListeImports.svelte';
+	import ParametragePrelevements from '#lib/composants/prelevements/ParametragePrelevements.svelte';
+	import PrelevementsImport from '#lib/composants/prelevements/PrelevementsImport.svelte';
 	import ProfilsReleve from '#lib/composants/releves/ProfilsReleve.svelte';
 	import ReglesReleve from '#lib/composants/releves/ReglesReleve.svelte';
 	import { ROLES_SAISIE, ROLES_TRESORERIE_PARAMETRAGE } from '#lib/contexte-dossier.ts';
@@ -99,6 +101,29 @@
 		{/if}
 	{/if}
 
+	{#if valeur.prelevements !== null}
+		{#if !valeur.prelevements.ok}
+			<MessageErreur
+				erreur={valeur.prelevements.erreur}
+				contexte="Les prélèvements de l’import n’ont pas pu être lus."
+			/>
+		{:else if valeur.detail?.ok}
+			{#key `${contexte.dossier}/${valeur.detail.valeur.importe.id}/prelevements`}
+				<PrelevementsImport
+					cabinet={contexte.cabinet}
+					dossier={contexte.dossier}
+					importId={valeur.detail.valeur.importe.id}
+					lignes={valeur.prelevements.valeur.reconnaissance.lignes}
+					suivant={valeur.prelevements.valeur.reconnaissance.suivant}
+					propositions={valeur.prelevements.valeur.propositions}
+					regional={contexte.regional}
+					peutProposer={peutSaisir}
+					onmaj={relire}
+				/>
+			{/key}
+		{/if}
+	{/if}
+
 	<ProfilsReleve
 		cabinet={contexte.cabinet}
 		dossier={contexte.dossier}
@@ -119,6 +144,17 @@
 		plan={valeur.plan}
 		tiers={valeur.tiers}
 		regional={contexte.regional}
+		{peutParametrer}
+		onmaj={relire}
+	/>
+
+	<ParametragePrelevements
+		cabinet={contexte.cabinet}
+		dossier={contexte.dossier}
+		comptes={valeur.comptesPrelevement}
+		parametrages={valeur.parametrages}
+		regles={valeur.regles}
+		plan={valeur.plan}
 		{peutParametrer}
 		onmaj={relire}
 	/>
