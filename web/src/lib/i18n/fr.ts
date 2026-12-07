@@ -419,6 +419,117 @@ export const fr = {
 	'lettrage.origine.manuelle': 'Manuel',
 	'lettrage.origine.automatique': 'Automatique',
 	'lettrage.origine.proposition_validee': 'Proposition validée',
+
+	// Trésorerie, relevés, prélèvements, rapprochement (L3-29) : motifs du serveur.
+	'saisie.motif.compte_tresorerie_archive':
+		'Ce compte de trésorerie est archivé : rien n’y est comptabilisé (déposer et analyser un relevé restent possibles).',
+	'saisie.motif.journal_deja_tresorerie':
+		'Ce journal ou ce compte est déjà celui d’un compte de trésorerie.',
+	'saisie.motif.numerotation_tresorerie_epuisee':
+		'La numérotation assistée est épuisée : indiquez vous-même le segment du compte et le code du journal.',
+	'saisie.motif.dossier_arretes_de_caisse':
+		'La devise de tenue ne se change plus : un arrêté de caisse a été enregistré.',
+	'saisie.motif.tresorerie_type_incoherent':
+		'Le type demandé ne correspond pas au type que les données associent au compte de ce journal.',
+	'saisie.motif.tresorerie_devise_etrangere':
+		'Un compte de trésorerie en devise étrangère n’est pas pris en charge pour l’instant : la devise est celle de tenue du dossier.',
+	'saisie.motif.tresorerie_pas_une_caisse': 'Seule une caisse a un plafond et des comptes d’écart.',
+	'saisie.motif.tresorerie_parametre_invalide':
+		'Un paramètre est refusé : un plafond est un montant strictement positif, réservé aux caisses.',
+	'saisie.motif.releve_profils_max':
+		'Le nombre maximal de profils d’import du dossier est atteint.',
+	'saisie.motif.releve_profil_versions_max':
+		'Le nombre maximal de versions de ce profil est atteint.',
+	'saisie.motif.releve_deja_importe':
+		'Ce fichier (ou toutes ses lignes) a déjà été importé : aucune ligne nouvelle. Les imports précédents sont dans la liste des imports.',
+	'saisie.motif.releve_regles_max': 'Le nombre maximal de règles de suggestion est atteint.',
+	'saisie.motif.releve_regle_versions_max':
+		'Le nombre maximal de versions de cette règle est atteint.',
+	'saisie.motif.releve_compte_attente_non_designe':
+		'Aucun compte d’attente n’est désigné pour le dossier : désignez-en un avant de proposer des brouillons pour des lignes sans règle.',
+	'saisie.motif.releve_aucune_proposition':
+		'Aucune proposition de brouillon n’a pu être faite : les lignes ignorées sont listées ci-dessous.',
+	'saisie.motif.prelevement_compte_non_designe':
+		'Le compte d’un rôle du prélèvement n’est pas désigné pour le dossier : désignez-le avant de proposer.',
+	'saisie.motif.prelevement_aucune_proposition':
+		'Aucune proposition n’a pu être faite : les opérations ignorées sont listées ci-dessous.',
+	'saisie.motif.prelevement_regle_versions_max':
+		'Le nombre maximal de versions du paramétrage de prélèvement de cette règle est atteint.',
+	'saisie.motif.pointage_ligne_deja_pointee':
+		'Une des lignes est déjà pointée en totalité : relisez les lignes.',
+	'saisie.motif.pointage_residuel_depasse':
+		'Le montant d’un lien dépasse ce qui reste à pointer sur sa ligne : relisez les lignes.',
+	'saisie.motif.pointage_deja_rompu': 'Ce pointage est déjà rompu.',
+	'saisie.motif.pointage_aucune_proposition':
+		'Aucune proposition validée ne peut être pointée pour l’instant.',
+	'saisie.motif.etat_rapprochement_trop_volumineux':
+		'L’état de rapprochement est trop volumineux pour être calculé (limite de l’instance).',
+	'saisie.motif.releve_fichier_trop_grand':
+		'Le fichier dépasse la taille admise par l’instance pour un relevé.',
+	'saisie.motif.releve_octet_nul':
+		'Le fichier contient un octet nul : ce n’est pas un fichier texte.',
+	'saisie.motif.releve_encodage_invalide':
+		'Le fichier n’est pas lisible dans l’encodage du profil.',
+	'saisie.motif.releve_caractere_de_controle':
+		'Le fichier contient un caractère de contrôle non admis.',
+	'saisie.motif.releve_ligne_trop_longue': 'Une ligne du fichier est trop longue.',
+	'saisie.motif.releve_trop_de_lignes': 'Le fichier a plus de lignes que l’instance n’en admet.',
+	'saisie.motif.releve_trop_de_colonnes': 'Une ligne a plus de colonnes que l’instance n’en admet.',
+	'saisie.motif.releve_cellule_trop_longue': 'Une cellule du fichier est trop longue.',
+	'saisie.motif.releve_guillemet_non_ferme':
+		'Un guillemet n’est pas fermé en fin de fichier : le fichier semble tronqué.',
+	'saisie.motif.releve_titres_absents':
+		'Le profil désigne des colonnes par leur titre, mais le fichier n’a pas de ligne de titres.',
+	'saisie.motif.releve_titre_introuvable':
+		'Un titre de colonne du profil est introuvable dans le fichier.',
+	'saisie.motif.releve_colonne_absente':
+		'Une colonne du profil est absente d’une ligne du fichier.',
+	'saisie.motif.releve_date_invalide': 'Une date du fichier n’a pas le format du profil.',
+	'saisie.motif.releve_nombre_invalide':
+		'Un nombre du fichier n’est pas lisible avec les séparateurs du profil.',
+	'saisie.motif.releve_profil_illisible': 'Le profil est illisible.',
+	'saisie.motif.releve_profil_encodage': 'L’encodage du profil n’est pas dans la liste admise.',
+	'saisie.motif.releve_profil_delimiteur': 'Le délimiteur du profil est invalide.',
+	'saisie.motif.releve_profil_guillemet': 'Le guillemet du profil est invalide.',
+	'saisie.motif.releve_profil_separateur':
+		'Un séparateur décimal ou de milliers du profil est invalide (ou ils sont identiques).',
+	'saisie.motif.releve_profil_format_date': 'Le format de date du profil est invalide.',
+	'saisie.motif.releve_profil_date_sans_annee':
+		'Le format de date du profil n’a pas d’année : l’année n’est jamais devinée.',
+	'saisie.motif.releve_profil_colonnes_montant':
+		'Le profil doit désigner un montant signé, ou un débit et un crédit, mais pas les deux.',
+	'saisie.motif.releve_profil_titre': 'Un titre de colonne du profil est invalide.',
+	'saisie.motif.releve_profil_trop_grand': 'Le profil est trop grand.',
+	'saisie.motif.releve_profil_nom': 'Le nom du profil est vide, trop long ou invalide.',
+	'saisie.motif.releve_soldes_incoherents':
+		'Import refusé : le solde de début plus les mouvements ne donne pas le solde de fin.',
+	'saisie.motif.releve_confirmation_invalide':
+		'Une ligne à confirmer n’est pas un doublon de ce fichier.',
+	'saisie.motif.releve_regle_invalide': 'La règle est invalide.',
+	'saisie.motif.releve_regle_motif': 'L’expression régulière de la règle est refusée.',
+	'saisie.motif.releve_compte_attente_invalide':
+		'Ce compte ne peut pas être le compte d’attente (compte de mouvement actif, ni collectif ni de trésorerie).',
+	'saisie.motif.prelevement_regle_invalide': 'Le paramétrage de prélèvement est invalide.',
+	'saisie.motif.prelevement_operation_invalide': 'Une opération à proposer est invalide.',
+	'saisie.motif.prelevement_compte_invalide':
+		'Ce compte ne peut pas porter ce rôle (compte de mouvement actif, ni collectif ni de trésorerie).',
+	'saisie.motif.pointage_ligne_inconnue': 'Une des lignes citées est inconnue dans ce dossier.',
+	'saisie.motif.pointage_autre_compte':
+		'Une des lignes n’appartient pas à ce compte de trésorerie.',
+	'saisie.motif.pointage_ligne_en_double': 'Une ligne est citée deux fois dans le pointage.',
+	'saisie.motif.pointage_selection_vide':
+		'Choisissez au moins une ligne de relevé et une ligne d’écriture.',
+	'saisie.motif.pointage_montant_invalide':
+		'Un montant de lien est invalide : nul, de mauvais signe ou avec trop de décimales.',
+	'saisie.motif.pointage_desequilibre': 'Les montants des liens des deux côtés ne sont pas égaux.',
+	'saisie.motif.pointage_trop_de_lignes': 'Trop de lignes dans un seul pointage.',
+	'saisie.motif.pointage_motif_invalide':
+		'Le motif est vide, trop long ou contient des caractères non admis.',
+	'saisie.motif.pointage_devise_differente':
+		'Une des lignes est dans une autre devise que celle du compte.',
+	'saisie.motif.etat_rapprochement_date_future':
+		'La date de l’état est postérieure au jour du dossier : un état d’un jour à venir ne prouverait rien.',
+	// Rapprochement (PR 18b) : avertissements et libellés, ajoutés par la PR 18b ici.
 	'echeancier.terme.solde': 'le solde',
 	'echeancier.terme.pourcentage': '{valeur} %',
 	'echeancier.terme.fixe': '{valeur} fixes',
@@ -625,7 +736,62 @@ export const fr = {
 	'csv.soldes_debiteurs': 'Soldes débiteurs',
 	'csv.soldes_crediteurs': 'Soldes créditeurs',
 	'csv.bornes': 'Bornes des tranches (jours)',
-	'csv.contenu': 'Contenu'
+	'csv.contenu': 'Contenu',
+
+	// Trésorerie et relevés (L3-29) : types, avertissements du serveur, statuts de lignes.
+	'tresorerie.type.banque': 'Banque',
+	'tresorerie.type.caisse': 'Caisse',
+	'tresorerie.type.portefeuille': 'Portefeuille (mobile money)',
+	'tresorerie.avertissement.caisse_solde_crediteur':
+		'La caisse a un solde créditeur de {solde} : une caisse ne peut pas être créditrice (présomption d’irrégularité). Rien n’est bloqué.',
+	'tresorerie.avertissement.portefeuille_solde_crediteur':
+		'Le portefeuille a un solde créditeur de {solde} : il doit être débiteur ou nul. Rien n’est bloqué.',
+	'tresorerie.avertissement.caisse_plafond_depasse':
+		'Le solde de la caisse ({solde}) dépasse le plafond fixé par le dossier ({plafond}). Rien n’est bloqué.',
+	'tresorerie.avertissement.virement_interne_non_solde':
+		'Le compte de virements internes {compte} n’est pas soldé ({solde}) : il doit revenir à zéro, par le lettrage.',
+	'tresorerie.avertissement.compte_ecart_non_designe':
+		'Arrêté enregistré, mais aucun compte d’écart n’est désigné pour cette caisse : aucun brouillon d’écart n’a été proposé.',
+	'tresorerie.avertissement.brouillon_ecart_non_cree':
+		'Arrêté enregistré, mais le brouillon d’écart n’a pas pu être créé : {raison}',
+	'tresorerie.avertissement.raison_inconnue': 'motif non reconnu par cette version de l’interface.',
+	'tresorerie.avertissement.inconnu':
+		'Le serveur signale un avertissement que cette version de l’interface ne sait pas expliquer.',
+	'releve.statut.a_proposer': 'À proposer',
+	'releve.statut.proposee': 'Brouillon proposé',
+	'releve.statut.comptabilisee': 'Comptabilisée',
+	'releve.statut.a_justifier': 'À justifier (compte d’attente)',
+	'releve.avertissement.lignes_deja_importees':
+		'{nombre} ligne(s) déjà importée(s) ont été ignorées (doublons) : rien n’est compté deux fois.',
+	'releve.avertissement.releve_rupture_solde':
+		'Le solde de début ne reprend pas le solde de fin du relevé précédent du compte : vérifiez qu’il ne manque pas un relevé.',
+	'releve.avertissement.releve_soldes_ambigus':
+		'Le sens du fichier n’a pas pu être déterminé : les soldes lus ne sont pas retenus (déclarez les soldes pour lever l’ambiguïté).',
+	'releve.avertissement.inconnu':
+		'Le serveur signale un avertissement que cette version de l’interface ne sait pas expliquer.',
+	'releve.alerte.libelle_formule':
+		'Le texte commence comme une formule de tableur : il est conservé tel quel et n’est jamais exécuté.',
+	'releve.alerte.caractere_bidirectionnel':
+		'Le texte contient un caractère de direction d’écriture, qui peut masquer son contenu.',
+	'releve.alerte.inconnue': 'Alerte du serveur non reconnue par cette version de l’interface.',
+	'releve.sur_total': '{n} sur {total}',
+	'releve.ignoree.inconnu': 'motif non reconnu par cette version de l’interface.',
+	'releve.probant.importe_non_certifie': 'relevé importé, non certifié',
+	'tresorerie.arrete.rechargement':
+		'Arrêté enregistré, mais la liste des arrêtés n’a pas pu être rechargée : actualisez la page.',
+	'releve.suite_tronquee':
+		'La liste est limitée à la première page : chargez la suite pour voir tout le reste.',
+	'releve.ignoree.montant_nul': 'montant nul (une ligne d’écriture à zéro est refusée).',
+	'releve.ignoree.devise_differente': 'devise lue différente de celle du compte.',
+	'releve.ignoree.deja_proposee': 'une proposition de brouillon existe déjà pour cette ligne.',
+	'releve.ignoree.non_reconnue': 'paiement non reconnu par une règle de prélèvement.',
+	'releve.ignoree.code_hors_regle': 'code de prélèvement absent du paramétrage de la règle.',
+	'releve.ignoree.dates_differentes': 'lignes de dates différentes : un brouillon n’a qu’une date.',
+	'releve.ignoree.compte_frais_non_designe':
+		'frais rattachés, mais aucun compte de frais n’est paramétré.',
+	'releve.ignoree.montant_net_nul': 'net nul (somme des lignes de l’opération).',
+	'releve.regle.aide':
+		'Une règle propose un brouillon, jamais une écriture : la contrepartie porte le montant entier de la ligne. Aucune formule n’est évaluée. Une règle versionnée ne se modifie pas : une nouvelle version la remplace (désactiver publie une version inactive).'
 } as const;
 
 /** Clé d'un message du catalogue. */

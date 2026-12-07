@@ -30,6 +30,14 @@ export const ROLES_TIERS_CREATION: readonly string[] = ['administrateur', 'valid
 export const ROLES_TIERS_FICHE: readonly string[] = ['administrateur', 'valideur', 'collaborateur'];
 /** Rôle auquel elle propose fusion, rupture de fusion et anonymisation (administrateur seul). */
 export const ROLES_TIERS_ADMINISTRATION: readonly string[] = ['administrateur'];
+/**
+ * Rôles auxquels elle propose le paramétrage de la trésorerie : comptes de trésorerie, comptes
+ * désignés, profils d'import, règles de suggestion (Cedar `ParametrerTresorerie` et
+ * `ParametrerReleves`) et le figement d'un état de rapprochement (`FigerRapprochement`). Le dépôt,
+ * l'import, l'arrêté de caisse, le pointage et la proposition de brouillon suivent
+ * {@link ROLES_SAISIE} ; la lecture est ouverte aux quatre rôles. Le serveur décide.
+ */
+export const ROLES_TRESORERIE_PARAMETRAGE: readonly string[] = ['administrateur', 'valideur'];
 /** Rôles auxquels elle propose la validation par lot et la contre-passation. */
 export const ROLES_VALIDATION_LOT: readonly string[] = ['administrateur', 'valideur'];
 
