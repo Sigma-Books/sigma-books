@@ -112,6 +112,21 @@ export function depuisUnites(unites: bigint): string {
 	return `${negatif ? '-' : ''}${entier}${decimales === '' ? '' : `.${decimales}`}`;
 }
 
+/** Montant signé canonique en entiers à l'échelle {@link ECHELLE} (le signe est porté par le résultat). */
+export function versUnitesSigne(canonique: string): bigint {
+	return canonique.startsWith('-') ? -versUnites(canonique.slice(1)) : versUnites(canonique);
+}
+
+/** Somme de montants signés canoniques (les valeurs illisibles sont ignorées), en chaîne canonique signée. */
+export function additionnerSignes(montants: readonly string[]): string {
+	let total = 0n;
+	for (const m of montants) {
+		const lu = lireCanoniqueSigne(m);
+		if (lu !== null) total += versUnitesSigne(lu);
+	}
+	return depuisUnites(total);
+}
+
 /** Vrai si la chaîne canonique vaut zéro. */
 export function estNul(canonique: string): boolean {
 	return versUnites(canonique) === 0n;
