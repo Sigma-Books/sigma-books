@@ -34,12 +34,13 @@
 		messageMotifControle,
 		operationDepuisChoix,
 		reconnuesAProposer,
+		sansRattachement,
 		type Rattachement
 	} from '#lib/prelevements.ts';
 	import type { Regional } from '#lib/regional.ts';
 	import { libelleStatutLigne } from '#lib/tresorerie.ts';
 	import '#lib/styles/editions.css';
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 
 	interface Props {
 		cabinet: Uuid;
@@ -70,9 +71,35 @@
 	// svelte-ignore state_referenced_locally
 	let curseur = $state<number | null>(suivant);
 	let paiement = $state('');
+
 	/** Rattachement par ligne : `prelevement`, `frais` ou rien. */
 	let sortes = $state<Record<string, '' | 'prelevement' | 'frais'>>({});
 	let codes = $state<Record<string, string>>({});
+
+	// La page relit la reconnaissance après une mutation (proposition de relevé, du prélèvement) : l'état copié suit
+	// les nouvelles données ; un paiement ou un rattachement qui ne concerne plus une ligne à proposer disparaît.
+	$effect(() => {
+		lues = [...lignes];
+		curseur = suivant;
+		const proposables = new Set<string>(reconnuesAProposer(lignes).map((l) => l.ligne_releve));
+		const toutes = new Set<string>(lignes.map((l) => l.ligne_releve));
+		if (untrack(() => paiement) !== '' && !proposables.has(untrack(() => paiement))) paiement = '';
+		sortes = Object.fromEntries(
+			Object.entries(untrack(() => sortes)).filter(([id]) => toutes.has(id))
+		);
+		codes = Object.fromEntries(
+			Object.entries(untrack(() => codes)).filter(([id]) => toutes.has(id))
+		);
+	});
+
+	/** Choisir une ligne comme paiement retire son éventuel rattachement : une ligne n'est pas les deux à la fois. */
+	function choisirPaiement(id: string): void {
+		paiement = id;
+		const sans = sansRattachement(sortes, codes, id);
+		sortes = sans.sortes;
+		codes = sans.codes;
+		probleme = null;
+	}
 	let enCours = $state(false);
 	let erreur = $state<ErreurApi | null>(null);
 	let resultat = $state<PropositionsPrelevement | null>(null);
@@ -177,7 +204,11 @@
 				</ul>
 			{/if}
 		{/if}
-		{#if probleme}<div class="message message-erreur" role="alert"><p>{probleme}</p></div>{/if}
+		{#if probleme}
+			<div id="prelevement-probleme" class="message message-erreur" role="alert">
+				<p>{probleme}</p>
+			</div>
+		{/if}
 		{#if resultat}
 			<div class="message message-succes" role="status">
 				<p>
@@ -241,7 +272,8 @@
 											name="paiement"
 											aria-label={`Choisir la ligne ${l.ligne} comme paiement`}
 											value={l.ligne_releve}
-											bind:group={paiement}
+											checked={paiement === l.ligne_releve}
+											onchange={() => choisirPaiement(l.ligne_releve)}
 										/>
 									{/if}
 								</td>
@@ -285,7 +317,7 @@
 										{#if c.attendu !== null}
 											attendu {afficherMontant(c.attendu, regional)}
 											{#if c.attendu_avant_arrondi !== null}
-												(avant arrondi {c.attendu_avant_arrondi})
+												(avant arrondi {afficherMontant(c.attendu_avant_arrondi, regional)})
 											{/if}
 											, lu {lectureControle(c)}
 											{#if c.ecart !== null}, écart {afficherMontant(c.ecart, regional)}{/if}
@@ -321,6 +353,7 @@
 				type="button"
 				class="bouton bouton-secondaire"
 				disabled={enCours || paiement === ''}
+				aria-describedby={probleme ? 'prelevement-probleme' : undefined}
 				onclick={proposerOperation}
 			>
 				Proposer l’opération (paiement et lignes rattachées)

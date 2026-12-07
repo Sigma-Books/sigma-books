@@ -11,7 +11,6 @@
 	import { ErreurApi } from '#lib/api/erreurs.ts';
 	import {
 		designerComptePrelevement,
-		estCodePrelevement,
 		publierParametrage,
 		ROLES_PRELEVEMENT,
 		type PageParametrages,
@@ -67,14 +66,7 @@
 		const p: string[] = [];
 		if (regle === '') p.push('Choisissez la règle de suggestion à paramétrer.');
 		if (lignes.length === 0) p.push('Ajoutez au moins un prélèvement.');
-		if (lignes.some((l) => !estCodePrelevement(l.code.trim()))) {
-			p.push('Un code de prélèvement est vide ou invalide (majuscules, chiffres, « _ » et « - »).');
-		}
-		if (
-			lignes.some((l) => l.exoneration.trim() !== '' && !estCodePrelevement(l.exoneration.trim()))
-		) {
-			p.push('Un code d’exonération est invalide.');
-		}
+		if (lignes.some((l) => l.code.trim() === '')) p.push('Un code de prélèvement est vide.');
 		return p;
 	});
 

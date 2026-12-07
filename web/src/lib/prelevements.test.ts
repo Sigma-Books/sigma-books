@@ -10,7 +10,8 @@ import {
 	messageIgnoreePrelevement,
 	messageMotifControle,
 	operationDepuisChoix,
-	reconnuesAProposer
+	reconnuesAProposer,
+	sansRattachement
 } from './prelevements.ts';
 
 const ligne = (statut: string, reconnue: boolean, codes: string[] = []): LigneReconnue =>
@@ -49,6 +50,16 @@ describe('opération à proposer', () => {
 		]);
 		const soi = operationDepuisChoix('P', [{ ligne: 'P', sorte: 'frais' }]);
 		assert.ok(!soi.ok);
+	});
+});
+
+describe('choix du paiement', () => {
+	it('une ligne cochée « frais » puis choisie comme paiement perd son rattachement caché', () => {
+		const r = sansRattachement({ L1: 'frais', L2: 'prelevement' }, { L2: 'CODE_A' }, 'L1');
+		assert.deepEqual(r.sortes, { L2: 'prelevement' });
+		assert.deepEqual(r.codes, { L2: 'CODE_A' });
+		const sans = sansRattachement({ L1: 'prelevement' }, { L1: 'CODE_A' }, 'L1');
+		assert.deepEqual(sans, { sortes: {}, codes: {} });
 	});
 });
 

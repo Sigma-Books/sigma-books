@@ -77,10 +77,11 @@ describe('paramétrage et comptes', () => {
 		assert.ok(appels[1]?.chemin.endsWith(`/prelevements/regles/${A}`));
 	});
 
-	it('les codes sont ceux du socle (majuscules), jamais du libre', () => {
+	it('la forme d’un code n’est pas devinée côté client : le serveur tranche', () => {
 		assert.ok(estCodePrelevement('CODE_A-3'));
-		assert.ok(!estCodePrelevement('code a'));
-		assert.ok(!estCodePrelevement('<img>'));
+		assert.ok(estCodePrelevement('code-minuscule'));
+		assert.ok(!estCodePrelevement(''));
+		assert.ok(!estCodePrelevement(3));
 	});
 
 	it('comptes désignés : aucune suggestion tant que le fiscaliste n’a pas tranché', async () => {

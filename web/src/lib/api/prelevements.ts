@@ -30,9 +30,12 @@ import type { Garde, Uuid } from './types.ts';
 
 const base = (cabinet: Uuid, dossier: Uuid) => `${racine(cabinet, dossier)}/prelevements`;
 const estPositif = (v: unknown): v is number => entier(v) && v >= 0;
-/** Code générique du socle fiscal (`CODE`, `CODE-3` pour une exonération) : majuscules, chiffres, `_` et `-`. */
+/**
+ * Code d'un prélèvement ou d'une exonération rendu par le serveur : un texte borné, sans autre garde. Sa forme
+ * (codes génériques du socle fiscal) n'est pas devinée ici : le serveur contrôle les codes et tranche.
+ */
 export const estCodePrelevement = (v: unknown): v is string =>
-	typeof v === 'string' && /^[A-Z0-9_-]{1,64}$/.test(v);
+	typeof v === 'string' && v.length >= 1 && v.length <= 200;
 
 export type RolePrelevement = 'charge_prelevement' | 'dette_collectee';
 export const ROLES_PRELEVEMENT: readonly RolePrelevement[] = [

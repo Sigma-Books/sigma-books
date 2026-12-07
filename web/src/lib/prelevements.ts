@@ -73,4 +73,18 @@ export function codesConnus(lignes: readonly LigneReconnue[]): string[] {
 	return codes;
 }
 
+/**
+ * Choisir une ligne comme paiement retire son éventuel rattachement (prélèvement ou frais) et son code : une
+ * ligne n'est pas à la fois le paiement et l'une de ses lignes rattachées.
+ */
+export function sansRattachement<S, C>(
+	sortes: Readonly<Record<string, S>>,
+	codes: Readonly<Record<string, C>>,
+	ligne: string
+): { sortes: Record<string, S>; codes: Record<string, C> } {
+	const sans = <T>(r: Readonly<Record<string, T>>): Record<string, T> =>
+		Object.fromEntries(Object.entries(r).filter(([k]) => k !== ligne));
+	return { sortes: sans(sortes), codes: sans(codes) };
+}
+
 export type { RolePrelevement };
