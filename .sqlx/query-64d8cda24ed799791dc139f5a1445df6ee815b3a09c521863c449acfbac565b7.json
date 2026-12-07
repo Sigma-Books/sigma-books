@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT l.id AS \"id!\", l.libelle AS \"libelle!\" FROM ligne_releve l\n           WHERE l.cabinet_id = $1 AND l.dossier_id = $2\n             AND (l.id IN (SELECT p.ligne_releve_id FROM proposition_releve p\n                            WHERE p.cabinet_id = $1 AND p.dossier_id = $2\n                              AND p.brouillon_id = $3)\n                  OR l.id IN (SELECT k.ligne_releve_id FROM proposition_prelevement_ligne k\n                                JOIN proposition_prelevement p\n                                  ON p.cabinet_id = k.cabinet_id AND p.dossier_id = k.dossier_id\n                                 AND p.id = k.proposition_id\n                               WHERE p.cabinet_id = $1 AND p.dossier_id = $2\n                                 AND p.brouillon_id = $3 AND k.nature = 'paiement'))\n           ORDER BY l.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "libelle!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "libelle"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "64d8cda24ed799791dc139f5a1445df6ee815b3a09c521863c449acfbac565b7"
+}

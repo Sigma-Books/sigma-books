@@ -1048,3 +1048,79 @@ async fn un_autre_pays_s_applique_par_l_api_sans_toucher_au_code() {
         ]
     );
 }
+
+/// Résidu R23 de la PR 19 : sans libellé de règle, le brouillon proposé prend le libellé de la
+/// ligne de paiement ; ce libellé n'entre pas dans l'audit (ADR 0034 point 11), qui cite la ligne
+/// de relevé par son identifiant.
+#[tokio::test]
+async fn le_libelle_de_la_ligne_de_paiement_n_entre_pas_dans_l_audit() {
+    let banc_de_test = banc().await;
+    let b = &banc_de_test;
+    let (import, l) = importer(b, &releve_mobile("audit")).await;
+    let r = poster(
+        b,
+        b.valideur,
+        "/releves/regles",
+        &format!(
+            r#"{{"nom":"Paiements marchands","rang":1,"regle":{{"sens":"entree",
+               "libelle":{{"mode":"contient","valeur":"paiement marchand"}},
+               "effet":{{"compte":"{}"}}}}}}"#,
+            compte_contrepartie()
+        ),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let regle = r.json()["id"].as_str().unwrap().to_owned();
+    let charge = sous_compte(b, "CHG").await;
+    let r = parametrer(
+        b,
+        &regle,
+        &format!(r#"{{"prelevements":[{{"code":"{MARCHAND}","role":"charge_prelevement"}}]}}"#),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let r = poster(
+        b,
+        b.valideur,
+        "/prelevements/comptes",
+        &corps_designation("charge_prelevement", &charge),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let r = proposer(
+        b,
+        &import,
+        &json!({"operations": [
+            {"paiement": l[3], "prelevements": [{"code": MARCHAND, "ligne": l[4]}]},
+        ]})
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let brouillon = r.json()["propositions"][0]["brouillon"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (libelle,): (String,) = sqlx::query_as("SELECT libelle FROM brouillon WHERE id = $1::uuid")
+        .bind(&brouillon)
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap();
+    assert!(libelle.contains("PAIEMENT MARCHAND"), "{libelle}");
+    let entrees: Vec<String> =
+        sqlx::query_scalar("SELECT contenu FROM audit_dossier WHERE dossier_id = $1 ORDER BY rang")
+            .bind(b.c.dossier.uuid())
+            .fetch_all(&b.env.admin)
+            .await
+            .unwrap();
+    for e in &entrees {
+        verifier_sans_valeur_metier(e, &["PAIEMENT MARCHAND", "PRELEVEMENT client"], &[]);
+    }
+    assert!(
+        entrees
+            .iter()
+            .any(|e| e.contains(&format!("ressource=brouillon:{brouillon}"))
+                && e.contains(&format!("apres=ligne_releve:{}", l[3]))),
+        "la création du brouillon cite la ligne de paiement"
+    );
+}

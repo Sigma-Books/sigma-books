@@ -35,6 +35,9 @@
 //! Le libellé du brouillon est celui de la règle, sinon celui de la ligne, ramené à un texte court
 //! (espaces réduits, caractères de contrôle et de format retirés, 200 caractères) ; les alertes de
 //! `formats` de la ligne (formule, caractère bidirectionnel) accompagnent la proposition.
+//! Un libellé tiré de la ligne **n'entre pas dans l'audit** (ADR 0034 point 11 : ni libellé de
+//! relevé) : les traces du brouillard (création, modification, suppression) citent la ligne par
+//! sa référence `ligne_releve:<id>` (`routes::brouillard::libelles_de_releve`).
 //!
 //! Verrous, dans l'ordre unique de l'ADR 0032 point 8 et avant toute écriture : calendrier des
 //! dates visées (rang 1, `FOR SHARE`), compte de trésorerie (rang 3, `FOR SHARE` : un archivage
@@ -388,24 +391,32 @@ pub(super) async fn proposer(
             ),
         };
         let octets = corps_brouillon(&compte, l, m, &contrepartie, tiers, &libelle);
-        let (brouillon, version) =
-            match super::super::brouillard::proposer(tx, dossier, &octets, registre).await {
-                Ok((id, version, t)) => {
-                    traces.extend(t);
-                    (id, version)
-                }
-                // Refus de la saisie, rendu avant toute écriture : la ligne reste à proposer.
-                Err(
-                    refus @ (ErreurApi::Saisie { .. }
-                    | ErreurApi::Conflit { .. }
-                    | ErreurApi::Validation { .. }
-                    | ErreurApi::RequeteInvalide),
-                ) => {
-                    ignorees.push(ignorer(refus.code()));
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
+        let (brouillon, version) = match super::super::brouillard::proposer(
+            tx,
+            dossier,
+            &octets,
+            registre,
+            // Un libellé tiré de la ligne n'entre pas dans l'audit (ADR 0034 point 11).
+            &super::super::brouillard::libelles_de_releve(&[(l.id, l.libelle.as_str())]),
+        )
+        .await
+        {
+            Ok((id, version, t)) => {
+                traces.extend(t);
+                (id, version)
+            }
+            // Refus de la saisie, rendu avant toute écriture : la ligne reste à proposer.
+            Err(
+                refus @ (ErreurApi::Saisie { .. }
+                | ErreurApi::Conflit { .. }
+                | ErreurApi::Validation { .. }
+                | ErreurApi::RequeteInvalide),
+            ) => {
+                ignorees.push(ignorer(refus.code()));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         traces.push(
             super::super::brouillard::lier_principale(
                 tx,

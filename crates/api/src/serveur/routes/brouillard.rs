@@ -581,20 +581,60 @@ async fn lire(tx: &mut TransactionTenant, requete: &Requete<'_>) -> Result<Resul
 
 // --- Traces -----------------------------------------------------------------------------
 
+/// Libellés que le brouillon `id` tient des lignes de relevé de ses propositions (relevé ou
+/// prélèvement), relus en base pour l'audit d'une modification ou d'une suppression.
+async fn releve_du_brouillon(
+    tx: &mut TransactionTenant,
+    id: Uuid,
+) -> Result<LibellesDeReleve, ErreurApi> {
+    let lues = brouillard::lignes_releve_du_brouillon(tx, id).await?;
+    let lignes: Vec<(Uuid, &str)> = lues.iter().map(|(l, t)| (*l, t.as_str())).collect();
+    Ok(libelles_de_releve(&lignes))
+}
+
 fn trace_de(dossier: &DossierAutorise, id: Uuid, operation: &str) -> Trace {
     let mut t = Trace::new(PorteeAudit::Dossier(dossier.id()), "brouillon", id);
     t.donnees.push(("operation", operation.to_owned()));
     t
 }
 
+/// Libellés que le brouillon tient d'une ligne de relevé importée (proposition de relevé ou de
+/// prélèvement) : identifiant de la ligne et libellé **tel que le brouillon le porte** (texte court
+/// de la proposition, [`super::releves::propositions::libelle_court`]).
+pub(crate) type LibellesDeReleve = Vec<(Uuid, String)>;
+
+/// Libellés de brouillon tirés des lignes de relevé `lignes` (identifiant, libellé brut lu).
+pub(crate) fn libelles_de_releve(lignes: &[(Uuid, &str)]) -> LibellesDeReleve {
+    lignes
+        .iter()
+        .map(|(id, brut)| (*id, super::releves::propositions::libelle_court(brut)))
+        .collect()
+}
+
+/// Valeur d'un libellé de brouillon pour l'audit : un libellé tiré d'une ligne de relevé n'y entre
+/// pas (ADR 0034 point 11 : ni libellé de relevé ; F2.11, VP17) ; il est remplacé par la référence
+/// de sa ligne, `ligne_releve:<id>` (ligne brute immuable, en ajout seul), et la trace le dit
+/// (donnée `libelle_reference`). Les autres libellés restent tels quels (spec §6.1).
+fn libelle_audite(libelle: &str, releve: &LibellesDeReleve, cite: &mut bool) -> String {
+    match releve.iter().find(|(_, l)| l == libelle) {
+        Some((ligne, _)) => {
+            *cite = true;
+            format!("ligne_releve:{ligne}")
+        }
+        None => libelle.to_owned(),
+    }
+}
+
 /// Traces d'un changement de contenu : l'en-tête (champs changés, `version`), puis une trace par
-/// ligne changée. `avant` absent : création ; `apres` absent : suppression.
+/// ligne changée. `avant` absent : création ; `apres` absent : suppression. `releve` : libellés
+/// tirés d'une ligne de relevé, cités par référence ([`libelle_audite`]).
 fn traces_contenu(
     dossier: &DossierAutorise,
     id: Uuid,
     operation: &str,
     avant: Option<&BrouillonStocke>,
     apres: Option<(&ContenuStocke, i32)>,
+    releve: &LibellesDeReleve,
 ) -> Vec<Trace> {
     let ancien = avant.map(|b| &b.contenu);
     let nouveau = apres.map(|(c, _)| c);
@@ -619,16 +659,20 @@ fn traces_contenu(
         ancien.and_then(|c| c.date_valeur_comptable.map(interne::date)),
         nouveau.and_then(|c| c.date_valeur_comptable.map(interne::date)),
     );
-    champ(
-        "libelle",
-        ancien.map(|c| c.libelle.clone()),
-        nouveau.map(|c| c.libelle.clone()),
-    );
+    let mut cite = false;
+    let libelle_avant = ancien.map(|c| libelle_audite(&c.libelle, releve, &mut cite));
+    let libelle_apres = nouveau.map(|c| libelle_audite(&c.libelle, releve, &mut cite));
+    champ("libelle", libelle_avant, libelle_apres);
     champ(
         "version",
         avant.map(|b| b.version.to_string()),
         apres.map(|(_, v)| v.to_string()),
     );
+    if cite {
+        en_tete
+            .donnees
+            .push(("libelle_reference", "ligne_releve".to_owned()));
+    }
     let mut traces = vec![en_tete];
     let (avant_l, apres_l) = (
         ancien.map_or(&[][..], |c| c.lignes.as_slice()),
@@ -824,8 +868,14 @@ async fn creer(
     requete: &Requete<'_>,
 ) -> Result<Resultat, ErreurApi> {
     sans_parametres(requete)?;
-    let (b, traces, avertissements) =
-        creer_depuis(tx, dossier, requete.corps, requete.registre_fiscal()?).await?;
+    let (b, traces, avertissements) = creer_depuis(
+        tx,
+        dossier,
+        requete.corps,
+        requete.registre_fiscal()?,
+        &LibellesDeReleve::new(),
+    )
+    .await?;
     Ok(Resultat {
         reponse: reponse_saisie(StatusCode::CREATED, &b, avertissements),
         traces,
@@ -839,6 +889,7 @@ async fn creer_depuis(
     dossier: &DossierAutorise,
     octets: &[u8],
     registre: &fiscal::Registre,
+    releve: &LibellesDeReleve,
 ) -> Result<
     (
         BrouillonStocke,
@@ -858,7 +909,14 @@ async fn creer_depuis(
     let id = Uuid::new_v4();
     brouillard::creer(tx, id, &contenu, maintenant()).await?;
     let b = relire(tx, id).await?;
-    let mut traces = traces_contenu(dossier, id, "creation", None, Some((&contenu, b.version)));
+    let mut traces = traces_contenu(
+        dossier,
+        id,
+        "creation",
+        None,
+        Some((&contenu, b.version)),
+        releve,
+    );
     noter_avertissements(&mut traces, &avertissements);
     Ok((b, traces, avertissements))
 }
@@ -866,14 +924,16 @@ async fn creer_depuis(
 /// Brouillon **proposé** par un autre cas d'usage (écart d'un arrêté de caisse, L3-21 ; ADR 0034
 /// point 3) : le corps est celui de la création, soumis aux **mêmes contrôles** que la saisie
 /// (comptes, journal, période ouverte…). Rien n'est validé (règle absolue 6). Rend l'identifiant
-/// du brouillon, sa version et ses traces.
+/// du brouillon, sa version et ses traces. `releve` : libellés tirés de lignes de relevé (propositions
+/// de relevé et de prélèvement), cités par référence dans l'audit ([`libelles_de_releve`]).
 pub(crate) async fn proposer(
     tx: &mut TransactionTenant,
     dossier: &DossierAutorise,
     octets: &[u8],
     registre: &fiscal::Registre,
+    releve: &LibellesDeReleve,
 ) -> Result<(Uuid, i32, Vec<Trace>), ErreurApi> {
-    let (b, traces, _) = creer_depuis(tx, dossier, octets, registre).await?;
+    let (b, traces, _) = creer_depuis(tx, dossier, octets, registre, releve).await?;
     Ok((b.id, b.version, traces))
 }
 
@@ -936,12 +996,14 @@ async fn modifier(
     }
     let nouvelle = brouillard::remplacer(tx, id, &contenu, maintenant()).await?;
     let apres = relire(tx, id).await?;
+    let releve = releve_du_brouillon(tx, id).await?;
     let mut traces = traces_contenu(
         dossier,
         id,
         "modification",
         Some(&avant),
         Some((&contenu, nouvelle)),
+        &releve,
     );
     noter_avertissements(&mut traces, &avertissements);
     Ok(Resultat {
@@ -972,8 +1034,9 @@ async fn supprimer(
     let CorpsVersion { version } = corps(requete.corps)?;
     verrouiller_a_la_version(tx, id, version).await?;
     let avant = relire(tx, id).await?;
+    let releve = releve_du_brouillon(tx, id).await?;
     brouillard::supprimer(tx, id).await?;
-    let mut traces = traces_contenu(dossier, id, "suppression", Some(&avant), None);
+    let mut traces = traces_contenu(dossier, id, "suppression", Some(&avant), None, &releve);
     // « Avant » complet : aussi les pièces liées et les contributeurs, cités par identifiant.
     let pieces: Vec<String> = avant.pieces.iter().map(|l| l.piece.to_string()).collect();
     let contributeurs: Vec<String> = avant
