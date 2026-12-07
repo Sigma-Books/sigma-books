@@ -72,6 +72,16 @@ export interface DetailRefus {
 	readonly nombre: number | null;
 	readonly ligne: number | null;
 	readonly refus: readonly { ecriture: string; code: string }[];
+	/**
+	 * Lignes ignorées d'une proposition refusée en bloc (409 `releve_aucune_proposition`,
+	 * `prelevement_aucune_proposition`) : rang physique (relevé) ou identifiant de la ligne, et code
+	 * stable du motif d'abandon.
+	 */
+	readonly ignorees?: readonly { ligne: number | string; code: string }[];
+	/** Imports déjà faits d'un fichier identique (409 `releve_deja_importe`). */
+	readonly imports?: readonly string[];
+	/** Lignes déjà importées d'un fichier dont aucune ligne n'est nouvelle (409 `releve_deja_importe`). */
+	readonly lignesDejaImportees?: number | null;
 }
 
 /** Erreur d'un appel à l'API. Son message est le code seul : aucune donnée n'y figure. */
@@ -178,6 +188,7 @@ export async function traduireReponse(reponse: Response): Promise<ErreurApi> {
 }
 
 const MOTIF_CODE = /^[a-z0-9_]{1,64}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function entierOuNul(valeur: unknown): number | null {
 	return typeof valeur === 'number' && Number.isSafeInteger(valeur) && valeur >= 0 ? valeur : null;
@@ -199,7 +210,31 @@ export function lireDetailRefus(corps: unknown): DetailRefus | null {
 			}
 		}
 	}
-	return { motif, nombre: entierOuNul(o.nombre), ligne: entierOuNul(o.ligne), refus };
+	const ignorees: { ligne: number | string; code: string }[] = [];
+	if (Array.isArray(o.ignorees)) {
+		for (const i of o.ignorees.slice(0, 1000)) {
+			if (typeof i !== 'object' || i === null) continue;
+			const { ligne, paiement, ligne_releve: idLigne, code } = i as Record<string, unknown>;
+			const rang = entierOuNul(ligne);
+			const id = typeof paiement === 'string' ? paiement : idLigne;
+			const cle = rang ?? (typeof id === 'string' && UUID.test(id) ? id : null);
+			if (cle !== null && typeof code === 'string' && MOTIF_CODE.test(code)) {
+				ignorees.push({ ligne: cle, code });
+			}
+		}
+	}
+	const imports = Array.isArray(o.imports)
+		? o.imports.slice(0, 100).filter((v): v is string => typeof v === 'string' && UUID.test(v))
+		: [];
+	return {
+		motif,
+		nombre: entierOuNul(o.nombre),
+		ligne: entierOuNul(o.ligne),
+		refus,
+		ignorees,
+		imports,
+		lignesDejaImportees: entierOuNul(o.lignes_deja_importees)
+	};
 }
 
 /**

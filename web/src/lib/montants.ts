@@ -14,6 +14,7 @@ export const CHIFFRES_ENTIERS_MAX = 20;
 
 const FACTEUR = 10n ** BigInt(ECHELLE);
 const FORME = new RegExp(`^(\\d{1,${CHIFFRES_ENTIERS_MAX}})(?:\\.(\\d{1,${ECHELLE}}))?$`);
+const FORME_SIGNEE = new RegExp(`^-?(\\d{1,${CHIFFRES_ENTIERS_MAX}})(?:\\.(\\d{1,${ECHELLE}}))?$`);
 
 export type LectureMontant =
 	{ ok: true; montant: string } | { ok: false; motif: 'illisible' | 'trop_de_decimales' };
@@ -78,6 +79,23 @@ export function lireCanonique(texte: string): string | null {
 	const decimales = (m[2] ?? '').replace(/0+$/, '');
 	return decimales === '' ? entier : `${entier}.${decimales}`;
 }
+
+/**
+ * Montant **signé** du serveur (`-1500.5`, `0`) lu strictement, ou `null` : les lignes de relevé, les
+ * soldes de trésorerie et les écarts portent un signe (positif : entrée d'argent ou débit). Forme
+ * canonique : pas de zéro inutile, jamais « -0 ».
+ */
+export function lireCanoniqueSigne(texte: string): string | null {
+	if (!FORME_SIGNEE.test(texte)) return null;
+	const negatif = texte.startsWith('-');
+	const lu = lireCanonique(negatif ? texte.slice(1) : texte);
+	if (lu === null) return null;
+	return negatif && lu !== '0' ? `-${lu}` : lu;
+}
+
+/** Vrai si la chaîne est un montant signé déjà canonique (celui que le serveur rend). */
+export const estCanoniqueSigne = (v: unknown): v is string =>
+	typeof v === 'string' && lireCanoniqueSigne(v) === v;
 
 /** Montant canonique en entiers à l'échelle {@link ECHELLE}. */
 export function versUnites(canonique: string): bigint {

@@ -1,4 +1,4 @@
-<!-- Navigation entre les écrans de saisie d'un dossier (saisie, brouillard, écritures validées, éditions, éditions de tiers, lettrage, échéancier, intégrité, alertes). -->
+<!-- Navigation entre les écrans de saisie d'un dossier (saisie, brouillard, écritures validées, éditions, éditions de tiers, lettrage, échéancier, trésorerie, relevés, rapprochement, intégrité, alertes). -->
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { ROLES_INTEGRITE } from '#lib/api/integrite.ts';
@@ -16,6 +16,9 @@
 			| 'tiers'
 			| 'lettrage'
 			| 'echeancier'
+			| 'tresorerie'
+			| 'releves'
+			| 'rapprochement'
 			| 'integrite'
 			| 'alertes'
 			| 'parametres';
@@ -91,6 +94,14 @@
 				aria-current={actif === 'echeancier' ? 'page' : undefined}
 			>
 				Échéancier
+			</a>
+		</li>
+		<li>
+			<a
+				href={resolve(`tresorerie/?cabinet=${cabinet}&dossier=${dossier}`)}
+				aria-current={actif === 'tresorerie' ? 'page' : undefined}
+			>
+				Trésorerie
 			</a>
 		</li>
 		{#if avecIntegrite}
