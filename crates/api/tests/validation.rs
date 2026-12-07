@@ -18,7 +18,10 @@
 mod commun;
 
 use commun::audit_valeurs::verifier_sans_valeur_metier;
-use commun::banc::{Banc, aujourd, banc, banc_avec, banque, caisse, code, contenu, equilibre};
+use commun::banc::{
+    Banc, aujourd, banc, banc_avec, banc_mi_exercice, banque, caisse, code, contenu, equilibre,
+    midi,
+};
 
 use api::base::referentiel::{EtatReferentiel, Modele, muter};
 use api::base::validation as base;
@@ -26,7 +29,7 @@ use api::base::{ContexteTenant, ouvrir_transaction};
 use api::serveur::routes::brouillard::validation::reconstituer;
 use axum::http::StatusCode;
 use commun::ajouter_affecte;
-use commun::brouillard::{aujourd_hui, journal_de_saisie, ligne, saisie};
+use commun::brouillard::{journal_de_saisie, ligne, saisie};
 use commun::referentiel::comptes;
 use commun::serveur::{HorlogeTest, Reponse, envoyer, lire};
 use integrite::Empreinte;
@@ -284,13 +287,15 @@ async fn refuse(b: &Banc, id: Uuid, v: i32, statut: StatusCode, motif: &str) -> 
     r
 }
 
-/// Passe au statut donné la période du jour et, pour une clôture, celles qui la précèdent
-/// (les périodes se clôturent dans l'ordre : le calendrier relu doit rester cohérent).
-async fn periode_du_jour(b: &Banc, statut: &str) {
+/// Passe au statut donné la période du jour `jour` et, pour une clôture, celles qui la précèdent
+/// (les périodes se clôturent dans l'ordre : le calendrier relu doit rester cohérent). `jour` est
+/// celui de l'horloge figée de [`banc_mi_exercice`] : au milieu de l'exercice, jamais dans sa
+/// dernière période (qui ne se clôture qu'avec lui).
+async fn periode_du_jour(b: &Banc, statut: &str, jour: &str) {
     let borne = if statut == "cloturee" {
-        "debut <= $4"
+        "debut <= $4::date"
     } else {
-        "debut <= $4 AND fin >= $4"
+        "debut <= $4::date AND fin >= $4::date"
     };
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE periode SET statut = $2, statut_par = $3, statut_le = now() \
@@ -299,17 +304,23 @@ async fn periode_du_jour(b: &Banc, statut: &str) {
     .bind(b.c.dossier.uuid())
     .bind(statut)
     .bind(b.c.administrateur.uuid())
-    .bind(aujourd_hui())
+    .bind(jour)
     .execute(&b.env.admin)
     .await
     .unwrap();
 }
 
+/// Brouillon équilibré daté de `jour`, avec une pièce liée, prêt à valider.
+async fn pret_le(b: &Banc, jour: &str) -> (Uuid, i32) {
+    b.pret_avec(&contenu(&journal_de_saisie(), jour, &equilibre("1000"), ""))
+        .await
+}
+
 #[tokio::test]
 async fn periode_verrouillee_refusee() {
-    let b = banc().await;
-    let (id, v, _) = b.pret("Verrouillée").await;
-    periode_du_jour(&b, "verrouillee").await;
+    let (b, _horloge, jour) = banc_mi_exercice().await;
+    let (id, v) = pret_le(&b, &jour).await;
+    periode_du_jour(&b, "verrouillee", &jour).await;
     refuse(&b, id, v, StatusCode::CONFLICT, "periode_verrouillee").await;
 }
 
@@ -318,9 +329,9 @@ async fn periode_verrouillee_refusee() {
 /// jouent que sur `UPDATE`) : c'est `valider` qui la refuse, sans consommer de numéro.
 #[tokio::test]
 async fn validation_dans_une_periode_cloturee_refusee() {
-    let b = banc().await;
-    let (id, v, _) = b.pret("Clôturée").await;
-    periode_du_jour(&b, "cloturee").await;
+    let (b, _horloge, jour) = banc_mi_exercice().await;
+    let (id, v) = pret_le(&b, &jour).await;
+    periode_du_jour(&b, "cloturee", &jour).await;
     refuse(&b, id, v, StatusCode::CONFLICT, "periode_cloturee").await;
     assert!(b.chaine_valide().await);
 }
@@ -372,15 +383,6 @@ async fn exercice_cloture_ou_en_cloture_refuse() {
     b.sql("UPDATE exercice SET statut = 'cloture' WHERE dossier_id = $1")
         .await;
     refuse(&b, id, v, StatusCode::CONFLICT, "exercice_cloture").await;
-}
-
-/// Instant fixe : le 15 juin de l'exercice du dossier, à midi UTC.
-fn midi(annee: &str, mois: time::Month, jour: u8) -> time::OffsetDateTime {
-    time::Date::from_calendar_date(annee.parse().unwrap(), mois, jour)
-        .unwrap()
-        .with_hms(12, 0, 0)
-        .unwrap()
-        .assume_utc()
 }
 
 /// Opération tardive (AUDCIF art. 22 4°), **déterministe** : horloge fixée au 15 juin, janvier à
