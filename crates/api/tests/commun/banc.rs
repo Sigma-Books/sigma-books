@@ -34,6 +34,9 @@ pub struct Banc {
     pub auditeur: api::base::IdUtilisateur,
 }
 
+/// Banc de test. Sans horloge fournie, l'heure est celle du système : les tests qui dépendent d'une
+/// période ou d'un exercice doivent passer une `HorlogeTest` fixe (un test ne doit jamais changer
+/// de résultat selon la date du jour : cf. #299).
 pub async fn banc_avec(horloge: Option<&HorlogeTest>) -> Banc {
     banc_complet(horloge, None, None).await
 }
