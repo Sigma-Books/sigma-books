@@ -34,6 +34,9 @@ pub struct Banc {
     pub auditeur: api::base::IdUtilisateur,
 }
 
+/// Banc de test. Sans horloge fournie, l'heure est celle du système : les tests qui dépendent d'une
+/// période ou d'un exercice doivent passer une `HorlogeTest` fixe (un test ne doit jamais changer
+/// de résultat selon la date du jour : cf. #299).
 pub async fn banc_avec(horloge: Option<&HorlogeTest>) -> Banc {
     banc_complet(horloge, None, None).await
 }
@@ -102,6 +105,28 @@ async fn banc_complet(
 
 pub async fn banc() -> Banc {
     banc_avec(None).await
+}
+
+/// Instant fixe : le jour donné de l'exercice `annee` du dossier, à midi UTC.
+pub fn midi(annee: &str, mois: time::Month, jour: u8) -> time::OffsetDateTime {
+    time::Date::from_calendar_date(annee.parse().unwrap(), mois, jour)
+        .unwrap()
+        .with_hms(12, 0, 0)
+        .unwrap()
+        .assume_utc()
+}
+
+/// Banc dont l'horloge du serveur est **figée** au 15 juin de l'exercice du dossier, à midi UTC ;
+/// rend aussi ce jour (`AAAA-06-15`). Pour tout test qui clôture ou verrouille « la période du
+/// jour » : la date du jour du système ferait dépendre le test du mois où il tourne (en décembre,
+/// la période du jour est la dernière de l'exercice, qui ne se clôture qu'avec lui ; le calendrier
+/// relu serait alors incohérent).
+pub async fn banc_mi_exercice() -> (Banc, HorlogeTest, String) {
+    let horloge = HorlogeTest::default();
+    let b = banc_avec(Some(&horloge)).await;
+    let annee = b.annee().await;
+    horloge.fixer(midi(&annee, time::Month::June, 15));
+    (b, horloge, format!("{annee}-06-15"))
 }
 
 pub fn code(r: &Reponse) -> String {
