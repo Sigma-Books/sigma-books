@@ -16,7 +16,7 @@
 mod commun;
 
 use axum::http::StatusCode;
-use commun::banc::{Banc, aujourd, banc, banc_avec, code, contenu, equilibre};
+use commun::banc::{Banc, aujourd, banc, banc_avec, banc_mi_exercice, code, contenu, equilibre};
 use commun::brouillard::journal_de_saisie;
 use commun::serveur::{HorlogeTest, Reponse, envoyer, lire};
 use uuid::Uuid;
@@ -260,14 +260,16 @@ async fn contre_passation_avant_l_origine_et_d_un_exercice_a_l_autre() {
 
 #[tokio::test]
 async fn contre_passation_refusee_dans_une_periode_ou_un_exercice_clotures() {
-    let b = banc().await;
-    let (id, v, _) = b.pret("Origine").await;
+    // Horloge figée au 15 juin : la période du jour n'est jamais la dernière de l'exercice.
+    let (b, _horloge, jour) = banc_mi_exercice().await;
+    let corps = contenu(&journal_de_saisie(), &jour, &equilibre("1000"), "");
+    let (id, v) = b.pret_avec(&corps).await;
     assert_eq!(b.valider(id, v).await.statut, StatusCode::OK);
     let avant = b.compter("ecriture_validee").await;
     let debut = debut_des_exercices(&b).await[0].clone();
     // Période du jour clôturée (et les précédentes) : refus 409, à la date du jour comme avant.
-    periodes(&b, "cloturee", &aujourd()).await;
-    for date in [aujourd(), debut.clone()] {
+    periodes(&b, "cloturee", &jour).await;
+    for date in [jour.clone(), debut.clone()] {
         let r = contre_passer(&b, &id.to_string(), &date).await;
         assert_eq!(r.statut, StatusCode::CONFLICT, "{date} : {}", r.texte());
         assert_eq!(code(&r), "periode_cloturee", "{date}");
@@ -276,7 +278,7 @@ async fn contre_passation_refusee_dans_une_periode_ou_un_exercice_clotures() {
     periodes(&b, "cloturee", "9999-12-31").await;
     b.sql("UPDATE exercice SET statut = 'cloture' WHERE dossier_id = $1")
         .await;
-    let r = contre_passer(&b, &id.to_string(), &aujourd()).await;
+    let r = contre_passer(&b, &id.to_string(), &jour).await;
     assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
     assert_eq!(code(&r), "exercice_cloture");
     assert_eq!(b.compter("ecriture_validee").await, avant);
@@ -287,9 +289,10 @@ async fn contre_passation_refusee_dans_une_periode_ou_un_exercice_clotures() {
 
 #[tokio::test]
 async fn apres_l_echeance_le_verrouillage_et_la_cloture_bloquent_toujours() {
-    let horloge = HorlogeTest::default();
-    let b = banc_avec(Some(&horloge)).await;
-    let (id, v, _) = b.pret("Tardive").await;
+    // Brouillon du 15 juin (horloge figée) : sa période n'est jamais la dernière de l'exercice.
+    let (b, horloge, jour) = banc_mi_exercice().await;
+    let corps = contenu(&journal_de_saisie(), &jour, &equilibre("1000"), "");
+    let (id, v) = b.pret_avec(&corps).await;
     horloge.avancer(time::Duration::days(800));
     for (statut, motif) in [
         ("verrouillee", "periode_verrouillee"),
@@ -307,7 +310,7 @@ async fn apres_l_echeance_le_verrouillage_et_la_cloture_bloquent_toujours() {
         .bind(b.c.dossier.uuid())
         .bind(statut)
         .bind(b.c.administrateur.uuid())
-        .bind(aujourd())
+        .bind(jour.as_str())
         .execute(&b.env.admin)
         .await
         .unwrap();
