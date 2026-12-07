@@ -1333,9 +1333,9 @@ async fn scenario(pays: &'static Pays) {
         (&json!(9), &json!(3)),
         "{i2}"
     );
-    // Les lignes déjà importées sont signalées. (Le solde de début de l'extrait, antérieur à la fin
-    // du précédent puisqu'il le recouvre, donne aussi l'avertissement `releve_rupture_solde` :
-    // avertissement seul, non asserté ici.)
+    // Les lignes déjà importées sont signalées. (Sur `main` avant #301, le solde de début de
+    // l'extrait, antérieur à la fin du précédent qu'il recouvre, donnait aussi à tort
+    // `releve_rupture_solde` ; #301 le corrige : seul le premier avertissement est asserté.)
     assert_eq!(
         i2["avertissements"][0],
         json!({"code": "lignes_deja_importees", "nombre": 3})
@@ -1889,9 +1889,10 @@ async fn scenario(pays: &'static Pays) {
         "PAIEMENT MARCHAND",
         "NON IDENTIFIE",
     ];
-    // Les entrées du brouillard gardent avant et après (spec §6.1, ADR 0014) : le libellé d'un
-    // brouillon proposé depuis un relevé y figure (résidu R23 du modèle de menaces). Les entrées
-    // propres à L3 n'ont ni libellé, ni nom, ni identifiant, ni montant.
+    // Les entrées du brouillard gardent avant et après (spec §6.1, ADR 0014) ; sur `main` avant
+    // #301, le libellé d'un brouillon proposé depuis un relevé y figurait (R23, corrigé par #301 :
+    // ce filtre est à retirer après sa fusion). Les entrées propres à L3 n'ont ni libellé, ni nom,
+    // ni identifiant, ni montant.
     for e in entrees
         .iter()
         .filter(|e| !e.contains("\nressource=brouillon:"))
