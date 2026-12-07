@@ -529,7 +529,42 @@ export const fr = {
 		'Une des lignes est dans une autre devise que celle du compte.',
 	'saisie.motif.etat_rapprochement_date_future':
 		'La date de l’état est postérieure au jour du dossier : un état d’un jour à venir ne prouverait rien.',
-	// Rapprochement (PR 18b) : avertissements et libellés, ajoutés par la PR 18b ici.
+	// Rapprochement (L3-29, PR 18b) : niveaux, avertissements, ignorées, libellés.
+	'rapprochement.niveau.certain': 'Certain',
+	'rapprochement.niveau.probable': 'Probable',
+	'rapprochement.niveau.possible': 'Possible',
+	'rapprochement.niveau.a_justifier': 'À justifier',
+	'rapprochement.origine.manuelle': 'Manuel',
+	'rapprochement.origine.proposition_validee': 'Proposition validée',
+	'rapprochement.avertissement.pointage_fige':
+		'Ce pointage est pris dans un état de rapprochement figé : la rupture est enregistrée, mais l’état figé reste tel quel (il atteste ce qui a été calculé à son instant).',
+	'rapprochement.avertissement.pointage_exercice_clos':
+		'Une ligne de ce pointage est datée dans un exercice clos : l’état de clôture en dépend.',
+	'rapprochement.avertissement.ouvertures_discordantes':
+		'Les ouvertures ne concordent pas : aucun suspens ne l’explique. Cas typique : un élément en transit avant le premier relevé (chèque émis puis encaissé). Importez le relevé antérieur, ou pointez l’élément avec son encaissement.',
+	'rapprochement.avertissement.a_nouveaux_presents':
+		'Des à-nouveaux (ou des lignes d’un exercice antérieur) entrent dans l’ouverture comptable : le solde est cumulé depuis l’origine et peut les compter deux fois (limite connue avant la clôture).',
+	'rapprochement.avertissement.ouverture_releve_inconnue':
+		'Le solde de début du premier relevé est inconnu (ni déclaré, ni lu) : il est pris à zéro.',
+	'rapprochement.avertissement.aucun_releve': 'Aucun relevé importé pour ce compte.',
+	'rapprochement.avertissement.inconnu':
+		'Le serveur signale un avertissement que cette version de l’interface ne sait pas expliquer.',
+	'rapprochement.ignoree.proposition_non_validee':
+		'la proposition n’est pas encore devenue une écriture validée.',
+	'rapprochement.ignoree.devise_differente': 'devise lue différente de celle du compte.',
+	'rapprochement.ignoree.ligne_de_tresorerie_absente':
+		'l’écriture validée n’a pas de ligne sur le compte de trésorerie.',
+	'rapprochement.ignoree.ligne_de_tresorerie_ambigue':
+		'l’écriture validée a plusieurs lignes sur le compte de trésorerie.',
+	'rapprochement.ignoree.deja_pointee': 'la ligne de relevé est déjà pointée.',
+	'rapprochement.ignoree.ecriture_deja_pointee': 'la ligne d’écriture est déjà pointée.',
+	'rapprochement.ignoree.residuels_differents':
+		'les résiduels de la ligne de relevé et de la ligne d’écriture diffèrent.',
+	'rapprochement.ignoree.inconnu': 'motif non reconnu par cette version de l’interface.',
+	'rapprochement.source.declare': 'déclaré',
+	'rapprochement.source.lu': 'lu dans le fichier',
+	'rapprochement.source.inconnu': 'inconnu (pris à zéro)',
+	'rapprochement.qualite.importe-non-certifie': 'relevé importé, non certifié',
 	'echeancier.terme.solde': 'le solde',
 	'echeancier.terme.pourcentage': '{valeur} %',
 	'echeancier.terme.fixe': '{valeur} fixes',

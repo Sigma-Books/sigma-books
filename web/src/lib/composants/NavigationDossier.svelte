@@ -112,6 +112,14 @@
 				Relevés
 			</a>
 		</li>
+		<li>
+			<a
+				href={resolve(`rapprochement/?cabinet=${cabinet}&dossier=${dossier}`)}
+				aria-current={actif === 'rapprochement' ? 'page' : undefined}
+			>
+				Rapprochement
+			</a>
+		</li>
 		{#if avecIntegrite}
 			<li>
 				<a
