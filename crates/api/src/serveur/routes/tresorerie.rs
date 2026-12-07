@@ -1165,7 +1165,7 @@ async fn arreter(
                 dossier,
                 &octets,
                 requete.registre_fiscal()?,
-                &Vec::new(),
+                &super::brouillard::LignesDeReleve::new(),
             )
             .await
             {

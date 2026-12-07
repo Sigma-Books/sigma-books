@@ -1290,7 +1290,8 @@ async fn aucune_entree_d_audit_ne_contient_le_texte_d_une_ligne_importee() {
         lu["libelle"].as_str().unwrap().contains("TEMOIN-UN"),
         "{lu}"
     );
-    // Modification du libellé du premier (l'ancien libellé est celui de la ligne).
+    // Modification du libellé du premier : **retouché** à partir de celui de la ligne (il garde
+    // son texte) ; il n'entre pas non plus dans l'audit.
     let lignes: Vec<Value> = lu["lignes"]
         .as_array()
         .unwrap()
@@ -1298,7 +1299,7 @@ async fn aucune_entree_d_audit_ne_contient_le_texte_d_une_ligne_importee() {
         .map(|l| json!({"compte": l["compte"], "sens": l["sens"], "montant": l["montant"]}))
         .collect();
     let corps = json!({"version": lu["version"], "journal": lu["journal"], "date": lu["date"],
-                       "libelle": "Virement reçu, à justifier", "lignes": lignes});
+                       "libelle": "VIREMENT TEMOIN-UN - justifié", "lignes": lignes});
     let r = envoyer(
         &b.routeur,
         &format!("{}/{}/modification", b.base(), brouillons[0]),
@@ -1343,15 +1344,22 @@ async fn aucune_entree_d_audit_ne_contient_le_texte_d_une_ligne_importee() {
             .fetch_all(&b.env.admin)
             .await
             .unwrap();
-    for (operation, ligne) in [
-        ("creation", lignes_releve[0]),
-        ("modification", lignes_releve[0]),
-        ("suppression", lignes_releve[1]),
+    // Les traces du brouillard citent la ligne de relevé dont le brouillon est issu, avec la
+    // donnée `libelle_reference` ; la modification du libellé reste tracée (champ présent).
+    for (operation, brouillon, ligne) in [
+        ("creation", &brouillons[0], lignes_releve[0]),
+        ("modification", &brouillons[0], lignes_releve[0]),
+        ("suppression", &brouillons[1], lignes_releve[1]),
     ] {
+        let reference = format!("ligne_releve:{ligne}");
         assert!(
-            entrees.iter().any(|e| e.contains("ressource=brouillon:")
-                && e.contains(&format!("valeur={operation}\n"))
-                && e.contains(&format!("ligne_releve:{ligne}"))),
+            entrees.iter().any(
+                |e| e.contains(&format!("ressource=brouillon:{brouillon}\n"))
+                    && e.contains(&format!("donnee=operation\nvaleur={operation}\n"))
+                    && e.contains("donnee=libelle_reference\nvaleur=ligne_releve\n")
+                    && e.contains("champ=libelle\n")
+                    && e.contains(&reference)
+            ),
             "{operation} : la trace ne cite pas la ligne de relevé"
         );
     }
@@ -1441,4 +1449,125 @@ async fn un_extrait_qui_recouvre_le_precedent_se_compare_par_ses_lignes_nouvelle
     .await;
     assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
     assert_eq!(code(&r), "releve_deja_importe");
+}
+
+/// Garde de R23 : les routes qui créent un brouillon par `routes::brouillard::proposer` sont
+/// exactement celles que les tests d'audit éprouvent. Issues d'un relevé (libellé jamais audité) :
+/// propositions de relevé (`aucune_entree_d_audit_ne_contient_le_texte_d_une_ligne_importee`) et
+/// de prélèvement (`prelevements.rs`, `le_libelle_d_un_brouillon_de_prelevement_n_entre_jamais_dans_l_audit`) ;
+/// hors relevé : l'écart d'un arrêté de caisse (libellé de l'arrêté). Une nouvelle route qui
+/// propose un brouillon fait échouer ce test tant qu'elle n'est pas classée ici et éprouvée.
+#[test]
+fn chaque_route_qui_propose_un_brouillon_est_classee_pour_l_audit() {
+    fn parcourir(repertoire: &std::path::Path, appels: &mut Vec<(String, usize)>) {
+        for entree in std::fs::read_dir(repertoire).unwrap() {
+            let chemin = entree.unwrap().path();
+            if chemin.is_dir() {
+                parcourir(&chemin, appels);
+            } else if chemin.extension().is_some_and(|e| e == "rs") {
+                let texte = std::fs::read_to_string(&chemin).unwrap();
+                let n = texte.matches("brouillard::proposer(").count();
+                if n > 0 {
+                    let racine = format!("{}/src/", env!("CARGO_MANIFEST_DIR"));
+                    let relatif = chemin.to_str().unwrap().replace(&racine, "");
+                    appels.push((relatif, n));
+                }
+            }
+        }
+    }
+    let mut appels = Vec::new();
+    parcourir(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut appels,
+    );
+    appels.sort();
+    assert_eq!(
+        appels,
+        [
+            ("serveur/routes/prelevements/propositions.rs".to_owned(), 1),
+            ("serveur/routes/releves/propositions.rs".to_owned(), 1),
+            ("serveur/routes/tresorerie.rs".to_owned(), 1),
+        ]
+    );
+    // Les deux routes issues d'un relevé passent la ligne dont le brouillon est issu.
+    for (fichier, attendu) in [
+        ("serveur/routes/releves/propositions.rs", "&vec![l.id],"),
+        (
+            "serveur/routes/prelevements/propositions.rs",
+            "let releve = vec![paiement.id];",
+        ),
+    ] {
+        let texte =
+            std::fs::read_to_string(format!("{}/src/{fichier}", env!("CARGO_MANIFEST_DIR")))
+                .unwrap();
+        assert!(texte.contains(attendu), "{fichier}");
+    }
+}
+
+/// Suite de `un_extrait_qui_recouvre_le_precedent_se_compare_par_ses_lignes_nouvelles` : fichier
+/// dans l'ordre **inverse** dont la tête chronologique recouvre le précédent (aucune rupture),
+/// doublon **au milieu** (le début n'est pas déplacé : aucune rupture), vrai écart **sans
+/// recouvrement** (rupture).
+#[tokio::test]
+async fn rupture_de_solde_ordre_inverse_doublon_au_milieu_et_vrai_ecart() {
+    use std::fmt::Write as _;
+    let banc_de_test = banc().await;
+    let b = &banc_de_test;
+    let compte = caisse(b).await;
+    let profil = creer_profil(b, &corps_profil("Banque")).await;
+    let profil = profil.as_str();
+    let a = time::OffsetDateTime::now_utc().year();
+    let fichier = |lignes: &[(&str, &str, &str, &str)]| {
+        let mut t = "Date;Libellé;Montant;Solde\r\n".to_owned();
+        for (jour, libelle, montant, solde) in lignes {
+            write!(t, "{jour}/12/{a};{libelle};{montant};{solde}\r\n").unwrap();
+        }
+        t
+    };
+    let importer_fichier = |contenu: String| async move {
+        let depot = deposer(b, compte, contenu.as_bytes()).await;
+        importer(b, b.c.collaborateur, &depot, profil, "").await
+    };
+    let codes = |r: &Reponse| -> Vec<String> {
+        r.json()["avertissements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["code"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let r = importer_fichier(fichier(&[
+        ("02", "Recette A1", "1000,00", "1000,00"),
+        ("03", "Recette A2", "200,00", "1200,00"),
+    ]))
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    // Ordre inverse (dates décroissantes) : la plus ancienne ligne, en fin de fichier, est déjà
+    // importée ; le début net est 1 200, fin du précédent : aucune rupture.
+    let r = importer_fichier(fichier(&[
+        ("05", "Recette B2", "30,00", "1280,00"),
+        ("04", "Recette B1", "50,00", "1250,00"),
+        ("03", "Recette A2", "200,00", "1200,00"),
+    ]))
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert_eq!(r.json()["import"]["lignes_ignorees"], 1);
+    assert_eq!(codes(&r), ["lignes_deja_importees"], "{}", r.texte());
+    // Doublon au milieu (la ligne B1 du 04, déjà importée, entre deux lignes nouvelles) : le début
+    // du fichier n'est pas déplacé ; il suit la fin du précédent : aucune rupture.
+    let r = importer_fichier(fichier(&[
+        ("06", "Recette C1", "10,00", "1290,00"),
+        ("04", "Recette B1", "50,00", "1340,00"),
+        ("07", "Recette C2", "5,00", "1345,00"),
+    ]))
+    .await;
+    // Dates non monotones et soldes suivis dans l'ordre du fichier : chronologique (seul ordre
+    // qui suit les soldes).
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert_eq!(r.json()["import"]["lignes_ignorees"], 1);
+    assert_eq!(codes(&r), ["lignes_deja_importees"], "{}", r.texte());
+    // Vrai écart sans recouvrement : début 2 345 contre 1 345 : rupture.
+    let r = importer_fichier(fichier(&[("08", "Recette D1", "5,00", "2350,00")])).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert_eq!(codes(&r), ["releve_rupture_solde"], "{}", r.texte());
 }

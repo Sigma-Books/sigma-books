@@ -581,15 +581,13 @@ async fn lire(tx: &mut TransactionTenant, requete: &Requete<'_>) -> Result<Resul
 
 // --- Traces -----------------------------------------------------------------------------
 
-/// Libellés que le brouillon `id` tient des lignes de relevé de ses propositions (relevé ou
-/// prélèvement), relus en base pour l'audit d'une modification ou d'une suppression.
+/// Lignes de relevé dont le brouillon `id` est issu (propositions de relevé ou de prélèvement),
+/// relues en base pour l'audit d'une modification ou d'une suppression.
 async fn releve_du_brouillon(
     tx: &mut TransactionTenant,
     id: Uuid,
-) -> Result<LibellesDeReleve, ErreurApi> {
-    let lues = brouillard::lignes_releve_du_brouillon(tx, id).await?;
-    let lignes: Vec<(Uuid, &str)> = lues.iter().map(|(l, t)| (*l, t.as_str())).collect();
-    Ok(libelles_de_releve(&lignes))
+) -> Result<LignesDeReleve, ErreurApi> {
+    Ok(brouillard::lignes_releve_du_brouillon(tx, id).await?)
 }
 
 fn trace_de(dossier: &DossierAutorise, id: Uuid, operation: &str) -> Trace {
@@ -598,76 +596,85 @@ fn trace_de(dossier: &DossierAutorise, id: Uuid, operation: &str) -> Trace {
     t
 }
 
-/// Libellés que le brouillon tient d'une ligne de relevé importée (proposition de relevé ou de
-/// prélèvement) : identifiant de la ligne et libellé **tel que le brouillon le porte** (texte court
-/// de la proposition, [`super::releves::propositions::libelle_court`]).
-pub(crate) type LibellesDeReleve = Vec<(Uuid, String)>;
+/// Lignes de relevé importées dont le brouillon est issu (proposition de relevé, ou ligne de
+/// paiement d'une proposition de prélèvement), par identifiant interne. Non vide : le libellé du
+/// brouillon n'entre **jamais** dans l'audit, qu'il soit celui de la ligne ou retouché ensuite
+/// ([`traces_contenu`] ; ADR 0034 point 11, précision du 2026-12-07).
+pub(crate) type LignesDeReleve = Vec<Uuid>;
 
-/// Libellés de brouillon tirés des lignes de relevé `lignes` (identifiant, libellé brut lu).
-pub(crate) fn libelles_de_releve(lignes: &[(Uuid, &str)]) -> LibellesDeReleve {
-    lignes
-        .iter()
-        .map(|(id, brut)| (*id, super::releves::propositions::libelle_court(brut)))
-        .collect()
-}
-
-/// Valeur d'un libellé de brouillon pour l'audit : un libellé tiré d'une ligne de relevé n'y entre
-/// pas (ADR 0034 point 11 : ni libellé de relevé ; F2.11, VP17) ; il est remplacé par la référence
-/// de sa ligne, `ligne_releve:<id>` (ligne brute immuable, en ajout seul), et la trace le dit
-/// (donnée `libelle_reference`). Les autres libellés restent tels quels (spec §6.1).
-fn libelle_audite(libelle: &str, releve: &LibellesDeReleve, cite: &mut bool) -> String {
-    match releve.iter().find(|(_, l)| l == libelle) {
-        Some((ligne, _)) => {
-            *cite = true;
-            format!("ligne_releve:{ligne}")
-        }
-        None => libelle.to_owned(),
-    }
+/// Référence d'audit du libellé d'un brouillon issu des lignes `lignes` : `ligne_releve:<id>`
+/// (identifiants internes, dans l'ordre ; jamais la référence bancaire ni le libellé).
+fn reference_de_libelle(lignes: &LignesDeReleve) -> String {
+    let ids: Vec<String> = lignes.iter().map(ToString::to_string).collect();
+    format!("ligne_releve:{}", ids.join(","))
 }
 
 /// Traces d'un changement de contenu : l'en-tête (champs changés, `version`), puis une trace par
-/// ligne changée. `avant` absent : création ; `apres` absent : suppression. `releve` : libellés
-/// tirés d'une ligne de relevé, cités par référence ([`libelle_audite`]).
+/// ligne changée. `avant` absent : création ; `apres` absent : suppression. `releve` : lignes de
+/// relevé dont le brouillon est issu ; non vide, le libellé est cité par la référence de ces lignes
+/// ([`reference_de_libelle`]) avant comme après, et un changement de libellé reste tracé (champ
+/// présent, donnée `libelle_reference`) sans aucun texte.
 fn traces_contenu(
     dossier: &DossierAutorise,
     id: Uuid,
     operation: &str,
     avant: Option<&BrouillonStocke>,
     apres: Option<(&ContenuStocke, i32)>,
-    releve: &LibellesDeReleve,
+    releve: &LignesDeReleve,
 ) -> Vec<Trace> {
     let ancien = avant.map(|b| &b.contenu);
     let nouveau = apres.map(|(c, _)| c);
     let mut en_tete = trace_de(dossier, id, operation);
-    let mut champ = |nom: &'static str, av: Option<String>, ap: Option<String>| {
+    let mut champs = Vec::new();
+    let champ = |champs: &mut Vec<_>, nom: &'static str, av: Option<String>, ap: Option<String>| {
         if av != ap {
-            en_tete.champs.push((nom, av, ap));
+            champs.push((nom, av, ap));
         }
     };
     champ(
+        &mut champs,
         "journal",
         ancien.map(|c| c.journal.clone()),
         nouveau.map(|c| c.journal.clone()),
     );
     champ(
+        &mut champs,
         "date",
         ancien.map(|c| interne::date(c.date)),
         nouveau.map(|c| interne::date(c.date)),
     );
     champ(
+        &mut champs,
         "date_valeur_comptable",
         ancien.and_then(|c| c.date_valeur_comptable.map(interne::date)),
         nouveau.and_then(|c| c.date_valeur_comptable.map(interne::date)),
     );
-    let mut cite = false;
-    let libelle_avant = ancien.map(|c| libelle_audite(&c.libelle, releve, &mut cite));
-    let libelle_apres = nouveau.map(|c| libelle_audite(&c.libelle, releve, &mut cite));
-    champ("libelle", libelle_avant, libelle_apres);
+    let cite = !releve.is_empty();
+    if cite {
+        // Brouillon issu d'un relevé : jamais de texte ; le changement reste tracé.
+        if ancien.map(|c| &c.libelle) != nouveau.map(|c| &c.libelle) {
+            let reference = reference_de_libelle(releve);
+            champs.push((
+                "libelle",
+                ancien.map(|_| reference.clone()),
+                nouveau.map(|_| reference.clone()),
+            ));
+        }
+    } else {
+        champ(
+            &mut champs,
+            "libelle",
+            ancien.map(|c| c.libelle.clone()),
+            nouveau.map(|c| c.libelle.clone()),
+        );
+    }
     champ(
+        &mut champs,
         "version",
         avant.map(|b| b.version.to_string()),
         apres.map(|(_, v)| v.to_string()),
     );
+    en_tete.champs = champs;
     if cite {
         en_tete
             .donnees
@@ -873,7 +880,7 @@ async fn creer(
         dossier,
         requete.corps,
         requete.registre_fiscal()?,
-        &LibellesDeReleve::new(),
+        &LignesDeReleve::new(),
     )
     .await?;
     Ok(Resultat {
@@ -889,7 +896,7 @@ async fn creer_depuis(
     dossier: &DossierAutorise,
     octets: &[u8],
     registre: &fiscal::Registre,
-    releve: &LibellesDeReleve,
+    releve: &LignesDeReleve,
 ) -> Result<
     (
         BrouillonStocke,
@@ -924,14 +931,14 @@ async fn creer_depuis(
 /// Brouillon **proposé** par un autre cas d'usage (écart d'un arrêté de caisse, L3-21 ; ADR 0034
 /// point 3) : le corps est celui de la création, soumis aux **mêmes contrôles** que la saisie
 /// (comptes, journal, période ouverte…). Rien n'est validé (règle absolue 6). Rend l'identifiant
-/// du brouillon, sa version et ses traces. `releve` : libellés tirés de lignes de relevé (propositions
-/// de relevé et de prélèvement), cités par référence dans l'audit ([`libelles_de_releve`]).
+/// du brouillon, sa version et ses traces. `releve` : lignes de relevé dont le brouillon est issu
+/// (propositions de relevé et de prélèvement) ; son libellé n'entre alors jamais dans l'audit.
 pub(crate) async fn proposer(
     tx: &mut TransactionTenant,
     dossier: &DossierAutorise,
     octets: &[u8],
     registre: &fiscal::Registre,
-    releve: &LibellesDeReleve,
+    releve: &LignesDeReleve,
 ) -> Result<(Uuid, i32, Vec<Trace>), ErreurApi> {
     let (b, traces, _) = creer_depuis(tx, dossier, octets, registre, releve).await?;
     Ok((b.id, b.version, traces))

@@ -35,9 +35,10 @@
 //! Le libellé du brouillon est celui de la règle, sinon celui de la ligne, ramené à un texte court
 //! (espaces réduits, caractères de contrôle et de format retirés, 200 caractères) ; les alertes de
 //! `formats` de la ligne (formule, caractère bidirectionnel) accompagnent la proposition.
-//! Un libellé tiré de la ligne **n'entre pas dans l'audit** (ADR 0034 point 11 : ni libellé de
-//! relevé) : les traces du brouillard (création, modification, suppression) citent la ligne par
-//! sa référence `ligne_releve:<id>` (`routes::brouillard::libelles_de_releve`).
+//! Le libellé d'un brouillon issu d'une ligne **n'entre jamais dans l'audit** (ADR 0034 point 11 :
+//! ni libellé de relevé), même retouché ensuite : les traces du brouillard (création,
+//! modification, suppression) citent la ligne par son identifiant interne `ligne_releve:<id>`
+//! (`routes::brouillard::LignesDeReleve`).
 //!
 //! Verrous, dans l'ordre unique de l'ADR 0032 point 8 et avant toute écriture : calendrier des
 //! dates visées (rang 1, `FOR SHARE`), compte de trésorerie (rang 3, `FOR SHARE` : un archivage
@@ -396,8 +397,8 @@ pub(super) async fn proposer(
             dossier,
             &octets,
             registre,
-            // Un libellé tiré de la ligne n'entre pas dans l'audit (ADR 0034 point 11).
-            &super::super::brouillard::libelles_de_releve(&[(l.id, l.libelle.as_str())]),
+            // Le libellé d'un brouillon issu d'un relevé n'entre jamais dans l'audit (ADR 0034 point 11).
+            &vec![l.id],
         )
         .await
         {

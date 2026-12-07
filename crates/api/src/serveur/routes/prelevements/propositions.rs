@@ -787,11 +787,8 @@ pub(super) async fn proposer(
             m.abs(),
             Some(&lus_abs),
         );
-        // Un libellé tiré de la ligne de paiement n'entre pas dans l'audit (ADR 0034 point 11).
-        let releve = crate::serveur::routes::brouillard::libelles_de_releve(&[(
-            paiement.id,
-            paiement.libelle.as_str(),
-        )]);
+        // Le libellé d'un brouillon issu d'un relevé n'entre jamais dans l'audit (ADR 0034 point 11).
+        let releve = vec![paiement.id];
         let (brouillon, version) = match crate::serveur::routes::brouillard::proposer(
             tx, dossier, &octets, registre, &releve,
         )
