@@ -293,6 +293,42 @@ pub async fn planifier_surveillance(tx: &mut TransactionTenant) -> Result<bool, 
     Ok(n == 1)
 }
 
+/// Planifie le passage de l'**application automatique du lettrage** sur le dossier du contexte
+/// (ADR 0034, amendement du 2026-12-08), due tout de suite, dans la transaction de l'événement
+/// qui la motive (fin d'un import de relevé, validation d'une écriture touchant un compte
+/// lettrable). Rien n'est ajouté (`false`) si le paramètre du dossier n'autorise pas
+/// l'application automatique (dernière version de `regle_lettrage`, désactivé par défaut) ou si
+/// une tâche est déjà **en attente** pour ce dossier (index unique de `0596` ; une tâche en cours
+/// n'empêche pas d'en planifier une autre). Aucun parcours des dossiers (ADR 0022 point 3).
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn planifier_lettrage_automatique(
+    tx: &mut TransactionTenant,
+) -> Result<bool, ErreurBase> {
+    let dossier = tx
+        .contexte()
+        .id_dossier()
+        .ok_or(ErreurBase::Donnee("lettrage automatique hors d'un dossier"))?;
+    let cabinet = tx.contexte().id_cabinet();
+    let n = sqlx::query!(
+        "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, etat, cree_le, \
+                            prochaine_tentative) \
+         SELECT $1, 'lettrage', 'evenement', $2::uuid, $3::uuid, 'en_attente', now(), now() \
+         WHERE COALESCE((SELECT r.application_automatique FROM regle_lettrage r \
+                          WHERE r.cabinet_id = $2 AND r.dossier_id = $3 \
+                          ORDER BY r.version DESC LIMIT 1), false) \
+         ON CONFLICT DO NOTHING",
+        Uuid::new_v4(),
+        cabinet.uuid(),
+        dossier.uuid(),
+    )
+    .execute(tx.connexion())
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+
 /// **Amorçage** de la surveillance du dossier du contexte, à la lecture du dossier par un membre
 /// autorisé : planifiée tout de suite si aucune surveillance n'est en cours et si aucune n'a été
 /// créée ni terminée depuis `intervalle`. Couvre les dossiers existants sans validation récente,
@@ -539,7 +575,8 @@ pub struct TachePrise {
     pub prise: Uuid,
 }
 
-/// Surveillance d'un dossier prise par le travailleur.
+/// Surveillance d'un dossier, ou passage de lettrage automatique d'un dossier, pris par le
+/// travailleur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurveillancePrise {
     /// Identifiant de la tâche.
@@ -787,12 +824,39 @@ impl TransactionTravailleur {
         bail: time::Duration,
         limite: i64,
     ) -> Result<Vec<SurveillancePrise>, ErreurBase> {
+        self.prendre_par_dossier("surveillance", maintenant, bail, limite)
+            .await
+    }
+
+    /// Prend au plus `limite` passages d'**application automatique du lettrage** échus (nature
+    /// `lettrage`, ADR 0034 amendé le 2026-12-08), comme [`Self::prendre_surveillances`] : bail,
+    /// jeton de prise, `SKIP LOCKED`, une tâche par dossier.
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL ou ligne incohérente.
+    pub async fn prendre_lettrages(
+        &mut self,
+        maintenant: OffsetDateTime,
+        bail: time::Duration,
+        limite: i64,
+    ) -> Result<Vec<SurveillancePrise>, ErreurBase> {
+        self.prendre_par_dossier("lettrage", maintenant, bail, limite)
+            .await
+    }
+
+    async fn prendre_par_dossier(
+        &mut self,
+        nature: &str,
+        maintenant: OffsetDateTime,
+        bail: time::Duration,
+        limite: i64,
+    ) -> Result<Vec<SurveillancePrise>, ErreurBase> {
         let jusqua = maintenant + bail;
         let prise = Uuid::new_v4();
         let lignes = sqlx::query!(
             "WITH choisies AS MATERIALIZED ( \
                  SELECT id FROM tache \
-                 WHERE nature = 'surveillance' \
+                 WHERE nature = $5 \
                    AND ((etat = 'en_attente' AND prochaine_tentative <= GREATEST($1::timestamptz, now())) \
                         OR (etat = 'en_cours' AND reserve_jusqua <= $1)) \
                  ORDER BY prochaine_tentative, id LIMIT $3 FOR UPDATE SKIP LOCKED) \
@@ -805,6 +869,7 @@ impl TransactionTravailleur {
             jusqua,
             limite,
             prise,
+            nature,
         )
         .fetch_all(self.connexion())
         .await?;
@@ -1071,15 +1136,15 @@ impl TransactionTravailleur {
         .await?)
     }
 
-    /// Supprime les tâches d'horodatage, d'envoi de courriel, de notification et de surveillance
-    /// terminées avant `avant`. Rend leur nombre.
+    /// Supprime les tâches d'horodatage, d'envoi de courriel, de notification, de surveillance et
+    /// de lettrage terminées avant `avant`. Rend leur nombre.
     ///
     /// # Errors
     /// Erreur de PostgreSQL.
     pub async fn purger(&mut self, avant: OffsetDateTime) -> Result<u64, ErreurBase> {
         Ok(sqlx::query!(
             "DELETE FROM tache WHERE nature IN ('horodatage', 'courriel', 'notification', \
-                                                'surveillance') \
+                                                'surveillance', 'lettrage') \
                                  AND etat = 'terminee' AND termine_le < $1",
             avant,
         )

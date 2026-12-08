@@ -127,14 +127,37 @@ fn evenement(garde: &Garde, trace: &Trace) -> Result<Evenement, ErreurApi> {
         session: uuid_audit(garde.id_session().uuid()),
         decision,
     };
-    let mut e = Evenement::new(
-        acteur,
-        Symbole::parse(garde.action().nom()).map_err(invalide)?,
-        Ressource {
-            genre: Symbole::parse(trace.genre).map_err(invalide)?,
-            id: uuid_audit(trace.ressource),
-        },
-    );
+    completer(
+        Evenement::new(
+            acteur,
+            Symbole::parse(garde.action().nom()).map_err(invalide)?,
+            Ressource {
+                genre: Symbole::parse(trace.genre).map_err(invalide)?,
+                id: uuid_audit(trace.ressource),
+            },
+        ),
+        trace,
+    )
+}
+
+/// Événement d'une trace pour une action du **système** (acteur « système », aucune décision de
+/// Cedar : travailleur de la file, ADR 0022 point 8).
+fn evenement_systeme(action: &str, trace: &Trace) -> Result<Evenement, ErreurApi> {
+    completer(
+        Evenement::new(
+            Acteur::Systeme,
+            Symbole::parse(action).map_err(invalide)?,
+            Ressource {
+                genre: Symbole::parse(trace.genre).map_err(invalide)?,
+                id: uuid_audit(trace.ressource),
+            },
+        ),
+        trace,
+    )
+}
+
+/// Motif, données et champs de la trace.
+fn completer(mut e: Evenement, trace: &Trace) -> Result<Evenement, ErreurApi> {
     if let Some(motif) = &trace.motif {
         e = e.avec_motif(texte(motif)?).map_err(invalide)?;
     }
@@ -183,6 +206,29 @@ pub async fn inscrire_traces(
         }
         let evenement = evenement(garde, &trace)?;
         inscrire(tx, portee, instant, evenement).await?;
+    }
+    Ok(())
+}
+
+/// Inscrit, dans la transaction du travailleur, les traces d'une action du **système** à
+/// l'audit de leur dossier : acteur « système » (`Acteur::Systeme`), action `action`, aucune
+/// décision de Cedar. Le contexte de la transaction est celui d'un seul dossier ; une trace du
+/// cabinet est refusée.
+///
+/// # Errors
+/// Trace incohérente ou inscription impossible : l'appelant abandonne la transaction.
+pub async fn inscrire_traces_systeme(
+    tx: &mut TransactionTenant,
+    action: &str,
+    instant: OffsetDateTime,
+    traces: Vec<Trace>,
+) -> Result<(), ErreurApi> {
+    for trace in traces {
+        let PorteeAudit::Dossier(_) = trace.portee else {
+            return Err(ErreurApi::Interne(CategorieErreur::Audit));
+        };
+        let evenement = evenement_systeme(action, &trace)?;
+        inscrire(tx, trace.portee, instant, evenement).await?;
     }
     Ok(())
 }

@@ -17,6 +17,7 @@
 //! | pièces | [`crate::pieces::config`] | `SIGMA_PIECES_*` |
 //! | rapprochement | [`super::routes::rapprochement::configurer`] | `SIGMA_RAPPROCHEMENT_*` |
 //! | alertes de L3 | [`crate::alertes::configurer`] | `SIGMA_ALERTES_*` |
+//! | lettrage automatique par événements | [`crate::serveur::routes::lettrage::evenements::configurer`] | `SIGMA_LETTRAGE_EVENEMENTS_*` |
 //!
 //! Variables du serveur :
 //!
@@ -103,6 +104,9 @@ pub struct Configuration {
     // Voie L3, alertes (PR 15 de L3).
     /// Surveillance des dossiers et alertes de L3 ([`crate::alertes::configurer`]).
     pub alertes: crate::alertes::Reglages,
+    /// Application automatique du lettrage par événements
+    /// ([`crate::serveur::routes::lettrage::evenements::configurer`]).
+    pub lettrage_evenements: crate::serveur::routes::lettrage::evenements::ReglagesEvenements,
 }
 
 impl Configuration {
@@ -144,6 +148,9 @@ impl Configuration {
         //
         // Voie L3, alertes (PR 15 de L3).
         let alertes = crate::alertes::configurer(&env)?;
+        let mut lettrage_evenements =
+            crate::serveur::routes::lettrage::evenements::configurer(&env)?;
+        lettrage_evenements.calcul = reglages.lettrage;
         Ok(Self {
             adresse_ecoute,
             base,
@@ -152,6 +159,7 @@ impl Configuration {
             smtp,
             pieces,
             alertes,
+            lettrage_evenements,
         })
     }
 }

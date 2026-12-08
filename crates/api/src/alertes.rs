@@ -671,14 +671,14 @@ impl Surveillant {
 
 /// Délai avant le rejeu après `tentatives` échecs : une minute, doublée à chaque échec, une
 /// heure au plus (comme l'expéditeur).
-fn delai_de_rejeu(tentatives: i32) -> time::Duration {
+pub(crate) fn delai_de_rejeu(tentatives: i32) -> time::Duration {
     let doublements = u32::try_from(tentatives).unwrap_or(0).min(6);
     time::Duration::minutes(1 << doublements).min(time::Duration::hours(1))
 }
 
 /// Code stable d'une erreur de surveillance (issue de la tâche et journal technique) : jamais
 /// le message de PostgreSQL ni une valeur.
-fn code_erreur(e: &ErreurBase) -> &'static str {
+pub(crate) fn code_erreur(e: &ErreurBase) -> &'static str {
     match e {
         ErreurBase::Sqlx(sqlx::Error::Database(d)) if d.code().as_deref() == Some("57014") => {
             "delai_requete"
@@ -691,7 +691,7 @@ fn code_erreur(e: &ErreurBase) -> &'static str {
 }
 
 /// Abandonne la boucle si la supervision est abandonnée : elle ne lui survit pas.
-struct AbandonAuDrop(tokio::task::JoinHandle<()>);
+pub(crate) struct AbandonAuDrop(pub(crate) tokio::task::JoinHandle<()>);
 
 impl Drop for AbandonAuDrop {
     fn drop(&mut self) {

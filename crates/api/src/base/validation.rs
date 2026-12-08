@@ -416,6 +416,15 @@ pub async fn inserer(tx: &mut TransactionTenant, i: &Inscription) -> Result<(), 
         .execute(tx.connexion())
         .await?;
     }
+    // Événement « validation d'une écriture touchant un compte lettrable » (ADR 0034, amendement
+    // du 2026-12-08) : planifie, dans cette transaction, le passage de l'application automatique
+    // du lettrage du dossier (si son paramètre l'autorise ; une seule tâche en attente).
+    for l in &i.lignes {
+        if super::lettrage::compte_lettrable(&l.compte)? {
+            super::taches::planifier_lettrage_automatique(tx).await?;
+            break;
+        }
+    }
     // Échéances des lignes de tiers, hors du contenu haché (ADR 0033 point 1 ; L3-17) : un
     // `INSERT … SELECT` du brouillon validé ; une contre-passation n'en recopie aucune.
     if i.origine.is_none() {

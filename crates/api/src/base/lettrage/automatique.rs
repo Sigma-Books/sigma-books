@@ -255,3 +255,28 @@ pub async fn lignes_ouvertes(
         })
         .collect())
 }
+
+// --- Comptes à parcourir (application par événements) --------------------------------------------
+
+/// Comptes du dossier du contexte (identifiant, numéro), par numéro. L'appelant ne retient que les
+/// comptes **lettrables** (données de `syscohada`, [`super::compte_lettrable`]) : le nombre de
+/// comptes est celui du plan du dossier, jamais celui des lignes.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn comptes_du_dossier(
+    tx: &mut TransactionTenant,
+) -> Result<Vec<(Uuid, String)>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query!(
+        "SELECT id, numero FROM compte WHERE cabinet_id = $1 AND dossier_id = $2 \
+         ORDER BY numero",
+        cabinet,
+        dossier,
+    )
+    .fetch_all(tx.connexion())
+    .await?
+    .into_iter()
+    .map(|c| (c.id, c.numero))
+    .collect())
+}

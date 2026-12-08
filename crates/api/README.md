@@ -83,7 +83,7 @@ Sous-plages de la voie L3 (réservées par la PR 2 du lot ; une PR n'écrit que 
 | `0540`–`0559` | Comptes de trésorerie (PR 11 : `0540` `compte_tresorerie`, `0541` `arrete_caisse` ; `0542`–`0549` libres) |
 | `0560`–`0579` | Profils, relevés importés, lignes de relevé, règles et propositions (PR 12a : `0560`–`0569`, dont `0560` type `text/csv` de `piece`, `0561` `profil_releve`, `0562` `depot_releve` ; PR 12b : `0570`–`0579`, dont `0570` `compteur_pointage`, `0571` `releve_import` et `ligne_releve`, `0572` `regle_releve`, `0573` `compte_role_dossier`, `0574` `proposition_releve` ; PR 14 : `0575` `regle_prelevement`, `0576` `proposition_prelevement`, ses lignes et ses contrôles) |
 | `0580`–`0589` | Pointage, `etat_rapprochement` (PR 13a : `0580`–`0584`, dont `0580` `pointage` et colonne `dernier_rang` de `compteur_pointage`, `0581` `pointage_releve` et `pointage_ecriture`, `0582` `pointage_rupture`, `0583` déclencheurs de contrôle, `0584` contrôles différés des liens et garde des rangs ; PR 13b : `0585` `etat_rapprochement` et son déclencheur de contrôle) |
-| `0590`–`0599` | Alertes de L3 (PR 15 : `0590`, nature `surveillance` et huit sujets de `tache`, colonne `releve_import.soldes_ambigus`), correctifs (`0591` motif d'archivage d'un tiers facultatif ; `0595` lettrage d'un tiers fusionné) |
+| `0590`–`0599` | Alertes de L3 (PR 15 : `0590`, nature `surveillance` et huit sujets de `tache`, colonne `releve_import.soldes_ambigus` ; `0596` nature `lettrage` : application automatique du lettrage par événements), correctifs (`0591` motif d'archivage d'un tiers facultatif ; `0595` lettrage d'un tiers fusionné) |
 
 Une migration fusionnée n'est **jamais modifiée** : colonne ajoutée, droit élargi ou contrainte nouvelle = **nouvelle** migration (comme `0451` pour `0400`), dans la sous-plage de la voie. Les tables dont dépend la voie (`tiers` en `0200`, `brouillon_ligne` en `0202`, `ecriture_validee` en `0203`, pièces en `0300`) appartiennent à des plages **inférieures déjà fusionnées** : aucune exception de numérotation n'est nécessaire.
 
@@ -182,6 +182,7 @@ Chaque module lit ses variables et les documente dans une table de sa documentat
 | `SIGMA_PIECES_S3_HTTP_ASSUME` | oui (point d'accès `http://`) | pièces (`src/pieces/config.rs`) |
 | `SIGMA_PIECES_S3_REGION`, `SIGMA_PIECES_S3_STYLE`, `SIGMA_PIECES_TAILLE_MAX`, `SIGMA_PIECES_RETENTION_ANS`, `SIGMA_PIECES_DELAI_DEPOT` | non | pièces (`src/pieces/config.rs`) |
 | `SIGMA_ALERTES_FREQUENCE_HEURES`, `SIGMA_ALERTES_RAPPEL_JOURS`, `SIGMA_ALERTES_ECHEANCE_GRACE_JOURS`, `SIGMA_ALERTES_FIN_DE_MOIS_DELAI_JOURS`, `SIGMA_ALERTES_TENTATIVES_MAX`, `SIGMA_ALERTES_DELAI_REQUETE_SECONDES` | non | alertes de L3 (`src/alertes.rs`) |
+| `SIGMA_LETTRAGE_EVENEMENTS_ACTIF`, `SIGMA_LETTRAGE_EVENEMENTS_PERIODE_SECONDES`, `SIGMA_LETTRAGE_EVENEMENTS_TENTATIVES_MAX`, `SIGMA_LETTRAGE_EVENEMENTS_DELAI_REQUETE_SECONDES`, `SIGMA_LETTRAGE_EVENEMENTS_PAGES_MAX` | non | lettrage automatique par événements (`src/serveur/routes/lettrage/evenements.rs`) |
 
 Un module qui ajoute des variables crée sa structure et sa lecture, documente leur table dans
 son module, ajoute une ligne à cet index et branche sa lecture dans `Configuration`, à

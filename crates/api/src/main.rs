@@ -73,6 +73,29 @@ async fn commande(commande: api::instance::Commande) -> Result<(), String> {
     Ok(())
 }
 
+/// Lettrage automatique par événements (L3) : application des règles du dossier par la file de
+/// tâches, acteur « système » ; sans effet si l'instance le désactive.
+fn lancer_lettrage(
+    pool: sqlx::PgPool,
+    reglages: api::serveur::routes::lettrage::evenements::ReglagesEvenements,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if reglages.actif {
+        let applicateur = api::serveur::routes::lettrage::evenements::Applicateur::new(
+            pool,
+            Arc::new(HorlogeSysteme),
+            reglages,
+        );
+        Some(tokio::spawn(async move { applicateur.superviser().await }))
+    } else {
+        tracing::warn!(
+            target: journal::CIBLE,
+            "lettrage automatique par événements désactivé (SIGMA_LETTRAGE_EVENEMENTS_ACTIF=false)"
+        );
+        None
+    }
+}
+
+#[allow(clippy::too_many_lines)] // Composition du binaire : une ligne par module démarré.
 async fn demarrer() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if let Some(c) = api::instance::lire_commande(&arguments).map_err(|e| e.to_string())? {
@@ -106,6 +129,7 @@ async fn demarrer() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let pool_expediteur = pool.clone();
     let pool_surveillant = pool.clone();
+    let pool_lettrage = pool.clone();
     let travailleur = Travailleur::new(
         pool.clone(),
         Arc::new(client),
@@ -151,6 +175,7 @@ async fn demarrer() -> Result<(), String> {
     let surveillant =
         api::alertes::Surveillant::new(pool_surveillant, Arc::new(HorlogeSysteme), config.alertes);
     let boucle_alertes = tokio::spawn(async move { surveillant.superviser().await });
+    let boucle_lettrage = lancer_lettrage(pool_lettrage, config.lettrage_evenements);
     // Voie authentification (PR 9b) : envoi des liens par courriel, si un relais SMTP est
     // configuré (TLS obligatoire). Sans relais, les envois attendent : avertissement.
     let boucle_courriels = if let Some(smtp) = &config.smtp {
@@ -180,6 +205,9 @@ async fn demarrer() -> Result<(), String> {
     .await;
     boucle.abort();
     boucle_alertes.abort();
+    boucle_lettrage
+        .iter()
+        .for_each(tokio::task::JoinHandle::abort);
     if let Some(b) = boucle_courriels {
         b.abort();
     }
