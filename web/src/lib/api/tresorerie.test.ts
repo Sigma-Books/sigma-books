@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { chercher, fixerLangue } from '../i18n/index.ts';
 import { client, json } from './client-de-test.ts';
@@ -152,5 +153,28 @@ describe('messages des refus', () => {
 			assert.ok(message !== '' && !message.startsWith('erreur.') && !message.includes('{'), motif);
 			assert.ok(chercher(`saisie.motif.${motif}`) !== null, motif);
 		}
+	});
+});
+
+describe('refus de comptabiliser sur un compte de trésorerie archivé', () => {
+	const ERREUR = new URL('../../../../crates/api/src/serveur/erreur.rs', import.meta.url);
+	const CODE = 'validation_compte_tresorerie_archive';
+
+	it('le code du serveur (422) est traduit sans rien citer', async () => {
+		fixerLangue('fr');
+		const erreur = await traduireReponse(json({ erreur: CODE }, 422));
+		assert.equal(erreur.statut, 422);
+		assert.equal(erreur.detail?.motif, CODE);
+		const message = messageMetier(erreur);
+		assert.ok(message !== '' && !message.startsWith('erreur.') && !message.includes('{'));
+		assert.ok(chercher(`saisie.motif.${CODE}`) !== null);
+	});
+
+	// Sans les sources du serveur (dépôt partiel), le contrôle est sauté.
+	it('le serveur rend ce code pour la validation', { skip: !existsSync(ERREUR) }, () => {
+		const source = readFileSync(ERREUR, 'utf8');
+		const debut = source.indexOf('impl MotifValidation {');
+		assert.notEqual(debut, -1);
+		assert.ok(source.slice(debut).includes(`=> "${CODE}"`));
 	});
 });

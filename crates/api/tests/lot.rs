@@ -21,6 +21,7 @@ use commun::audit_valeurs::verifier_sans_valeur_metier;
 use commun::banc::{Banc, aujourd, banc, banque, caisse, code, contenu};
 use commun::brouillard::{journal_de_saisie, ligne};
 use commun::serveur::{Reponse, envoyer, lire};
+use commun::tresorerie;
 use uuid::Uuid;
 
 impl Banc {
@@ -213,6 +214,43 @@ async fn lot_partiellement_invalide_n_ecrit_rien() {
             .unwrap()
             .ends_with("-000001")
     );
+    assert!(b.chaine_valide().await);
+}
+
+#[tokio::test]
+async fn lot_refuse_le_journal_d_un_compte_de_tresorerie_archive() {
+    // Odoo `account_move.py:5702-5706` : refus à la comptabilisation, par écriture du lot ; tout
+    // ou rien comme les autres refus.
+    let b = banc().await;
+    let treso = tresorerie::doter(&b.env.admin, b.c.cabinet, b.c.dossier, b.c.administrateur).await;
+    let journal = tresorerie::code_du_journal(&b.env.admin, b.c.dossier, treso).await;
+    let corps = contenu(
+        &journal,
+        &aujourd(),
+        &[
+            ligne(caisse(), "debit", "1000"),
+            ligne(banque(), "credit", "1000"),
+        ],
+        "",
+    );
+    let (archive, va) = b.pret_avec(&corps).await;
+    let (bon, vb, _) = b.pret("Valide").await;
+    tresorerie::archiver(&b.env.admin, b.c.dossier, treso, true).await;
+    let rep = b.lot(b.valideur, None, &[(bon, vb), (archive, va)]).await;
+    assert_eq!(rep.statut, StatusCode::CONFLICT, "{}", rep.texte());
+    assert_eq!(code(&rep), "lot_refuse");
+    // L'écriture du journal archivé est refusée ; l'autre l'est aussi si elle est saisie dans ce
+    // même journal (celui des essais) : tout ou rien dans les deux cas.
+    assert!(refus(&rep).iter().any(|(e, c)| {
+        e == &archive.to_string() && c == "validation_compte_tresorerie_archive"
+    }));
+    assert_eq!(b.compter("ecriture_validee").await, 0);
+    assert_eq!(b.compter("brouillon").await, 2);
+    assert!(b.compteur().await.iter().all(|d| *d == 0));
+    // Désarchivé, le lot passe.
+    tresorerie::archiver(&b.env.admin, b.c.dossier, treso, false).await;
+    let rep = b.lot(b.valideur, None, &[(bon, vb), (archive, va)]).await;
+    assert_eq!(rep.statut, StatusCode::OK, "{}", rep.texte());
     assert!(b.chaine_valide().await);
 }
 

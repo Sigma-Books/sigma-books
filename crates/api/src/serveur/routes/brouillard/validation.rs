@@ -715,6 +715,23 @@ pub(super) fn vues_avertissements(avertissements: &[Avertissement]) -> Vec<VueAv
         .collect()
 }
 
+/// Refus de comptabiliser dans le journal d'un compte de trésorerie archivé : Odoo le refuse à
+/// la comptabilisation seulement (`_post`, `account_move.py:5702-5706`), jamais à la saisie du
+/// brouillon ; Tryton refuse tout compte clos (`account/move.py:1418-1421`), déjà vu ici par
+/// `compta-core` pour un compte du plan désactivé ([`MotifValidation::CompteInactif`]).
+///
+/// # Errors
+/// 422 [`MotifValidation::CompteTresorerieArchive`] si le journal est dans `archivees`.
+pub(super) fn exiger_tresorerie_active(
+    archivees: &std::collections::BTreeSet<String>,
+    journal: &str,
+) -> Result<(), ErreurApi> {
+    if archivees.contains(journal) {
+        return Err(refus(MotifValidation::CompteTresorerieArchive, None));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) async fn valider(
     tx: &mut TransactionTenant,
@@ -754,12 +771,16 @@ pub(super) async fn valider(
     let comptes: Vec<String> = b.contenu.lignes.iter().map(|l| l.compte.clone()).collect();
     let tiers: Vec<Uuid> = b.contenu.lignes.iter().filter_map(|l| l.tiers).collect();
     base::verrouiller_comptes_et_tiers(tx, &comptes, &tiers).await?;
+    // Compte de trésorerie du journal cité, même rang : une archive concurrente attend.
+    let archivees =
+        base::verrouiller_tresorerie_archivee(tx, std::slice::from_ref(&b.contenu.journal)).await?;
     let referentiel = charger(tx).await?.ok_or(ErreurApi::Introuvable)?;
     let cabinet = lire_cabinet(tx).await?.ok_or(ErreurApi::Introuvable)?;
     // Séparation des tâches : même si Cedar se trompait (créateur et correcteurs).
     if cabinet.separation_taches && b.contributeurs.contains(&utilisateur) {
         return Err(ErreurApi::Interdit);
     }
+    exiger_tresorerie_active(&archivees, &b.contenu.journal)?;
     let ids: Vec<Uuid> = b.pieces.iter().map(|l| l.piece).collect();
     let pieces = base::verrouiller_pieces(tx, &ids).await?;
     controler_pieces(&b, &pieces)?;

@@ -38,8 +38,8 @@ use uuid::Uuid;
 
 use super::validation::{
     Decision, Preparee, VueValidation, controler_pieces, decider, donnee,
-    donnee_audit_avertissements, exiger_meme_tenue, preparer, roles_des_pieces,
-    vues_avertissements,
+    donnee_audit_avertissements, exiger_meme_tenue, exiger_tresorerie_active, preparer,
+    roles_des_pieces, vues_avertissements,
 };
 use super::{conflit, corps, sans_parametres, trace_de};
 use crate::base::TransactionTenant;
@@ -206,6 +206,14 @@ pub(super) async fn valider_par_lot(
         .flat_map(|b| b.contenu.lignes.iter().filter_map(|l| l.tiers))
         .collect();
     base::verrouiller_comptes_et_tiers(tx, &comptes, &tiers).await?;
+    // Comptes de trésorerie des journaux du lot, même rang (par ordre de leur identifiant).
+    let journaux: Vec<String> = candidates
+        .iter()
+        .map(|b| b.contenu.journal.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let archivees = base::verrouiller_tresorerie_archivee(tx, &journaux).await?;
     let referentiel = charger(tx).await?.ok_or(ErreurApi::Introuvable)?;
     let tenue = dossier.contexte().tenue()?;
     let propres = lire_propres(tx, registre).await?;
@@ -230,6 +238,7 @@ pub(super) async fn valider_par_lot(
             .collect();
         let controle = controler_pieces(&b, &pieces).and_then(|()| {
             exiger_meme_tenue(&b.contenu, &tenue)?;
+            exiger_tresorerie_active(&archivees, &b.contenu.journal)?;
             let empreintes: Vec<String> = pieces.iter().map(|p| p.empreinte.clone()).collect();
             let preparee = preparer(&b, &empreintes, &fiscal, &tenue, referentiel.exercices())?;
             let journal_id = referentiel

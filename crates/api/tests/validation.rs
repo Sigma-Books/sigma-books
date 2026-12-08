@@ -32,6 +32,7 @@ use commun::ajouter_affecte;
 use commun::brouillard::{journal_de_saisie, ligne, saisie};
 use commun::referentiel::comptes;
 use commun::serveur::{HorlogeTest, Reponse, envoyer, lire};
+use commun::tresorerie;
 use integrite::Empreinte;
 use serde_json::Value;
 use uuid::Uuid;
@@ -813,6 +814,97 @@ async fn journal_de_tresorerie_sans_son_compte_avertit() {
         assert!(!texte.contains("avertissement") && !texte.contains("tresorerie_absent"));
     }
     assert!(b.chaine_valide().await);
+}
+
+/// Brouillon équilibré dans le journal de la caisse de test (le compte de trésorerie est posé par
+/// `commun::tresorerie::doter`).
+async fn brouillon_de_caisse(b: &Banc, journal: &str, libelle: &str) -> (Uuid, i32) {
+    let corps = contenu(
+        journal,
+        &aujourd(),
+        &[
+            ligne(caisse(), "debit", "1000"),
+            ligne(banque(), "credit", "1000"),
+        ],
+        "",
+    )
+    .replace("Écriture de test", libelle);
+    b.pret_avec(&corps).await
+}
+
+#[tokio::test]
+async fn comptabiliser_sur_un_compte_de_tresorerie_archive_est_refuse() {
+    let b = banc().await;
+    let treso = tresorerie::doter(&b.env.admin, b.c.cabinet, b.c.dossier, b.c.administrateur).await;
+    let journal = tresorerie::code_du_journal(&b.env.admin, b.c.dossier, treso).await;
+    // Sources : Odoo `account_move.py:5702-5706` (refus dans `_post`, journal archivé).
+    // Une écriture validée avant l'archivage, et un brouillon encore à valider.
+    let (premiere, v1) = brouillon_de_caisse(&b, &journal, "Avant l'archivage").await;
+    let r = b.valider(premiere, v1).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let (id, v) = brouillon_de_caisse(&b, &journal, "Après l'archivage").await;
+    let chaine_avant = b.chaine().await;
+    tresorerie::archiver(&b.env.admin, b.c.dossier, treso, true).await;
+
+    // Refus : 422, aucune ligne citée ; rien n'est consommé, le brouillon reste.
+    let r = b.valider(id, v).await;
+    assert_eq!(r.statut, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.texte());
+    assert_eq!(code(&r), "validation_compte_tresorerie_archive");
+    assert!(r.json()["ligne"].is_null(), "{}", r.texte());
+    assert_eq!(b.compter("brouillon").await, 1);
+    assert_eq!(b.compter("ecriture_validee").await, 1);
+    assert_eq!(b.compteur().await.iter().sum::<i32>(), 1);
+    // L'écriture validée avant l'archivage n'est pas touchée : même chaîne, toujours valide.
+    assert_eq!(b.chaine().await, chaine_avant);
+    assert!(b.chaine_valide().await);
+
+    // Le brouillon reste permis sur ce journal (saisie, pièce) : seule la comptabilisation est
+    // refusée.
+    let (autre, va) = brouillon_de_caisse(&b, &journal, "Saisi après l'archivage").await;
+    assert_eq!(b.compter("brouillon").await, 2);
+    let r = b.valider(autre, va).await;
+    assert_eq!(code(&r), "validation_compte_tresorerie_archive");
+
+    // Une écriture d'un autre journal sur le compte de la caisse n'est pas concernée : seul le
+    // journal du compte archivé l'est (aucun moteur ne refuse davantage).
+    let (hors, vh) = b
+        .pret_avec(&contenu(
+            &journal_de_saisie(),
+            &aujourd(),
+            &[
+                ligne(caisse(), "debit", "1000"),
+                ligne(banque(), "credit", "1000"),
+            ],
+            "",
+        ))
+        .await;
+    if journal_de_saisie() != journal {
+        let r = b.valider(hors, vh).await;
+        assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    }
+
+    // Désarchivé, le même brouillon se valide.
+    tresorerie::archiver(&b.env.admin, b.c.dossier, treso, false).await;
+    let r = b.valider(id, v).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert!(b.chaine_valide().await);
+}
+
+#[tokio::test]
+async fn un_compte_du_plan_desactive_reste_refuse_a_la_comptabilisation() {
+    // Odoo `account_move.py:5713`, Tryton `account/move.py:1418-1421` : refus déjà porté par
+    // `compta-core` (`validation_compte_inactif`) ; le test fixe que la règle de la trésorerie
+    // archivée ne le remplace pas.
+    let b = banc().await;
+    let (id, v, _) = b.pret("Compte désactivé").await;
+    b.sql(&format!(
+        "UPDATE compte SET actif = false WHERE dossier_id = $1 AND numero = '{}'",
+        banque()
+    ))
+    .await;
+    let r = b.valider(id, v).await;
+    assert_eq!(r.statut, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.texte());
+    assert_eq!(code(&r), "validation_compte_inactif");
 }
 
 #[tokio::test]

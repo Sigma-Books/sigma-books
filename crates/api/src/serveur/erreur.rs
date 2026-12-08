@@ -673,6 +673,9 @@ pub enum MotifValidation {
     CompteInconnu,
     /// Compte désactivé.
     CompteInactif,
+    /// Journal d'un compte de trésorerie archivé : refus à la comptabilisation seulement (le
+    /// brouillon reste permis).
+    CompteTresorerieArchive,
     /// Compte de regroupement.
     CompteDeRegroupement,
     /// Ligne sur un compte collectif sans tiers.
@@ -811,7 +814,7 @@ pub enum MotifValidation {
 
 impl MotifValidation {
     /// Tous les motifs.
-    pub const TOUS: [Self; 75] = [
+    pub const TOUS: [Self; 76] = [
         Self::PeriodeVerrouillee,
         Self::PeriodeCloturee,
         Self::ExerciceCloture,
@@ -826,6 +829,7 @@ impl MotifValidation {
         Self::Vide,
         Self::CompteInconnu,
         Self::CompteInactif,
+        Self::CompteTresorerieArchive,
         Self::CompteDeRegroupement,
         Self::TiersManquant,
         Self::JustificationManquante,
@@ -924,6 +928,7 @@ impl MotifValidation {
             Self::Vide => "ecriture_vide",
             Self::CompteInconnu => "validation_compte_inconnu",
             Self::CompteInactif => "validation_compte_inactif",
+            Self::CompteTresorerieArchive => "validation_compte_tresorerie_archive",
             Self::CompteDeRegroupement => "validation_compte_de_regroupement",
             Self::TiersManquant => "tiers_manquant",
             Self::JustificationManquante => "justification_manquante",

@@ -102,6 +102,8 @@ export const fr = {
 	'saisie.motif.ecriture_vide': 'L’écriture ne comporte aucune ligne.',
 	'saisie.motif.validation_compte_inconnu': 'Un compte de l’écriture n’existe pas dans le plan.',
 	'saisie.motif.validation_compte_inactif': 'Un compte de l’écriture est désactivé.',
+	'saisie.motif.validation_compte_tresorerie_archive':
+		'Le compte de trésorerie de ce journal est archivé : désarchivez-le pour comptabiliser cette écriture (le brouillon reste modifiable).',
 	'saisie.motif.validation_compte_de_regroupement':
 		'Un compte de l’écriture est un compte de regroupement.',
 	'saisie.motif.tiers_manquant': 'Une ligne sur un compte collectif n’a pas de tiers.',

@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.code, t.archive FROM compte_tresorerie t JOIN journal j ON j.cabinet_id = t.cabinet_id AND j.dossier_id = t.dossier_id AND j.id = t.journal_id WHERE t.cabinet_id = $1 AND t.dossier_id = $2 AND j.code = ANY($3) ORDER BY t.id FOR SHARE OF t",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "journal",
+            "name": "code"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "archive",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "compte_tresorerie",
+            "name": "archive"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "894d7a369e4c1800304acaa0dd52d7ef1f2f54f2f7a7ce18823012e9b5c61b7c"
+}
