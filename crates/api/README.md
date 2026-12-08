@@ -836,7 +836,7 @@ Code : `src/serveur/routes/prelevements/{regles,propositions,controle}.rs`,
 
 | Route | Cedar |
 |---|---|
-| `GET …/prelevements/regles[?apres=&limite=]`, `GET …/prelevements/comptes` | `ConsulterTresorerie` |
+| `GET …/prelevements/regles[?apres=&limite=]`, `GET …/prelevements/codes[?date=]`, `GET …/prelevements/comptes` | `ConsulterTresorerie` |
 | `POST …/prelevements/regles/{regle}` | `ParametrerReleves` |
 | `POST …/prelevements/comptes` | `ParametrerTresorerie` |
 | `GET …/prelevements/imports/{import}/reconnaissance[?apres=&limite=]` | `ConsulterTresorerie` |

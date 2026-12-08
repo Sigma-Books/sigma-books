@@ -96,13 +96,14 @@ Colonnes : rôles **autorisés par Cedar** (décision réelle des politiques : a
 | `rapprochement` | `GET` | `/rapprochement/comptes/{compte_tresorerie}/etats` | `ConsulterTresorerie` | adm., val., coll., aud. | — | — | oui |
 | `prelevements` | `GET` | `/prelevements/regles` | `ConsulterTresorerie` | adm., val., coll., aud. | — | — | — |
 | `prelevements` | `POST` | `/prelevements/regles/{regle}` | `ParametrerReleves` | adm., val. | coll., aud. | — | oui |
+| `prelevements` | `GET` | `/prelevements/codes` | `ConsulterTresorerie` | adm., val., coll., aud. | — | — | — |
 | `prelevements` | `GET` | `/prelevements/comptes` | `ConsulterTresorerie` | adm., val., coll., aud. | — | — | — |
 | `prelevements` | `POST` | `/prelevements/comptes` | `ParametrerTresorerie` | adm., val. | coll., aud. | — | — |
 | `prelevements` | `GET` | `/prelevements/imports/{import}/reconnaissance` | `ConsulterTresorerie` | adm., val., coll., aud. | — | — | oui |
 | `prelevements` | `POST` | `/prelevements/imports/{import}/propositions` | `ProposerPrelevement` | adm., val., coll. | aud. | — | oui |
 | `prelevements` | `GET` | `/prelevements/propositions` | `ConsulterTresorerie` | adm., val., coll., aud. | — | — | — |
 
-Routes de L3 : **73** ; routes dont un rôle refusé par Cedar n'a pas de cas 403 : **0**.
+Routes de L3 : **74** ; routes dont un rôle refusé par Cedar n'a pas de cas 403 : **0**.
 <!-- routes-l3:fin -->
 
 **Alertes de L3** : elles n'ajoutent pas de route. Les huit sujets de dossier (`SujetNotification::DOSSIER_L3`) passent par la route `GET …/alertes` du module `editions` de L2 (cas d'isolation dans `isolation/editions.rs`) et par la file `tache` (table d'instance, ADR 0022), dont la surveillance lit un dossier à la fois sous RLS (`alertes_l3.rs` : `le_constat_d_un_dossier_ignore_les_autres_dossiers_et_cabinets`, `la_file_reste_sous_rls_un_tenant_ne_voit_ni_ne_cree_l_alerte_d_un_autre_dossier`) ; les destinataires sont ceux que Cedar autorise à agir (`les_destinataires_sont_ceux_que_cedar_autorise_a_agir_sur_le_dossier`).
