@@ -69,6 +69,26 @@ async fn parametrer(b: &Banc, application: bool) {
 /// Valide par les routes une écriture du jour : ligne 1 au compte collectif pour `tiers`, ligne 2
 /// à la caisse ; rend son identifiant.
 async fn ecriture(b: &Banc, libelle: &str, sens: &str, montant: &str, tiers: Uuid) -> Uuid {
+    ecriture_sur(
+        b,
+        &comptes().collectif.to_string(),
+        libelle,
+        sens,
+        montant,
+        tiers,
+    )
+    .await
+}
+
+/// Comme [`ecriture`], sur le compte de tiers `compte`.
+async fn ecriture_sur(
+    b: &Banc,
+    compte: &str,
+    libelle: &str,
+    sens: &str,
+    montant: &str,
+    tiers: Uuid,
+) -> Uuid {
     let oppose = if sens == "debit" { "credit" } else { "debit" };
     let corps = json!({
         "journal": journal_de_saisie(),
@@ -76,8 +96,7 @@ async fn ecriture(b: &Banc, libelle: &str, sens: &str, montant: &str, tiers: Uui
         "libelle": libelle,
         "lignes": [
             serde_json::from_str::<Value>(&format!(
-                r#"{{"compte":"{}","sens":"{sens}","montant":"{montant}","tiers":"{tiers}"}}"#,
-                comptes().collectif
+                r#"{{"compte":"{compte}","sens":"{sens}","montant":"{montant}","tiers":"{tiers}"}}"#
             ))
             .unwrap(),
             serde_json::from_str::<Value>(&ligne(caisse(), oppose, montant)).unwrap(),
@@ -522,6 +541,16 @@ fn applicateur_avec(b: &Banc, reglages: ReglagesEvenements) -> Applicateur {
 
 /// Un autre tiers client du dossier (code de la production, sans l'API).
 async fn autre_tiers(b: &Banc, nom: &str) -> Uuid {
+    tiers_sur(b, nom, TypeTiers::Client, comptes().collectif.clone()).await
+}
+
+/// Un tiers du genre `genre` sur le compte collectif `collectif`.
+async fn tiers_sur(
+    b: &Banc,
+    nom: &str,
+    genre: TypeTiers,
+    collectif: compta_core::NumeroCompte,
+) -> Uuid {
     let id = Uuid::new_v4();
     let mut tx = ouvrir_transaction(
         &b.env.application,
@@ -535,8 +564,8 @@ async fn autre_tiers(b: &Banc, nom: &str) -> Uuid {
             id,
             code: None,
             nom: TexteCourt::parse(nom).unwrap(),
-            genre: TypeTiers::Client,
-            compte_collectif: comptes().collectif.clone(),
+            genre,
+            compte_collectif: collectif,
             devise: None,
             assujetti_tva: false,
             soumis_retenue: false,
@@ -718,4 +747,219 @@ async fn echec_report_abandon_et_fusion_avec_un_evenement() {
         .count();
     assert_eq!((attente, fusionnees), (1, 1), "{fin:?}");
     assert_eq!(en_attente(&b).await, 1);
+}
+
+async fn reprises_et_curseurs(b: &Banc) -> Vec<(String, Option<Uuid>, Option<String>)> {
+    sqlx::query_as(
+        "SELECT etat, curseur_compte, curseur_apres FROM tache \
+         WHERE nature = 'lettrage' AND sujet = 'reprise' AND dossier_cible = $1",
+    )
+    .bind(b.c.dossier.uuid())
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap()
+}
+
+/// Un événement pendant une reprise **en cours** ne planifie pas une seconde reprise (au curseur
+/// plus en arrière) : à sa fin, la reprise ne repart pas en arrière, elle va au bout.
+#[tokio::test]
+async fn un_evenement_pendant_une_reprise_ne_la_fait_pas_reculer() {
+    let _verrou = FILE.lock().await;
+    let b = banc().await;
+    vider_la_file(&b.env.admin).await;
+    parametrer(&b, true).await;
+    let mut tiers = vec![b.f.tiers];
+    for i in 0..3 {
+        tiers.push(autre_tiers(&b, &format!("Client {i}")).await);
+    }
+    for (n, t) in tiers.iter().enumerate() {
+        let montant = format!("{}", 100 + n);
+        ecriture(&b, &format!("Facture FA-{n}00"), "debit", &montant, *t).await;
+        ecriture(
+            &b,
+            &format!("Règlement facture FA-{n}00"),
+            "credit",
+            &montant,
+            *t,
+        )
+        .await;
+    }
+    let petit = ReglagesEvenements {
+        pages_max: 1,
+        groupes_par_page: 1,
+        lot: 1,
+        ..ReglagesEvenements::default()
+    };
+    // Premier passage partiel : une reprise attend, au curseur c1.
+    assert_eq!(
+        applicateur_avec(&b, petit)
+            .passer()
+            .await
+            .unwrap()
+            .lettrages,
+        1
+    );
+    let avant = reprises_et_curseurs(&b).await;
+    assert_eq!(avant.len(), 1);
+    assert_eq!(avant[0].0, "en_attente");
+    // La reprise est « en cours » (bail valable : un autre travailleur la tient), puis un
+    // événement planifie un passage qui, partiel à son tour, ne doit pas planifier de reprise.
+    b.sql(&format!(
+        "UPDATE tache SET etat = 'en_cours', reserve_jusqua = now() + interval '10 minutes', \
+                          prise = gen_random_uuid() \
+         WHERE nature = 'lettrage' AND sujet = 'reprise' AND etat = 'en_attente' \
+           AND dossier_cible = '{}'",
+        b.c.dossier
+    ))
+    .await;
+    ecriture(&b, "Facture FA-900", "debit", "50", b.f.tiers).await;
+    assert_eq!(en_attente(&b).await, 1);
+    let bilan = applicateur_avec(&b, petit).passer().await.unwrap();
+    assert_eq!((bilan.prises, bilan.erreurs), (1, 0));
+    let apres = reprises_et_curseurs(&b).await;
+    assert_eq!(apres.len(), 1, "aucune seconde reprise : {apres:?}");
+    assert_eq!(
+        (&apres[0].0[..], &apres[0].1, &apres[0].2),
+        ("en_cours", &avant[0].1, &avant[0].2)
+    );
+    // Le bail passe : la reprise va au bout, sans fusion qui la ferait reculer.
+    b.sql(&format!(
+        "UPDATE tache SET reserve_jusqua = now() - interval '1 minute' \
+         WHERE nature = 'lettrage' AND sujet = 'reprise' AND etat = 'en_cours' \
+           AND dossier_cible = '{}'",
+        b.c.dossier
+    ))
+    .await;
+    let mut passages = 0;
+    while applicateur_avec(&b, petit).passer().await.unwrap().prises > 0 {
+        passages += 1;
+        assert!(passages <= 10, "la reprise ne finit pas");
+    }
+    assert_eq!(lettrages(&b).await.len(), 4);
+    let fin = suites(&b).await;
+    assert!(fin.iter().all(|t| t.1 == "terminee"), "{fin:?}");
+    assert!(
+        fin.iter().all(|t| t.2.as_deref() != Some("fusionnee")),
+        "{fin:?}"
+    );
+}
+
+/// Le curseur franchit la frontière entre deux comptes : le passage s'arrête après les pages du
+/// premier compte, la reprise part du début du second.
+#[tokio::test]
+async fn le_curseur_saute_d_un_compte_au_suivant() {
+    let _verrou = FILE.lock().await;
+    let b = banc().await;
+    vider_la_file(&b.env.admin).await;
+    parametrer(&b, true).await;
+    let client = comptes().collectif.to_string();
+    let fournisseur = comptes().fournisseur.to_string();
+    let clients = [b.f.tiers, autre_tiers(&b, "Client A").await];
+    let fournisseurs = [
+        tiers_sur(
+            &b,
+            "Fournisseur A",
+            TypeTiers::Fournisseur,
+            comptes().fournisseur.clone(),
+        )
+        .await,
+        tiers_sur(
+            &b,
+            "Fournisseur B",
+            TypeTiers::Fournisseur,
+            comptes().fournisseur.clone(),
+        )
+        .await,
+    ];
+    for (n, t) in clients.iter().enumerate() {
+        ecriture_sur(
+            &b,
+            &client,
+            &format!("Facture CL-{n}00"),
+            "debit",
+            "100",
+            *t,
+        )
+        .await;
+        ecriture_sur(
+            &b,
+            &client,
+            &format!("Règlement facture CL-{n}00"),
+            "credit",
+            "100",
+            *t,
+        )
+        .await;
+    }
+    for (n, t) in fournisseurs.iter().enumerate() {
+        ecriture_sur(
+            &b,
+            &fournisseur,
+            &format!("Facture FO-{n}00"),
+            "credit",
+            "100",
+            *t,
+        )
+        .await;
+        ecriture_sur(
+            &b,
+            &fournisseur,
+            &format!("Règlement facture FO-{n}00"),
+            "debit",
+            "100",
+            *t,
+        )
+        .await;
+    }
+    // Deux pages d'un groupe : elles épuisent le premier compte (par numéro) ; le passage s'arrête
+    // à la frontière, avant le second.
+    let petit = ReglagesEvenements {
+        pages_max: 2,
+        groupes_par_page: 1,
+        lot: 1,
+        ..ReglagesEvenements::default()
+    };
+    let bilan = applicateur_avec(&b, petit).passer().await.unwrap();
+    assert_eq!((bilan.prises, bilan.lettrages, bilan.erreurs), (1, 2, 0));
+    // Le curseur désigne un compte du plan **après** le premier des deux comptes (par numéro) et
+    // au plus le second : il saute la frontière, quels que soient les comptes lettrables sans
+    // ligne ouverte qui les séparent.
+    let bornes: Vec<String> = sqlx::query_scalar(
+        "SELECT numero FROM compte WHERE dossier_id = $1 AND numero IN ($2, $3) ORDER BY numero",
+    )
+    .bind(b.c.dossier.uuid())
+    .bind(&client)
+    .bind(&fournisseur)
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(bornes.len(), 2);
+    let reprises = reprises_et_curseurs(&b).await;
+    assert_eq!(reprises.len(), 1, "{reprises:?}");
+    assert_eq!(
+        (reprises[0].0.as_str(), &reprises[0].2),
+        ("en_attente", &None)
+    );
+    let dans_la_frontiere: bool =
+        sqlx::query_scalar("SELECT numero > $2 AND numero <= $3 FROM compte WHERE id = $1")
+            .bind(reprises[0].1.unwrap())
+            .bind(&bornes[0])
+            .bind(&bornes[1])
+            .fetch_one(&b.env.admin)
+            .await
+            .unwrap();
+    assert!(dans_la_frontiere);
+    // La reprise traite le second compte (2 lettrages) ; elle s'arrête elle aussi à la frontière
+    // si d'autres comptes lettrables suivent (aucune page n'y est comptée), puis la suivante finit.
+    let bilan = applicateur_avec(&b, petit).passer().await.unwrap();
+    assert_eq!((bilan.prises, bilan.lettrages, bilan.erreurs), (1, 2, 0));
+    let mut passages = 0;
+    while applicateur_avec(&b, petit).passer().await.unwrap().prises > 0 {
+        passages += 1;
+        assert!(passages <= 10, "la reprise ne finit pas");
+    }
+    assert_eq!(lettrages(&b).await.len(), 4);
+    let fin = suites(&b).await;
+    assert!(fin.iter().all(|t| t.1 == "terminee"), "{fin:?}");
+    assert_eq!(fin.last().unwrap().2.as_deref(), Some("appliquee"));
 }

@@ -927,8 +927,10 @@ impl TransactionTravailleur {
 
     /// Termine un passage de lettrage **arrêté faute de pages** et planifie sa **reprise** à
     /// partir de `curseur` (compte, groupe), dans la même transaction. Sans effet (`false`) si la
-    /// prise n'est plus celle de l'appelant. Si une reprise attend déjà pour ce dossier, elle est
-    /// gardée (le même parcours : idempotent) et aucune n'est ajoutée.
+    /// prise n'est plus celle de l'appelant. Si une reprise existe déjà pour ce dossier, **en
+    /// attente ou en cours**, elle est gardée et aucune n'est ajoutée : une reprise en cours est
+    /// plus avancée que ce passage (qui part du début), et une seconde, au curseur plus en arrière,
+    /// ferait repartir la première en arrière à sa fusion (la queue n'avancerait jamais).
     ///
     /// # Errors
     /// Erreur de PostgreSQL.
@@ -947,7 +949,11 @@ impl TransactionTravailleur {
         sqlx::query!(
             "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, etat, cree_le, \
                                 prochaine_tentative, curseur_compte, curseur_apres) \
-             VALUES ($1, 'lettrage', 'reprise', $2, $3, 'en_attente', $4, $4, $5, $6) \
+             SELECT $1, 'lettrage', 'reprise', $2::uuid, $3::uuid, 'en_attente', $4, $4, $5, $6 \
+             WHERE NOT EXISTS ( \
+                 SELECT 1 FROM tache r \
+                 WHERE r.nature = 'lettrage' AND r.sujet = 'reprise' AND r.etat <> 'terminee' \
+                   AND r.cabinet_cible = $2 AND r.dossier_cible = $3) \
              ON CONFLICT DO NOTHING",
             Uuid::new_v4(),
             pris.cabinet,
