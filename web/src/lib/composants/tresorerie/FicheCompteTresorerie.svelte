@@ -285,8 +285,8 @@
 			</div>
 			{#if !compte.archive}
 				<p class="aide">
-					Un compte archivé n’accepte plus de comptabilisation (arrêté de caisse, brouillon proposé)
-					; déposer et analyser un relevé restent possibles.
+					Un compte archivé sort des alertes de trésorerie ; arrêté de caisse, relevés et brouillons
+					proposés restent possibles.
 				</p>
 			{/if}
 		</form>

@@ -22,9 +22,10 @@
 //!   (`account_statement_rule/account.py:48-49`). Un brouillon supprimé rend la ligne de nouveau
 //!   proposable. Le reliquat n'est pas exigé nul (Tryton `statement.py:605`, non repris : ADR 0034
 //!   point 5).
-//! - **Compte de trésorerie archivé** : 409 `compte_tresorerie_archive`, comme Odoo refuse de
-//!   comptabiliser dans un journal archivé (`account/models/account_move.py:5702-5706`) et comme
-//!   l'arrêté de caisse (amendement du 2026-11-28 de l'ADR 0034). Pièce écartée : 409
+//! - **Compte de trésorerie archivé** : proposition **admise** (ADR 0034, amendement du
+//!   2026-12-08) : le brouillon n'est qu'une proposition (règle absolue 6) ; Odoo ne refuse un
+//!   journal archivé qu'à la comptabilisation (`account/models/account_move.py:5702-5706`, dans
+//!   `_post`), Tryton jamais (`trytond/model/modelstorage.py:1675`). Pièce écartée : 409
 //!   `piece_ecartee`.
 //! - **Ligne ignorée sans refus** (`ignorees`, avec un code) : montant nul (une ligne d'écriture à
 //!   zéro est refusée, ADR 0029 point 4), devise lue différente de celle du compte (L6),
@@ -41,8 +42,8 @@
 //! (`routes::brouillard::LignesDeReleve`).
 //!
 //! Verrous, dans l'ordre unique de l'ADR 0032 point 8 et avant toute écriture : calendrier des
-//! dates visées (rang 1, `FOR SHARE`), compte de trésorerie (rang 3, `FOR SHARE` : un archivage
-//! concurrent attend ou est vu), pièce du relevé (rang 4, `FOR SHARE` : un écart concurrent
+//! dates visées (rang 1, `FOR SHARE`), compte de trésorerie (rang 3, `FOR SHARE` : son existence
+//! est relue sous verrou), pièce du relevé (rang 4, `FOR SHARE` : un écart concurrent
 //! attend ou est vu), compteur de pointage du compte (rang 8, `FOR UPDATE` : deux appels
 //! concurrents ne proposent pas deux fois la même ligne). La saisie reprend ensuite des verrous
 //! déjà tenus, et le brouillon qu'elle crée est neuf.
@@ -265,7 +266,7 @@ pub(super) async fn proposer(
 
     // Verrous dans l'ordre unique de l'ADR 0032 point 8, avant toute écriture : calendrier des
     // dates visées (rang 1, `FOR SHARE`, par date croissante, comme la saisie le reprendra),
-    // compte de trésorerie (rang 3, `FOR SHARE` : un archivage concurrent attend ou est vu),
+    // compte de trésorerie (rang 3, `FOR SHARE`, archivé ou non : amendement du 2026-12-08),
     // pièce du relevé (rang 4, `FOR SHARE` : un écart concurrent attend ou est vu), compteur de
     // pointage du compte (rang 8, `FOR UPDATE` : deux appels concurrents se suivent). La saisie
     // (`brouillard::proposer`) ne prend ensuite que des verrous déjà tenus ou de rang plus
@@ -274,15 +275,9 @@ pub(super) async fn proposer(
     for date in dates {
         verrouiller_date(tx, date).await?;
     }
-    if base::verrouiller_compte_tresorerie(tx, compte.id)
+    base::verrouiller_compte_tresorerie(tx, compte.id)
         .await?
-        .ok_or_else(donnee)?
-    {
-        return Err(ErreurApi::Conflit {
-            motif: MotifConflit::CompteTresorerieArchive,
-            nombre: None,
-        });
-    }
+        .ok_or_else(donnee)?;
     match verrouiller_piece(tx, depot.piece_id).await? {
         PieceALier::Liable => {}
         PieceALier::Ecartee => {

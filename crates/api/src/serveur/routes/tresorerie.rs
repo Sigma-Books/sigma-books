@@ -38,7 +38,10 @@
 //! l'avertissement `compte_ecart_non_designe`, sans brouillon ; si la saisie refuse le brouillon
 //! (période clôturée, compte d'écart désactivé…), l'arrêté est enregistré quand même, avec
 //! l'avertissement `brouillon_ecart_non_cree` et le code du refus (`raison`). Rien n'est validé
-//! (règle absolue 6).
+//! (règle absolue 6). Une caisse **archivée** s'arrête comme une autre (ADR 0034, amendement du
+//! 2026-12-08) : le brouillon n'est qu'une proposition ; Odoo ne refuse un journal archivé qu'à la
+//! comptabilisation (`account/models/account_move.py:5702-5706`, dans `_post`), Tryton jamais
+//! (`trytond/model/modelstorage.py:1675`).
 //!
 //! # Défense en profondeur (ADR 0011)
 //! Même si Cedar se trompait : chaque cas relit le dossier **visible** (affecté, sauf
@@ -1119,9 +1122,6 @@ async fn arreter(
     let caisse = compte_du_chemin(tx, requete, true).await?;
     if caisse.type_tresorerie != TypeTresorerie::Caisse.code() {
         return Err(validation(MotifValidation::TresoreriePasUneCaisse));
-    }
-    if caisse.archive {
-        return Err(conflit(MotifConflit::CompteTresorerieArchive));
     }
     let tenue = dossier.contexte().tenue()?;
     let compte = Montant::parse_tenue(&a.montant_compte, &tenue).map_err(|e| match e {

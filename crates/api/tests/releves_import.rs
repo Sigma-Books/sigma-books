@@ -437,7 +437,7 @@ async fn soldes_bloquants_quand_connus_et_rupture_signalee() {
 }
 
 #[tokio::test]
-async fn piece_ecartee_refusee_et_compte_archive_importable_sans_proposition() {
+async fn piece_ecartee_refusee_et_compte_archive_importable_et_proposable() {
     let banc_de_test = banc().await;
     let b = &banc_de_test;
     let (compte, profil, depot) = pret(b, "archive").await;
@@ -457,18 +457,25 @@ async fn piece_ecartee_refusee_et_compte_archive_importable_sans_proposition() {
     let r = importer(b, b.c.collaborateur, &depot, &profil, "").await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
     let import = r.json()["import"]["id"].as_str().unwrap().to_owned();
-    // … la proposition de brouillon (comptabilisation) est refusée, comme Odoo.
+    // … la proposition de brouillon aussi (ADR 0034, amendement du 2026-12-08) : le brouillon
+    // n'est qu'une proposition ; Odoo ne refuse un journal archivé qu'à la comptabilisation
+    // (`account_move.py:5702-5706`, `_post`), Tryton jamais.
     assert_eq!(
         poster(b, b.valideur, "/compte-attente", &corps_compte_attente())
             .await
             .statut,
         StatusCode::CREATED
     );
-    let avant = etat_de_la_base(b).await;
-    let r = proposer(b, b.c.collaborateur, &import, "").await;
-    assert_eq!(r.statut, StatusCode::CONFLICT);
-    assert_eq!(code(&r), "compte_tresorerie_archive");
-    assert_eq!(etat_de_la_base(b).await, avant);
+    // Proposition sur un second relevé du compte archivé : la pièce du premier, sans brouillon
+    // lié, reste écartable ci-dessous.
+    let depot2 = deposer(b, compte, releve_annee("archive bis").as_bytes()).await;
+    let r = importer(b, b.c.collaborateur, &depot2, &profil, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let import2 = r.json()["import"]["id"].as_str().unwrap().to_owned();
+    let brouillons = compter(b, "brouillon").await;
+    let r = proposer(b, b.c.collaborateur, &import2, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert!(compter(b, "brouillon").await > brouillons);
 
     // Pièce écartée : ni import ni proposition.
     let piece: Uuid = sqlx::query_scalar("SELECT piece_id FROM depot_releve WHERE id = $1")
@@ -498,7 +505,7 @@ async fn piece_ecartee_refusee_et_compte_archive_importable_sans_proposition() {
     .await;
     assert_eq!(r.statut, StatusCode::CONFLICT);
     assert_eq!(code(&r), "piece_ecartee");
-    // Compte désarchivé : la proposition reste refusée, la pièce étant écartée.
+    // Compte désarchivé : la proposition est refusée, la pièce étant écartée.
     let r = envoyer(
         &b.routeur,
         &format!(
@@ -980,7 +987,7 @@ async fn ecart_et_archivage_concurrents_vus_sous_verrou() {
     assert_eq!(compter(b, "ligne_releve").await, lignes);
 
     // Archivage du compte en cours : la proposition attend le verrou du compte (rang 3), puis
-    // voit l'archivage (409), sans créer de brouillon.
+    // propose sur le compte archivé (amendement du 2026-12-08 de l'ADR 0034).
     let mut archivage = b.env.admin.begin().await.unwrap();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *archivage)
@@ -1000,9 +1007,8 @@ async fn ecart_et_archivage_concurrents_vus_sous_verrou() {
     attendre_bloquee(b, pid).await;
     archivage.commit().await.unwrap();
     let r = appel.await.unwrap();
-    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
-    assert_eq!(code(&r), "compte_tresorerie_archive");
-    assert_eq!(compter(b, "brouillon").await, brouillons);
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert!(compter(b, "brouillon").await > brouillons);
 }
 
 #[tokio::test]

@@ -527,7 +527,16 @@ async fn sans_corps_les_paiements_reconnus_sont_proposes_seuls_et_les_refus_sont
     assert_eq!(compter(b, "brouillon").await, brouillons);
 
     // Sans corps : chaque paiement reconnu, seul ; prélèvement attendu non lu (écart), taxe
-    // exonérée (virement bancaire, art. 397 3).
+    // exonérée (virement bancaire, art. 397 3). Compte de trésorerie archivé : proposition admise
+    // (ADR 0034, amendement du 2026-12-08).
+    sqlx::query(
+        "UPDATE compte_tresorerie SET archive = true WHERE cabinet_id = $1 AND dossier_id = $2",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
     let r = proposer(b, &import, "").await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
     let p = r.json();

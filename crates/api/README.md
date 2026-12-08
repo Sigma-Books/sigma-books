@@ -689,8 +689,8 @@ migrations `0540_compte_tresorerie.sql` et `0541_arrete_caisse.sql`, catalogue `
   inchangé) ; écart non nul proposé au brouillard (journal de la caisse, mêmes contrôles que la
   saisie, note en pièce principale) sur le compte d'excédent ou de manquant désigné ; sans compte
   désigné, avertissement `compte_ecart_non_designe` ; brouillon refusé par la saisie : arrêté
-  enregistré quand même, avertissement `brouillon_ecart_non_cree` (`raison`). Table `arrete_caisse`
-  en ajout seul.
+  enregistré quand même, avertissement `brouillon_ecart_non_cree` (`raison`). Caisse archivée :
+  arrêté admis (ADR 0034, amendement du 2026-12-08). Table `arrete_caisse` en ajout seul.
 - Fonctions partagées ajoutées hors du module : `routes::brouillard::{proposer, lier_principale}`
   et `routes::pieces::creer_note` (mêmes contrôles et même stockage que les routes de L2).
 
@@ -784,7 +784,8 @@ Code : `src/serveur/routes/releves/{import,regles,propositions}.rs` (cas d'usage
   close —, filtrées en SQL avant la limite `propositions_max` = 100 par appel) ; un **brouillon** par ligne par
   `routes::brouillard::proposer` (mêmes contrôles que la saisie), relevé en pièce principale ;
   contrepartie : règle, sinon compte d'attente (409 `releve_compte_attente_non_designe` s'il manque).
-  Compte de trésorerie archivé : 409 `compte_tresorerie_archive`. Ligne ignorée avec un code :
+  Compte de trésorerie archivé : proposition **admise** (le brouillon n'est qu'une proposition ;
+  ADR 0034, amendement du 2026-12-08). Ligne ignorée avec un code :
   `deja_proposee`, `montant_nul`, `devise_differente`, refus de la saisie ; aucune proposée : 409
   `releve_aucune_proposition`. Un libellé repris d'une ligne à alerte (`libelle_formule`…) est rendu
   dans `avertissements`, sans modification (neutralisation à l'export, L7). Statut des lignes : `a_proposer`, `proposee`, `comptabilisee`,
@@ -826,8 +827,8 @@ Code : `src/serveur/routes/prelevements/{regles,propositions,controle}.rs`,
   des paramètres fiscaux. Rôle d'une ligne de prélèvement rattachée sans compte désigné : 409
   `prelevement_compte_non_designe` avant toute écriture. Opérations ignorées avec un code ; aucune : 409 `prelevement_aucune_proposition`.
   Une ligne n'a qu'un brouillon en cours, **partagé avec les propositions de relevé** (la vue
-  `lignes!` de `base/releves/import.rs` lit les deux tables). Verrous et refus (compte archivé,
-  pièce écartée) : ceux des propositions de relevé.
+  `lignes!` de `base/releves/import.rs` lit les deux tables). Verrous et refus (pièce
+  écartée ; compte archivé admis) : ceux des propositions de relevé.
 - **Contrôle** : `assiette × taux / 100`, plafond par transaction **avant** l'arrondi, arrondi à
   l'échelle de la devise de tenue (moitié éloignée de zéro) ; exonération retenue sous son seuil
   (inclus), fenêtre de temps signalée, non contrôlée. Un écart n'empêche rien.
