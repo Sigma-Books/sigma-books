@@ -805,7 +805,7 @@ Code : `src/serveur/routes/releves/{import,regles,propositions}.rs` (cas d'usage
 
 ## Prélèvements : reconnaissance, contrôle, propositions (L3-24, PR 14 ; ADR 0034 point 10)
 
-Code : `src/serveur/routes/prelevements/{regles,propositions,controle}.rs`,
+Code : `src/serveur/routes/prelevements/{codes,regles,propositions,controle}.rs`,
 `src/base/prelevements.rs`, migrations `0575` et `0576`, catalogue `prelevements.toml`. Un
 **mécanisme**, pas une thèse comptable (B5) : le dossier choisit les rôles et les comptes.
 

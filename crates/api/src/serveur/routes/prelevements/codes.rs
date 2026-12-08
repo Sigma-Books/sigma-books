@@ -31,14 +31,28 @@ struct VueExoneration {
     libelle: String,
 }
 
-/// Détail d'un code dans la version applicable.
+/// Détail d'un code dans la version applicable, avec la source de chaque valeur (comme
+/// `parametres_fiscaux::VueTaux`). Seuils d'exonération et fenêtres ne sont pas exposés : le
+/// contrôle du calcul reste côté serveur (`controle.rs`).
 #[derive(Debug, Serialize)]
 struct VueDetail {
     libelle: String,
     article: String,
+    alinea: Option<String>,
     taux: String,
+    source_taux: String,
+    /// Plafond par transaction ; absent : le texte n'en fixe pas.
+    plafond: Option<String>,
+    source_plafond: Option<String>,
     devise: String,
     assiette: &'static str,
+    source_assiette: String,
+    redevable: String,
+    collecte_par: String,
+    /// Validité propre du prélèvement (absente : celle de la version).
+    debut: Option<String>,
+    fin: Option<String>,
+    note: Option<String>,
     a_valider: bool,
     exonerations: Vec<VueExoneration>,
 }
@@ -85,9 +99,19 @@ pub(super) async fn lister(
                 .map(|p| VueDetail {
                     libelle: p.libelle().to_owned(),
                     article: p.article().to_owned(),
+                    alinea: p.alinea().map(str::to_owned),
                     taux: p.taux().to_string(),
+                    source_taux: p.source_taux().to_owned(),
+                    plafond: p.plafond().map(|m| m.valeur().normalize().to_string()),
+                    source_plafond: p.source_plafond().map(str::to_owned),
                     devise: p.devise().to_string(),
                     assiette: p.assiette().nom(),
+                    source_assiette: p.source_assiette().to_owned(),
+                    redevable: p.redevable().to_owned(),
+                    collecte_par: p.collecte_par().to_owned(),
+                    debut: p.debut().map(|d| d.to_string()),
+                    fin: p.fin().map(|d| d.to_string()),
+                    note: p.note().map(str::to_owned),
                     a_valider: p.a_valider(),
                     exonerations: p
                         .exonerations()

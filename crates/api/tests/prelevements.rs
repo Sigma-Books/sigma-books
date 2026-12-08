@@ -23,12 +23,12 @@ use api::base::{ContexteTenant, ouvrir_transaction};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use commun::audit_valeurs::verifier_sans_valeur_metier;
-use commun::banc::{Banc, banc, banc_avec_registre, code};
+use commun::banc::{Banc, banc, banc_avec_horloge_et_registre, banc_avec_registre, code};
 use commun::code_sql;
 use commun::prelevements::corps_designation;
 use commun::referentiel::comptes;
 use commun::releves::{compte_contrepartie, corps_profil};
-use commun::serveur::{EN_TETE_UTILISATEUR, ORIGINE, Reponse, appeler, envoyer, lire};
+use commun::serveur::{EN_TETE_UTILISATEUR, HorlogeTest, ORIGINE, Reponse, appeler, envoyer, lire};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -1232,6 +1232,22 @@ async fn les_codes_de_prelevement_viennent_du_socle_et_de_la_version_du_pays() {
         assert_eq!(d["libelle"], attendu.libelle());
         assert_eq!(d["taux"], attendu.taux().to_string());
         assert_eq!(d["assiette"], attendu.assiette().nom());
+        assert_eq!(d["source_taux"], attendu.source_taux());
+        assert_eq!(d["source_assiette"], attendu.source_assiette());
+        assert_eq!(d["redevable"], attendu.redevable());
+        assert_eq!(d["collecte_par"], attendu.collecte_par());
+        assert_eq!(d["note"].as_str(), attendu.note());
+        assert_eq!(
+            d["plafond"].as_str(),
+            attendu
+                .plafond()
+                .map(|m| m.valeur().normalize().to_string())
+                .as_deref()
+        );
+        assert_eq!(
+            d["fin"].as_str(),
+            attendu.fin().map(|x| x.to_string()).as_deref()
+        );
         assert_eq!(
             d["exonerations"].as_array().unwrap().len(),
             attendu.exonerations().len()
@@ -1275,12 +1291,24 @@ async fn les_codes_de_prelevement_viennent_du_socle_et_de_la_version_du_pays() {
     }
 }
 
-/// Un autre pays (paquet factice, valeurs inventées) : la route rend ses valeurs sans toucher au
-/// code, et SN n'y apparaît pas ; hors validité du paquet, aucun détail.
+/// Un autre pays (paquet factice `ZZ`, valeurs inventées, **rattaché au code `CD`** : un dossier ne
+/// peut porter qu'un pays du pack `syscohada`, et `ZZ` n'en est pas un, comme dans
+/// `un_autre_pays_s_applique_par_l_api_sans_toucher_au_code`) : la route rend ses valeurs sans
+/// toucher au code, et SN n'y apparaît pas ; hors validité du prélèvement, aucun détail. Sans
+/// `date`, c'est le **jour du dossier dans son fuseau** (Africa/Kinshasa, UTC+1), pas celui de l'UTC.
 #[tokio::test]
 async fn les_codes_de_prelevement_d_un_autre_pays_sans_toucher_au_code() {
     let annee = time::OffsetDateTime::now_utc().year();
-    let banc_de_test = banc_avec_registre(registre_factice_cd(annee)).await;
+    // 15 juin 23 h 30 UTC : déjà le 16 juin à Kinshasa.
+    let horloge = HorlogeTest::default();
+    horloge.fixer(
+        time::Date::from_calendar_date(annee, time::Month::June, 15)
+            .unwrap()
+            .with_hms(23, 30, 0)
+            .unwrap()
+            .assume_utc(),
+    );
+    let banc_de_test = banc_avec_horloge_et_registre(&horloge, registre_factice_cd(annee)).await;
     let b = &banc_de_test;
     let mut tx = b.env.admin.begin().await.unwrap();
     sqlx::query(
@@ -1321,6 +1349,17 @@ async fn les_codes_de_prelevement_d_un_autre_pays_sans_toucher_au_code() {
     };
     let t = par_code(TTA);
     assert_eq!(t["detail"]["taux"], "1.25");
+    assert_eq!(t["detail"]["plafond"], "1500.5");
+    assert_eq!(t["detail"]["fin"], format!("{annee}-12-31"));
+    let attendu = registre_factice_cd(annee);
+    let propre = attendu.versions_du_pays("CD").last().unwrap();
+    let source = propre.prelevement(TTA).unwrap();
+    assert_eq!(t["detail"]["source_taux"], source.source_taux());
+    assert_eq!(
+        t["detail"]["source_plafond"].as_str(),
+        source.source_plafond()
+    );
+    assert_eq!(t["detail"]["source_assiette"], source.source_assiette());
     assert_eq!(t["detail"]["devise"], "CDF");
     assert_eq!(t["detail"]["a_valider"], false);
     assert_eq!(t["detail"]["exonerations"][0]["code"], format!("{TTA}-a"));
@@ -1349,4 +1388,13 @@ async fn les_codes_de_prelevement_d_un_autre_pays_sans_toucher_au_code() {
     };
     assert!(detail(TTA).is_null());
     assert_eq!(detail(MARCHAND)["taux"], "2");
+    // Sans `date` : le jour du dossier dans son fuseau (16 juin), pas la date UTC (15 juin).
+    let r = lire(
+        &b.routeur,
+        &format!("{}/prelevements/codes", racine(b)),
+        Some(b.auditeur),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["date"], format!("{annee}-06-16"));
 }
