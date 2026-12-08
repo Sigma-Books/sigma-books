@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import type { Resultat } from '#lib/api/resultat.ts';
+	import { requeteLienReleveTiers } from '#lib/api/editions-tiers.ts';
 	import { tenter } from '#lib/api/resultat.ts';
 	import {
 		lireComptesBancaires,
@@ -116,18 +117,28 @@
 				Code <span class="mono">{fiche.code}</span> · {libelleTypeTiers(fiche.type)} · compte collectif
 				<span class="mono">{fiche.compte_collectif}</span> · {libelleStatutTiers(fiche.actif)}
 			</p>
-			<!-- Tryton `account/account.xml:722-726` (grand livre relié à la fiche du tiers) ; Odoo
-				`account/views/partner_view.xml:136` (bouton de la fiche vers les écritures du partenaire).
-				Le serveur décide de l'accès et du contenu. -->
-			<p>
-				<a
-					href={resolve(
-						`editions-tiers/?cabinet=${contexte.cabinet}&dossier=${contexte.dossier}&edition=releve&tiers=${fiche.id}`
-					)}
-				>
-					Relevé de compte de ce tiers
-				</a>
-			</p>
+			<!-- Relevé de compte depuis la fiche du tiers : Tryton `account/account.xml:722-726` (grand
+				livre par tiers relié à la fiche, `form_relate` sur `party.party`) ; OCA
+				`partner_statement/views/activity_statement.xml:172-177` (relevé d'activité, rapport sur
+				`res.partner`). Odoo cœur n'a que le bouton des factures (`account/views/partner_view.xml:136`) :
+				non repris. Tiers fusionné (ADR 0031, point 4 : les éditions lisent le tiers cible) : le lien
+				mène au relevé du tiers CIBLE, dont les lignes de la source font partie ; choix Sigma. Le
+				serveur décide de l'accès et du contenu. -->
+			{@const cibleReleve = fiche.fusion?.cible ?? fiche.id}
+			{@const requeteReleve = requeteLienReleveTiers(
+				contexte.cabinet,
+				contexte.dossier,
+				cibleReleve
+			)}
+			{#if requeteReleve !== null}
+				<p>
+					<a href={resolve(`editions-tiers/?${requeteReleve}`)}>
+						{fiche.fusion !== null
+							? 'Relevé de compte du tiers cible (qui reprend les lignes de ce tiers)'
+							: 'Relevé de compte de ce tiers'}
+					</a>
+				</p>
+			{/if}
 			{#if fiche.fusion !== null}
 				<!-- Tryton `party/view/party_form.xml:15-16` : le tiers remplaçant est montré sur la fiche. -->
 				<div class="message message-avertissement" role="status">
