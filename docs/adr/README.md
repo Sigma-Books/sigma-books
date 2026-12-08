@@ -43,5 +43,9 @@ Chaque décision structurante est consignée dans un fichier `NNNN-titre.md` : c
 | 0037 | Acteur IA : principal Cedar `AgentIA`, rôle PostgreSQL `sigma_ia`, audit `audit-v2`, utilisateurs techniques | Proposée |
 | 0038 | Sorties non fiables et injection de prompt : images seulement, données délimitées, schéma strict, aucun outil, contexte minimal | Proposée |
 | 0039 | Pipeline IA : tâches par étape, états en ajout seul, repli manuel, coût et plafonds obligatoires, score de confiance en règles ordonnées | Proposée |
+| 0040 | Déduplication : quatre couches dans le dossier, règle d'unicité, fusion proposée jamais imposée, aucun canal de fuite | Proposée |
+| 0041 | Règles apprises et leur contrôle humain : données versionnées, corrections observées, activation par un valideur, suspension automatique | Proposée |
+| 0042 | Portail client : identité et isolement, dépôt idempotent, PWA hors ligne, demandes et réponses, indicateurs, dépôt par courriel | Proposée |
+| 0043 | Évaluations de l'IA : jeux synthétiques, cassettes, protocole statistique (seuils du §22.2), vérification en CI, données réelles privées | Proposée |
 
 Modèle : copier `0000-modele.md`.
