@@ -217,8 +217,6 @@ pub enum MotifConflit {
     ContexteDossierModifie,
     /// Brouillon saisi sous une autre devise de tenue ou une autre échelle que celles du dossier.
     BrouillonDeviseTenuePerimee,
-    /// Compte de trésorerie archivé : aucun arrêté de caisse (L3-21).
-    CompteTresorerieArchive,
     /// Journal ou compte déjà lié à un compte de trésorerie, ou journal qui n'est pas de
     /// trésorerie (L3-21).
     JournalDejaTresorerie,
@@ -321,7 +319,7 @@ pub enum MotifConflit {
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 78] = [
+    pub const TOUS: [Self; 77] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -361,7 +359,6 @@ impl MotifConflit {
         Self::ParametresTropDeVersions,
         Self::ContexteDossierModifie,
         Self::BrouillonDeviseTenuePerimee,
-        Self::CompteTresorerieArchive,
         Self::JournalDejaTresorerie,
         Self::NumerotationTresorerieEpuisee,
         Self::DossierArretesDeCaisse,
@@ -445,7 +442,6 @@ impl MotifConflit {
             Self::DossierBrouillardNonVide => "dossier_brouillard_non_vide",
             Self::ContexteDossierModifie => "contexte_dossier_modifie",
             Self::BrouillonDeviseTenuePerimee => "brouillon_devise_tenue_perimee",
-            Self::CompteTresorerieArchive => "compte_tresorerie_archive",
             Self::JournalDejaTresorerie => "journal_deja_tresorerie",
             Self::NumerotationTresorerieEpuisee => "numerotation_tresorerie_epuisee",
             Self::DossierArretesDeCaisse => "dossier_arretes_de_caisse",

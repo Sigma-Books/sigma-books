@@ -11,8 +11,8 @@
 //! **admis**, comme le dépôt et l'analyse (amendement du 2026-11-28 de l'ADR 0034) : il n'écrit
 //! aucune écriture ; chez Tryton, le journal de relevé est désactivable (`DeactivableMixin`,
 //! `account_statement/journal.py:19`) et le domaine du journal d'un relevé ne filtre que la
-//! société (`statement.py:85-89`). Seule la proposition de brouillon est refusée sur un compte
-//! archivé ([`super::propositions`]).
+//! société (`statement.py:85-89`). La proposition de brouillon l'est aussi
+//! ([`super::propositions`], amendement du 2026-12-08).
 //!
 //! # Doublons (ADR 0034 point 7)
 //! - **Ligne** : empreinte `releve-ligne-v1` de `formats` et rang d'occurrence, par compte de

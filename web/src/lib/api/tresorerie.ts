@@ -307,7 +307,6 @@ export const MOTIFS_TRESORERIE = [
 	['tresorerie_devise_etrangere', 422],
 	['tresorerie_pas_une_caisse', 422],
 	['tresorerie_parametre_invalide', 422],
-	['compte_tresorerie_archive', 409],
 	['journal_deja_tresorerie', 409],
 	['numerotation_tresorerie_epuisee', 409],
 	['dossier_arretes_de_caisse', 409],

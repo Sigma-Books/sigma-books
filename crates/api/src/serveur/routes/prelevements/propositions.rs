@@ -48,8 +48,8 @@
 //! proposée : 409 `prelevement_aucune_proposition` avec la liste.
 //!
 //! Verrous, dans l'ordre de l'ADR 0032 point 8 et comme les propositions de relevé : calendrier
-//! des dates (rang 1), compte de trésorerie (rang 3, `FOR SHARE` ; archivé : 409
-//! `compte_tresorerie_archive`), pièce du relevé (rang 4, `FOR SHARE` ; écartée : 409
+//! des dates (rang 1), compte de trésorerie (rang 3, `FOR SHARE` ; archivé : admis, amendement
+//! du 2026-12-08 de l'ADR 0034), pièce du relevé (rang 4, `FOR SHARE` ; écartée : 409
 //! `piece_ecartee`), compteur de pointage du compte (rang 8, `FOR UPDATE` : une ligne ne reçoit
 //! pas deux brouillons en cours, ni par deux appels concurrents ni par les deux modules).
 //!
@@ -645,15 +645,9 @@ pub(super) async fn proposer(
     for date in dates {
         verrouiller_date(tx, date).await?;
     }
-    if releves::verrouiller_compte_tresorerie(tx, compte.id)
+    releves::verrouiller_compte_tresorerie(tx, compte.id)
         .await?
-        .ok_or_else(donnee)?
-    {
-        return Err(ErreurApi::Conflit {
-            motif: MotifConflit::CompteTresorerieArchive,
-            nombre: None,
-        });
-    }
+        .ok_or_else(donnee)?;
     match verrouiller_piece(tx, depot.piece_id).await? {
         PieceALier::Liable => {}
         PieceALier::Ecartee => {

@@ -421,8 +421,6 @@ export const fr = {
 	'lettrage.origine.proposition_validee': 'Proposition validée',
 
 	// Trésorerie, relevés, prélèvements, rapprochement (L3-29) : motifs du serveur.
-	'saisie.motif.compte_tresorerie_archive':
-		'Ce compte de trésorerie est archivé : rien n’y est comptabilisé (déposer et analyser un relevé restent possibles).',
 	'saisie.motif.journal_deja_tresorerie':
 		'Ce journal ou ce compte est déjà celui d’un compte de trésorerie.',
 	'saisie.motif.numerotation_tresorerie_epuisee':

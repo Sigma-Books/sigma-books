@@ -558,8 +558,9 @@ async fn arrete_de_caisse_fige_en_piece_interne_et_ecart_propose() {
     assert_eq!(r.json()["arretes"].as_array().unwrap().len(), 4);
     assert_eq!(audit(b, "arrete_caisse").await, 4);
 
-    // Refus : montant négatif ou mal formé (400), auditeur (403), banque (422), caisse
-    // archivée (409).
+    // Refus : montant négatif ou mal formé (400), auditeur (403), banque (422). Caisse archivée :
+    // arrêté admis, écart proposé en brouillon (ADR 0034, amendement du 2026-12-08 : Odoo ne
+    // refuse un journal archivé qu'à la comptabilisation).
     for montant in ["-1", "1 000", "abc"] {
         let r = arreter(b.c.collaborateur, montant).await;
         assert_eq!(r.statut, StatusCode::BAD_REQUEST, "{montant}");
@@ -582,9 +583,12 @@ async fn arrete_de_caisse_fige_en_piece_interne_et_ecart_propose() {
     )
     .await;
     assert_eq!(r.statut, StatusCode::OK);
+    let brouillons = b.compter("brouillon").await;
     let r = arreter(b.c.collaborateur, "1").await;
-    assert_eq!(code(&r), "compte_tresorerie_archive");
-    assert_eq!(audit(b, "arrete_caisse").await, 4);
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert!(r.json()["brouillon"].is_string(), "{}", r.texte());
+    assert_eq!(b.compter("brouillon").await, brouillons + 1);
+    assert_eq!(audit(b, "arrete_caisse").await, 5);
 }
 
 #[tokio::test]

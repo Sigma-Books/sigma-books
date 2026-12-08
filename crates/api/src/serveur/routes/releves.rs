@@ -17,8 +17,10 @@
 //! Le corps est le fichier, brut, borné **pendant la réception** à `limites.taille_fichier`
 //! (5 Mio : 413 au-delà, avant toute lecture complète), sur un **compte de trésorerie** du dossier
 //! (404 sinon), **archivé compris** : déposer et analyser ne comptabilisent rien (ADR 0034,
-//! amendement du 2026-11-28 : Odoo `account_move.py:5702` ne refuse que la comptabilisation dans
-//! un journal archivé ; Tryton valide sous `inactive_records()`, `modelstorage.py:1675`). Type
+//! amendements du 2026-11-28 et du 2026-12-08 : Odoo `account_move.py:5702` ne refuse que la
+//! comptabilisation dans un journal archivé ; Tryton valide sous `inactive_records()`,
+//! `modelstorage.py:1675` ; la comptabilisation d'un brouillon relève de la validation de L2, qui
+//! ne lit pas l'état d'archivage du compte). Type
 //! « texte » reconnu par son **contenu** : aucune signature de PDF, JPEG ou PNG (elles priment),
 //! décodable sans octet nul ni caractère de contrôle dans un encodage de la liste fermée de
 //! `formats`, lignes bornées (415 `type_non_admis`, ou 422 `releve_ligne_trop_longue` avec la
@@ -843,8 +845,9 @@ async fn deposer(
     let compte = tresorerie::lire(tx, compte_id, false)
         .await?
         .ok_or(ErreurApi::Introuvable)?;
-    // Compte archivé : dépôt toléré (seule la comptabilisation y est refusée, ADR 0034,
-    // amendement du 2026-11-28).
+    // Compte archivé : dépôt toléré (ADR 0034, amendements du 2026-11-28 et du 2026-12-08 : la
+    // comptabilisation d'un brouillon relève de la validation de L2, qui ne lit pas l'état
+    // d'archivage du compte).
     let octets = requete.corps;
     if octets.is_empty() {
         return Err(ErreurApi::RequeteInvalide);

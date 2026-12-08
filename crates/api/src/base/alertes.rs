@@ -23,10 +23,18 @@ fn contexte(tx: &TransactionTenant) -> Result<(Uuid, Uuid), ErreurBase> {
     Ok((tx.contexte().id_cabinet().uuid(), dossier.uuid()))
 }
 
-/// Vrai si une ligne de tiers validée a un **résiduel non nul** (montant moins les liens des
-/// lettrages non rompus, comme l'échéancier) et une **échéance effective** strictement
-/// antérieure à `limite` (ADR 0033 point 2 : dernière révision d'opération au plus `jour`, à
-/// défaut l'échéance copiée à la validation, à défaut la date comptable).
+/// Vrai si une ligne de tiers validée **au sens normal de son compte** (débit d'un compte
+/// débiteur : créance ; crédit d'un compte créditeur : dette) a un **résiduel non nul** (montant
+/// moins les liens des lettrages non rompus, comme l'échéancier) et une **échéance effective**
+/// strictement antérieure à `limite` (ADR 0033 point 2 : dernière révision d'opération au plus
+/// `jour`, à défaut l'échéance copiée à la validation, à défaut la date comptable).
+///
+/// Le sens exclut les règlements, avoirs et acomptes non lettrés (crédit d'un compte client,
+/// débit d'un compte fournisseur), comme Tryton ne relance que `debit > 0` ou `credit < 0`
+/// (`account_dunning/dunning.py:229-233`) et Odoo ne classe que les échéances d'une facture
+/// (`account/models/account_move_line.py:3395`). Un compte au sens **variable** n'a pas de sens
+/// de créance ou de dette : ses lignes ne sont pas retenues (ADR 0025, précision du
+/// 2026-12-08). Le sens vient du plan du dossier (paquet du pays), jamais d'un numéro.
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
@@ -43,10 +51,15 @@ pub async fn echeance_en_retard(
                JOIN ecriture_validee e
                  ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id
                 AND e.id = l.ecriture_id
+               JOIN compte c
+                 ON c.cabinet_id = l.cabinet_id AND c.dossier_id = l.dossier_id
+                AND c.numero = l.compte_numero
                LEFT JOIN echeance_ligne x
                  ON x.cabinet_id = l.cabinet_id AND x.dossier_id = l.dossier_id
                 AND x.ecriture_id = l.ecriture_id AND x.position = l.position
               WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.tiers_id IS NOT NULL
+                AND ((c.sens = 'debiteur' AND l.sens = 'debit')
+                     OR (c.sens = 'crediteur' AND l.sens = 'credit'))
                 AND COALESCE(
                       (SELECT r.nouvelle_echeance FROM echeance_report r
                         WHERE r.cabinet_id = l.cabinet_id AND r.dossier_id = l.dossier_id

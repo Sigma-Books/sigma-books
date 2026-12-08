@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n             SELECT 1\n               FROM ecriture_validee_ligne l\n               JOIN ecriture_validee e\n                 ON e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id\n                AND e.id = l.ecriture_id\n               JOIN compte c\n                 ON c.cabinet_id = l.cabinet_id AND c.dossier_id = l.dossier_id\n                AND c.numero = l.compte_numero\n               LEFT JOIN echeance_ligne x\n                 ON x.cabinet_id = l.cabinet_id AND x.dossier_id = l.dossier_id\n                AND x.ecriture_id = l.ecriture_id AND x.position = l.position\n              WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.tiers_id IS NOT NULL\n                AND ((c.sens = 'debiteur' AND l.sens = 'debit')\n                     OR (c.sens = 'crediteur' AND l.sens = 'credit'))\n                AND COALESCE(\n                      (SELECT r.nouvelle_echeance FROM echeance_report r\n                        WHERE r.cabinet_id = l.cabinet_id AND r.dossier_id = l.dossier_id\n                          AND r.ecriture_id = l.ecriture_id AND r.position = l.position\n                          AND r.date_operation <= $3\n                        ORDER BY r.rang DESC LIMIT 1),\n                      x.date_echeance, e.date_comptable) < $4\n                AND l.montant <> COALESCE((\n                      SELECT sum(k.montant) FROM lettrage_lien k\n                       WHERE k.cabinet_id = l.cabinet_id AND k.dossier_id = l.dossier_id\n                         AND ((k.debit_ecriture_id = l.ecriture_id\n                               AND k.debit_position = l.position)\n                              OR (k.credit_ecriture_id = l.ecriture_id\n                                  AND k.credit_position = l.position))\n                         AND NOT EXISTS (\n                             SELECT 1 FROM lettrage_rupture u\n                              WHERE u.cabinet_id = k.cabinet_id AND u.dossier_id = k.dossier_id\n                                AND u.lettrage_id = k.lettrage_id)), 0)\n           ) AS \"existe!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "existe!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Date",
+        "Date"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "54b43acffcc25d46d90b68bd397ccbd5edbf365c0451002c53152a1c070cfb8b"
+}
