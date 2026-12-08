@@ -552,7 +552,8 @@ async fn autre_tiers(b: &Banc, nom: &str) -> Uuid {
 async fn suites(b: &Banc) -> Vec<(String, String, Option<String>, bool)> {
     sqlx::query_as(
         "SELECT sujet, etat, derniere_issue, curseur_compte IS NOT NULL FROM tache \
-         WHERE nature = 'lettrage' AND dossier_cible = $1 ORDER BY cree_le, id",
+         WHERE nature = 'lettrage' AND dossier_cible = $1 \
+         ORDER BY (sujet = 'reprise'), cree_le, id",
     )
     .bind(b.c.dossier.uuid())
     .fetch_all(&b.env.admin)
@@ -679,10 +680,12 @@ async fn echec_report_abandon_et_fusion_avec_un_evenement() {
     let bilan = applicateur_avec(&b, un_essai).passer().await.unwrap();
     b.sql("GRANT SELECT ON compte TO sigma_application").await;
     assert_eq!(bilan.erreurs, 1);
-    assert_eq!(
-        suites(&b).await.last().unwrap().2.as_deref(),
-        Some("abandon")
-    );
+    let abandonnees = suites(&b)
+        .await
+        .iter()
+        .filter(|t| t.1 == "terminee" && t.2.as_deref() == Some("abandon"))
+        .count();
+    assert_eq!(abandonnees, 1);
     assert_eq!(en_attente(&b).await, 0);
 
     // Fusion : une tâche dont le bail est passé est reprise ; un événement a entre-temps planifié
@@ -705,11 +708,14 @@ async fn echec_report_abandon_et_fusion_avec_un_evenement() {
     let bilan = applicateur(&b).passer().await.unwrap();
     b.sql("GRANT SELECT ON compte TO sigma_application").await;
     assert_eq!((bilan.prises, bilan.erreurs), (1, 1));
+    // La fusion donne à la tâche gardée la plus ancienne date de création (ADR 0022 point 4) :
+    // les deux ont donc la même, et l'ordre de la liste n'y dit rien. On compte par état.
     let fin = suites(&b).await;
-    assert_eq!(fin.last().unwrap().1, "en_attente");
-    assert!(
-        fin.iter().any(|t| t.2.as_deref() == Some("fusionnee")),
-        "{fin:?}"
-    );
+    let attente = fin.iter().filter(|t| t.1 == "en_attente").count();
+    let fusionnees = fin
+        .iter()
+        .filter(|t| t.1 == "terminee" && t.2.as_deref() == Some("fusionnee"))
+        .count();
+    assert_eq!((attente, fusionnees), (1, 1), "{fin:?}");
     assert_eq!(en_attente(&b).await, 1);
 }
