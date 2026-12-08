@@ -721,7 +721,7 @@ Moteur de profils déclaratifs (séparateur, encodage, format de date, représen
 | Fonction | Détail |
 |---|---|
 | Dépôt de pièces | Photo (recadrage, redressement), PDF, plusieurs pages ; file d'envoi hors ligne |
-| Relevés | Import CSV/PDF bancaire, Wave, Orange Money |
+| Relevés et fichiers de données | Le client dépose un relevé (banque, Wave, Orange Money) ou une liste en CSV, XLSX ou tout autre format pris en charge par les profils d'import (§18.3), ou en PDF ou image. Tout fichier déposé est traité dans le bac à sable (Fondations §3.8) et ne produit que des propositions et du brouillard, jamais une écriture validée : le cabinet valide |
 | E-mail de dépôt | Adresse unique par dossier |
 | Demandes du cabinet | Mouvements à justifier, questions ; réponse par pièce ou texte |
 | Suivi | Pièces envoyées, acceptées, refusées (motif) |
@@ -762,6 +762,11 @@ Politiques Cedar, refus par défaut. Rôles par défaut (un cabinet peut créer 
 | Vérifier l'intégrité, consulter l'audit | ✅ | ✅ | ❌ | ✅ | ❌ |
 | Exporter (FEC, profils) | ✅ | ✅ | ❌ | ✅ | ❌ |
 | Répondre aux demandes | ❌ | ❌ | ❌ | ❌ | ✅ |
+| Déposer un fichier de relevé ou de données depuis le portail (traité en bac à sable, sans effet comptable direct) | ❌ | ❌ | ❌ | ❌ | ✅ (ses dossiers) |
+| Lire ses pièces envoyées et leur suivi (acceptée, refusée, motif) | ❌ | ❌ | ❌ | ❌ | ✅ (ses dossiers) |
+| Consulter les indicateurs du portail (option activée par le cabinet) | ❌ | ❌ | ❌ | ❌ | ✅ (ses dossiers) |
+
+Les trois dernières lignes décrivent la vue du client sur le portail (§19) ; les rôles du cabinet voient les mêmes pièces et leur traitement par leurs propres écrans. La ligne « Déposer ou importer un relevé… » reste réservée aux rôles internes : le client ne fait qu'un dépôt, que le cabinet traite et valide.
 
 Séparation des tâches paramétrable : interdire qu'un utilisateur valide une écriture qu'il a lui-même saisie.
 
