@@ -62,7 +62,7 @@ use compta_core::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use time::Date;
+use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
 use super::{
@@ -70,11 +70,11 @@ use super::{
     controler_compteur, donnee, echeances_effectives, lire_charge, nom_origine, officiel,
     rebatir_avec_references, sans_parametres, texte_decimal, validation, vue_ref,
 };
-use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
 use crate::base::lettrage::automatique::{self as base_auto, NouvellesRegles, ReglesLues};
 use crate::base::lettrage::{self as base, tiers_rattaches, tiers_resolus};
 use crate::base::validation::verrouiller_comptes_et_tiers;
+use crate::base::{IdDossier, TransactionTenant};
 use crate::pieces::interne;
 use crate::serveur::audit::Trace;
 use crate::serveur::erreur::{ErreurApi, MotifConflit, MotifValidation};
@@ -442,7 +442,7 @@ pub(super) async fn verifier_proposition(
 
 /// Début d'une page de groupes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Apres {
+pub(super) enum Apres {
     /// Premier groupe.
     Debut,
     /// Après le groupe de ce tiers résolu (`None` : le groupe sans tiers).
@@ -451,10 +451,30 @@ enum Apres {
 
 /// Page demandée : groupes après `apres`, au plus `limite` ; ou le seul groupe du tiers `tiers`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Page {
+pub(super) struct Page {
     apres: Apres,
     limite: usize,
     tiers: Option<Uuid>,
+}
+
+impl Page {
+    /// Première page, au plus `limite` groupes.
+    pub(super) const fn premiere(limite: usize) -> Self {
+        Self {
+            apres: Apres::Debut,
+            limite,
+            tiers: None,
+        }
+    }
+
+    /// Page qui suit le curseur `suivant` rendu par la page précédente.
+    pub(super) fn apres(suivant: &str, limite: usize) -> Result<Self, ErreurApi> {
+        Ok(Self {
+            apres: Apres::Groupe(curseur(suivant)?),
+            limite,
+            tiers: None,
+        })
+    }
 }
 
 fn curseur(v: &str) -> Result<Option<Uuid>, ErreurApi> {
@@ -904,34 +924,72 @@ struct VueApplication {
     suivant: Option<String>,
 }
 
-/// `POST …/lettrage/comptes/{compte}/application` : inscrit chaque proposition de la page,
-/// origine `automatique`, si le paramètre du dossier l'autorise.
+/// Ce que l'application d'une page a inscrit.
+pub(super) struct Appliquee {
+    pub(super) version_regles: i32,
+    /// Lettrages inscrits.
+    lettrages: Vec<VueLettrageAutomatique>,
+    /// Groupes de la page.
+    pub(super) groupes: usize,
+    /// Propositions écartées : une ligne dans un exercice clos.
+    pub(super) non_rompables: usize,
+    /// Propositions écartées : leur groupe a changé entre le calcul et les verrous.
+    pub(super) perimees: usize,
+    /// Curseur de la page suivante.
+    pub(super) suivant: Option<String>,
+    /// Traces d'audit : chaque lettrage, puis le résumé de la page.
+    pub(super) traces: Vec<Trace>,
+}
+
+impl Appliquee {
+    /// Nombre de lettrages inscrits.
+    pub(super) fn nombre(&self) -> usize {
+        self.lettrages.len()
+    }
+}
+
+/// Circonstances d'une application : celles de la requête (route `…/application`) ou celles du
+/// travailleur (événements, acteur « système », [`super::evenements`]).
+pub(super) struct Circonstances<'a> {
+    pub(super) dossier: IdDossier,
+    pub(super) tenue: DeviseTenue,
+    /// Jour du dossier (date des lettrages).
+    pub(super) date: Date,
+    /// Instant de l'opération.
+    pub(super) instant: OffsetDateTime,
+    pub(super) reglages: &'a ReglagesLettrage,
+}
+
+/// Applique **une page** de propositions du compte, origine `automatique`, si le paramètre du
+/// dossier l'autorise (409 `lettrage_automatique_desactive` sinon). Commun à la route et aux
+/// événements : mêmes règles, mêmes verrous (ADR 0032 point 8), mêmes gardes (exercices clos
+/// exclus, groupe revalidé sous les verrous). L'audit n'est pas inscrit ici : l'appelant inscrit
+/// les [`Appliquee::traces`] avec son acteur.
 #[allow(clippy::too_many_lines)]
-pub(super) async fn appliquer(
+pub(super) async fn appliquer_page(
     tx: &mut TransactionTenant,
-    dossier: &DossierAutorise,
-    requete: &Requete<'_>,
-) -> Result<Resultat, ErreurApi> {
-    sans_parametres(requete)?;
-    let c: CorpsApplication = if requete.corps.is_empty() {
-        CorpsApplication::default()
-    } else {
-        super::corps(requete.corps)?
-    };
-    let mut p = page_du_corps(&c)?;
-    let (compte_id, numero) = compte_du_chemin(tx, requete).await?;
-    let tenue = dossier.contexte().tenue()?;
-    let reglages = requete.lettrage;
+    c: &Circonstances<'_>,
+    compte_id: Uuid,
+    numero: &NumeroCompte,
+    p: Page,
+) -> Result<Appliquee, ErreurApi> {
+    let Circonstances {
+        dossier,
+        tenue,
+        date,
+        instant,
+        reglages,
+    } = *c;
+    let mut p = p;
     let regles = regles_du_dossier(tx).await?;
     if !regles.application_automatique {
         return Err(conflit(MotifConflit::LettrageAutomatiqueDesactive));
     }
     p.limite = regles.groupes_par_page(p.limite, reglages);
-    let date = super::jour_du_dossier(dossier, requete)?;
 
     // 1. Calcul **avant** les verrous (lecture seule) : le budget de la page n'est jamais
     // dépensé sous un verrou.
-    let calcul = calculer_page(tx, tenue, &numero, compte_id, p, &regles, date, reglages).await?;
+    let calcul = calculer_page(tx, tenue, numero, compte_id, p, &regles, date, reglages).await?;
     let avant = empreinte(&calcul.charge, &calcul.echeances)?;
     let clos = base_auto::exercices_clos(tx).await?;
 
@@ -967,7 +1025,7 @@ pub(super) async fn appliquer(
     let (mut charge, echeances) = charger_lignes(
         tx,
         tenue,
-        &numero,
+        numero,
         compte_id,
         &bruts,
         sel.groupes.contains_key(&None),
@@ -981,7 +1039,6 @@ pub(super) async fn appliquer(
     // 4. Chaque proposition dont le groupe est inchangé (mêmes lignes ouvertes, résiduels et
     // échéances : même calcul) est inscrite par la fonction du lettrage manuel ; celles qui
     // touchent un exercice clos restent à valider à la main.
-    let instant = requete.horloge.maintenant();
     let (mut lettrages, mut traces) = (Vec::new(), Vec::new());
     let (mut non_rompables, mut perimees) = (0, 0);
     for x in regles.retenues(&calcul.propositions) {
@@ -1024,7 +1081,7 @@ pub(super) async fn appliquer(
     }
     // Trace de l'application elle-même (même vide) : déclencheur, page et nombre de lettrages.
     let mut resume = Trace::new(
-        PorteeAudit::Dossier(dossier.id()),
+        PorteeAudit::Dossier(dossier),
         "lettrage_application",
         compte_id,
     );
@@ -1042,22 +1099,56 @@ pub(super) async fn appliquer(
         .push(("non_rompables", non_rompables.to_string()));
     resume.donnees.push(("perimees", perimees.to_string()));
     traces.push(resume);
+    Ok(Appliquee {
+        version_regles: regles.version,
+        lettrages,
+        groupes: sel.groupes.len(),
+        non_rompables,
+        perimees,
+        suivant: calcul.sel.suivant.clone(),
+        traces,
+    })
+}
+
+/// `POST …/lettrage/comptes/{compte}/application` : inscrit chaque proposition de la page,
+/// origine `automatique`, si le paramètre du dossier l'autorise.
+pub(super) async fn appliquer(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    sans_parametres(requete)?;
+    let c: CorpsApplication = if requete.corps.is_empty() {
+        CorpsApplication::default()
+    } else {
+        super::corps(requete.corps)?
+    };
+    let p = page_du_corps(&c)?;
+    let (compte_id, numero) = compte_du_chemin(tx, requete).await?;
+    let circonstances = Circonstances {
+        dossier: dossier.id(),
+        tenue: dossier.contexte().tenue()?,
+        date: super::jour_du_dossier(dossier, requete)?,
+        instant: requete.horloge.maintenant(),
+        reglages: requete.lettrage,
+    };
+    let a = appliquer_page(tx, &circonstances, compte_id, &numero, p).await?;
     let vue = VueApplication {
         compte: VueReferenceCompte {
             id: compte_id.to_string(),
             numero: numero.to_string(),
         },
-        version_regles: regles.version,
-        date: interne::date(date),
+        version_regles: a.version_regles,
+        date: interne::date(circonstances.date),
         origine: nom_origine(Origine::Automatique),
-        lettrages,
-        non_rompables,
-        perimees,
-        suivant: calcul.sel.suivant.clone(),
+        lettrages: a.lettrages,
+        non_rompables: a.non_rompables,
+        perimees: a.perimees,
+        suivant: a.suivant,
     };
     Ok(Resultat {
         reponse: (StatusCode::OK, Json(vue)).into_response(),
-        traces,
+        traces: a.traces,
     })
 }
 

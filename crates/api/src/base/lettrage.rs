@@ -26,6 +26,21 @@ fn contexte(tx: &TransactionTenant) -> Result<(Uuid, Uuid), ErreurBase> {
     Ok((tx.contexte().id_cabinet().uuid(), dossier.uuid()))
 }
 
+/// Le compte `numero` est-il **lettrable** selon les données de `syscohada` (marque `lettrable`,
+/// jamais un numéro dans le code : règle absolue 9) ? Un numéro illisible ne l'est pas.
+///
+/// # Errors
+/// Référentiel officiel embarqué illisible.
+pub fn compte_lettrable(numero: &str) -> Result<bool, ErreurBase> {
+    static REFERENTIEL: std::sync::OnceLock<Option<syscohada::Referentiel>> =
+        std::sync::OnceLock::new();
+    let referentiel = REFERENTIEL
+        .get_or_init(|| syscohada::Referentiel::officiel().ok())
+        .as_ref()
+        .ok_or(ErreurBase::Donnee("référentiel officiel illisible"))?;
+    Ok(compta_core::NumeroCompte::parse(numero).is_ok_and(|n| referentiel.est_lettrable(&n)))
+}
+
 /// Référence d'une ligne d'écriture validée : (écriture, position à partir de 1).
 pub type RefLigne = (Uuid, i16);
 

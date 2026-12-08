@@ -293,6 +293,42 @@ pub async fn planifier_surveillance(tx: &mut TransactionTenant) -> Result<bool, 
     Ok(n == 1)
 }
 
+/// Planifie le passage de l'**application automatique du lettrage** sur le dossier du contexte
+/// (ADR 0034, amendement du 2026-12-08), due tout de suite, dans la transaction de l'événement
+/// qui la motive (fin d'un import de relevé, validation d'une écriture touchant un compte
+/// lettrable). Rien n'est ajouté (`false`) si le paramètre du dossier n'autorise pas
+/// l'application automatique (dernière version de `regle_lettrage`, désactivé par défaut) ou si
+/// une tâche est déjà **en attente** pour ce dossier (index unique de `0596` ; une tâche en cours
+/// n'empêche pas d'en planifier une autre). Aucun parcours des dossiers (ADR 0022 point 3).
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn planifier_lettrage_automatique(
+    tx: &mut TransactionTenant,
+) -> Result<bool, ErreurBase> {
+    let dossier = tx
+        .contexte()
+        .id_dossier()
+        .ok_or(ErreurBase::Donnee("lettrage automatique hors d'un dossier"))?;
+    let cabinet = tx.contexte().id_cabinet();
+    let n = sqlx::query!(
+        "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, etat, cree_le, \
+                            prochaine_tentative) \
+         SELECT $1, 'lettrage', 'evenement', $2::uuid, $3::uuid, 'en_attente', now(), now() \
+         WHERE COALESCE((SELECT r.application_automatique FROM regle_lettrage r \
+                          WHERE r.cabinet_id = $2 AND r.dossier_id = $3 \
+                          ORDER BY r.version DESC LIMIT 1), false) \
+         ON CONFLICT DO NOTHING",
+        Uuid::new_v4(),
+        cabinet.uuid(),
+        dossier.uuid(),
+    )
+    .execute(tx.connexion())
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+
 /// **Amorçage** de la surveillance du dossier du contexte, à la lecture du dossier par un membre
 /// autorisé : planifiée tout de suite si aucune surveillance n'est en cours et si aucune n'a été
 /// créée ni terminée depuis `intervalle`. Couvre les dossiers existants sans validation récente,
@@ -539,7 +575,8 @@ pub struct TachePrise {
     pub prise: Uuid,
 }
 
-/// Surveillance d'un dossier prise par le travailleur.
+/// Surveillance d'un dossier, ou passage de lettrage automatique d'un dossier, pris par le
+/// travailleur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurveillancePrise {
     /// Identifiant de la tâche.
@@ -553,6 +590,25 @@ pub struct SurveillancePrise {
     pub tentatives: i32,
     /// Jeton de cette prise : lui seul termine ou reporte la tâche.
     pub prise: Uuid,
+}
+
+/// Passage de lettrage automatique d'un dossier pris par le travailleur.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LettragePris {
+    /// Identifiant de la tâche.
+    pub id: Uuid,
+    /// Cabinet visé.
+    pub cabinet: Uuid,
+    /// Dossier visé.
+    pub dossier: Uuid,
+    /// Échecs consécutifs déjà subis (cette prise non comprise).
+    pub tentatives: i32,
+    /// Jeton de cette prise : lui seul termine ou reporte la tâche.
+    pub prise: Uuid,
+    /// Reprise d'un passage arrêté (sinon : passage depuis le début, déclenché par un événement).
+    pub reprise: bool,
+    /// Curseur d'une reprise : compte et, s'il y en a un, groupe après lequel reprendre.
+    pub curseur: Option<(Uuid, Option<String>)>,
 }
 
 /// Transaction du travailleur de la file : contexte `sigma.travail = 'file'`, aucun cabinet.
@@ -820,6 +876,143 @@ impl TransactionTravailleur {
             .collect())
     }
 
+    /// Prend au plus `limite` passages d'**application automatique du lettrage** échus (nature
+    /// `lettrage`, ADR 0034 amendé le 2026-12-08), comme [`Self::prendre_surveillances`] : bail,
+    /// jeton de prise, `SKIP LOCKED`, une tâche par dossier ; avec le sujet et le curseur d'une
+    /// reprise.
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL ou ligne incohérente.
+    pub async fn prendre_lettrages(
+        &mut self,
+        maintenant: OffsetDateTime,
+        bail: time::Duration,
+        limite: i64,
+    ) -> Result<Vec<LettragePris>, ErreurBase> {
+        let jusqua = maintenant + bail;
+        let prise = Uuid::new_v4();
+        let lignes = sqlx::query!(
+            "WITH choisies AS MATERIALIZED ( \
+                 SELECT id FROM tache \
+                 WHERE nature = 'lettrage' \
+                   AND ((etat = 'en_attente' AND prochaine_tentative <= GREATEST($1::timestamptz, now())) \
+                        OR (etat = 'en_cours' AND reserve_jusqua <= $1)) \
+                 ORDER BY prochaine_tentative, id LIMIT $3 FOR UPDATE SKIP LOCKED) \
+             UPDATE tache SET etat = 'en_cours', reserve_jusqua = $2, prise = $4, \
+                              tentatives = tache.tentatives + 1 \
+             FROM choisies WHERE tache.id = choisies.id \
+             RETURNING tache.id, tache.cabinet_cible, tache.dossier_cible AS \"dossier_cible!\", \
+                       tache.tentatives - 1 AS \"avant!\", tache.sujet, \
+                       tache.curseur_compte, tache.curseur_apres",
+            maintenant,
+            jusqua,
+            limite,
+            prise,
+        )
+        .fetch_all(self.connexion())
+        .await?;
+        Ok(lignes
+            .into_iter()
+            .map(|l| LettragePris {
+                id: l.id,
+                cabinet: l.cabinet_cible,
+                dossier: l.dossier_cible,
+                tentatives: l.avant,
+                prise,
+                reprise: l.sujet == "reprise",
+                curseur: l.curseur_compte.map(|c| (c, l.curseur_apres)),
+            })
+            .collect())
+    }
+
+    /// Termine un passage de lettrage **arrêté faute de pages** et planifie sa **reprise** à
+    /// partir de `curseur` (compte, groupe), dans la même transaction. Sans effet (`false`) si la
+    /// prise n'est plus celle de l'appelant. Si une reprise existe déjà pour ce dossier, **en
+    /// attente ou en cours**, elle est gardée et aucune n'est ajoutée : une reprise en cours est
+    /// plus avancée que ce passage (qui part du début), et une seconde, au curseur plus en arrière,
+    /// ferait repartir la première en arrière à sa fusion (la queue n'avancerait jamais).
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL.
+    pub async fn terminer_et_reprendre(
+        &mut self,
+        pris: &LettragePris,
+        curseur: (Uuid, Option<&str>),
+        maintenant: OffsetDateTime,
+    ) -> Result<bool, ErreurBase> {
+        if !self
+            .terminer(pris.id, pris.prise, "partielle", maintenant)
+            .await?
+        {
+            return Ok(false);
+        }
+        sqlx::query!(
+            "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, etat, cree_le, \
+                                prochaine_tentative, curseur_compte, curseur_apres) \
+             SELECT $1, 'lettrage', 'reprise', $2::uuid, $3::uuid, 'en_attente', $4, $4, $5, $6 \
+             WHERE NOT EXISTS ( \
+                 SELECT 1 FROM tache r \
+                 WHERE r.nature = 'lettrage' AND r.sujet = 'reprise' AND r.etat <> 'terminee' \
+                   AND r.cabinet_cible = $2 AND r.dossier_cible = $3) \
+             ON CONFLICT DO NOTHING",
+            Uuid::new_v4(),
+            pris.cabinet,
+            pris.dossier,
+            maintenant,
+            curseur.0,
+            curseur.1,
+        )
+        .execute(self.connexion())
+        .await?;
+        Ok(true)
+    }
+
+    /// Remet une **reprise** de lettrage arrêtée faute de pages en attente, au `curseur` suivant,
+    /// compteur d'échecs remis à zéro. Si une reprise attend déjà pour ce dossier (planifiée par
+    /// un passage d'événement pendant celui-ci), les deux se **fusionnent** : celle-ci se termine
+    /// (`fusionnee`) et l'autre, qui reprend le parcours, suffit. Sans effet (`false`) si la prise
+    /// n'est plus celle de l'appelant.
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL.
+    pub async fn replanifier_reprise(
+        &mut self,
+        pris: &LettragePris,
+        curseur: (Uuid, Option<&str>),
+        maintenant: OffsetDateTime,
+    ) -> Result<bool, ErreurBase> {
+        let existe = sqlx::query_scalar!(
+            "SELECT EXISTS (SELECT 1 FROM tache a \
+                            WHERE a.nature = 'lettrage' AND a.sujet = 'reprise' \
+                              AND a.etat = 'en_attente' AND a.cabinet_cible = $1 \
+                              AND a.dossier_cible = $2) AS \"existe!\"",
+            pris.cabinet,
+            pris.dossier,
+        )
+        .fetch_one(self.connexion())
+        .await?;
+        if existe {
+            return self
+                .terminer(pris.id, pris.prise, "fusionnee", maintenant)
+                .await;
+        }
+        Ok(sqlx::query!(
+            "UPDATE tache SET etat = 'en_attente', prochaine_tentative = $3, tentatives = 0, \
+                              reserve_jusqua = NULL, prise = NULL, derniere_issue = 'partielle', \
+                              curseur_compte = $4, curseur_apres = $5 \
+             WHERE id = $1 AND nature = 'lettrage' AND etat = 'en_cours' AND prise = $2",
+            pris.id,
+            pris.prise,
+            maintenant,
+            curseur.0,
+            curseur.1,
+        )
+        .execute(self.connexion())
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
     /// Remet une surveillance **aboutie** en attente jusqu'à `prochaine`, compteur d'échecs remis
     /// à zéro (les tentatives d'une surveillance comptent ses échecs consécutifs). Sans effet
     /// (`false`) si la prise n'est plus celle de l'appelant.
@@ -978,7 +1171,8 @@ impl TransactionTravailleur {
             "UPDATE tache a SET cree_le = LEAST(a.cree_le, t.cree_le) \
              FROM tache t \
              WHERE t.id = $1 AND t.etat = 'en_cours' AND t.prise = $2 \
-               AND a.nature = 'horodatage' AND a.etat = 'en_attente' \
+               AND a.nature = t.nature AND a.nature IN ('horodatage', 'lettrage') \
+               AND a.etat = 'en_attente' \
                AND a.cabinet_cible = t.cabinet_cible AND a.dossier_cible = t.dossier_cible \
                AND a.sujet = t.sujet",
             id,
@@ -1071,15 +1265,15 @@ impl TransactionTravailleur {
         .await?)
     }
 
-    /// Supprime les tâches d'horodatage, d'envoi de courriel, de notification et de surveillance
-    /// terminées avant `avant`. Rend leur nombre.
+    /// Supprime les tâches d'horodatage, d'envoi de courriel, de notification, de surveillance et
+    /// de lettrage terminées avant `avant`. Rend leur nombre.
     ///
     /// # Errors
     /// Erreur de PostgreSQL.
     pub async fn purger(&mut self, avant: OffsetDateTime) -> Result<u64, ErreurBase> {
         Ok(sqlx::query!(
             "DELETE FROM tache WHERE nature IN ('horodatage', 'courriel', 'notification', \
-                                                'surveillance') \
+                                                'surveillance', 'lettrage') \
                                  AND etat = 'terminee' AND termine_le < $1",
             avant,
         )

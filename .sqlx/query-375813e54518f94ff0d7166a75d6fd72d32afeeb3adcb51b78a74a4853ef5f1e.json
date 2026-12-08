@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, etat, cree_le, prochaine_tentative) SELECT $1, 'lettrage', 'evenement', $2::uuid, $3::uuid, 'en_attente', now(), now() WHERE COALESCE((SELECT r.application_automatique FROM regle_lettrage r WHERE r.cabinet_id = $2 AND r.dossier_id = $3 ORDER BY r.version DESC LIMIT 1), false) ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "375813e54518f94ff0d7166a75d6fd72d32afeeb3adcb51b78a74a4853ef5f1e"
+}

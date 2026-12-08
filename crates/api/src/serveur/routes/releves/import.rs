@@ -956,6 +956,13 @@ pub(super) async fn importer(
         });
     }
 
+    // Événement « fin d'un import de relevé » (ADR 0034, amendement du 2026-12-08) : des lignes
+    // nouvelles ont été inscrites ; le passage de l'application automatique du lettrage est
+    // planifié dans cette transaction (si le paramètre du dossier l'autorise).
+    if nouvelles > 0 {
+        crate::base::taches::planifier_lettrage_automatique(tx).await?;
+    }
+
     let import = base::lire_import(tx, id).await?.ok_or_else(donnee)?;
     let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "releve_import", id);
     let mut champ = |nom: &'static str, v: String| trace.champs.push((nom, None, Some(v)));

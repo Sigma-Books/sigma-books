@@ -50,6 +50,7 @@
 //! lettre, rang, origine, nombres de liens et de lignes ; jamais un montant, un libellé ni le motif.
 
 mod automatique;
+pub mod evenements;
 
 pub use automatique::ReglagesLettrage;
 
@@ -72,7 +73,6 @@ use uuid::Uuid;
 
 use super::brouillard::validation::ligne_depuis_stockee;
 use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, Route};
-use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
 use crate::base::brouillard::LigneStockee;
 use crate::base::echeancier::LigneTiersValidee;
@@ -81,6 +81,7 @@ use crate::base::lettrage::{
 };
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
 use crate::base::validation::{verrouiller_calendrier, verrouiller_comptes_et_tiers};
+use crate::base::{IdDossier, TransactionTenant};
 use crate::pieces::interne;
 use crate::serveur::audit::Trace;
 use crate::serveur::erreur::{CategorieErreur, ErreurApi, MotifConflit, MotifValidation};
@@ -933,7 +934,7 @@ struct Inscription {
 #[allow(clippy::too_many_arguments)]
 async fn inscrire(
     tx: &mut TransactionTenant,
-    dossier: &DossierAutorise,
+    dossier: IdDossier,
     charge: &mut Charge,
     compteur: &mut Compteur,
     compte_id: Uuid,
@@ -996,7 +997,7 @@ async fn inscrire(
     };
     base::avancer_compteur(tx, compte_id, compteur).await?;
 
-    let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "lettrage", id);
+    let mut trace = Trace::new(PorteeAudit::Dossier(dossier), "lettrage", id);
     trace.donnees.push(("compte", compte_id.to_string()));
     trace.donnees.push(("lettre", lettre_texte));
     trace.donnees.push(("rang", rang.to_string()));
@@ -1096,7 +1097,7 @@ async fn lettrer(
     // 4. Inscription commune.
     let inscrit = inscrire(
         tx,
-        dossier,
+        dossier.id(),
         &mut charge,
         &mut compteur,
         compte_id,
