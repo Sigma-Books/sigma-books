@@ -213,6 +213,85 @@ async fn une_echeance_non_echue_ou_dans_le_delai_de_grace_n_alerte_pas() {
     );
 }
 
+/// Une ligne de tiers validée et non lettrée sur `compte`, au `sens` donné, d'échéance `echeance`.
+async fn ligne_echue(b: &Banc, compte: &str, sens: &str, echeance: time::Date) {
+    let id = Uuid::new_v4();
+    let rang: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(max(rang), 0) + 1 FROM ecriture_validee WHERE dossier_id = $1",
+    )
+    .bind(b.c.dossier.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    commun::echeancier::inserer_ecriture_validee(
+        &b.env.admin,
+        (b.c.cabinet, b.c.dossier, b.c.administrateur),
+        id,
+        &[(compte, sens, Some(b.f.tiers))],
+        rang,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO echeance_ligne (cabinet_id, dossier_id, ecriture_id, position, \
+         date_echeance) VALUES ($1, $2, $3, 1, $4)",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(id)
+    .bind(echeance)
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+}
+
+/// Écart N5 du tableau `docs/lots/L3-decisions-sources.md` : un règlement non lettré (crédit
+/// d'un compte client, débit d'un compte fournisseur) n'est pas une échéance en retard ; seule
+/// une ligne au sens normal de son compte (créance au débit, dette au crédit) l'est. Tryton ne
+/// relance que `debit > 0` ou `credit < 0` (`account_dunning/dunning.py:229-233`) ; Odoo ne
+/// classe que les échéances d'une facture (`display_type == 'payment_term'`,
+/// `account/models/account_move_line.py:3395`).
+#[tokio::test]
+async fn un_reglement_non_lettre_n_est_pas_une_echeance_en_retard() {
+    let _verrou = FILE.lock().await;
+    let b = banc().await;
+    vider_la_file(&b.env.admin).await;
+    let c = commun::referentiel::comptes();
+    let sens = |numero: &str| {
+        let numero = numero.to_owned();
+        let admin = b.env.admin.clone();
+        let dossier = b.c.dossier.uuid();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT sens FROM compte WHERE dossier_id = $1 AND numero = $2",
+            )
+            .bind(dossier)
+            .bind(numero)
+            .fetch_one(&admin)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(sens(c.collectif.as_str()).await, "debiteur");
+    assert_eq!(sens(c.fournisseur.as_str()).await, "crediteur");
+    ligne_echue(&b, c.collectif.as_str(), "credit", jour(-10)).await;
+    ligne_echue(&b, c.fournisseur.as_str(), "debit", jour(-10)).await;
+    assert!(
+        !constat(&b, b.c.dossier)
+            .await
+            .presents
+            .contains(&S::EcheanceEnRetard),
+        "un règlement non lettré n'est pas une échéance en retard"
+    );
+    // Dette échue envers un fournisseur (crédit de son compte) : en retard.
+    ligne_echue(&b, c.fournisseur.as_str(), "credit", jour(-10)).await;
+    assert!(
+        constat(&b, b.c.dossier)
+            .await
+            .presents
+            .contains(&S::EcheanceEnRetard)
+    );
+}
+
 #[tokio::test]
 async fn le_constat_d_un_dossier_ignore_les_autres_dossiers_et_cabinets() {
     let _verrou = FILE.lock().await;
