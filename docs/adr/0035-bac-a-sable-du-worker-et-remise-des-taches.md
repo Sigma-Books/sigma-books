@@ -9,7 +9,7 @@ Le lot L4 (`docs/lots/L4.md`) fait lire par le serveur des fichiers **hostiles**
 **Ce que font les moteurs de référence (lecture du 2026-12-08).** Aucun ne confine la lecture d'un fichier :
 - Tryton lit le PDF **dans le processus du serveur** (`pypdf`, `modules/document_incoming/document.py:8`, `:325-352`).
 - Odoo lit les fichiers joints d'un PDF **dans le processus** et **avale** les erreurs (`addons/account/models/account_document_import_mixin.py:108-123` : tout échec rend une liste vide, sans conséquence visible).
-- Dolibarr lance l'antivirus par une **ligne de commande exécutée par un shell**, protégée par `escapeshellarg` et un filtrage de caractères mais **non confinée** (`htdocs/core/class/antivir.class.php:133-165`) ; il **borne** pourtant la récursion (5), le nombre de fichiers (1 000), le ratio de compression (200) et la taille (10 Mio) (`:137-141`) : ces notions de bornes sont reprises, pas la méthode.
+- Dolibarr lance l'antivirus par une **ligne de commande exécutée par un shell**, protégée par `escapeshellarg` et un filtrage de caractères mais **non confinée** (`htdocs/core/class/antivir.class.php:133-165`) ; il **borne** pourtant la récursion (5), le nombre de fichiers (1 000), le ratio de compression (200) et la taille (10 Mio) (`:137-141`), **injectées dans la ligne seulement si** le réglage `MAIN_ANTIVIRUS_PARAM` contient les marqueurs `%maxreclevel`, etc. (`:144-151`) : ces notions de bornes sont reprises, pas la méthode.
 - Aucun moteur ne confine ni ne borne en temps, mémoire ou sortie : **choix Sigma**, fondé sur les Fondations §3.3 et §3.8 et le modèle de menaces.
 
 ## Décision
