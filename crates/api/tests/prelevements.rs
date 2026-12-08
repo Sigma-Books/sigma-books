@@ -1048,3 +1048,129 @@ async fn un_autre_pays_s_applique_par_l_api_sans_toucher_au_code() {
         ]
     );
 }
+
+/// Résidu R23 de la PR 19 : sans libellé de règle, le brouillon proposé prend le libellé de la
+/// ligne de paiement ; ni ce libellé ni un libellé retouché ensuite n'entrent dans l'audit (ADR 0034
+/// point 11) : création, modification et suppression citent la ligne de paiement par son
+/// identifiant interne (branche `proposition_prelevement_ligne`, nature `paiement`).
+#[tokio::test]
+async fn le_libelle_d_un_brouillon_de_prelevement_n_entre_jamais_dans_l_audit() {
+    let banc_de_test = banc().await;
+    let b = &banc_de_test;
+    let (import, l) = importer(b, &releve_mobile("audit")).await;
+    let r = poster(
+        b,
+        b.valideur,
+        "/releves/regles",
+        &format!(
+            r#"{{"nom":"Paiements marchands","rang":1,"regle":{{"sens":"entree",
+               "libelle":{{"mode":"contient","valeur":"paiement marchand"}},
+               "effet":{{"compte":"{}"}}}}}}"#,
+            compte_contrepartie()
+        ),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let regle = r.json()["id"].as_str().unwrap().to_owned();
+    let charge = sous_compte(b, "CHG").await;
+    let r = parametrer(
+        b,
+        &regle,
+        &format!(r#"{{"prelevements":[{{"code":"{MARCHAND}","role":"charge_prelevement"}}]}}"#),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let r = poster(
+        b,
+        b.valideur,
+        "/prelevements/comptes",
+        &corps_designation("charge_prelevement", &charge),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let r = proposer(
+        b,
+        &import,
+        &json!({"operations": [
+            {"paiement": l[0], "prelevements": [{"code": MARCHAND, "ligne": l[1]}]},
+            {"paiement": l[3], "prelevements": [{"code": MARCHAND, "ligne": l[4]}]},
+        ]})
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let brouillons: Vec<String> = r.json()["propositions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["brouillon"].as_str().unwrap().to_owned())
+        .collect();
+    let chemin = |id: &str, suite: &str| format!("{}/brouillard/{id}{suite}", racine(b));
+    let lu = lire(&b.routeur, &chemin(&brouillons[0], ""), Some(b.valideur))
+        .await
+        .json();
+    assert!(
+        lu["libelle"]
+            .as_str()
+            .unwrap()
+            .contains("PAIEMENT MARCHAND"),
+        "{lu}"
+    );
+    // Libellé retouché : il garde le texte de la ligne.
+    let lignes: Vec<Value> = lu["lignes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| json!({"compte": x["compte"], "sens": x["sens"], "montant": x["montant"]}))
+        .collect();
+    let corps = json!({"version": lu["version"], "journal": lu["journal"], "date": lu["date"],
+                       "libelle": "PAIEMENT MARCHAND client A - justifié", "lignes": lignes});
+    let r = envoyer(
+        &b.routeur,
+        &chemin(&brouillons[0], "/modification"),
+        Some(b.c.collaborateur),
+        &corps.to_string(),
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let version = lire(&b.routeur, &chemin(&brouillons[1], ""), Some(b.valideur))
+        .await
+        .json()["version"]
+        .clone();
+    let r = envoyer(
+        &b.routeur,
+        &chemin(&brouillons[1], "/suppression"),
+        Some(b.c.collaborateur),
+        &json!({ "version": version }).to_string(),
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+
+    let entrees: Vec<String> =
+        sqlx::query_scalar("SELECT contenu FROM audit_dossier WHERE dossier_id = $1 ORDER BY rang")
+            .bind(b.c.dossier.uuid())
+            .fetch_all(&b.env.admin)
+            .await
+            .unwrap();
+    for e in &entrees {
+        verifier_sans_valeur_metier(e, &["PAIEMENT MARCHAND", "PRELEVEMENT client"], &[]);
+    }
+    for (operation, brouillon, ligne) in [
+        ("creation", &brouillons[0], &l[0]),
+        ("modification", &brouillons[0], &l[0]),
+        ("creation", &brouillons[1], &l[3]),
+        ("suppression", &brouillons[1], &l[3]),
+    ] {
+        assert!(
+            entrees.iter().any(
+                |e| e.contains(&format!("ressource=brouillon:{brouillon}\n"))
+                    && e.contains(&format!("donnee=operation\nvaleur={operation}\n"))
+                    && e.contains("donnee=libelle_reference\nvaleur=ligne_releve\n")
+                    && e.contains(&format!("ligne_releve:{ligne}"))
+            ),
+            "{operation} {brouillon} : la trace ne cite pas la ligne de paiement"
+        );
+    }
+}

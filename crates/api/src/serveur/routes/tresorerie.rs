@@ -1159,8 +1159,15 @@ async fn arreter(
         None => None,
         Some((_, numero)) => {
             let octets = corps_ecart(&caisse, date, &ecart, numero);
-            match super::brouillard::proposer(tx, dossier, &octets, requete.registre_fiscal()?)
-                .await
+            // Libellé de l'arrêté, jamais celui d'un relevé.
+            match super::brouillard::proposer(
+                tx,
+                dossier,
+                &octets,
+                requete.registre_fiscal()?,
+                &super::brouillard::LignesDeReleve::new(),
+            )
+            .await
             {
                 Ok((id, version, t)) => {
                     traces.extend(t);

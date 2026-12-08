@@ -23,7 +23,8 @@
 //!   dédoublonne que si le format fournit un `unique_import_id` (unicité globale,
 //!   `account_statement_import_base/models/account_bank_statement_line.py:16-19`) et **ajoute le
 //!   montant des lignes ignorées au solde de début** (`:337-338`) ; Sigma garde les soldes du
-//!   fichier entier (contrôlés sur toutes ses lignes) et n'ajuste rien.
+//!   fichier entier (contrôlés sur toutes ses lignes) et n'ajuste pas ceux qu'il inscrit ; seule
+//!   la comparaison au relevé précédent part des lignes nouvelles ([`debut_des_lignes_nouvelles`]).
 //! - **Rien de nouveau** : 409 `releve_deja_importe`, comme l'erreur d'OCA quand aucune ligne
 //!   n'est créée (`:36-40` : conséquence de « toutes les lignes en doublon », OCA n'ayant aucune
 //!   empreinte de fichier). Le refus **en bloc** d'un fichier identique à l'octet déjà importé
@@ -45,10 +46,14 @@
 //! Sigma n'ayant pas d'étape de validation du relevé, le contrôle s'exerce à l'import. Odoo et
 //! OCA divergent : Odoo n'a qu'un indicateur calculé (`_compute_is_complete`,
 //! `account_bank_statement.py:190-194`), OCA ajuste le solde de début. L'ADR ne prévoit aucune
-//! confirmation qui forcerait l'import. La rupture avec le relevé précédent du compte (solde de
-//! début ≠ solde de fin du dernier import antérieur) est un **avertissement**
-//! (`releve_rupture_solde`) ; Odoo compare au relevé précédent par l'indice de sa première ligne
-//! (`first_line_index`, `:228-240`), Sigma par la date de la dernière opération.
+//! confirmation qui forcerait l'import. La rupture avec le relevé précédent du compte est un
+//! **avertissement** (`releve_rupture_solde`) : le solde de début des **lignes nouvelles** (début
+//! du fichier plus les doublons ignorés en tête, comme OCA ajuste le solde de début, `:338`) diffère
+//! du solde de fin du dernier import dont les opérations s'arrêtent au plus tard à la date de la
+//! première ligne nouvelle (précision du 2026-12-07 de l'ADR 0034 : un extrait qui recouvre la fin
+//! du précédent ne signale plus de rupture à tort) ; Odoo compare au relevé précédent par l'indice
+//! de sa première ligne (`first_line_index`, `:228-240`), Sigma par la date de la dernière
+//! opération.
 //!
 //! **Sens du fichier** (précision du 2026-11-29 de l'ADR 0034 ; règle exacte :
 //! [`controler_soldes`]) : déduit des soldes lus quand un seul ordre les suit ; quand les deux les
@@ -121,6 +126,8 @@ pub(super) struct Soldes {
     pub(super) debut: Decimal,
     pub(super) fin: Decimal,
     pub(super) source: &'static str,
+    /// Le fichier est dans l'ordre chronologique inverse (première ligne : la plus récente).
+    pub(super) inverse: bool,
 }
 
 /// Rang (dans l'ordre du fichier, à partir de 0) de la première ligne dont le solde ne suit pas
@@ -190,8 +197,8 @@ pub(super) fn controler_soldes(
     if let Some(soldes) = lus.filter(|s| !s.is_empty()) {
         let n = soldes.len();
         // Lecture chronologique : la première ligne est la plus ancienne ; inverse : la dernière.
-        let chronologique = (soldes[0].checked_sub(montants[0]), soldes[n - 1]);
-        let inverse = (soldes[n - 1].checked_sub(montants[n - 1]), soldes[0]);
+        let chronologique = (soldes[0].checked_sub(montants[0]), soldes[n - 1], false);
+        let inverse = (soldes[n - 1].checked_sub(montants[n - 1]), soldes[0], true);
         let lecture = match (
             premiere_rupture(&soldes, &montants, false),
             premiere_rupture(&soldes, &montants, true),
@@ -200,18 +207,28 @@ pub(super) fn controler_soldes(
             (Some(_), None) => Some(inverse),
             // L'ordre qui va le plus loin désigne la ligne fautive.
             (Some(a), Some(b)) => return Err(Some(a.max(b))),
-            (None, None) if chronologique == inverse => Some(chronologique),
+            (None, None) if (chronologique.0, chronologique.1) == (inverse.0, inverse.1) => {
+                // Mêmes soldes dans les deux lectures : le sens des dates, s'il existe, ordonne
+                // les lignes (rien ne change aux soldes).
+                let dates: Vec<time::Date> = mouvements.iter().map(|m| m.date).collect();
+                Some(if sens_des_dates(&dates) == Some(true) {
+                    inverse
+                } else {
+                    chronologique
+                })
+            }
             (None, None) => {
                 let dates: Vec<time::Date> = mouvements.iter().map(|m| m.date).collect();
                 sens_des_dates(&dates).map(|inv| if inv { inverse } else { chronologique })
             }
         };
         match lecture {
-            Some((debut, fin)) => {
+            Some((debut, fin, inverse)) => {
                 retenus = Some(Soldes {
                     debut: debut.ok_or(None)?,
                     fin,
                     source: "lus",
+                    inverse,
                 });
             }
             None => ambigus = true,
@@ -225,10 +242,13 @@ pub(super) fn controler_soldes(
         if somme != fin {
             return Err(None);
         }
+        // Ordre des lignes : celui des dates s'il est monotone, sinon celui du fichier.
+        let dates: Vec<time::Date> = mouvements.iter().map(|m| m.date).collect();
         retenus = Some(Soldes {
             debut,
             fin,
             source: "declares",
+            inverse: sens_des_dates(&dates) == Some(true),
         });
         ambigus = false;
     }
@@ -236,6 +256,41 @@ pub(super) fn controler_soldes(
         soldes: retenus,
         ambigus,
     })
+}
+
+/// Solde de début **des lignes nouvelles** d'un relevé qui recouvre des lignes déjà importées :
+/// le solde de début du fichier plus les montants des lignes ignorées en doublon qui précèdent,
+/// dans l'ordre chronologique, la première ligne importée (nouvelle ou confirmée distincte). Rend
+/// ce solde et l'indice (dans l'ordre du fichier) de cette première ligne ; `None` si aucune ligne
+/// n'est importée ou en cas de dépassement de capacité.
+///
+/// Sert à comparer le relevé au précédent (avertissement `releve_rupture_solde`) : un extrait qui
+/// recouvre la fin du précédent commence avant elle ; seul ce qu'il **ajoute** se compare. OCA
+/// ajoute de même le montant de chaque transaction déjà importée au solde de début du relevé créé
+/// (`account_statement_import_file/wizard/account_statement_import.py:338`) ; Odoo valide un relevé
+/// en comparant son solde de début au solde de fin du précédent
+/// (`account/models/account_bank_statement.py:228-240`). *Choix Sigma* : seules les lignes ignorées
+/// **en tête** comptent (OCA ajoute toutes les lignes ignorées, ce qui fausserait le début d'un
+/// extrait dont la queue recouvre un relevé suivant) ; les soldes inscrits restent ceux du fichier
+/// (ADR 0034 point 7).
+pub(super) fn debut_des_lignes_nouvelles(
+    soldes: &Soldes,
+    montants: &[Decimal],
+    ignorees: &[bool],
+) -> Option<(Decimal, usize)> {
+    let ordre: Vec<usize> = if soldes.inverse {
+        (0..montants.len()).rev().collect()
+    } else {
+        (0..montants.len()).collect()
+    };
+    let mut debut = soldes.debut;
+    for i in ordre {
+        if !ignorees.get(i).copied().unwrap_or(false) {
+            return Some((debut, i));
+        }
+        debut = debut.checked_add(*montants.get(i)?)?;
+    }
+    None
 }
 
 /// Décimal strict d'un solde déclaré : `-?chiffres(.chiffres)?`, 20 chiffres entiers et 10
@@ -771,11 +826,21 @@ pub(super) async fn importer(
 
     let premiere_date = releve.mouvements().map(|m| m.date).min();
     let derniere_date = releve.mouvements().map(|m| m.date).max();
-    // Rupture avec le relevé précédent du compte (avant l'inscription de celui-ci).
+    // Rupture avec le relevé précédent du compte (avant l'inscription de celui-ci) : solde de début
+    // des lignes nouvelles, net des doublons de tête, comparé au relevé précédent leur première
+    // date ([`debut_des_lignes_nouvelles`]).
+    let mouvements: Vec<&Mouvement> = releve.mouvements().collect();
+    let montants: Vec<Decimal> = mouvements.iter().map(|m| m.montant).collect();
+    let ignorees_en_doublon: Vec<bool> = sorts
+        .iter()
+        .map(|s| matches!(s, Sort::Ignoree(_)))
+        .collect();
     let mut rupture = None;
-    if let (Some(s), Some(debut)) = (soldes, premiere_date)
-        && let Some((precedent, fin)) = base::solde_precedent(tx, compte.id, debut).await?
-        && Decimal::from_str(&fin).map_err(|_| donnee())? != s.debut
+    if let Some(s) = soldes
+        && let Some((debut, i)) = debut_des_lignes_nouvelles(&s, &montants, &ignorees_en_doublon)
+        && let Some(premiere) = mouvements.get(i)
+        && let Some((precedent, fin)) = base::solde_precedent(tx, compte.id, premiere.date).await?
+        && Decimal::from_str(&fin).map_err(|_| donnee())? != debut
     {
         rupture = Some(VueAvertissement {
             code: "releve_rupture_solde",
@@ -950,6 +1015,61 @@ mod tests {
             devise: None,
             identifiant_transaction: None,
         }
+    }
+
+    fn soldes_lus(debut: i64, inverse: bool) -> Soldes {
+        Soldes {
+            debut: Decimal::from(debut),
+            fin: Decimal::ZERO,
+            source: "lus",
+            inverse,
+        }
+    }
+
+    /// Solde de début des lignes nouvelles (avertissement de rupture d'un extrait qui recouvre le
+    /// précédent) : aucun recouvrement, recouvrement partiel en tête, total, fichier inverse,
+    /// doublon au milieu (ne compte pas), dépassement de capacité.
+    #[test]
+    fn debut_net_des_doublons_de_tete() {
+        let montants: Vec<Decimal> = [100, -30, 50, 20].map(Decimal::from).to_vec();
+        let d = |s: &Soldes, ignorees: &[bool]| debut_des_lignes_nouvelles(s, &montants, ignorees);
+        // Aucun recouvrement : le début du fichier, première ligne.
+        assert_eq!(
+            d(&soldes_lus(1000, false), &[false; 4]),
+            Some((Decimal::from(1000), 0))
+        );
+        // Deux lignes de tête déjà importées : 1000 + 100 − 30, troisième ligne.
+        assert_eq!(
+            d(&soldes_lus(1000, false), &[true, true, false, false]),
+            Some((Decimal::from(1070), 2))
+        );
+        // Un doublon au milieu ne déplace pas le début.
+        assert_eq!(
+            d(&soldes_lus(1000, false), &[false, true, false, false]),
+            Some((Decimal::from(1000), 0))
+        );
+        // Recouvrement total : aucune ligne nouvelle.
+        assert_eq!(d(&soldes_lus(1000, false), &[true; 4]), None);
+        // Fichier inverse : la tête chronologique est la fin du fichier (20 puis 50).
+        assert_eq!(
+            d(&soldes_lus(1000, true), &[false, false, true, true]),
+            Some((Decimal::from(1070), 1))
+        );
+        // Dépassement de capacité : aucun solde.
+        let grand = [Decimal::MAX, Decimal::ONE];
+        assert_eq!(
+            debut_des_lignes_nouvelles(&soldes_lus(1, false), &grand, &[true, false]),
+            None
+        );
+    }
+
+    /// Le sens retenu des soldes lus est rendu avec eux (ordre chronologique ou inverse).
+    #[test]
+    fn le_sens_du_fichier_accompagne_les_soldes() {
+        let chrono = [mouvement_le(10, Some(10), 0), mouvement_le(5, Some(15), 1)];
+        assert!(!controle(&chrono, None).unwrap().soldes.unwrap().inverse);
+        let inverse = [mouvement_le(5, Some(15), 1), mouvement_le(10, Some(10), 0)];
+        assert!(controle(&inverse, None).unwrap().soldes.unwrap().inverse);
     }
 
     fn controle(

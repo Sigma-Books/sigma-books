@@ -718,6 +718,38 @@ pub async fn remplacer(
     Ok(version)
 }
 
+/// Lignes de relevé importées dont le brouillon `id` a été proposé (proposition de relevé, ou
+/// ligne de paiement d'une proposition de prélèvement), par identifiant. Un brouillon qui en a
+/// n'inscrit jamais son libellé dans l'audit (ADR 0034 point 11).
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn lignes_releve_du_brouillon(
+    tx: &mut TransactionTenant,
+    id: Uuid,
+) -> Result<Vec<Uuid>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query_scalar!(
+        r#"SELECT l.id AS "id!" FROM ligne_releve l
+           WHERE l.cabinet_id = $1 AND l.dossier_id = $2
+             AND (l.id IN (SELECT p.ligne_releve_id FROM proposition_releve p
+                            WHERE p.cabinet_id = $1 AND p.dossier_id = $2
+                              AND p.brouillon_id = $3)
+                  OR l.id IN (SELECT k.ligne_releve_id FROM proposition_prelevement_ligne k
+                                JOIN proposition_prelevement p
+                                  ON p.cabinet_id = k.cabinet_id AND p.dossier_id = k.dossier_id
+                                 AND p.id = k.proposition_id
+                               WHERE p.cabinet_id = $1 AND p.dossier_id = $2
+                                 AND p.brouillon_id = $3 AND k.nature = 'paiement'))
+           ORDER BY l.id"#,
+        cabinet.uuid(),
+        dossier.uuid(),
+        id,
+    )
+    .fetch_all(tx.connexion())
+    .await?)
+}
+
 /// Supprime un brouillon **verrouillé** : ses lignes, contributeurs et liens, puis lui-même.
 ///
 /// # Errors

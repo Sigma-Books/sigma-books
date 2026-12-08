@@ -787,8 +787,10 @@ pub(super) async fn proposer(
             m.abs(),
             Some(&lus_abs),
         );
+        // Le libellé d'un brouillon issu d'un relevé n'entre jamais dans l'audit (ADR 0034 point 11).
+        let releve = vec![paiement.id];
         let (brouillon, version) = match crate::serveur::routes::brouillard::proposer(
-            tx, dossier, &octets, registre,
+            tx, dossier, &octets, registre, &releve,
         )
         .await
         {
