@@ -116,6 +116,18 @@
 				Code <span class="mono">{fiche.code}</span> · {libelleTypeTiers(fiche.type)} · compte collectif
 				<span class="mono">{fiche.compte_collectif}</span> · {libelleStatutTiers(fiche.actif)}
 			</p>
+			<!-- Tryton `account/account.xml:722-726` (grand livre relié à la fiche du tiers) ; Odoo
+				`account/views/partner_view.xml:136` (bouton de la fiche vers les écritures du partenaire).
+				Le serveur décide de l'accès et du contenu. -->
+			<p>
+				<a
+					href={resolve(
+						`editions-tiers/?cabinet=${contexte.cabinet}&dossier=${contexte.dossier}&edition=releve&tiers=${fiche.id}`
+					)}
+				>
+					Relevé de compte de ce tiers
+				</a>
+			</p>
 			{#if fiche.fusion !== null}
 				<!-- Tryton `party/view/party_form.xml:15-16` : le tiers remplaçant est montré sur la fiche. -->
 				<div class="message message-avertissement" role="status">
