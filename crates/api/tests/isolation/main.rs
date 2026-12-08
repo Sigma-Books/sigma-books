@@ -55,6 +55,9 @@ mod releves;
 mod tiers;
 mod tresorerie;
 
+// Bilan du lot L3 (PR 19, L3-30) : tableaux de `docs/lots/L3-bilan-isolation.md` générés ici.
+mod bilan_l3;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;

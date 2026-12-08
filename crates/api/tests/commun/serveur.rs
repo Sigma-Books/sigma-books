@@ -96,6 +96,44 @@ impl Authentification for AuthentificationTest {
     }
 }
 
+/// Authentification de test **à l'horloge de test** : comme [`AuthentificationTest`], mais la
+/// dernière vérification de facteur et la dernière activité sont lues sur l'horloge donnée (moins
+/// [`EN_TETE_ANCIENNETE`] secondes), jamais sur l'horloge du système : un test à horloge figée
+/// a des sessions fraîches sans dépendre de la date du jour (#299).
+#[derive(Debug, Clone, Default)]
+pub struct AuthentificationHorlogee {
+    pub horloge: HorlogeTest,
+}
+
+impl Authentification for AuthentificationHorlogee {
+    fn authentifier<'a>(&'a self, requete: &'a Parts) -> ResultatAuthentification<'a> {
+        Box::pin(async move {
+            let Some(valeur) = requete.headers.get(EN_TETE_UTILISATEUR) else {
+                return Ok(None);
+            };
+            let texte = valeur.to_str().map_err(|_| ErreurAuthentification)?;
+            let uuid = Uuid::try_parse(texte).map_err(|_| ErreurAuthentification)?;
+            let anciennete = match requete.headers.get(EN_TETE_ANCIENNETE) {
+                Some(v) => v
+                    .to_str()
+                    .ok()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .ok_or(ErreurAuthentification)?,
+                None => 0,
+            };
+            let maintenant = self.horloge.maintenant();
+            Ok(Some(Identite {
+                utilisateur: IdUtilisateur::depuis_uuid(uuid),
+                session: IdSession::nouveau(),
+                derniere_verification: maintenant - time::Duration::seconds(anciennete),
+                nature: NatureSession::Complete,
+                csrf_lie: true,
+                derniere_activite: maintenant,
+            }))
+        })
+    }
+}
+
 /// Décision forcée à « autorisé » : Cedar se trompe. Sert à vérifier que la requête et la RLS
 /// tiennent seules.
 #[derive(Debug, Clone, Copy, Default)]
