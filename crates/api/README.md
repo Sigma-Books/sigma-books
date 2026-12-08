@@ -72,6 +72,7 @@ prennent jamais le même numéro.
 | `0300` à `0399` | Pièces (PR 12) |
 | `0400` à `0499` | Intégrité et horodatage (PR 15) |
 | `0500` à `0599` | Tiers et trésorerie (lot L3, plan `docs/lots/L3.md`, ADR 0031 à 0034) : sous-plages ci-dessous |
+| `0600` à `0699` | IA et portail (lot L4, plan `docs/lots/L4.md`, ADR 0035 à 0043) : sous-plages ci-dessous |
 
 Sous-plages de la voie L3 (réservées par la PR 2 du lot ; une PR n'écrit que dans sa sous-plage) :
 
@@ -84,6 +85,21 @@ Sous-plages de la voie L3 (réservées par la PR 2 du lot ; une PR n'écrit que 
 | `0560`–`0579` | Profils, relevés importés, lignes de relevé, règles et propositions (PR 12a : `0560`–`0569`, dont `0560` type `text/csv` de `piece`, `0561` `profil_releve`, `0562` `depot_releve` ; PR 12b : `0570`–`0579`, dont `0570` `compteur_pointage`, `0571` `releve_import` et `ligne_releve`, `0572` `regle_releve`, `0573` `compte_role_dossier`, `0574` `proposition_releve` ; PR 14 : `0575` `regle_prelevement`, `0576` `proposition_prelevement`, ses lignes et ses contrôles) |
 | `0580`–`0589` | Pointage, `etat_rapprochement` (PR 13a : `0580`–`0584`, dont `0580` `pointage` et colonne `dernier_rang` de `compteur_pointage`, `0581` `pointage_releve` et `pointage_ecriture`, `0582` `pointage_rupture`, `0583` déclencheurs de contrôle, `0584` contrôles différés des liens et garde des rangs ; PR 13b : `0585` `etat_rapprochement` et son déclencheur de contrôle) |
 | `0590`–`0599` | Alertes de L3 (PR 15 : `0590`, nature `surveillance` et huit sujets de `tache`, colonne `releve_import.soldes_ambigus` ; `0596` nature `lettrage` : application automatique du lettrage par événements), correctifs (`0591` motif d'archivage d'un tiers facultatif ; `0595` lettrage d'un tiers fusionné) |
+
+Sous-plages de la voie L4 (réservées par la PR 2 du lot, après vérification qu'aucune autre voie ne prend `0600` et au-delà ; une PR n'écrit que dans sa sous-plage) :
+
+| Sous-plage | Contenu |
+|---|---|
+| `0600`–`0604` | Acteur IA : utilisateurs techniques (colonne `technique` et ses contraintes), rôle PostgreSQL `sigma_ia` et ses droits, colonnes `origine`, `confiance`, `alertes` du brouillon (PR 5) |
+| `0605`–`0609` | Traitement des pièces : `traitement_piece`, `analyse_piece` (verdicts), natures et sujets de `tache`, source de la pièce (PR 4) |
+| `0610`–`0619` | Fournisseur : politique de localisation, attestations, `appel_ia`, plafonds, interrupteurs du dossier (PR 7) |
+| `0620`–`0629` | Extraction et propositions : `extraction`, `proposition_ia` (PR 8 : `0620`–`0624` ; PR 9 : `0625`–`0629`) |
+| `0630`–`0639` | Déduplication : `doublon_piece`, décisions (PR 10) |
+| `0640`–`0649` | Règles : `regle_imputation` et versions, `correction`, état de règle (PR 11a : `0640`–`0644` ; PR 11b : `0645`–`0649`) |
+| `0650`–`0659` | Relevés extraits, avis de virement, `proposition_rapprochement` (PR 12a : `0650`–`0654` ; PR 12b : `0655`–`0659`) |
+| `0660`–`0679` | Portail : accès client aux dossiers, `demande_client`, `reponse_client`, clés d'idempotence, indicateurs (PR 13a : `0660`–`0669` ; PR 13b : `0670`–`0679`) |
+| `0680`–`0689` | Dépôt par courriel : `adresse_depot`, `courriel_recu` (PR 14) |
+| `0690`–`0699` | Alertes de L4 (nouveaux sujets de `tache`), correctifs |
 
 Une migration fusionnée n'est **jamais modifiée** : colonne ajoutée, droit élargi ou contrainte nouvelle = **nouvelle** migration (comme `0451` pour `0400`), dans la sous-plage de la voie. Les tables dont dépend la voie (`tiers` en `0200`, `brouillon_ligne` en `0202`, `ecriture_validee` en `0203`, pièces en `0300`) appartiennent à des plages **inférieures déjà fusionnées** : aucune exception de numérotation n'est nécessaire.
 
