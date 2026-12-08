@@ -548,6 +548,24 @@ export function figerFiltre(f: FiltreTiers, e: EditionTiers): FiltreTiers {
 	return fige;
 }
 
+/**
+ * Paramètres d'adresse de la page des éditions de tiers ouverte sur le relevé de compte d'un tiers
+ * (`editions-tiers/?` + `cabinet=…&dossier=…&edition=releve&tiers=…`). Les identifiants sont
+ * revérifiés (`lireUuid`) avant de former la chaîne ; `null` si l'un d'eux n'est pas un UUID.
+ * Aucun nom de tiers n'y entre.
+ */
+export function requeteLienReleveTiers(
+	cabinet: string,
+	dossier: string,
+	tiers: string
+): string | null {
+	const c = lireUuid(cabinet);
+	const d = lireUuid(dossier);
+	const t = lireUuid(tiers);
+	if (c === null || d === null || t === null) return null;
+	return `cabinet=${c}&dossier=${d}&edition=releve&tiers=${t}`;
+}
+
 // --- Appels ------------------------------------------------------------------------------------
 
 const base = (cabinet: Uuid, dossier: Uuid) =>

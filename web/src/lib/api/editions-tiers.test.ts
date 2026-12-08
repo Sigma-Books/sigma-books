@@ -13,6 +13,7 @@ import {
 	lireEditionTiers,
 	lireReleve,
 	messageFiltreTiers,
+	requeteLienReleveTiers,
 	parametresEditionTiers,
 	verifierFiltreTiers,
 	type BalanceAgee,
@@ -401,5 +402,20 @@ describe('refus du serveur', () => {
 			lireDetailRefus({ erreur: 'edition_trop_volumineuse', nombre: 5 })
 		);
 		assert.match(messageEditionTiers(trop), /restreignez la période/);
+	});
+});
+
+describe('requeteLienReleveTiers', () => {
+	it("forme l'adresse du relevé d'un tiers avec ses seuls identifiants", () => {
+		assert.equal(
+			requeteLienReleveTiers(C, D, T1),
+			`cabinet=${C}&dossier=${D}&edition=releve&tiers=${T1}`
+		);
+	});
+
+	it("refuse un identifiant qui n'est pas un UUID (aucune injection dans l'adresse)", () => {
+		assert.equal(requeteLienReleveTiers(C, D, 'x&edition=balance'), null);
+		assert.equal(requeteLienReleveTiers('../', D, T1), null);
+		assert.equal(requeteLienReleveTiers(C, '', T1), null);
 	});
 });
