@@ -71,3 +71,33 @@ pub async fn doter(
     .unwrap();
     id
 }
+
+/// Code du journal de la caisse posée par [`doter`].
+pub async fn code_du_journal(
+    admin: &PgPool,
+    dossier: IdDossier,
+    compte_tresorerie: Uuid,
+) -> String {
+    sqlx::query_scalar(
+        "SELECT j.code FROM compte_tresorerie t \
+         JOIN journal j ON j.cabinet_id = t.cabinet_id AND j.dossier_id = t.dossier_id \
+                       AND j.id = t.journal_id \
+         WHERE t.dossier_id = $1 AND t.id = $2",
+    )
+    .bind(dossier.uuid())
+    .bind(compte_tresorerie)
+    .fetch_one(admin)
+    .await
+    .unwrap()
+}
+
+/// Archive (ou désarchive) le compte de trésorerie, comme le ferait la modification d'un valideur.
+pub async fn archiver(admin: &PgPool, dossier: IdDossier, compte_tresorerie: Uuid, archive: bool) {
+    sqlx::query("UPDATE compte_tresorerie SET archive = $3 WHERE dossier_id = $1 AND id = $2")
+        .bind(dossier.uuid())
+        .bind(compte_tresorerie)
+        .bind(archive)
+        .execute(admin)
+        .await
+        .unwrap();
+}

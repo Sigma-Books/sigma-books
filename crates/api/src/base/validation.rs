@@ -9,7 +9,8 @@
 //! # Ordre des verrous (ADR 0011, note d'étude de la PR 13 §3)
 //! 1. exercices puis périodes du dossier, `FOR SHARE`, chronologiques ([`verrouiller_calendrier`]) ;
 //! 2. brouillon `FOR UPDATE` ([`super::brouillard::verrouiller`]) ;
-//! 3. comptes et tiers cités `FOR SHARE` ([`verrouiller_comptes_et_tiers`]) ;
+//! 3. comptes et tiers cités `FOR SHARE` ([`verrouiller_comptes_et_tiers`]), puis les comptes de
+//!    trésorerie des journaux cités, `FOR SHARE` ([`verrouiller_tresorerie_archivee`]) ;
 //! 4. pièces liées `FOR SHARE`, par identifiant ([`verrouiller_pieces`]) ;
 //! 5. tête de chaîne `FOR UPDATE` ([`verrouiller_tete`]) : elle sérialise les validations d'un
 //!    dossier ;
@@ -23,6 +24,8 @@
 //! Seule une [`compta_core::Validation`] se persiste ([`Inscription::depuis`]) : les valeurs
 //! écrites viennent d'elle. Les montants transitent en texte canonique (`::text::numeric`), comme
 //! au brouillard.
+
+use std::collections::BTreeSet;
 
 use compta_core::{EcritureValidee, Validation};
 use integrite::Empreinte;
@@ -121,6 +124,40 @@ pub async fn verrouiller_comptes_et_tiers(
         .await?;
     }
     Ok(())
+}
+
+/// Verrouille `FOR SHARE` (rang 3 de l'ordre des verrous, ADR 0032 point 8) les comptes de
+/// trésorerie des journaux cités, puis rend les codes de ceux qui sont **archivés** : une
+/// archive concurrente (`UPDATE`) attend la fin de la validation, ou est vue ici.
+///
+/// Odoo refuse de comptabiliser dans un journal archivé (`_post`, `account_move.py:5702-5706`) ;
+/// jamais à la saisie du brouillon. Le journal de trésorerie porte l'archivage du compte de
+/// trésorerie : `journal` n'a pas de colonne d'activité.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn verrouiller_tresorerie_archivee(
+    tx: &mut TransactionTenant,
+    journaux: &[String],
+) -> Result<BTreeSet<String>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let rangees = sqlx::query!(
+        "SELECT j.code, t.archive FROM compte_tresorerie t \
+         JOIN journal j ON j.cabinet_id = t.cabinet_id AND j.dossier_id = t.dossier_id \
+                       AND j.id = t.journal_id \
+         WHERE t.cabinet_id = $1 AND t.dossier_id = $2 AND j.code = ANY($3) \
+         ORDER BY t.id FOR SHARE OF t",
+        cabinet.uuid(),
+        dossier.uuid(),
+        journaux,
+    )
+    .fetch_all(tx.connexion())
+    .await?;
+    Ok(rangees
+        .into_iter()
+        .filter(|r| r.archive)
+        .map(|r| r.code)
+        .collect())
 }
 
 /// Pièce liée, relue sous `FOR SHARE`.
