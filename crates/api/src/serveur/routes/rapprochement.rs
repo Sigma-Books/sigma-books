@@ -22,9 +22,9 @@
 //! (`amount_residual`, `account_bank_statement_line.py:286-313`). Une ligne de relevé dont la
 //! devise lue diffère de celle du compte n'est pas pointée (422 `pointage_devise_differente` :
 //! écarts de change en L6, comme les propositions de la PR 12b). Un compte de trésorerie
-//! **archivé** reste pointable : pointer ne comptabilise rien (seule la comptabilisation y est
-//! refusée : par **analogie** avec Odoo, qui refuse de comptabiliser dans un **journal** archivé,
-//! `account/models/account_move.py:5702-5706`).
+//! **archivé** reste pointable : pointer ne comptabilise rien (la comptabilisation d'un brouillon
+//! relève de la validation de L2, qui ne lit pas l'état d'archivage du compte ; ADR 0034,
+//! amendement du 2026-12-08).
 //!
 //! # Rupture (B3)
 //! Ajoutée, jamais une suppression, avec un motif (400 octets au plus) ; ses lignes retrouvent
