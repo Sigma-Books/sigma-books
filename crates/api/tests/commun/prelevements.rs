@@ -28,6 +28,7 @@ pub fn corps(cas: api::serveur::routes::prelevements::Cas) -> &'static str {
             )
         }),
         Cas::ListerParametrages
+        | Cas::ListerCodes
         | Cas::LireComptes
         | Cas::Reconnaissance
         | Cas::Proposer

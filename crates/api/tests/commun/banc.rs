@@ -46,6 +46,14 @@ pub async fn banc_avec_registre(registre: fiscal::Registre) -> Banc {
     banc_complet(None, Some(registre), None).await
 }
 
+/// Banc à horloge fixée **et** registre des paramètres fiscaux substitué.
+pub async fn banc_avec_horloge_et_registre(
+    horloge: &HorlogeTest,
+    registre: fiscal::Registre,
+) -> Banc {
+    banc_complet(Some(horloge), Some(registre), None).await
+}
+
 /// Banc dont le dossier est repris sur l'année d'un jour de référence fixe (exercice passé).
 pub async fn banc_repris(reference: time::Date) -> Banc {
     banc_complet(None, None, Some(reference)).await

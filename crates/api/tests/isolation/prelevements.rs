@@ -46,6 +46,7 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
     };
     Some(match cas {
         Cas::ListerParametrages
+        | Cas::ListerCodes
         | Cas::LireComptes
         | Cas::ListerPropositions
         | Cas::Reconnaissance => {

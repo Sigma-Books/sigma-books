@@ -23,12 +23,12 @@ use api::base::{ContexteTenant, ouvrir_transaction};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use commun::audit_valeurs::verifier_sans_valeur_metier;
-use commun::banc::{Banc, banc, banc_avec_registre, code};
+use commun::banc::{Banc, banc, banc_avec_horloge_et_registre, banc_avec_registre, code};
 use commun::code_sql;
 use commun::prelevements::corps_designation;
 use commun::referentiel::comptes;
 use commun::releves::{compte_contrepartie, corps_profil};
-use commun::serveur::{EN_TETE_UTILISATEUR, ORIGINE, Reponse, appeler, envoyer, lire};
+use commun::serveur::{EN_TETE_UTILISATEUR, HorlogeTest, ORIGINE, Reponse, appeler, envoyer, lire};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -1182,4 +1182,219 @@ async fn le_libelle_d_un_brouillon_de_prelevement_n_entre_jamais_dans_l_audit() 
             "{operation} {brouillon} : la trace ne cite pas la ligne de paiement"
         );
     }
+}
+
+/// `GET …/prelevements/codes` : le socle donne les codes, la version du **pays du dossier** valide
+/// à la date en donne le détail ; la lecture est ouverte aux quatre rôles, refusée sans session,
+/// et un paramètre inconnu, répété ou une date invalide sont refusés (400).
+#[tokio::test]
+async fn les_codes_de_prelevement_viennent_du_socle_et_de_la_version_du_pays() {
+    let b = &banc().await;
+    let chemin = |q: &str| format!("{}/prelevements/codes{q}", racine(b));
+    let registre = fiscal::Registre::officiel().unwrap();
+    let socle: Vec<&str> = registre
+        .socle()
+        .prelevements()
+        .iter()
+        .map(|p| p.code().as_str())
+        .collect();
+    // Sénégal (dossier de test) à une date explicite : version 2025.2, détail des deux codes.
+    for u in [
+        b.c.administrateur,
+        b.valideur,
+        b.c.collaborateur,
+        b.auditeur,
+    ] {
+        let r = lire(&b.routeur, &chemin("?date=2026-03-15"), Some(u)).await;
+        assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+        let j = r.json();
+        assert_eq!(j["date"], "2026-03-15");
+        assert_eq!(j["version"], "sn-2025.2");
+        let codes: Vec<&str> = j["codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["code"].as_str().unwrap())
+            .collect();
+        assert_eq!(codes, socle);
+    }
+    let j = lire(&b.routeur, &chemin("?date=2026-03-15"), Some(b.auditeur))
+        .await
+        .json();
+    for c in j["codes"].as_array().unwrap() {
+        let attendu = registre
+            .versions_du_pays("SN")
+            .iter()
+            .find(|v| v.identifiant() == "sn-2025.2")
+            .and_then(|v| v.prelevement(c["code"].as_str().unwrap()))
+            .unwrap();
+        let d = &c["detail"];
+        assert_eq!(d["libelle"], attendu.libelle());
+        assert_eq!(d["taux"], attendu.taux().to_string());
+        assert_eq!(d["assiette"], attendu.assiette().nom());
+        assert_eq!(d["source_taux"], attendu.source_taux());
+        assert_eq!(d["source_assiette"], attendu.source_assiette());
+        assert_eq!(d["redevable"], attendu.redevable());
+        assert_eq!(d["collecte_par"], attendu.collecte_par());
+        assert_eq!(d["note"].as_str(), attendu.note());
+        assert_eq!(
+            d["plafond"].as_str(),
+            attendu
+                .plafond()
+                .map(|m| m.valeur().normalize().to_string())
+                .as_deref()
+        );
+        assert_eq!(
+            d["fin"].as_str(),
+            attendu.fin().map(|x| x.to_string()).as_deref()
+        );
+        assert_eq!(
+            d["exonerations"].as_array().unwrap().len(),
+            attendu.exonerations().len()
+        );
+        assert_ne!(c["nature"].as_str().unwrap(), "");
+    }
+    // Avant l'institution des prélèvements (version 2025.1) : codes du socle, sans détail.
+    let j = lire(&b.routeur, &chemin("?date=2025-06-01"), Some(b.auditeur))
+        .await
+        .json();
+    assert_eq!(j["version"], "sn-2025.1");
+    assert!(
+        j["codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["detail"].is_null())
+    );
+    // Avant toute version : aucune version, codes du socle quand même.
+    let j = lire(&b.routeur, &chemin("?date=2020-01-01"), Some(b.auditeur))
+        .await
+        .json();
+    assert!(j["version"].is_null());
+    assert_eq!(j["codes"].as_array().unwrap().len(), socle.len());
+    // Sans date : le jour du dossier.
+    let r = lire(&b.routeur, &chemin(""), Some(b.auditeur)).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["date"].as_str().unwrap().len(), 10);
+    // Refus par défaut : sans session, 401 ; paramètres invalides, 400.
+    let r = lire(&b.routeur, &chemin(""), None).await;
+    assert_eq!(r.statut, StatusCode::UNAUTHORIZED);
+    for q in [
+        "?date=demain",
+        "?date=2026-02-30",
+        "?autre=1",
+        "?date=2026-03-15&date=2026-03-16",
+        "?date",
+    ] {
+        let r = lire(&b.routeur, &chemin(q), Some(b.auditeur)).await;
+        assert_eq!(r.statut, StatusCode::BAD_REQUEST, "{q}");
+    }
+}
+
+/// Un autre pays (paquet factice `ZZ`, valeurs inventées, **rattaché au code `CD`** : un dossier ne
+/// peut porter qu'un pays du pack `syscohada`, et `ZZ` n'en est pas un, comme dans
+/// `un_autre_pays_s_applique_par_l_api_sans_toucher_au_code`) : la route rend ses valeurs sans
+/// toucher au code, et SN n'y apparaît pas ; hors validité du prélèvement, aucun détail. Sans
+/// `date`, c'est le **jour du dossier dans son fuseau** (Africa/Kinshasa, UTC+1), pas celui de l'UTC.
+#[tokio::test]
+async fn les_codes_de_prelevement_d_un_autre_pays_sans_toucher_au_code() {
+    let annee = time::OffsetDateTime::now_utc().year();
+    // 15 juin 23 h 30 UTC : déjà le 16 juin à Kinshasa.
+    let horloge = HorlogeTest::default();
+    horloge.fixer(
+        time::Date::from_calendar_date(annee, time::Month::June, 15)
+            .unwrap()
+            .with_hms(23, 30, 0)
+            .unwrap()
+            .assume_utc(),
+    );
+    let banc_de_test = banc_avec_horloge_et_registre(&horloge, registre_factice_cd(annee)).await;
+    let b = &banc_de_test;
+    let mut tx = b.env.admin.begin().await.unwrap();
+    sqlx::query(
+        "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true)",
+    )
+    .bind(b.c.cabinet.to_string())
+    .bind(b.c.dossier.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE dossier SET pays = 'CD', devise_tenue = 'CDF', decimales_tenue = 2, \
+         fuseau = 'Africa/Kinshasa' WHERE cabinet_id = $1 AND id = $2",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let chemin = |d: &str| format!("{}/prelevements/codes?date={d}", racine(b));
+    let j = lire(
+        &b.routeur,
+        &chemin(&format!("{annee}-06-15")),
+        Some(b.auditeur),
+    )
+    .await
+    .json();
+    assert_eq!(j["version"], "cd-2026.1");
+    let par_code = |code: &str| {
+        j["codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["code"] == code)
+            .unwrap()
+            .clone()
+    };
+    let t = par_code(TTA);
+    assert_eq!(t["detail"]["taux"], "1.25");
+    assert_eq!(t["detail"]["plafond"], "1500.5");
+    assert_eq!(t["detail"]["fin"], format!("{annee}-12-31"));
+    let attendu = registre_factice_cd(annee);
+    let propre = attendu.versions_du_pays("CD").last().unwrap();
+    let source = propre.prelevement(TTA).unwrap();
+    assert_eq!(t["detail"]["source_taux"], source.source_taux());
+    assert_eq!(
+        t["detail"]["source_plafond"].as_str(),
+        source.source_plafond()
+    );
+    assert_eq!(t["detail"]["source_assiette"], source.source_assiette());
+    assert_eq!(t["detail"]["devise"], "CDF");
+    assert_eq!(t["detail"]["a_valider"], false);
+    assert_eq!(t["detail"]["exonerations"][0]["code"], format!("{TTA}-a"));
+    let m = par_code(MARCHAND);
+    assert_eq!(m["detail"]["taux"], "2");
+    assert_eq!(m["detail"]["a_valider"], true);
+    // Les valeurs du Sénégal ne fuient pas : « 0.5 » n'apparaît nulle part.
+    assert!(!j.to_string().contains("\"0.5\""));
+    // L'année suivante, la taxe du paquet factice n'est plus valide (`fin` du prélèvement) : le
+    // code reste listé, sans détail ; l'autre prélèvement, sans fin, garde le sien.
+    let j = lire(
+        &b.routeur,
+        &chemin(&format!("{}-06-15", annee + 1)),
+        Some(b.auditeur),
+    )
+    .await
+    .json();
+    let detail = |code: &str| {
+        j["codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["code"] == code)
+            .unwrap()["detail"]
+            .clone()
+    };
+    assert!(detail(TTA).is_null());
+    assert_eq!(detail(MARCHAND)["taux"], "2");
+    // Sans `date` : le jour du dossier dans son fuseau (16 juin), pas la date UTC (15 juin).
+    let r = lire(
+        &b.routeur,
+        &format!("{}/prelevements/codes", racine(b)),
+        Some(b.auditeur),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["date"], format!("{annee}-06-16"));
 }

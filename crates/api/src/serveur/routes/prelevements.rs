@@ -36,6 +36,7 @@ use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
 use crate::serveur::erreur::{CategorieErreur, ErreurApi, MotifReleve};
 use crate::serveur::pipeline::{DossierAutorise, Garde};
 
+mod codes;
 mod controle;
 mod propositions;
 mod regles;
@@ -47,6 +48,8 @@ pub enum Cas {
     ListerParametrages,
     /// Publier la version suivante du paramétrage d'une règle.
     PublierParametrage,
+    /// Codes de prélèvement du socle fiscal, avec le détail de la version applicable.
+    ListerCodes,
     /// Comptes désignés des rôles du prélèvement et de la taxe.
     LireComptes,
     /// Désigner le compte d'un rôle.
@@ -92,6 +95,12 @@ pub const ROUTES: &[Route] = &[
     ),
     route(
         Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/prelevements/codes",
+        Action::ConsulterTresorerie,
+        Cas::ListerCodes,
+    ),
+    route(
+        Methode::Get,
         "/api/cabinets/{cabinet}/dossiers/{dossier}/prelevements/comptes",
         Action::ConsulterTresorerie,
         Cas::LireComptes,
@@ -134,6 +143,7 @@ pub(crate) async fn executer(
     let parametrage = [Role::Administrateur, Role::Valideur];
     match cas {
         Cas::ListerParametrages => regles::lister(tx, requete).await,
+        Cas::ListerCodes => codes::lister(tx, requete).await,
         Cas::LireComptes => regles::lire_comptes(tx, requete).await,
         Cas::Reconnaissance => propositions::reconnaissance(tx, requete).await,
         Cas::ListerPropositions => propositions::lister(tx, requete).await,
