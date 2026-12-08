@@ -14,6 +14,7 @@ mod commun;
 
 use std::sync::Arc;
 
+use api::base::referentiel::TypeTiers;
 use api::base::taches::planifier_lettrage_automatique;
 use api::base::{ContexteTenant, ouvrir_transaction};
 use api::serveur::routes::lettrage::evenements::{Applicateur, ReglagesEvenements};
@@ -25,6 +26,7 @@ use commun::brouillard::{journal_de_saisie, ligne};
 use commun::referentiel::comptes;
 use commun::releves::{corps_profil, releve_annee};
 use commun::serveur::{EN_TETE_UTILISATEUR, HorlogeTest, ORIGINE, appeler, envoyer};
+use compta_core::TexteCourt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -508,4 +510,206 @@ async fn la_fin_d_un_import_de_releve_planifie_le_passage() {
     assert_eq!(taches(&b).await.remove(0).2.as_deref(), Some("appliquee"));
     // Aucune écriture ni brouillon n'est issu de l'import ni du passage (règle absolue 6).
     assert_eq!(b.compter("ecriture_validee").await, 0);
+}
+
+fn applicateur_avec(b: &Banc, reglages: ReglagesEvenements) -> Applicateur {
+    Applicateur::new(
+        b.env.application.clone(),
+        Arc::new(HorlogeTest::default()),
+        reglages,
+    )
+}
+
+/// Un autre tiers client du dossier (code de la production, sans l'API).
+async fn autre_tiers(b: &Banc, nom: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let mut tx = ouvrir_transaction(
+        &b.env.application,
+        ContexteTenant::dossier(b.c.cabinet, b.c.dossier, b.c.administrateur),
+    )
+    .await
+    .unwrap();
+    api::base::tiers::creer(
+        &mut tx,
+        &api::base::tiers::NouveauTiers {
+            id,
+            code: None,
+            nom: TexteCourt::parse(nom).unwrap(),
+            genre: TypeTiers::Client,
+            compte_collectif: comptes().collectif.clone(),
+            devise: None,
+            assujetti_tva: false,
+            soumis_retenue: false,
+        },
+    )
+    .await
+    .unwrap();
+    tx.confirmer().await.unwrap();
+    id
+}
+
+/// Tâches de lettrage du dossier : (sujet, état, issue, curseur présent).
+async fn suites(b: &Banc) -> Vec<(String, String, Option<String>, bool)> {
+    sqlx::query_as(
+        "SELECT sujet, etat, derniere_issue, curseur_compte IS NOT NULL FROM tache \
+         WHERE nature = 'lettrage' AND dossier_cible = $1 ORDER BY cree_le, id",
+    )
+    .bind(b.c.dossier.uuid())
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap()
+}
+
+/// Un passage arrêté faute de pages se poursuit par une **reprise à curseur** : aucun groupe n'est
+/// affamé, même avec une page d'un seul groupe et un seul groupe par passage.
+#[tokio::test]
+async fn un_passage_partiel_se_poursuit_par_une_reprise_a_curseur() {
+    let _verrou = FILE.lock().await;
+    let b = banc().await;
+    vider_la_file(&b.env.admin).await;
+    parametrer(&b, true).await;
+    let mut tiers = vec![b.f.tiers];
+    for i in 0..3 {
+        tiers.push(autre_tiers(&b, &format!("Client {i}")).await);
+    }
+    for (n, t) in tiers.iter().enumerate() {
+        let montant = format!("{}", 100 + n);
+        ecriture(&b, &format!("Facture FA-{n}00"), "debit", &montant, *t).await;
+        ecriture(
+            &b,
+            &format!("Règlement facture FA-{n}00"),
+            "credit",
+            &montant,
+            *t,
+        )
+        .await;
+    }
+    assert_eq!(en_attente(&b).await, 1);
+    let petit = ReglagesEvenements {
+        pages_max: 1,
+        groupes_par_page: 1,
+        lot: 1,
+        ..ReglagesEvenements::default()
+    };
+    // Premier passage : un groupe, `partielle`, et une reprise portant un curseur.
+    let bilan = applicateur_avec(&b, petit).passer().await.unwrap();
+    assert_eq!((bilan.prises, bilan.lettrages, bilan.erreurs), (1, 1, 0));
+    assert_eq!(
+        suites(&b).await,
+        vec![
+            (
+                "evenement".to_owned(),
+                "terminee".to_owned(),
+                Some("partielle".to_owned()),
+                false
+            ),
+            ("reprise".to_owned(), "en_attente".to_owned(), None, true),
+        ]
+    );
+    // Les reprises suivantes avancent d'un groupe chacune, jusqu'au dernier.
+    let mut passages = 1;
+    loop {
+        let bilan = applicateur_avec(&b, petit).passer().await.unwrap();
+        if bilan.prises == 0 {
+            break;
+        }
+        passages += 1;
+        assert!(passages <= 10, "la reprise ne finit pas");
+    }
+    assert_eq!(lettrages(&b).await.len(), 4, "aucun groupe n'est affamé");
+    let fin = suites(&b).await;
+    assert!(fin.iter().all(|t| t.1 == "terminee"), "{fin:?}");
+    assert_eq!(fin.last().unwrap().2.as_deref(), Some("appliquee"));
+    // Un événement pendant la reprise crée son propre passage depuis le début : les deux sujets
+    // coexistent en attente.
+    ecriture(&b, "Facture FA-900", "debit", "50", b.f.tiers).await;
+    assert_eq!(en_attente(&b).await, 1);
+}
+
+/// Échec reporté, rejoué, puis abandonné ; échec reporté pendant qu'un événement a déjà planifié
+/// une autre tâche : fusion, jamais une violation de l'index des tâches en attente.
+#[tokio::test]
+async fn echec_report_abandon_et_fusion_avec_un_evenement() {
+    let _verrou = FILE.lock().await;
+    let b = banc().await;
+    vider_la_file(&b.env.admin).await;
+    parametrer(&b, true).await;
+    ecriture(&b, "Facture FA-1", "debit", "100", b.f.tiers).await;
+    ecriture(&b, "Règlement facture FA-1", "credit", "100", b.f.tiers).await;
+    assert_eq!(en_attente(&b).await, 1);
+
+    // Le passage échoue (lecture des comptes refusée au rôle applicatif, remise aussitôt).
+    b.sql("REVOKE SELECT ON compte FROM sigma_application")
+        .await;
+    let bilan = applicateur(&b).passer().await.unwrap();
+    b.sql("GRANT SELECT ON compte TO sigma_application").await;
+    assert_eq!((bilan.prises, bilan.lettrages, bilan.erreurs), (1, 0, 1));
+    let (etat, issue, tentatives, due): (String, Option<String>, i32, bool) = sqlx::query_as(
+        "SELECT etat, derniere_issue, tentatives, prochaine_tentative > now() FROM tache \
+         WHERE nature = 'lettrage' AND dossier_cible = $1",
+    )
+    .bind(b.c.dossier.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        (etat.as_str(), issue.as_deref(), tentatives, due),
+        ("en_attente", Some("base"), 1, true)
+    );
+    assert_eq!(lettrages(&b).await.len(), 0);
+
+    // Rejeu à l'échéance : le passage aboutit.
+    b.sql("UPDATE tache SET prochaine_tentative = now() WHERE nature = 'lettrage'")
+        .await;
+    let bilan = applicateur(&b).passer().await.unwrap();
+    assert_eq!((bilan.prises, bilan.lettrages, bilan.erreurs), (1, 1, 0));
+    assert_eq!(
+        suites(&b).await.last().unwrap().2.as_deref(),
+        Some("appliquee")
+    );
+
+    // Abandon : un seul essai admis.
+    assert!(planifier(&b).await);
+    b.sql("REVOKE SELECT ON compte FROM sigma_application")
+        .await;
+    let un_essai = ReglagesEvenements {
+        tentatives_max: 1,
+        ..ReglagesEvenements::default()
+    };
+    let bilan = applicateur_avec(&b, un_essai).passer().await.unwrap();
+    b.sql("GRANT SELECT ON compte TO sigma_application").await;
+    assert_eq!(bilan.erreurs, 1);
+    assert_eq!(
+        suites(&b).await.last().unwrap().2.as_deref(),
+        Some("abandon")
+    );
+    assert_eq!(en_attente(&b).await, 0);
+
+    // Fusion : une tâche dont le bail est passé est reprise ; un événement a entre-temps planifié
+    // une autre tâche en attente. L'échec de la première ne viole pas l'index : elle se fusionne.
+    assert!(planifier(&b).await);
+    b.sql(
+        "UPDATE tache SET etat = 'en_cours', reserve_jusqua = now() - interval '1 minute', \
+                          prise = gen_random_uuid() \
+         WHERE nature = 'lettrage' AND etat = 'en_attente'",
+    )
+    .await;
+    assert!(planifier(&b).await);
+    b.sql(
+        "UPDATE tache SET prochaine_tentative = now() + interval '1 day' \
+         WHERE nature = 'lettrage' AND etat = 'en_attente'",
+    )
+    .await;
+    b.sql("REVOKE SELECT ON compte FROM sigma_application")
+        .await;
+    let bilan = applicateur(&b).passer().await.unwrap();
+    b.sql("GRANT SELECT ON compte TO sigma_application").await;
+    assert_eq!((bilan.prises, bilan.erreurs), (1, 1));
+    let fin = suites(&b).await;
+    assert_eq!(fin.last().unwrap().1, "en_attente");
+    assert!(
+        fin.iter().any(|t| t.2.as_deref() == Some("fusionnee")),
+        "{fin:?}"
+    );
+    assert_eq!(en_attente(&b).await, 1);
 }

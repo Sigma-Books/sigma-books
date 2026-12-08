@@ -49,10 +49,18 @@
 //! Chaque transaction a un `statement_timeout` (réglage d'instance) ; un échec est reporté avec un
 //! délai doublé (1 min à 1 h) et journalisé avec l'identifiant du dossier et un code stable ; au
 //! delà de [`ReglagesEvenements::tentatives_max`] échecs consécutifs, le passage est abandonné
-//! (`abandon`) jusqu'au prochain événement. Un passage s'arrête après
-//! [`ReglagesEvenements::pages_max`] pages (issue `partielle`) : la reprise par curseur d'un
-//! passage interrompu est une suite (les pages déjà traitées n'ont plus rien à proposer, mais
-//! elles sont relues).
+//! (`abandon`) jusqu'au prochain événement. Un échec reporté alors qu'une tâche du même sujet attend
+//! déjà (événement survenu pendant le passage) se **fusionne** avec elle (`fusionnee`).
+//!
+//! # Passage partiel et reprise par curseur
+//! Un passage s'arrête après [`ReglagesEvenements::pages_max`] pages et se termine (`partielle`) en
+//! planifiant, dans la même transaction, une **reprise** (sujet `reprise`) portant le curseur :
+//! compte et groupe où reprendre (colonnes `curseur_compte`, `curseur_apres` de la tâche, des
+//! identifiants). Une reprise avance de ses pages à chaque passage et se replanifie au curseur
+//! suivant tant qu'elle n'a pas fini ; elle est **indépendante** des passages d'événement (qui
+//! repartent du début du dossier, là où les lignes nouvelles se trouvent le plus souvent) : le
+//! parcours d'un dossier volumineux n'est donc jamais affamé, ni par les événements ni par une
+//! tâche qui repart de zéro. Une reprise déjà en attente est gardée.
 //!
 //! # Paramétrable
 //! Par **dossier** : l'activation et les règles (`regle_lettrage` : combinaison, bornes), versionnés
@@ -82,7 +90,7 @@ use super::automatique::{Circonstances, Page, appliquer_page};
 use crate::alertes::{AbandonAuDrop, code_erreur, delai_de_rejeu};
 use crate::base::lettrage::automatique::{comptes_du_dossier, tiers_ouverts};
 use crate::base::lettrage::compte_lettrable;
-use crate::base::taches::{SurveillancePrise, ouvrir_transaction_travailleur};
+use crate::base::taches::{LettragePris, ouvrir_transaction_travailleur};
 use crate::base::{
     ContexteTenant, ErreurBase, IdCabinet, IdDossier, TransactionTenant, ouvrir_transaction,
 };
@@ -105,7 +113,8 @@ pub const ACTION_AUDIT: &str = "AppliquerLettrageParEvenement";
 /// | `SIGMA_LETTRAGE_EVENEMENTS_PERIODE_SECONDES` | 30 | 1 à 3600 | Délai entre deux passages de la boucle |
 /// | `SIGMA_LETTRAGE_EVENEMENTS_TENTATIVES_MAX` | 8 | 1 à 50 | Échecs consécutifs avant l'abandon |
 /// | `SIGMA_LETTRAGE_EVENEMENTS_DELAI_REQUETE_SECONDES` | 60 | 1 à 600 | `statement_timeout` de chaque transaction |
-/// | `SIGMA_LETTRAGE_EVENEMENTS_PAGES_MAX` | 20 | 1 à 10 000 | Pages de groupes au plus par passage et par dossier |
+/// | `SIGMA_LETTRAGE_EVENEMENTS_PAGES_MAX` | 20 | 1 à 10 000 | Pages de groupes au plus par passage ; au-delà, une reprise par curseur |
+/// | `SIGMA_LETTRAGE_EVENEMENTS_GROUPES_PAR_PAGE` | 100 | 1 à 500 | Groupes (tiers résolus) par page |
 ///
 /// Défauts : la période suit celle du surveillant des alertes (ADR 0025 amendé) en plus réactive
 /// (l'événement est une écriture que l'utilisateur vient de faire) ; huit tentatives et délai
@@ -125,8 +134,11 @@ pub struct ReglagesEvenements {
     pub tentatives_max: i32,
     /// Durée maximale de chaque transaction (`statement_timeout`, local à la transaction).
     pub delai_requete: Duration,
-    /// Pages de groupes au plus par passage et par dossier (issue `partielle` au-delà).
+    /// Pages de groupes au plus par passage et par dossier (issue `partielle` au-delà : la suite
+    /// est une **reprise** par curseur).
     pub pages_max: u32,
+    /// Groupes (tiers résolus) par page.
+    pub groupes_par_page: usize,
     /// Attente avant de relancer la boucle après son arrêt inattendu (panique).
     pub relance: Duration,
     /// Réglages de calcul des propositions (instance).
@@ -143,6 +155,7 @@ impl Default for ReglagesEvenements {
             tentatives_max: 8,
             delai_requete: Duration::from_secs(60),
             pages_max: 20,
+            groupes_par_page: super::automatique::GROUPES_DEFAUT,
             relance: Duration::from_secs(5),
             calcul: ReglagesLettrage::default(),
         }
@@ -198,6 +211,9 @@ pub fn configurer(env: &Environnement<'_>) -> Result<ReglagesEvenements, ErreurC
     if let Some(n) = entier(env, "SIGMA_LETTRAGE_EVENEMENTS_PAGES_MAX", 1..=10_000)? {
         r.pages_max = n;
     }
+    if let Some(n) = entier(env, "SIGMA_LETTRAGE_EVENEMENTS_GROUPES_PAR_PAGE", 1..=500)? {
+        r.groupes_par_page = usize::try_from(n).unwrap_or(super::automatique::GROUPES_DEFAUT);
+    }
     Ok(r)
 }
 
@@ -224,6 +240,18 @@ enum Fin {
 struct Passage {
     issue: &'static str,
     lettrages: u64,
+    /// Pour `partielle` : compte et groupe (absent : début du compte) où reprendre.
+    curseur: Option<(Uuid, Option<String>)>,
+}
+
+impl Passage {
+    const fn sans_curseur(issue: &'static str, lettrages: u64) -> Self {
+        Self {
+            issue,
+            lettrages,
+            curseur: None,
+        }
+    }
 }
 
 /// Fin d'une erreur de l'application d'une page.
@@ -321,10 +349,16 @@ impl Applicateur {
     }
 
     /// Un dossier : le passage (transactions de tenant), puis la fin de la tâche (travailleur).
-    async fn traiter(&self, prise: SurveillancePrise) -> Result<u64, ErreurBase> {
+    async fn traiter(&self, prise: LettragePris) -> Result<u64, ErreurBase> {
         match self.passage(&prise).await {
             Ok(p) => {
-                self.terminer(&prise, p.issue).await?;
+                match p.curseur {
+                    // Arrêté faute de pages : la suite est planifiée, à partir du curseur.
+                    Some((compte, apres)) if p.issue == "partielle" => {
+                        self.reprendre(&prise, compte, apres.as_deref()).await?;
+                    }
+                    _ => self.terminer(&prise, p.issue).await?,
+                }
                 Ok(p.lettrages)
             }
             Err(e) => match e.fin() {
@@ -350,18 +384,34 @@ impl Applicateur {
         }
     }
 
-    async fn terminer(&self, prise: &SurveillancePrise, issue: &str) -> Result<(), ErreurBase> {
+    /// Suite d'un passage arrêté faute de pages : un passage d'événement se termine et planifie
+    /// une reprise ; une reprise se replanifie au curseur suivant (ou se fusionne avec une autre).
+    async fn reprendre(
+        &self,
+        prise: &LettragePris,
+        compte: Uuid,
+        apres: Option<&str>,
+    ) -> Result<(), ErreurBase> {
+        let maintenant = self.horloge.maintenant();
+        let mut tx = ouvrir_transaction_travailleur(&self.pool).await?;
+        if prise.reprise {
+            tx.replanifier_reprise(prise, (compte, apres), maintenant)
+                .await?;
+        } else {
+            tx.terminer_et_reprendre(prise, (compte, apres), maintenant)
+                .await?;
+        }
+        tx.confirmer().await
+    }
+
+    async fn terminer(&self, prise: &LettragePris, issue: &str) -> Result<(), ErreurBase> {
         let mut tx = ouvrir_transaction_travailleur(&self.pool).await?;
         tx.terminer(prise.id, prise.prise, issue, self.horloge.maintenant())
             .await?;
         tx.confirmer().await
     }
 
-    async fn echouer(
-        &self,
-        prise: &SurveillancePrise,
-        code: &'static str,
-    ) -> Result<(), ErreurBase> {
+    async fn echouer(&self, prise: &LettragePris, code: &'static str) -> Result<(), ErreurBase> {
         let maintenant = self.horloge.maintenant();
         let mut tx = ouvrir_transaction_travailleur(&self.pool).await?;
         let abandon = prise.tentatives + 1 >= self.reglages.tentatives_max;
@@ -392,7 +442,7 @@ impl Applicateur {
 
     /// Transaction de tenant au contexte du seul dossier de la tâche, acteur « système », avec le
     /// délai de requête de l'instance.
-    async fn ouvrir(&self, prise: &SurveillancePrise) -> Result<TransactionTenant, ErreurBase> {
+    async fn ouvrir(&self, prise: &LettragePris) -> Result<TransactionTenant, ErreurBase> {
         let contexte = ContexteTenant::systeme(
             IdCabinet::depuis_uuid(prise.cabinet),
             IdDossier::depuis_uuid(prise.dossier),
@@ -410,16 +460,13 @@ impl Applicateur {
 
     /// Le passage : pour chaque compte lettrable du dossier qui a des lignes ouvertes, les pages
     /// de groupes, une transaction par page.
-    async fn passage(&self, prise: &SurveillancePrise) -> Result<Passage, Erreur> {
+    async fn passage(&self, prise: &LettragePris) -> Result<Passage, Erreur> {
         let dossier = IdDossier::depuis_uuid(prise.dossier);
         // Lecture : le dossier (devise, fuseau) et ses comptes lettrables.
         let mut tx = self.ouvrir(prise).await?;
         let Some(lu) = crate::base::organisation::lire_dossier(&mut tx, dossier).await? else {
             tx.annuler().await?;
-            return Ok(Passage {
-                issue: "sans_objet",
-                lettrages: 0,
-            });
+            return Ok(Passage::sans_curseur("sans_objet", 0));
         };
         let tenue = lu.contexte.tenue()?;
         let mut comptes = Vec::new();
@@ -432,16 +479,32 @@ impl Applicateur {
         }
         tx.annuler().await?;
 
+        // Départ : le début du dossier, ou le curseur d'une reprise (compte et groupe ; un compte
+        // disparu du plan fait repartir du début).
+        let (premier, mut apres) = match &prise.curseur {
+            Some((c, a)) => comptes
+                .iter()
+                .position(|(id, _)| id == c)
+                .map_or((0, None), |i| (i, a.clone())),
+            None => (0, None),
+        };
         let (mut pages, mut lettrages) = (0_u32, 0_u64);
-        for (compte_id, numero) in &comptes {
-            let mut page = Page::premiere(super::automatique::GROUPES_DEFAUT);
+        let groupes = self.reglages.groupes_par_page;
+        for (compte_id, numero) in comptes.iter().skip(premier) {
             loop {
                 if pages >= self.reglages.pages_max {
+                    // Arrêt faute de pages : la reprise part d'ici (page de ce compte, ou début
+                    // du compte courant).
                     return Ok(Passage {
                         issue: "partielle",
                         lettrages,
+                        curseur: Some((*compte_id, apres)),
                     });
                 }
+                let page = match apres.as_deref() {
+                    None => Page::premiere(groupes),
+                    Some(s) => Page::apres(s, groupes)?,
+                };
                 let instant = self.horloge.maintenant();
                 let Some(applique) = self
                     .page(
@@ -455,25 +518,17 @@ impl Applicateur {
                     )
                     .await?
                 else {
-                    return Ok(Passage {
-                        issue: "desactive",
-                        lettrages,
-                    });
+                    return Ok(Passage::sans_curseur("desactive", lettrages));
                 };
                 pages += u32::from(applique.groupes > 0);
                 lettrages += applique.lettrages;
-                match applique.suivant {
-                    Some(s) => {
-                        page = Page::apres(&s, super::automatique::GROUPES_DEFAUT)?;
-                    }
-                    None => break,
+                apres = applique.suivant;
+                if apres.is_none() {
+                    break;
                 }
             }
         }
-        Ok(Passage {
-            issue: "appliquee",
-            lettrages,
-        })
+        Ok(Passage::sans_curseur("appliquee", lettrages))
     }
 
     /// Une page d'un compte, dans sa transaction : `None` si le paramètre du dossier ne l'autorise
@@ -481,7 +536,7 @@ impl Applicateur {
     #[allow(clippy::too_many_arguments)]
     async fn page(
         &self,
-        prise: &SurveillancePrise,
+        prise: &LettragePris,
         contexte: &crate::contexte_dossier::ContexteDossier,
         tenue: compta_core::DeviseTenue,
         instant: OffsetDateTime,
@@ -622,6 +677,7 @@ mod tests {
             ("SIGMA_LETTRAGE_EVENEMENTS_TENTATIVES_MAX", "3"),
             ("SIGMA_LETTRAGE_EVENEMENTS_DELAI_REQUETE_SECONDES", "10"),
             ("SIGMA_LETTRAGE_EVENEMENTS_PAGES_MAX", "7"),
+            ("SIGMA_LETTRAGE_EVENEMENTS_GROUPES_PAR_PAGE", "3"),
         ])
         .unwrap();
         assert!(!r.actif);
@@ -629,6 +685,7 @@ mod tests {
         assert_eq!(r.tentatives_max, 3);
         assert_eq!(r.delai_requete, Duration::from_secs(10));
         assert_eq!(r.pages_max, 7);
+        assert_eq!(r.groupes_par_page, 3);
         for (nom, v) in [
             ("SIGMA_LETTRAGE_EVENEMENTS_ACTIF", "oui"),
             ("SIGMA_LETTRAGE_EVENEMENTS_PERIODE_SECONDES", "0"),
@@ -636,6 +693,7 @@ mod tests {
             ("SIGMA_LETTRAGE_EVENEMENTS_TENTATIVES_MAX", "51"),
             ("SIGMA_LETTRAGE_EVENEMENTS_DELAI_REQUETE_SECONDES", "-1"),
             ("SIGMA_LETTRAGE_EVENEMENTS_PAGES_MAX", "10001"),
+            ("SIGMA_LETTRAGE_EVENEMENTS_GROUPES_PAR_PAGE", "501"),
         ] {
             assert_eq!(
                 defaut(vec![(nom, v)]),

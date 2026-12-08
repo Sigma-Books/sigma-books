@@ -182,7 +182,7 @@ Chaque module lit ses variables et les documente dans une table de sa documentat
 | `SIGMA_PIECES_S3_HTTP_ASSUME` | oui (point d'accès `http://`) | pièces (`src/pieces/config.rs`) |
 | `SIGMA_PIECES_S3_REGION`, `SIGMA_PIECES_S3_STYLE`, `SIGMA_PIECES_TAILLE_MAX`, `SIGMA_PIECES_RETENTION_ANS`, `SIGMA_PIECES_DELAI_DEPOT` | non | pièces (`src/pieces/config.rs`) |
 | `SIGMA_ALERTES_FREQUENCE_HEURES`, `SIGMA_ALERTES_RAPPEL_JOURS`, `SIGMA_ALERTES_ECHEANCE_GRACE_JOURS`, `SIGMA_ALERTES_FIN_DE_MOIS_DELAI_JOURS`, `SIGMA_ALERTES_TENTATIVES_MAX`, `SIGMA_ALERTES_DELAI_REQUETE_SECONDES` | non | alertes de L3 (`src/alertes.rs`) |
-| `SIGMA_LETTRAGE_EVENEMENTS_ACTIF`, `SIGMA_LETTRAGE_EVENEMENTS_PERIODE_SECONDES`, `SIGMA_LETTRAGE_EVENEMENTS_TENTATIVES_MAX`, `SIGMA_LETTRAGE_EVENEMENTS_DELAI_REQUETE_SECONDES`, `SIGMA_LETTRAGE_EVENEMENTS_PAGES_MAX` | non | lettrage automatique par événements (`src/serveur/routes/lettrage/evenements.rs`) |
+| `SIGMA_LETTRAGE_EVENEMENTS_ACTIF`, `SIGMA_LETTRAGE_EVENEMENTS_PERIODE_SECONDES`, `SIGMA_LETTRAGE_EVENEMENTS_TENTATIVES_MAX`, `SIGMA_LETTRAGE_EVENEMENTS_DELAI_REQUETE_SECONDES`, `SIGMA_LETTRAGE_EVENEMENTS_PAGES_MAX`, `SIGMA_LETTRAGE_EVENEMENTS_GROUPES_PAR_PAGE` | non | lettrage automatique par événements (`src/serveur/routes/lettrage/evenements.rs`) |
 
 Un module qui ajoute des variables crée sa structure et sa lecture, documente leur table dans
 son module, ajoute une ligne à cet index et branche sa lecture dans `Configuration`, à

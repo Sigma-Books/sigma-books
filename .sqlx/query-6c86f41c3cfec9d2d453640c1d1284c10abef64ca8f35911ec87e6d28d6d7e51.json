@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM tache a WHERE a.nature = 'lettrage' AND a.sujet = 'reprise' AND a.etat = 'en_attente' AND a.cabinet_cible = $1 AND a.dossier_cible = $2) AS \"existe!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "existe!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6c86f41c3cfec9d2d453640c1d1284c10abef64ca8f35911ec87e6d28d6d7e51"
+}
