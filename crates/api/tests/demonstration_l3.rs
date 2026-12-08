@@ -1955,15 +1955,22 @@ async fn scenario(pays: &'static Pays) {
         "CARTE",
         "PAIEMENT MARCHAND",
         "NON IDENTIFIE",
+        // Autres textes du relevé bancaire et du relevé du portefeuille.
+        "VIREMENT RECU",
+        "VIR RECU",
+        "FRAIS ",
+        "PRELEVEMENT CLIENT",
+        "OPERATEUR COUT",
+        "TRANSFERT ENVOYE",
+        "TAXE TRANSFERT",
+        "REMISE CHEQUES",
     ];
-    // Les entrées du brouillard gardent avant et après (spec §6.1, ADR 0014) ; sur `main` avant
-    // #301, le libellé d'un brouillon proposé depuis un relevé y figurait (R23, corrigé par #301 :
-    // ce filtre est à retirer après sa fusion). Les entrées propres à L3 n'ont ni libellé, ni nom,
-    // ni identifiant, ni montant.
-    for e in entrees
-        .iter()
-        .filter(|e| !e.contains("\nressource=brouillon:"))
-    {
+    // **Toutes** les entrées du dossier, brouillard compris : depuis #301 (R23), le libellé d'un
+    // brouillon issu d'un relevé ou d'un prélèvement n'entre jamais dans l'audit (référence
+    // `ligne_releve:<id>`) ; les brouillons saisis à la main gardent leur avant et après (spec
+    // §6.1), sans nom de tiers ni texte de relevé. Aucune entrée ne porte un nom, un identifiant
+    // légal, une coordonnée, un texte de relevé ni un montant seul.
+    for e in &entrees {
         verifier_sans_valeur_metier(e, &libelles, &["5000000", "1200000", "470000", "75000"]);
     }
 
