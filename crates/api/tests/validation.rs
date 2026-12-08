@@ -878,10 +878,9 @@ async fn comptabiliser_sur_un_compte_de_tresorerie_archive_est_refuse() {
             "",
         ))
         .await;
-    if journal_de_saisie() != journal {
-        let r = b.valider(hors, vh).await;
-        assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
-    }
+    assert_ne!(journal_de_saisie(), journal);
+    let r = b.valider(hors, vh).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
 
     // Désarchivé, le même brouillon se valide.
     tresorerie::archiver(&b.env.admin, b.c.dossier, treso, false).await;

@@ -239,11 +239,16 @@ async fn lot_refuse_le_journal_d_un_compte_de_tresorerie_archive() {
     let rep = b.lot(b.valideur, None, &[(bon, vb), (archive, va)]).await;
     assert_eq!(rep.statut, StatusCode::CONFLICT, "{}", rep.texte());
     assert_eq!(code(&rep), "lot_refuse");
-    // L'écriture du journal archivé est refusée ; l'autre l'est aussi si elle est saisie dans ce
-    // même journal (celui des essais) : tout ou rien dans les deux cas.
-    assert!(refus(&rep).iter().any(|(e, c)| {
-        e == &archive.to_string() && c == "validation_compte_tresorerie_archive"
-    }));
+    // Seule l'écriture du journal archivé est refusée (« bon » est dans le journal de saisie, qui
+    // n'est pas celui de la caisse) ; tout ou rien : rien n'est validé pour autant.
+    assert_ne!(journal_de_saisie(), journal);
+    assert_eq!(
+        refus(&rep),
+        vec![(
+            archive.to_string(),
+            "validation_compte_tresorerie_archive".to_owned()
+        )]
+    );
     assert_eq!(b.compter("ecriture_validee").await, 0);
     assert_eq!(b.compter("brouillon").await, 2);
     assert!(b.compteur().await.iter().all(|d| *d == 0));

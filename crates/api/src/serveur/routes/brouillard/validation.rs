@@ -780,7 +780,6 @@ pub(super) async fn valider(
     if cabinet.separation_taches && b.contributeurs.contains(&utilisateur) {
         return Err(ErreurApi::Interdit);
     }
-    exiger_tresorerie_active(&archivees, &b.contenu.journal)?;
     let ids: Vec<Uuid> = b.pieces.iter().map(|l| l.piece).collect();
     let pieces = base::verrouiller_pieces(tx, &ids).await?;
     controler_pieces(&b, &pieces)?;
@@ -790,6 +789,8 @@ pub(super) async fn valider(
     // Avant tout contrôle de forme : un brouillon d'une autre devise de tenue est périmé (409),
     // pas « invalide » ; la devise est relue après le verrou de la tête ci-dessous.
     exiger_meme_tenue(&b.contenu, &tenue)?;
+    // Même ordre que le lot : pièces, devise de tenue, puis compte de trésorerie archivé.
+    exiger_tresorerie_active(&archivees, &b.contenu.journal)?;
     let propres = lire_propres(tx, registre).await?;
     let nombre_de_versions = propres.len();
     let fiscal = ParametresDuDossier::nouveau(registre, &dossier.contexte().pays, &propres);
