@@ -14,13 +14,13 @@
 //! [`fiscal::Prelevement::montant_avant_arrondi`].
 //!
 //! **Arrondi** : à l'échelle de la devise de tenue, au plus près, la moitié s'éloignant de zéro
-//! (`compta_core::DeviseTenue::arrondir`, convention de Sigma), **comme Odoo** : `res.currency`
-//! arrondit par `float_round` (`odoo/addons/base/models/res_currency.py:216-223`), dont la méthode
-//! par défaut `HALF-UP` arrondit la moitié en s'éloignant de zéro (tests
-//! `odoo/odoo/addons/base/tests/test_float.py:27-28` : 0,005 → 0,01 et −0,005 → −0,01 ;
-//! `float_round` lui-même n'est pas dans le clone de référence). **Seul Tryton diverge** : la
-//! moitié au pair par défaut (`currency/currency.py:152`, `ROUND_HALF_EVEN`). Le texte ne dit
-//! rien : question au fiscaliste (B5) ; le montant **avant arrondi** est rendu avec le montant
+//! (`compta_core::DeviseTenue::arrondir`) : **choix Sigma** (convention de `docs/lots/L1.md`).
+//! Le défaut d'Odoo n'est **pas vérifiable** : `res.currency` arrondit par `float_round` sans
+//! méthode (`odoo/odoo/addons/base/models/res_currency.py:216-223`), dont le défaut est dans
+//! `odoo/tools`, absent du clone ; le test n'exerce `HALF-UP` que passé explicitement
+//! (`odoo/odoo/addons/base/tests/test_float.py:16-17`, moitié éloignée de zéro `:27-28`). Tryton
+//! arrondit la moitié au pair par défaut (`currency/currency.py:152`, `ROUND_HALF_EVEN`). Le texte
+//! ne dit rien : question au fiscaliste (B5) ; le montant **avant arrondi** est rendu avec le montant
 //! arrondi, pour que l'écart dû à la seule règle d'arrondi se voie.
 //!
 //! **Exonération** : déclarée par le paramétrage de la règle (code d'une exonération de la
