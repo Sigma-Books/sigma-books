@@ -38,5 +38,10 @@ Chaque décision structurante est consignée dans un fichier `NNNN-titre.md` : c
 | 0032 | Lettrage en ajout seul : liens partiels, lettres, ruptures, écarts, règles automatiques, verrou par compte et ordre des verrous | Proposée |
 | 0033 | Échéancier hors du contenu haché : échéance copiée à la validation, révisions, conditions de règlement, balance âgée à une date | Proposée |
 | 0034 | Trésorerie, relevés importés (amende l'ADR 0015) et rapprochement : empreinte de doublon, pointage en ajout seul, état figé, prélèvements du pack | Proposée |
+| 0035 | Bac à sable du worker et remise des tâches : propriétés exigées, un processus par tâche, ClamAV confiné, dérivés, refus de démarrer sans confinement (technologie retenue par amendement en PR 3b) | Proposée |
+| 0036 | Fournisseur et hébergement du modèle : interface neutre, politique de localisation des traitements paramétrable (instance, dossier), données légales du paquet de pays | Proposée |
+| 0037 | Acteur IA : principal Cedar `AgentIA`, rôle PostgreSQL `sigma_ia`, audit `audit-v2`, utilisateurs techniques | Proposée |
+| 0038 | Sorties non fiables et injection de prompt : images seulement, données délimitées, schéma strict, aucun outil, contexte minimal | Proposée |
+| 0039 | Pipeline IA : tâches par étape, états en ajout seul, repli manuel, coût et plafonds obligatoires, score de confiance en règles ordonnées | Proposée |
 
 Modèle : copier `0000-modele.md`.
