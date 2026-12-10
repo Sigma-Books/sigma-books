@@ -1,0 +1,425 @@
+//! Messages du protocole : la [`Requete`] du superviseur et la [`Reponse`] du bac à sable.
+//!
+//! **Format binaire canonique**, entiers en grand-boutiste, sans champ facultatif ni
+//! remplissage : un message a une seule représentation, et un décodage qui n'épuise pas
+//! exactement ses octets est refusé. Choix Sigma (aucun moteur de référence ne confine un
+//! document, ADR 0035) : un format plat, sans imbrication, rend sans objet la « profondeur
+//! bornée » d'un JSON et laisse passer des images sans les doubler en base64 ; les « champs
+//! inconnus » de l'ADR 0035 point 4 sont refusés parce que toute étiquette hors de sa liste
+//! fermée l'est.
+//!
+//! ```text
+//! Requête  : version u16 | corrélation u64 | limites (44 octets) | taille u64 | fichier
+//! Réponse  : version u16 | corrélation u64 | 0 | code u8                         (erreur)
+//!                                         | 1 | type u8 | pages u32 | images u32 (succès)
+//!                                           puis pour chaque image :
+//!                                           format u8 | largeur u32 | hauteur u32 | longueur u32 | octets
+//! ```
+//!
+//! La réponse est **toujours revalidée** par le superviseur ([`Reponse::decoder`]) : version
+//! connue, corrélation de la tâche, code dans la liste des codes que le worker peut émettre,
+//! nombre de pages et d'images dans les bornes, et pour chaque image la signature, les
+//! dimensions de l'**en-tête** (comparées à celles annoncées) et les bornes de dimensions.
+//! Aucun pixel n'est décodé.
+
+use crate::entete::{Dimensions, lire_dimensions};
+use crate::erreur::{CodeErreur, ErreurMessage};
+use crate::limites::Limites;
+use crate::type_reel::{TypeReel, detecter};
+
+/// Version du protocole. **Provisoire jusqu'à la PR 3b** du lot L4 (les indicateurs de qualité
+/// d'image y sont ajoutés, ADR 0035 point 4) : rien n'est déployé avant la PR 4.
+pub const VERSION_PROTOCOLE: u16 = 1;
+
+/// Longueur de l'en-tête d'une requête : version, corrélation, limites, taille du fichier.
+pub const LONGUEUR_ENTETE_REQUETE: usize = 2 + 8 + Limites::LONGUEUR_ENCODEE + 8;
+
+/// En-tête d'une requête, lu **avant** le fichier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnteteRequete {
+    /// Numéro de corrélation opaque de la tâche (aucun lien avec les identifiants du dépôt,
+    /// ADR 0035 point 1.3), rendu tel quel dans la réponse.
+    pub correlation: u64,
+    /// Bornes du traitement.
+    pub limites: Limites,
+    /// Taille annoncée du fichier, en octets.
+    pub taille_fichier: u64,
+}
+
+/// Requête : bornes et octets du fichier, **dans cet ordre** (les bornes avant le fichier).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Requete {
+    /// Numéro de corrélation opaque de la tâche.
+    pub correlation: u64,
+    /// Bornes du traitement.
+    pub limites: Limites,
+    /// Octets du fichier (non fiable).
+    pub fichier: Vec<u8>,
+}
+
+/// Format d'une image rasterisée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FormatImage {
+    /// PNG.
+    Png,
+    /// JPEG.
+    Jpeg,
+}
+
+impl FormatImage {
+    const fn code(self) -> u8 {
+        match self {
+            Self::Png => 1,
+            Self::Jpeg => 2,
+        }
+    }
+
+    const fn depuis_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Png),
+            2 => Some(Self::Jpeg),
+            _ => None,
+        }
+    }
+
+    /// Type réel attendu des octets de l'image.
+    #[must_use]
+    pub const fn type_reel(self) -> TypeReel {
+        match self {
+            Self::Png => TypeReel::Png,
+            Self::Jpeg => TypeReel::Jpeg,
+        }
+    }
+}
+
+/// Une page rasterisée.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImagePage {
+    /// Format.
+    pub format: FormatImage,
+    /// Largeur annoncée, en pixels (revérifiée dans l'en-tête).
+    pub largeur: u32,
+    /// Hauteur annoncée, en pixels (revérifiée dans l'en-tête).
+    pub hauteur: u32,
+    /// Octets de l'image.
+    pub octets: Vec<u8>,
+}
+
+/// Résultat d'un traitement réussi.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Succes {
+    /// Type réel détecté.
+    pub type_reel: TypeReel,
+    /// Nombre de pages du document (une seule pour une image).
+    pub pages: u32,
+    /// Une image par page.
+    pub images: Vec<ImagePage>,
+}
+
+/// Issue d'un traitement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resultat {
+    /// Pages rasterisées.
+    Succes(Succes),
+    /// Erreur typée (code émis par le worker).
+    Erreur(CodeErreur),
+}
+
+/// Réponse : l'unique message du bac à sable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reponse {
+    /// Numéro de corrélation de la requête.
+    pub correlation: u64,
+    /// Issue.
+    pub resultat: Resultat,
+}
+
+/// Lecteur d'un tampon en mémoire, sans panique.
+struct Lecteur<'a> {
+    octets: &'a [u8],
+}
+
+impl<'a> Lecteur<'a> {
+    const fn new(octets: &'a [u8]) -> Self {
+        Self { octets }
+    }
+
+    fn prendre(&mut self, n: usize) -> Result<&'a [u8], ErreurMessage> {
+        if n > self.octets.len() {
+            return Err(ErreurMessage::Tronque);
+        }
+        let (tete, reste) = self.octets.split_at(n);
+        self.octets = reste;
+        Ok(tete)
+    }
+
+    fn u8(&mut self) -> Result<u8, ErreurMessage> {
+        Ok(self.prendre(1)?.first().copied().unwrap_or_default())
+    }
+
+    fn u16(&mut self) -> Result<u16, ErreurMessage> {
+        let bloc = self
+            .prendre(2)?
+            .try_into()
+            .map_err(|_| ErreurMessage::Tronque)?;
+        Ok(u16::from_be_bytes(bloc))
+    }
+
+    fn u32(&mut self) -> Result<u32, ErreurMessage> {
+        let bloc = self
+            .prendre(4)?
+            .try_into()
+            .map_err(|_| ErreurMessage::Tronque)?;
+        Ok(u32::from_be_bytes(bloc))
+    }
+
+    fn u64(&mut self) -> Result<u64, ErreurMessage> {
+        let bloc = self
+            .prendre(8)?
+            .try_into()
+            .map_err(|_| ErreurMessage::Tronque)?;
+        Ok(u64::from_be_bytes(bloc))
+    }
+
+    const fn restant(&self) -> usize {
+        self.octets.len()
+    }
+
+    fn terminer(self) -> Result<(), ErreurMessage> {
+        if self.octets.is_empty() {
+            Ok(())
+        } else {
+            Err(ErreurMessage::OctetsEnTrop)
+        }
+    }
+}
+
+fn version(lecteur: &mut Lecteur<'_>) -> Result<(), ErreurMessage> {
+    match lecteur.u16()? {
+        VERSION_PROTOCOLE => Ok(()),
+        autre => Err(ErreurMessage::VersionInconnue(autre)),
+    }
+}
+
+impl EnteteRequete {
+    /// Encode l'en-tête (au plus [`LONGUEUR_ENTETE_REQUETE`] octets).
+    #[must_use]
+    pub fn encoder(&self) -> Vec<u8> {
+        let l = &self.limites;
+        let mut o = Vec::with_capacity(LONGUEUR_ENTETE_REQUETE);
+        o.extend_from_slice(&VERSION_PROTOCOLE.to_be_bytes());
+        o.extend_from_slice(&self.correlation.to_be_bytes());
+        o.extend_from_slice(&l.taille_fichier.to_be_bytes());
+        o.extend_from_slice(&l.pages.to_be_bytes());
+        o.extend_from_slice(&l.largeur.to_be_bytes());
+        o.extend_from_slice(&l.hauteur.to_be_bytes());
+        o.extend_from_slice(&l.pixels.to_be_bytes());
+        o.extend_from_slice(&l.taille_sortie.to_be_bytes());
+        o.extend_from_slice(&l.delai_ms.to_be_bytes());
+        o.extend_from_slice(&l.memoire_octets.to_be_bytes());
+        o.extend_from_slice(&self.taille_fichier.to_be_bytes());
+        o
+    }
+
+    /// Décode et valide l'en-tête : exactement [`LONGUEUR_ENTETE_REQUETE`] octets, version
+    /// connue, bornes non nulles. La taille annoncée n'est **pas** comparée à la borne ici :
+    /// c'est le rôle de [`Limites::verifier_taille`], avant toute lecture du fichier.
+    ///
+    /// # Errors
+    /// [`ErreurMessage`] : tronqué, octets en trop, version inconnue, borne nulle.
+    pub fn decoder(octets: &[u8]) -> Result<Self, ErreurMessage> {
+        let mut l = Lecteur::new(octets);
+        version(&mut l)?;
+        let correlation = l.u64()?;
+        let limites = Limites {
+            taille_fichier: l.u64()?,
+            pages: l.u32()?,
+            largeur: l.u32()?,
+            hauteur: l.u32()?,
+            pixels: l.u64()?,
+            taille_sortie: l.u32()?,
+            delai_ms: l.u32()?,
+            memoire_octets: l.u64()?,
+        };
+        let taille_fichier = l.u64()?;
+        l.terminer()?;
+        limites.valider()?;
+        Ok(Self {
+            correlation,
+            limites,
+            taille_fichier,
+        })
+    }
+}
+
+impl Requete {
+    /// En-tête de cette requête.
+    ///
+    /// # Errors
+    /// [`ErreurMessage::ChampInvalide`] si la taille du fichier ne tient pas dans un `u64`.
+    pub fn entete(&self) -> Result<EnteteRequete, ErreurMessage> {
+        Ok(EnteteRequete {
+            correlation: self.correlation,
+            limites: self.limites,
+            taille_fichier: u64::try_from(self.fichier.len())
+                .map_err(|_| ErreurMessage::ChampInvalide("taille du fichier"))?,
+        })
+    }
+}
+
+const ETIQUETTE_ERREUR: u8 = 0;
+const ETIQUETTE_SUCCES: u8 = 1;
+
+/// Longueur minimale encodée d'une image (format, largeur, hauteur, longueur) : sert à refuser
+/// un nombre d'images que le message ne peut pas contenir **avant** de réserver de la place.
+const LONGUEUR_MIN_IMAGE: usize = 1 + 4 + 4 + 4;
+
+impl Reponse {
+    /// Encode la réponse (le contenu d'un message, sans sa longueur : voir
+    /// [`crate::tube::ecrire_message`]).
+    ///
+    /// # Errors
+    /// [`ErreurMessage::ChampInvalide`] si une longueur ne tient pas dans un `u32`.
+    pub fn encoder(&self) -> Result<Vec<u8>, ErreurMessage> {
+        let mut o = Vec::new();
+        o.extend_from_slice(&VERSION_PROTOCOLE.to_be_bytes());
+        o.extend_from_slice(&self.correlation.to_be_bytes());
+        match &self.resultat {
+            Resultat::Erreur(code) => {
+                o.push(ETIQUETTE_ERREUR);
+                o.push(code.code());
+            }
+            Resultat::Succes(s) => {
+                o.push(ETIQUETTE_SUCCES);
+                o.push(s.type_reel.code());
+                o.extend_from_slice(&s.pages.to_be_bytes());
+                let n = u32::try_from(s.images.len())
+                    .map_err(|_| ErreurMessage::ChampInvalide("nombre d'images"))?;
+                o.extend_from_slice(&n.to_be_bytes());
+                for image in &s.images {
+                    o.push(image.format.code());
+                    o.extend_from_slice(&image.largeur.to_be_bytes());
+                    o.extend_from_slice(&image.hauteur.to_be_bytes());
+                    let longueur = u32::try_from(image.octets.len())
+                        .map_err(|_| ErreurMessage::ChampInvalide("longueur d'image"))?;
+                    o.extend_from_slice(&longueur.to_be_bytes());
+                    o.extend_from_slice(&image.octets);
+                }
+            }
+        }
+        Ok(o)
+    }
+
+    /// Décode et **valide** le message d'un bac à sable non fiable.
+    ///
+    /// Vérifie, dans cet ordre : longueur ≤ `limites.taille_sortie` ; version connue ;
+    /// corrélation = `correlation` ; étiquette connue ; code d'erreur dans la liste de ceux que
+    /// le worker émet ; type réel connu ; `1 ≤ pages ≤ limites.pages` (une page pour une
+    /// image) ; une image par page, sans octet en trop ; pour chaque image, format connu,
+    /// signature conforme, dimensions de l'en-tête égales à celles annoncées et dans les
+    /// bornes.
+    ///
+    /// # Errors
+    /// [`ErreurMessage`] ; [`ErreurMessage::code_pour_la_piece`] donne le code à attacher à la
+    /// pièce.
+    pub fn decoder(
+        octets: &[u8],
+        limites: &Limites,
+        correlation: u64,
+    ) -> Result<Self, ErreurMessage> {
+        let longueur = octets.len() as u64;
+        if longueur > u64::from(limites.taille_sortie) {
+            return Err(ErreurMessage::TropLong {
+                annonce: longueur,
+                borne: u64::from(limites.taille_sortie),
+            });
+        }
+        let mut l = Lecteur::new(octets);
+        version(&mut l)?;
+        if l.u64()? != correlation {
+            return Err(ErreurMessage::CorrelationInattendue);
+        }
+        let resultat = match l.u8()? {
+            ETIQUETTE_ERREUR => {
+                let code = CodeErreur::depuis_code(l.u8()?)
+                    .filter(|c| c.emis_par_le_worker())
+                    .ok_or(ErreurMessage::ChampInvalide("code d'erreur"))?;
+                Resultat::Erreur(code)
+            }
+            ETIQUETTE_SUCCES => Resultat::Succes(Self::decoder_succes(&mut l, limites)?),
+            _ => return Err(ErreurMessage::ChampInvalide("étiquette")),
+        };
+        l.terminer()?;
+        Ok(Self {
+            correlation,
+            resultat,
+        })
+    }
+
+    fn decoder_succes(l: &mut Lecteur<'_>, limites: &Limites) -> Result<Succes, ErreurMessage> {
+        let type_reel =
+            TypeReel::depuis_code(l.u8()?).ok_or(ErreurMessage::ChampInvalide("type réel"))?;
+        let pages = l.u32()?;
+        if pages == 0 || limites.verifier_pages(pages).is_err() {
+            return Err(ErreurMessage::ChampInvalide("nombre de pages"));
+        }
+        if type_reel.est_image() && pages != 1 {
+            return Err(ErreurMessage::ChampInvalide("pages d'une image"));
+        }
+        if l.u32()? != pages {
+            return Err(ErreurMessage::ChampInvalide("nombre d'images"));
+        }
+        // Le message doit pouvoir contenir `pages` images : on ne réserve rien sans cela.
+        let attendu = usize::try_from(pages).unwrap_or(usize::MAX);
+        if attendu.saturating_mul(LONGUEUR_MIN_IMAGE) > l.restant() {
+            return Err(ErreurMessage::Tronque);
+        }
+        let mut images = Vec::with_capacity(attendu);
+        for rang in 0..pages {
+            let image = Self::decoder_image(l, rang)?;
+            let erreur_image = |code| ErreurMessage::Image { rang, code };
+            if detecter(&image.octets) != Some(image.format.type_reel()) {
+                return Err(erreur_image(CodeErreur::TypeNonAdmis));
+            }
+            let dimensions = lire_dimensions(image.format.type_reel(), &image.octets)
+                .map_err(|_| erreur_image(CodeErreur::DocumentInvalide))?;
+            if dimensions
+                != (Dimensions {
+                    largeur: image.largeur,
+                    hauteur: image.hauteur,
+                })
+            {
+                return Err(erreur_image(CodeErreur::DocumentInvalide));
+            }
+            limites
+                .verifier_dimensions(dimensions)
+                .map_err(erreur_image)?;
+            images.push(image);
+        }
+        Ok(Succes {
+            type_reel,
+            pages,
+            images,
+        })
+    }
+
+    fn decoder_image(l: &mut Lecteur<'_>, rang: u32) -> Result<ImagePage, ErreurMessage> {
+        let format = FormatImage::depuis_code(l.u8()?).ok_or(ErreurMessage::Image {
+            rang,
+            code: CodeErreur::TypeNonAdmis,
+        })?;
+        let largeur = l.u32()?;
+        let hauteur = l.u32()?;
+        let longueur = usize::try_from(l.u32()?).unwrap_or(usize::MAX);
+        let octets = l.prendre(longueur)?.to_vec();
+        Ok(ImagePage {
+            format,
+            largeur,
+            hauteur,
+            octets,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

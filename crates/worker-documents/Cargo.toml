@@ -10,3 +10,12 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+# Liste fermée : le worker n'a besoin d'aucune bibliothèque réseau, base de données ni async,
+# et ne dépend pas de `api` (le test `tests/isolement.rs` l'impose). `thiserror` : erreurs
+# typées, déjà dans le workspace (MIT ou Apache-2.0).
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

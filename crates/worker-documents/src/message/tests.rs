@@ -1,0 +1,387 @@
+use proptest::prelude::*;
+
+use super::*;
+use crate::entete::fabrique::{jpeg, png};
+use crate::limites::tests::POUR_LES_TESTS;
+
+const L: Limites = POUR_LES_TESTS;
+
+fn image_png(largeur: u32, hauteur: u32) -> ImagePage {
+    ImagePage {
+        format: FormatImage::Png,
+        largeur,
+        hauteur,
+        octets: png(largeur, hauteur),
+    }
+}
+
+fn succes(pages: u32) -> Reponse {
+    Reponse {
+        correlation: 7,
+        resultat: Resultat::Succes(Succes {
+            type_reel: TypeReel::Pdf,
+            pages,
+            images: (0..pages).map(|i| image_png(100 + i, 200)).collect(),
+        }),
+    }
+}
+
+fn decoder(octets: &[u8]) -> Result<Reponse, ErreurMessage> {
+    Reponse::decoder(octets, &L, 7)
+}
+
+#[test]
+fn aller_retour_d_un_succes_et_d_une_erreur() {
+    let r = succes(3);
+    assert_eq!(decoder(&r.encoder().unwrap()), Ok(r));
+    let mixte = Reponse {
+        correlation: 7,
+        resultat: Resultat::Succes(Succes {
+            type_reel: TypeReel::Pdf,
+            pages: 2,
+            images: vec![
+                image_png(10, 20),
+                ImagePage {
+                    format: FormatImage::Jpeg,
+                    largeur: 30,
+                    hauteur: 40,
+                    octets: jpeg(30, 40),
+                },
+            ],
+        }),
+    };
+    assert_eq!(decoder(&mixte.encoder().unwrap()), Ok(mixte));
+    for code in CodeErreur::TOUS
+        .into_iter()
+        .filter(|c| c.emis_par_le_worker())
+    {
+        let r = Reponse {
+            correlation: 7,
+            resultat: Resultat::Erreur(code),
+        };
+        assert_eq!(decoder(&r.encoder().unwrap()), Ok(r));
+    }
+}
+
+#[test]
+fn une_image_est_une_page() {
+    let r = Reponse {
+        correlation: 7,
+        resultat: Resultat::Succes(Succes {
+            type_reel: TypeReel::Png,
+            pages: 1,
+            images: vec![image_png(5, 6)],
+        }),
+    };
+    assert_eq!(decoder(&r.encoder().unwrap()), Ok(r));
+    let deux_pages = Reponse {
+        correlation: 7,
+        resultat: Resultat::Succes(Succes {
+            type_reel: TypeReel::Png,
+            pages: 2,
+            images: vec![image_png(5, 6), image_png(5, 6)],
+        }),
+    };
+    assert_eq!(
+        decoder(&deux_pages.encoder().unwrap()),
+        Err(ErreurMessage::ChampInvalide("pages d'une image"))
+    );
+}
+
+#[test]
+fn version_inconnue_refusee() {
+    let mut o = succes(1).encoder().unwrap();
+    o[1] = 2;
+    assert_eq!(decoder(&o), Err(ErreurMessage::VersionInconnue(2)));
+    o[0] = 1;
+    o[1] = 1;
+    assert_eq!(decoder(&o), Err(ErreurMessage::VersionInconnue(0x0101)));
+}
+
+#[test]
+fn correlation_d_une_autre_tache_refusee() {
+    let o = succes(1).encoder().unwrap();
+    assert_eq!(
+        Reponse::decoder(&o, &L, 8),
+        Err(ErreurMessage::CorrelationInattendue)
+    );
+}
+
+#[test]
+fn etiquette_et_codes_hors_liste_refuses() {
+    let mut o = succes(1).encoder().unwrap();
+    o[10] = 2;
+    assert_eq!(decoder(&o), Err(ErreurMessage::ChampInvalide("étiquette")));
+    // Un code que seul le superviseur décide (délai, mémoire, sortie) ou inconnu.
+    for code in [0u8, 2, 9, 10, 11, 12, 13, 255] {
+        let mut e = Reponse {
+            correlation: 7,
+            resultat: Resultat::Erreur(CodeErreur::ErreurInterne),
+        }
+        .encoder()
+        .unwrap();
+        e[11] = code;
+        assert_eq!(
+            decoder(&e),
+            Err(ErreurMessage::ChampInvalide("code d'erreur")),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn octets_en_trop_et_troncature_refuses() {
+    let o = succes(2).encoder().unwrap();
+    let mut trop = o.clone();
+    trop.push(0);
+    assert_eq!(decoder(&trop), Err(ErreurMessage::OctetsEnTrop));
+    for n in 0..o.len() {
+        assert!(decoder(&o[..n]).is_err(), "prefixe de {n} octets accepté");
+    }
+}
+
+#[test]
+fn trop_long_refuse_avant_decodage() {
+    let o = succes(1).encoder().unwrap();
+    let petites = Limites {
+        taille_sortie: u32::try_from(o.len()).unwrap() - 1,
+        ..L
+    };
+    assert!(matches!(
+        Reponse::decoder(&o, &petites, 7),
+        Err(ErreurMessage::TropLong { .. })
+    ));
+    assert_eq!(
+        decoder(&vec![0xFF; 3_000_000]).map_err(|e| e.code_pour_la_piece()),
+        Err(CodeErreur::SortieTropGrande)
+    );
+    let juste = Limites {
+        taille_sortie: u32::try_from(o.len()).unwrap(),
+        ..L
+    };
+    assert!(Reponse::decoder(&o, &juste, 7).is_ok());
+}
+
+#[test]
+fn pages_hors_bornes_refusees() {
+    // 0 page, plus que la borne, nombre d'images différent du nombre de pages.
+    let mut o = succes(1).encoder().unwrap();
+    o[12..16].copy_from_slice(&0u32.to_be_bytes());
+    assert_eq!(
+        decoder(&o),
+        Err(ErreurMessage::ChampInvalide("nombre de pages"))
+    );
+    let r = succes(11);
+    assert_eq!(
+        decoder(&r.encoder().unwrap()),
+        Err(ErreurMessage::ChampInvalide("nombre de pages"))
+    );
+    let mut o = succes(2).encoder().unwrap();
+    o[16..20].copy_from_slice(&1u32.to_be_bytes());
+    assert_eq!(
+        decoder(&o),
+        Err(ErreurMessage::ChampInvalide("nombre d'images"))
+    );
+}
+
+#[test]
+fn annonce_de_milliards_d_images_sans_reserver() {
+    let mut o = succes(1).encoder().unwrap();
+    let petites = Limites {
+        pages: u32::MAX,
+        ..L
+    };
+    o[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
+    o[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(
+        Reponse::decoder(&o, &petites, 7),
+        Err(ErreurMessage::Tronque)
+    );
+}
+
+#[test]
+fn image_dont_la_signature_ne_correspond_pas_refusee() {
+    let mut r = succes(1);
+    if let Resultat::Succes(s) = &mut r.resultat {
+        s.images[0].format = FormatImage::Jpeg;
+    }
+    assert_eq!(
+        decoder(&r.encoder().unwrap()),
+        Err(ErreurMessage::Image {
+            rang: 0,
+            code: CodeErreur::TypeNonAdmis
+        })
+    );
+    let mut r = succes(1);
+    if let Resultat::Succes(s) = &mut r.resultat {
+        s.images[0].octets = b"%PDF-1.7 pas une image".to_vec();
+    }
+    assert_eq!(
+        decoder(&r.encoder().unwrap()),
+        Err(ErreurMessage::Image {
+            rang: 0,
+            code: CodeErreur::TypeNonAdmis
+        })
+    );
+}
+
+#[test]
+fn image_dont_les_dimensions_mentent_ou_depassent_refusee() {
+    // Dimensions annoncées différentes de celles de l'en-tête.
+    let mut r = succes(2);
+    if let Resultat::Succes(s) = &mut r.resultat {
+        s.images[1].largeur += 1;
+    }
+    assert_eq!(
+        decoder(&r.encoder().unwrap()),
+        Err(ErreurMessage::Image {
+            rang: 1,
+            code: CodeErreur::DocumentInvalide
+        })
+    );
+    // En-tête illisible.
+    let mut r = succes(1);
+    if let Resultat::Succes(s) = &mut r.resultat {
+        s.images[0].octets.truncate(20);
+    }
+    assert_eq!(
+        decoder(&r.encoder().unwrap()),
+        Err(ErreurMessage::Image {
+            rang: 0,
+            code: CodeErreur::DocumentInvalide
+        })
+    );
+    // Image géante annoncée honnêtement : hors bornes (« image géante », F4.4).
+    for (largeur, hauteur) in [
+        (4_001, 1),
+        (1, 3_001),
+        (4_000, 3_000),
+        (0x7FFF_FFFF, 0x7FFF_FFFF),
+    ] {
+        let r = Reponse {
+            correlation: 7,
+            resultat: Resultat::Succes(Succes {
+                type_reel: TypeReel::Pdf,
+                pages: 1,
+                images: vec![image_png(largeur, hauteur)],
+            }),
+        };
+        assert_eq!(
+            decoder(&r.encoder().unwrap()),
+            Err(ErreurMessage::Image {
+                rang: 0,
+                code: CodeErreur::DimensionsExcessives
+            }),
+            "{largeur}x{hauteur}"
+        );
+    }
+}
+
+#[test]
+fn format_d_image_inconnu_refuse() {
+    let mut o = succes(1).encoder().unwrap();
+    o[20] = 9;
+    assert_eq!(
+        decoder(&o),
+        Err(ErreurMessage::Image {
+            rang: 0,
+            code: CodeErreur::TypeNonAdmis
+        })
+    );
+}
+
+#[test]
+fn longueur_d_image_mensongere_refusee() {
+    let mut o = succes(1).encoder().unwrap();
+    o[29..33].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(decoder(&o), Err(ErreurMessage::Tronque));
+}
+
+#[test]
+fn entete_de_requete_aller_retour_et_refus() {
+    let e = EnteteRequete {
+        correlation: 42,
+        limites: L,
+        taille_fichier: 123,
+    };
+    let o = e.encoder();
+    assert_eq!(o.len(), LONGUEUR_ENTETE_REQUETE);
+    assert_eq!(EnteteRequete::decoder(&o), Ok(e));
+    assert_eq!(
+        EnteteRequete::decoder(&o[..o.len() - 1]),
+        Err(ErreurMessage::Tronque)
+    );
+    let mut trop = o.clone();
+    trop.push(0);
+    assert_eq!(
+        EnteteRequete::decoder(&trop),
+        Err(ErreurMessage::OctetsEnTrop)
+    );
+    let mut version = o.clone();
+    version[1] = 9;
+    assert_eq!(
+        EnteteRequete::decoder(&version),
+        Err(ErreurMessage::VersionInconnue(9))
+    );
+    let mut nulle = o;
+    nulle[10..18].copy_from_slice(&0u64.to_be_bytes());
+    assert!(matches!(
+        EnteteRequete::decoder(&nulle),
+        Err(ErreurMessage::ChampInvalide(_))
+    ));
+}
+
+fn image_arbitraire() -> impl Strategy<Value = ImagePage> {
+    prop_oneof![
+        (1u32..=4_000, 1u32..=2_000).prop_map(|(l, h)| image_png(l, h)),
+        (1u16..=4_000, 1u16..=2_000).prop_map(|(l, h)| ImagePage {
+            format: FormatImage::Jpeg,
+            largeur: u32::from(l),
+            hauteur: u32::from(h),
+            octets: jpeg(l, h),
+        }),
+    ]
+}
+
+proptest! {
+    /// Un message valide se décode à l'identique, et son encodage est canonique.
+    #[test]
+    fn aller_retour(images in proptest::collection::vec(image_arbitraire(), 1..=10), correlation in any::<u64>()) {
+        let r = Reponse {
+            correlation,
+            resultat: Resultat::Succes(Succes {
+                type_reel: TypeReel::Pdf,
+                pages: u32::try_from(images.len()).unwrap(),
+                images,
+            }),
+        };
+        let o = r.encoder().unwrap();
+        let relu = Reponse::decoder(&o, &L, correlation).unwrap();
+        prop_assert_eq!(&relu, &r);
+        prop_assert_eq!(relu.encoder().unwrap(), o);
+    }
+
+    /// Aucun octet quelconque ne fait paniquer le décodeur ; un message accepté se réécrit à
+    /// l'identique et respecte les bornes.
+    #[test]
+    fn decodage_sans_panique(octets in proptest::collection::vec(any::<u8>(), 0..300)) {
+        if let Ok(r) = Reponse::decoder(&octets, &L, 0) {
+            prop_assert_eq!(r.encoder().unwrap(), octets);
+        }
+    }
+
+    /// Même chose sur un message valide dont on altère un octet : refus ou message conforme.
+    #[test]
+    fn alteration_d_un_octet(rang in 0usize..60, valeur in any::<u8>()) {
+        let mut o = succes(1).encoder().unwrap();
+        let i = rang % o.len();
+        o[i] = valeur;
+        if let Ok(r) = decoder(&o) {
+            prop_assert_eq!(r.encoder().unwrap(), o);
+            if let Resultat::Succes(s) = r.resultat {
+                prop_assert!(s.pages <= L.pages);
+                prop_assert_eq!(s.images.len(), usize::try_from(s.pages).unwrap());
+            }
+        }
+    }
+}
