@@ -49,13 +49,13 @@ La règle absolue 6 (« l'IA propose, l'humain valide ») et l'ADR 0008 : l'IA n
 `brouillon.origine` (`manuelle`, `ia`, `import`, `modele`… ; les lignes existantes prennent `manuelle`), `brouillon.confiance` (niveau et **raisons** : codes stables, jamais un texte du modèle) et `brouillon.alertes` (codes d'une liste fermée), **écrits à la création** ; l'`UPDATE` du reste est inchangé. « Proposée par l'IA » = `origine = 'ia'` et non encore relue ; l'état `prete` de la spec reste hors lot. Migrations `0600`–`0604` (PR 5).
 
 ### 6. Actions et rôles du lot (C14, propositions)
-La spec §20 est muette sur ces droits ; la **spec n'est pas modifiée**, l'amendement est demandé au mainteneur. Propositions pour la PR 5 :
+La spec §20, amendée (#316), couvre les droits du client (pièces, suivi, indicateurs, fichiers de données) ; **elle reste muette** sur les autres lignes, dont l'amendement est demandé au mainteneur. Propositions pour la PR 5 :
 | Action | Rôles |
 |---|---|
 | Activer ou désactiver l'IA d'un dossier ; voir le coût IA ; gérer l'adresse de dépôt ; inviter et affecter un client | administrateur |
 | Retraiter une pièce ; confirmer ou refuser un doublon ou une fusion ; rejeter une proposition ; créer une demande au client | administrateur, valideur, collaborateur |
 | `ActiverRegleApprise` (spec §20) ; `ValiderParLot` (ADR 0021) | administrateur, valideur |
-| Lire ses pièces et leur statut ; `DeposerPiece` ; `RepondreDemande` ; `ConsulterIndicateursPortail` (si activés) | client, avec `forbid` sur tout le comptable (ADR 0042) |
+| Lire ses pièces et leur suivi ; `DeposerPiece` ; `DeposerFichierDonnees` ; `RepondreDemande` ; `ConsulterIndicateursPortail` (si activés) | client, avec `forbid` sur tout le comptable (ADR 0042) |
 
 ## Conséquences
 - PR 5 : `AgentIA`, ses deux actions, `forbid`, politiques du portail, rôle `sigma_ia` et approvisionnement, `audit-v2` et `sigma-verifier` (lecture v1 et v2), colonnes du brouillon, utilisateurs techniques, catalogue des droits. Aucune modification de `validation.rs`.
