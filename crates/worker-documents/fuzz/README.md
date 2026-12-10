@@ -1,0 +1,41 @@
+# Fuzzing de `worker-documents`
+
+Les trois cibles attaquent ce que le superviseur et le bac à sable lisent d'octets non fiables
+(menaces F4.1, F4.2, F4.4, F4.5, F4.8 ; ADR 0035) :
+
+- Cible `type_reel` : détection du type réel et lecture des en-têtes PNG et JPEG sur des octets
+  quelconques (deux octets choisissent les bornes de dimensions). Aucune panique ; dimensions
+  toujours non nulles ; un fichier admis par `analyser_entree` respecte les bornes.
+- Cible `reponse` : le décodeur du message de sortie du bac à sable (quatre octets choisissent
+  les bornes : pages, dimensions, taille de sortie ; corrélation attendue 7). Aucune panique ;
+  un message accepté respecte toutes les bornes, ses images ont la signature et les dimensions
+  annoncées, et il se réécrit à l'identique (format canonique).
+- Cible `requete` : la requête lue sur le tube (en-tête puis fichier). Aucune panique, la
+  mémoire ne suit pas la taille annoncée ; une requête acceptée se réécrit à l'identique.
+
+```sh
+rustup toolchain install nightly --profile minimal
+cargo install cargo-fuzz --locked
+cd crates/worker-documents
+for c in type_reel reponse requete; do mkdir -p fuzz/corpus/$c; done
+cargo +nightly fuzz run type_reel fuzz/corpus/type_reel fuzz/seeds/type_reel -- -max_total_time=600
+cargo +nightly fuzz run reponse fuzz/corpus/reponse fuzz/seeds/reponse -- -max_total_time=600
+cargo +nightly fuzz run requete fuzz/corpus/requete fuzz/seeds/requete -- -max_total_time=600
+```
+
+Les semences `fuzz/seeds/` sont **synthétiques** : en-têtes PNG et JPEG minimaux fabriqués,
+quelques octets de PDF inventés, messages valides et invalides construits à la main (aucun
+document réel, aucun fichier de test d'antivirus). Elles portent leurs octets de bornes en tête
+(deux pour `type_reel`, quatre pour `reponse`), puis le fichier ou le message.
+
+`fuzz/Cargo.lock` est **versionné** (comme pour `crates/formats/fuzz`) : le régénérer à partir de
+celui du workspace après un changement des dépendances du crate :
+`cp ../../Cargo.lock fuzz/Cargo.lock && cargo +nightly metadata --format-version 1
+--manifest-path fuzz/Cargo.toml > /dev/null`, puis vérifier avec `--locked`.
+
+**CI :** le job `rust-fuzz-smoke` de `.github/workflows/rust.yml` ne couvre aujourd'hui que
+`crates/formats/`. L'étendre à ces cibles exige l'autorisation du mainteneur de modifier un
+workflow (plan L4, point B5) ; **elle n'est pas encore donnée**, l'ajout est une suite de la PR 3a.
+En attendant, la preuve d'exécution locale est jointe à la PR. Le corpus et les plantages
+(`corpus/`, `artifacts/`) ne sont pas versionnés ; un plantage trouvé devient un test de
+non-régression dans `tests/`.
