@@ -1,7 +1,7 @@
 //! Type **réel** d'un fichier, d'après sa signature (Fondations §3.8 ; menace F4.4).
 //!
 //! Ni l'extension, ni le nom, ni le type annoncé par le client ne comptent. La signature est
-//! lue à l'offset 0 seulement (comme Dolibarr `isRealPdf`, `htdocs/core/lib/files.lib.php:2594-2618`,
+//! lue à l'offset 0 seulement (comme Dolibarr `isRealPdf`, `htdocs/core/lib/files.lib.php:2599-2615`,
 //! et comme la route de dépôt de `api`) : un fichier qui ne commence pas par la signature, dont
 //! un polyglotte qui cacherait un PDF derrière un autre contenu, n'est pas du type.
 

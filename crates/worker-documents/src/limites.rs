@@ -20,7 +20,7 @@ pub struct Limites {
     pub hauteur: u32,
     /// Nombre maximal de pixels d'une image (largeur × hauteur).
     pub pixels: u64,
-    /// Taille maximale du message de sortie, en octets.
+    /// Taille maximale du message de sortie, en octets (au plus [`Limites::TAILLE_SORTIE_MAX`]).
     pub taille_sortie: u32,
     /// Durée réelle maximale, en millisecondes. **Appliquée par le superviseur et le noyau**
     /// (processus tué au-delà) ; transmise au worker pour qu'il règle ses propres étapes.
@@ -31,11 +31,18 @@ pub struct Limites {
 }
 
 impl Limites {
+    /// Plafond **structurel** de `taille_sortie` : 256 Mio. Choix Sigma, hors réglage d'instance :
+    /// le superviseur réserve jusqu'à deux fois cette taille pour lire et valider un message
+    /// (tampon, puis copie des images) ; une borne au-delà est une erreur de configuration
+    /// (`u32::MAX` laisserait un bac à sable compromis réclamer 8 Gio). `api` lit ses
+    /// réglages avec ses propres bornes, plus basses.
+    pub const TAILLE_SORTIE_MAX: u32 = 256 * 1024 * 1024;
+
     /// Longueur de l'encodage binaire d'une limite (8 + 4 + 4 + 4 + 8 + 4 + 4 + 8).
     pub(crate) const LONGUEUR_ENCODEE: usize = 44;
 
     /// Vérifie que chaque borne est non nulle (une borne nulle refuserait tout, ou signalerait
-    /// un réglage oublié).
+    /// un réglage oublié) et que `taille_sortie` ne dépasse pas son plafond structurel.
     ///
     /// # Errors
     /// [`ErreurMessage::ChampInvalide`] pour la première borne nulle.
@@ -51,6 +58,11 @@ impl Limites {
         }
         if self.taille_sortie == 0 {
             return Err(ErreurMessage::ChampInvalide("limite taille_sortie nulle"));
+        }
+        if self.taille_sortie > Self::TAILLE_SORTIE_MAX {
+            return Err(ErreurMessage::ChampInvalide(
+                "limite taille_sortie excessive",
+            ));
         }
         if self.delai_ms == 0 {
             return Err(ErreurMessage::ChampInvalide("limite delai_ms nulle"));
@@ -118,6 +130,11 @@ pub(crate) mod tests {
     #[test]
     fn bornes_nulles_refusees() {
         assert_eq!(POUR_LES_TESTS.valider(), Ok(()));
+        let au_plafond = Limites {
+            taille_sortie: Limites::TAILLE_SORTIE_MAX,
+            ..POUR_LES_TESTS
+        };
+        assert_eq!(au_plafond.valider(), Ok(()));
         let l = POUR_LES_TESTS;
         for mauvaise in [
             Limites {

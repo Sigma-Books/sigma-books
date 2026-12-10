@@ -278,6 +278,51 @@ fn image_dont_les_dimensions_mentent_ou_depassent_refusee() {
 }
 
 #[test]
+fn image_source_garde_son_format() {
+    // Source PNG avec une image JPEG, ou l'inverse : incohérence refusée.
+    for (type_reel, image) in [
+        (
+            TypeReel::Png,
+            ImagePage {
+                format: FormatImage::Jpeg,
+                largeur: 30,
+                hauteur: 40,
+                octets: jpeg(30, 40),
+            },
+        ),
+        (TypeReel::Jpeg, image_png(5, 6)),
+    ] {
+        let r = Reponse {
+            correlation: 7,
+            resultat: Resultat::Succes(Succes {
+                type_reel,
+                pages: 1,
+                images: vec![image],
+            }),
+        };
+        assert_eq!(
+            decoder(&r.encoder().unwrap()),
+            Err(ErreurMessage::ChampInvalide("format d'image et type réel"))
+        );
+    }
+    // Un PDF, lui, peut produire l'un ou l'autre format.
+    let r = Reponse {
+        correlation: 7,
+        resultat: Resultat::Succes(Succes {
+            type_reel: TypeReel::Pdf,
+            pages: 1,
+            images: vec![ImagePage {
+                format: FormatImage::Jpeg,
+                largeur: 30,
+                hauteur: 40,
+                octets: jpeg(30, 40),
+            }],
+        }),
+    };
+    assert_eq!(decoder(&r.encoder().unwrap()), Ok(r));
+}
+
+#[test]
 fn format_d_image_inconnu_refuse() {
     let mut o = succes(1).encoder().unwrap();
     o[20] = 9;

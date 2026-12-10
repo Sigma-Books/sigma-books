@@ -30,14 +30,15 @@ const INTERDITES: [&str; 14] = [
     "rusty-s3",
 ];
 
-/// Éléments de la bibliothèque standard ou noms de crates qui donnent accès au réseau, au
-/// système de fichiers, à l'environnement ou à d'autres processus.
-const JETONS_INTERDITS: [&str; 15] = [
+/// Chemins qui donnent accès au réseau, au système de fichiers, à l'environnement ou à d'autres
+/// processus, cherchés dans le code **sans ses espaces** (`std :: fs` est trouvé aussi).
+const CHEMINS_INTERDITS: [&str; 15] = [
     "std::net",
     "std::fs",
     "std::env",
+    "std::os",
     "std::process::Command",
-    "std::os::",
+    "std::*",
     "TcpStream",
     "TcpListener",
     "UdpSocket",
@@ -47,8 +48,57 @@ const JETONS_INTERDITS: [&str; 15] = [
     "sqlx",
     "reqwest",
     "libc::",
-    "unsafe ",
 ];
+
+/// Identifiants qui, dans une instruction `use std…;` (groupes à accolades compris :
+/// `use std::{env, fs};`, `use std::process::{Command};`), donnent le même accès. `process`
+/// seul reste admis (`ExitCode` du binaire).
+const IDENTIFIANTS_INTERDITS: [&str; 7] = ["net", "fs", "env", "os", "Command", "Stdio", "Child"];
+
+/// Cherche dans un source Rust ce que le worker ne doit pas utiliser.
+///
+/// **Heuristique de garde, pas une garantie** : elle rate un accès écrit autrement (macro,
+/// alias, appel dans une dépendance). La garantie réelle est le **bac à sable** (réseau coupé,
+/// système de fichiers en lecture seule, seccomp ; PR 3b et 4) ; ce test empêche seulement
+/// qu'un accès entre dans le code par inadvertance.
+fn usages_interdits(source: &str) -> Vec<String> {
+    let code: Vec<&str> = source
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect();
+    let mut trouves = Vec::new();
+    let aplati: String = code.concat().split_whitespace().collect();
+    for chemin in CHEMINS_INTERDITS {
+        if aplati.contains(chemin) {
+            trouves.push(chemin.to_owned());
+        }
+    }
+    // Instructions `use std…;` : tous les identifiants, accolades comprises.
+    for instruction in code.join(" ").split(';') {
+        let instruction = instruction.trim();
+        let Some(reste) = instruction
+            .rsplit("use std")
+            .next()
+            .filter(|_| instruction.contains("use std"))
+        else {
+            continue;
+        };
+        for identifiant in reste.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+            if IDENTIFIANTS_INTERDITS.contains(&identifiant) {
+                trouves.push(format!("use std … {identifiant}"));
+            }
+        }
+    }
+    // `unsafe` (hors `forbid(unsafe_code)`), `extern`.
+    if code.iter().any(|l| {
+        !l.contains("unsafe_code")
+            && l.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|m| m == "unsafe" || m == "extern")
+    }) {
+        trouves.push("unsafe/extern".to_owned());
+    }
+    trouves
+}
 
 fn dependances(cargo_toml: &str) -> Vec<String> {
     let mut dans_section = false;
@@ -96,25 +146,48 @@ fn dependances_en_liste_fermee() {
 }
 
 #[test]
+fn le_balayage_trouve_les_ecritures_courantes_et_groupees() {
+    for (source, attendu) in [
+        ("use std::{env, fs};", "use std … env"),
+        ("use std::process::{Command};", "use std … Command"),
+        (
+            "use std::{\n    io,\n    net::TcpStream,\n};",
+            "use std … net",
+        ),
+        ("let _ = std :: fs :: read(\"x\");", "std::fs"),
+        ("use std::process::Command as C;", "std::process::Command"),
+        ("use std::*;", "std::*"),
+        ("unsafe { f() }", "unsafe/extern"),
+    ] {
+        assert!(
+            usages_interdits(source).iter().any(|t| t == attendu),
+            "{source:?} : {:?}",
+            usages_interdits(source)
+        );
+    }
+    // Ce que le binaire et la bibliothèque utilisent vraiment passe ; commentaires ignorés.
+    for source in [
+        "use std::process::ExitCode;\nuse std::io::{self, Read, Write};",
+        "// use std::net::TcpStream;\n#![forbid(unsafe_code)]",
+    ] {
+        assert_eq!(usages_interdits(source), Vec::<String>::new(), "{source:?}");
+    }
+}
+
+#[test]
 fn aucun_acces_reseau_fichier_environnement_ou_unsafe_dans_le_code() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut fichiers = vec![src];
+    let mut dossiers = vec![src];
     let mut lus = 0;
-    while let Some(chemin) = fichiers.pop() {
-        for entree in fs::read_dir(&chemin).expect("src lisible") {
+    while let Some(dossier) = dossiers.pop() {
+        for entree in fs::read_dir(&dossier).expect("src lisible") {
             let chemin = entree.expect("entrée lisible").path();
             if chemin.is_dir() {
-                fichiers.push(chemin);
+                dossiers.push(chemin);
             } else if chemin.extension().is_some_and(|e| e == "rs") {
                 let texte = fs::read_to_string(&chemin).expect("source lisible");
-                for jeton in JETONS_INTERDITS {
-                    // `#![forbid(unsafe_code)]` est la seule mention admise de `unsafe`.
-                    let utilise = texte
-                        .lines()
-                        .filter(|l| !l.trim_start().starts_with("//"))
-                        .any(|l| l.contains(jeton) && !l.contains("unsafe_code"));
-                    assert!(!utilise, "{} contient « {jeton} »", chemin.display());
-                }
+                let trouves = usages_interdits(&texte);
+                assert!(trouves.is_empty(), "{} : {trouves:?}", chemin.display());
                 lus += 1;
             }
         }

@@ -369,54 +369,55 @@ impl Reponse {
         if l.u32()? != pages {
             return Err(ErreurMessage::ChampInvalide("nombre d'images"));
         }
-        // Le message doit pouvoir contenir `pages` images : on ne réserve rien sans cela.
-        let attendu = usize::try_from(pages).unwrap_or(usize::MAX);
-        if attendu.saturating_mul(LONGUEUR_MIN_IMAGE) > l.restant() {
+        // Le message doit pouvoir contenir `pages` images : refus rapide, avant toute lecture.
+        if usize::try_from(pages)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(LONGUEUR_MIN_IMAGE)
+            > l.restant()
+        {
             return Err(ErreurMessage::Tronque);
         }
-        let mut images = Vec::with_capacity(attendu);
+        // Aucune réservation d'avance : la mémoire suit les images **validées** (chacune porte au
+        // moins un en-tête de 24 octets), et chaque image n'est copiée qu'**après** validation
+        // sur le tampon du message (copie unique, au plus la taille du message).
+        let mut images = Vec::new();
         for rang in 0..pages {
-            let image = Self::decoder_image(l, rang)?;
             let erreur_image = |code| ErreurMessage::Image { rang, code };
-            if detecter(&image.octets) != Some(image.format.type_reel()) {
+            let format = FormatImage::depuis_code(l.u8()?)
+                .ok_or_else(|| erreur_image(CodeErreur::TypeNonAdmis))?;
+            // Une image source n'est pas transcodée : son format est celui du type réel (choix
+            // Sigma, provisoire jusqu'à la PR 3b ; un changement serait une nouvelle version).
+            if type_reel.est_image() && format.type_reel() != type_reel {
+                return Err(ErreurMessage::ChampInvalide("format d'image et type réel"));
+            }
+            let annonce = Dimensions {
+                largeur: l.u32()?,
+                hauteur: l.u32()?,
+            };
+            let longueur = usize::try_from(l.u32()?).unwrap_or(usize::MAX);
+            let octets = l.prendre(longueur)?;
+            if detecter(octets) != Some(format.type_reel()) {
                 return Err(erreur_image(CodeErreur::TypeNonAdmis));
             }
-            let dimensions = lire_dimensions(image.format.type_reel(), &image.octets)
+            let dimensions = lire_dimensions(format.type_reel(), octets)
                 .map_err(|_| erreur_image(CodeErreur::DocumentInvalide))?;
-            if dimensions
-                != (Dimensions {
-                    largeur: image.largeur,
-                    hauteur: image.hauteur,
-                })
-            {
+            if dimensions != annonce {
                 return Err(erreur_image(CodeErreur::DocumentInvalide));
             }
             limites
                 .verifier_dimensions(dimensions)
                 .map_err(erreur_image)?;
-            images.push(image);
+            images.push(ImagePage {
+                format,
+                largeur: dimensions.largeur,
+                hauteur: dimensions.hauteur,
+                octets: octets.to_vec(),
+            });
         }
         Ok(Succes {
             type_reel,
             pages,
             images,
-        })
-    }
-
-    fn decoder_image(l: &mut Lecteur<'_>, rang: u32) -> Result<ImagePage, ErreurMessage> {
-        let format = FormatImage::depuis_code(l.u8()?).ok_or(ErreurMessage::Image {
-            rang,
-            code: CodeErreur::TypeNonAdmis,
-        })?;
-        let largeur = l.u32()?;
-        let hauteur = l.u32()?;
-        let longueur = usize::try_from(l.u32()?).unwrap_or(usize::MAX);
-        let octets = l.prendre(longueur)?.to_vec();
-        Ok(ImagePage {
-            format,
-            largeur,
-            hauteur,
-            octets,
         })
     }
 }
