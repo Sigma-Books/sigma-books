@@ -8,9 +8,21 @@
 use std::fs;
 use std::path::Path;
 
-/// Les seules dépendances du crate. Toute autre est une décision explicite (justifiée dans la
-/// PR, `deny.toml`) : ce test échoue pour la rendre visible.
-const DEPENDANCES_ADMISES: [&str; 1] = ["thiserror"];
+/// Les seules dépendances du crate. Toute autre est une décision explicite (justifiée dans
+/// l'ADR 0035 amendé, la PR, `deny.toml`) : ce test échoue pour la rendre visible.
+/// `thiserror` : erreurs ; `hayro` : rastériseur de PDF (Rust sûr) ; `png`, `zune-jpeg` :
+/// décodage des images ; `landlock`, `seccompiler`, `rustix`, `libc` : confinement natif
+/// (Linux ; `libc` ne sert qu'aux constantes de numéros d'appels système).
+const DEPENDANCES_ADMISES: [&str; 8] = [
+    "thiserror",
+    "hayro",
+    "png",
+    "zune-jpeg",
+    "landlock",
+    "seccompiler",
+    "rustix",
+    "libc",
+];
 
 /// Noms de dépendances qui n'ont **jamais** leur place ici (message d'échec plus clair).
 const INTERDITES: [&str; 14] = [
@@ -68,6 +80,11 @@ fn usages_interdits(source: &str) -> Vec<String> {
         .collect();
     let mut trouves = Vec::new();
     let aplati: String = code.concat().split_whitespace().collect();
+    // `libc` ne sert qu'aux constantes d'appels système et de protection mémoire (filtre
+    // seccomp de `confinement.rs`) : aucune fonction de `libc` n'est admise.
+    let aplati = aplati
+        .replace("libc::SYS_", "")
+        .replace("libc::PROT_EXEC", "");
     for chemin in CHEMINS_INTERDITS {
         if aplati.contains(chemin) {
             trouves.push(chemin.to_owned());
@@ -106,14 +123,15 @@ fn dependances(cargo_toml: &str) -> Vec<String> {
     for ligne in cargo_toml.lines() {
         let ligne = ligne.trim();
         if ligne.starts_with('[') {
+            // Les dépendances propres à une plateforme (`[target.….dependencies]`) comptent
+            // comme les autres ; les dépendances de construction sont interdites.
             dans_section = ligne == "[dependencies]"
                 || ligne.starts_with("[dependencies.")
-                || ligne.starts_with("[build-dependencies")
-                || ligne.starts_with("[target.");
+                || (ligne.starts_with("[target.") && ligne.ends_with(".dependencies]"));
             if let Some(nom) = ligne.strip_prefix("[dependencies.") {
                 noms.push(nom.trim_end_matches(']').to_owned());
             }
-            if ligne.starts_with("[build-dependencies") || ligne.starts_with("[target.") {
+            if ligne.starts_with("[build-dependencies") {
                 noms.push(ligne.to_owned());
             }
         } else if let Some((nom, _)) = ligne.split_once('=')
@@ -158,6 +176,7 @@ fn le_balayage_trouve_les_ecritures_courantes_et_groupees() {
         ("use std::process::Command as C;", "std::process::Command"),
         ("use std::*;", "std::*"),
         ("unsafe { f() }", "unsafe/extern"),
+        ("let _ = libc::getpid();", "libc::"),
     ] {
         assert!(
             usages_interdits(source).iter().any(|t| t == attendu),
@@ -169,6 +188,7 @@ fn le_balayage_trouve_les_ecritures_courantes_et_groupees() {
     for source in [
         "use std::process::ExitCode;\nuse std::io::{self, Read, Write};",
         "// use std::net::TcpStream;\n#![forbid(unsafe_code)]",
+        "regles.insert(libc::SYS_read, vec![]);\nlet p = libc::PROT_EXEC;",
     ] {
         assert_eq!(usages_interdits(source), Vec::<String>::new(), "{source:?}");
     }
@@ -182,6 +202,11 @@ fn aucun_acces_reseau_fichier_environnement_ou_unsafe_dans_le_code() {
     while let Some(dossier) = dossiers.pop() {
         for entree in fs::read_dir(&dossier).expect("src lisible") {
             let chemin = entree.expect("entrée lisible").path();
+            // `src/bin/` : sonde d'essai du confinement, derrière la fonctionnalité `sonde`
+            // (jamais livrée) ; elle tente justement des accès interdits.
+            if chemin.ends_with("bin") {
+                continue;
+            }
             if chemin.is_dir() {
                 dossiers.push(chemin);
             } else if chemin.extension().is_some_and(|e| e == "rs") {
@@ -192,13 +217,13 @@ fn aucun_acces_reseau_fichier_environnement_ou_unsafe_dans_le_code() {
             }
         }
     }
-    assert!(lus >= 8, "fichiers sources lus : {lus}");
+    assert!(lus >= 10, "fichiers sources lus : {lus}");
 }
 
 #[test]
 fn chaque_racine_interdit_le_code_unsafe() {
     let racine = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for fichier in ["lib.rs", "main.rs"] {
+    for fichier in ["lib.rs", "main.rs", "bin/sonde_confinement.rs"] {
         let texte = fs::read_to_string(racine.join(fichier)).expect("source lisible");
         assert!(texte.contains("#![forbid(unsafe_code)]"), "{fichier}");
     }

@@ -8,12 +8,13 @@
 mod commun;
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
+use commun::fabrique::{Pdf, jpeg_valide, png_valide};
 use commun::{LIMITES, jpeg, png};
 use worker_documents::{
-    CodeErreur, EnteteRequete, ErreurMessage, Limites, Reponse, Requete, Resultat, ecrire_requete,
-    lire_message,
+    CodeErreur, EnteteRequete, ErreurMessage, FormatImage, Limites, Reponse, Requete, Resultat,
+    TypeReel, ecrire_requete, lire_message,
 };
 
 struct Sortie {
@@ -24,7 +25,7 @@ struct Sortie {
 
 /// Lance le binaire **sans environnement**, lui écrit `entree`, ferme son entrée.
 fn lancer(entree: &[u8]) -> Sortie {
-    let mut enfant = Command::new(env!("CARGO_BIN_EXE_worker-documents"))
+    let mut enfant = commun::processus::commande_worker()
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -68,22 +69,32 @@ fn reponse(sortie: &Sortie) -> Reponse {
 fn code(fichier: Vec<u8>) -> CodeErreur {
     match reponse(&lancer(&requete(fichier))).resultat {
         Resultat::Erreur(code) => code,
-        Resultat::Succes(_) => panic!("succès inattendu (la rasterisation vient en PR 3b)"),
+        Resultat::Succes(_) => panic!("succès inattendu"),
+    }
+}
+
+/// Les trois types admis sont rasterisés en PNG par le processus confiné.
+#[test]
+fn fichiers_admis_sont_rasterises() {
+    exiger_confinement!();
+    for (fichier, type_reel, pages) in [
+        (Pdf::nouveau().octets(), TypeReel::Pdf, 1),
+        (png_valide(64, 48, &[], &[]), TypeReel::Png, 1),
+        (jpeg_valide(64, 48, &[], &[]), TypeReel::Jpeg, 1),
+    ] {
+        let sortie = lancer(&requete(fichier));
+        let succes = match reponse(&sortie).resultat {
+            Resultat::Succes(s) => s,
+            Resultat::Erreur(c) => panic!("{type_reel:?} refusé : {c}"),
+        };
+        assert_eq!((succes.type_reel, succes.pages), (type_reel, pages));
+        assert!(succes.images.iter().all(|i| i.format == FormatImage::Png));
     }
 }
 
 #[test]
-fn fichiers_admis_arrivent_jusqu_a_la_rasterisation() {
-    assert_eq!(
-        code(b"%PDF-1.7\n1 0 obj".to_vec()),
-        CodeErreur::RasterisationIndisponible
-    );
-    assert_eq!(code(png(640, 480)), CodeErreur::RasterisationIndisponible);
-    assert_eq!(code(jpeg(640, 480)), CodeErreur::RasterisationIndisponible);
-}
-
-#[test]
 fn type_reel_et_non_extension() {
+    exiger_confinement!();
     assert_eq!(
         code(b"MZ\x90\0\x03 facture.pdf".to_vec()),
         CodeErreur::TypeNonAdmis
@@ -98,6 +109,7 @@ fn type_reel_et_non_extension() {
 
 #[test]
 fn image_geante_ou_en_tete_illisible() {
+    exiger_confinement!();
     assert_eq!(code(png(4_001, 10)), CodeErreur::DimensionsExcessives);
     assert_eq!(code(png(4_000, 3_000)), CodeErreur::DimensionsExcessives);
     assert_eq!(
@@ -113,6 +125,7 @@ fn image_geante_ou_en_tete_illisible() {
 
 #[test]
 fn requete_invalide_sans_reponse_ni_trace() {
+    exiger_confinement!();
     let valide = requete(png(1, 1));
     let mut mauvaise_version = valide.clone();
     mauvaise_version[1] = 7;
@@ -150,6 +163,7 @@ fn requete_invalide_sans_reponse_ni_trace() {
 
 #[test]
 fn la_sortie_respecte_la_borne_du_message() {
+    exiger_confinement!();
     // Une borne de sortie plus petite que n'importe quelle réponse : le processus refuse
     // d'écrire plus que la borne.
     let petites = Limites {
@@ -173,6 +187,7 @@ fn la_sortie_respecte_la_borne_du_message() {
 
 #[test]
 fn la_reponse_porte_la_correlation_de_la_requete() {
+    exiger_confinement!();
     let sortie = lancer(&requete(png(1, 1)));
     let contenu = lire_message(&mut sortie.stdout.as_slice(), LIMITES.taille_sortie).unwrap();
     assert!(matches!(
