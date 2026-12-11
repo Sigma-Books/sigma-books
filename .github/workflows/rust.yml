@@ -49,6 +49,40 @@ jobs:
         env:
           SQLX_OFFLINE: "true"
 
+  # L4 PR 4b, AJOUT SEUL (autorisation du mainteneur du 2026-12-11 : modification de
+  # `.github/workflows/` en ajout seul, jamais un contrôle affaibli) : service ClamAV de test et
+  # essais du client contre un vrai `clamd` (fichier propre, fichier d'essai EICAR recomposé à
+  # l'exécution, signatures récentes). `SIGMA_TEST_CLAMAV_EXIGE=1` : un service absent fait échouer
+  # les essais au lieu de les sauter. Aucun contrôle existant n'est modifié.
+  antivirus-clamav:
+    name: rust-antivirus-clamav
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      # Image officielle, épinglée par empreinte. Au démarrage, `freshclam` met les signatures à
+      # jour (accès sortant du runner), puis `clamd` charge sa base : la sonde de santé attend.
+      clamav:
+        image: clamav/clamav@sha256:c17762a00ba24dce4cf822fdc6f5bdfaa6e3ba152efc734d545b9a68be5641da
+        ports:
+          - 3310:3310
+        options: >-
+          --health-cmd "clamdcheck.sh"
+          --health-interval 15s
+          --health-timeout 10s
+          --health-retries 40
+          --health-start-period 60s
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Essais du client ClamAV contre un vrai clamd
+        run: cargo test -p api --locked --test clamav
+        env:
+          SQLX_OFFLINE: "true"
+          SIGMA_TEST_CLAMAV_ADRESSE: 127.0.0.1:3310
+          SIGMA_TEST_CLAMAV_EXIGE: "1"
+
   test:
     name: rust-test
     runs-on: ubuntu-24.04
