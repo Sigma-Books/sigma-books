@@ -452,7 +452,7 @@ fn fichiers_illisibles_ou_tronques() {
 /// Issues **admises**, et seulement celles-ci :
 /// - une réponse d'**erreur typée** (`document_invalide`, `dimensions_excessives`,
 ///   `sortie_trop_grande`) : le worker a refusé ;
-/// - la **mort par `SIGSYS`** : l'allocation refusée par le plafond de mémoire fait abandonner
+/// - la **mort par `SIGSYS`** (ou le code `128 + SIGSYS` relayé par bubblewrap) : l'allocation refusée par le plafond de mémoire fait abandonner
 ///   le processus de la bibliothèque (abandon, puis `tgkill` interdit par seccomp). C'est la
 ///   fin voulue d'un dépassement de mémoire (ADR 0035, section D) : elle est **attendue**, pas
 ///   tolérée.
@@ -472,7 +472,12 @@ fn borne(issue: &Issue, nom: &str) {
             )
         ),
         Issue::Signal(signal) => *signal == SIGSYS,
-        Issue::Sortie { .. } | Issue::Delai => false,
+        // Lancé dans un espace de noms (`SIGMA_WORKER_PREFIXE`, bubblewrap), le worker est un
+        // petit-fils : l'intermédiaire relaie sa mort par signal en code `128 + signal`.
+        Issue::Sortie { code, .. } => {
+            std::env::var_os("SIGMA_WORKER_PREFIXE").is_some() && *code == 128 + SIGSYS
+        }
+        Issue::Delai => false,
     };
     assert!(admise, "{nom} : issue inattendue : {issue:?}");
 }
