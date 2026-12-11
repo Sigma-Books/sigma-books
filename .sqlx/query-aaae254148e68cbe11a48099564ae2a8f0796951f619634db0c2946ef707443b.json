@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE derive_piece SET purgee_le = GREATEST($5::timestamptz, cree_le) WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND cle_objet = $4 AND purgee_le IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "aaae254148e68cbe11a48099564ae2a8f0796951f619634db0c2946ef707443b"
+}

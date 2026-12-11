@@ -18,6 +18,7 @@
 
 pub mod base;
 pub mod config;
+pub mod derives;
 pub mod etat_rapprochement;
 pub mod interne;
 pub mod s3;
@@ -29,6 +30,7 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 
+pub use derives::{CleDerive, StockageDerives};
 pub use stockage::{CleObjet, Depot, ErreurStockage, ObjetADeposer, Stockage};
 
 /// Taille maximale d'une pièce déposée, par défaut : 20 Mio (ADR 0015).

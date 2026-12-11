@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT tentative, page, cle_objet, taille, purgee_le FROM derive_piece WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 ORDER BY tentative, page",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tentative",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "tentative"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "page",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "page"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "cle_objet",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "cle_objet"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "taille",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "taille"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "purgee_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "purgee_le"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "ba4e422bdbd24eb92382e67fdb0eb62ee0f6926155bc2064ad0eac6ad0738fac"
+}

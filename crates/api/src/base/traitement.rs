@@ -554,3 +554,161 @@ mod tests {
         }
     }
 }
+
+/// Dérivé à inscrire : une page rasterisée, déjà écrite dans le compartiment des dérivés.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NouveauDerive {
+    /// Pièce d'origine.
+    pub piece: Uuid,
+    /// Tentative de traitement qui l'a produit.
+    pub tentative: i32,
+    /// Numéro de page, à partir de 1.
+    pub page: u32,
+    /// Clé de l'objet (`<cabinet>/<dossier>/derive/<UUID v4>`).
+    pub cle: String,
+    /// Taille en octets.
+    pub taille: usize,
+    /// SHA-256 du PNG.
+    pub empreinte: integrite::Empreinte,
+    /// Largeur, en pixels.
+    pub largeur: u32,
+    /// Hauteur, en pixels.
+    pub hauteur: u32,
+    /// Instant de l'écriture.
+    pub cree_le: OffsetDateTime,
+}
+
+/// Dérivé relu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Derive {
+    /// Tentative.
+    pub tentative: i32,
+    /// Page.
+    pub page: i32,
+    /// Clé de l'objet.
+    pub cle: String,
+    /// Taille en octets.
+    pub taille: i32,
+    /// Purgé le (objet supprimé du compartiment), s'il l'est.
+    pub purgee_le: Option<OffsetDateTime>,
+}
+
+/// Inscrit un dérivé (ajout seul).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, valeur hors des bornes de la table, ou erreur de PostgreSQL.
+pub async fn inserer_derive(
+    tx: &mut TransactionTenant,
+    derive: &NouveauDerive,
+) -> Result<(), ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let entier = |n: u32| i32::try_from(n).map_err(|_| ErreurBase::Donnee("dérivé : nombre"));
+    sqlx::query!(
+        "INSERT INTO derive_piece (cabinet_id, dossier_id, piece_id, tentative, page, cle_objet, \
+                                   taille, empreinte, largeur, hauteur, cree_le) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        cabinet.uuid(),
+        dossier.uuid(),
+        derive.piece,
+        derive.tentative,
+        entier(derive.page)?,
+        derive.cle,
+        i32::try_from(derive.taille).map_err(|_| ErreurBase::Donnee("dérivé : taille"))?,
+        derive.empreinte.octets().to_vec(),
+        entier(derive.largeur)?,
+        entier(derive.hauteur)?,
+        derive.cree_le,
+    )
+    .execute(tx.connexion())
+    .await?;
+    Ok(())
+}
+
+/// Dérivés d'une pièce du dossier du contexte (purgés ou non), par tentative puis page.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn lister_derives(
+    tx: &mut TransactionTenant,
+    piece: Uuid,
+) -> Result<Vec<Derive>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query!(
+        "SELECT tentative, page, cle_objet, taille, purgee_le FROM derive_piece \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 \
+         ORDER BY tentative, page",
+        cabinet.uuid(),
+        dossier.uuid(),
+        piece,
+    )
+    .fetch_all(tx.connexion())
+    .await?
+    .into_iter()
+    .map(|l| Derive {
+        tentative: l.tentative,
+        page: l.page,
+        cle: l.cle_objet,
+        taille: l.taille,
+        purgee_le: l.purgee_le,
+    })
+    .collect())
+}
+
+/// Marque un dérivé purgé (une seule fois : le déclencheur refuse la suite). L'appelant a
+/// supprimé l'objet du compartiment.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn marquer_derive_purge(
+    tx: &mut TransactionTenant,
+    piece: Uuid,
+    cle: &str,
+    instant: OffsetDateTime,
+) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query!(
+        "UPDATE derive_piece SET purgee_le = GREATEST($5::timestamptz, cree_le) \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND cle_objet = $4 \
+           AND purgee_le IS NULL",
+        cabinet.uuid(),
+        dossier.uuid(),
+        piece,
+        cle,
+        instant,
+    )
+    .execute(tx.connexion())
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Crée la tâche `purge` de la pièce, due à `echeance` (fin de la conservation des dérivés). Une
+/// tâche **en attente** existe déjà : rien n'est ajouté (`false`) ; elle liste les dérivés non
+/// purgés à son exécution et couvre aussi les nouveaux. Une purge **en cours** ne compte pas : elle
+/// a pu lire la liste avant les dérivés de cette analyse, qui ont donc leur propre purge. Ne porte
+/// que des identifiants.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn planifier_purge(
+    tx: &mut TransactionTenant,
+    piece: Uuid,
+    echeance: OffsetDateTime,
+) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let n = sqlx::query!(
+        "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, objet, etat, \
+                            cree_le, prochaine_tentative) \
+         VALUES ($1, 'purge', 'derives', $2, $3, $4, 'en_attente', now(), $5) \
+         ON CONFLICT DO NOTHING",
+        Uuid::new_v4(),
+        cabinet.uuid(),
+        dossier.uuid(),
+        piece,
+        echeance,
+    )
+    .execute(tx.connexion())
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}

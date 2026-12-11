@@ -17,10 +17,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use aide_bac::{bac_reel, bac_script, binaire_worker, drapeau_bascule, limites, pdf_une_page};
+use aide_bac::{
+    DerivesMemoire, bac_reel, bac_script, binaire_worker, drapeau_bascule, limites, pdf_une_page,
+};
 use api::base::traitement::{
     CodeManuel, EtatTraitement, VerdictAntivirus, ajouter_etat, etat_courant, lire_analyse,
-    planifier_analyse, recevoir_piece,
+    lister_derives, planifier_analyse, planifier_purge, recevoir_piece,
 };
 use api::base::{ContexteTenant, ouvrir_transaction};
 use api::pieces::stockage::Futur;
@@ -33,7 +35,9 @@ use authz::Autorisation;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use commun::pieces::StockageMemoire;
-use commun::serveur::{AuthentificationTest, EN_TETE_UTILISATEUR, HorlogeTest, ORIGINE, appeler};
+use commun::serveur::{
+    AuthentificationTest, EN_TETE_UTILISATEUR, HorlogeTest, ORIGINE, appeler, lire,
+};
 use commun::{CabinetTest, code_sql, creer_cabinet, env};
 use integrite::Empreinte;
 use sqlx::PgPool;
@@ -44,6 +48,7 @@ use uuid::Uuid;
 struct FauxAntivirus {
     reponse: Result<Verdict, ErreurAntivirus>,
     appels: Arc<AtomicUsize>,
+    disponible: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Antivirus for FauxAntivirus {
@@ -52,18 +57,39 @@ impl Antivirus for FauxAntivirus {
         Box::pin(async move { self.reponse })
     }
     fn verifier(&self) -> Futur<'_, Result<(), ErreurAntivirus>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if self.disponible.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(ErreurAntivirus::Indisponible)
+            }
+        })
     }
 }
 
 fn antivirus(reponse: Result<Verdict, ErreurAntivirus>) -> (Arc<dyn Antivirus>, Arc<AtomicUsize>) {
+    let (av, appels, _) = antivirus_commutable(reponse);
+    (av, appels)
+}
+
+/// Antivirus dont la disponibilité (contrôle de démarrage et de chaque passage) se commute.
+fn antivirus_commutable(
+    reponse: Result<Verdict, ErreurAntivirus>,
+) -> (
+    Arc<dyn Antivirus>,
+    Arc<AtomicUsize>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
     let appels = Arc::new(AtomicUsize::new(0));
+    let disponible = Arc::new(std::sync::atomic::AtomicBool::new(true));
     (
         Arc::new(FauxAntivirus {
             reponse,
             appels: Arc::clone(&appels),
+            disponible: Arc::clone(&disponible),
         }),
         appels,
+        disponible,
     )
 }
 
@@ -75,6 +101,7 @@ fn reglages(tentatives_max: i32) -> Reglages {
         bail: time::Duration::minutes(10),
         relance: Duration::from_secs(1),
         delai_externe: Duration::from_secs(30),
+        conservation_derives: time::Duration::hours(72),
     }
 }
 
@@ -121,6 +148,7 @@ struct Monde {
     pool: PgPool,
     admin: PgPool,
     stockage: StockageMemoire,
+    derives: DerivesMemoire,
     horloge: HorlogeTest,
     cabinet: CabinetTest,
 }
@@ -129,6 +157,10 @@ struct Monde {
 /// exécutable par PUBLIC : rien ne doit rester).
 async fn retirer_panne_d_essai(admin: &PgPool) {
     sqlx::query("DROP TRIGGER IF EXISTS essai_echec ON analyse_piece")
+        .execute(admin)
+        .await
+        .unwrap();
+    sqlx::query("DROP TRIGGER IF EXISTS essai_echec ON derive_piece")
         .execute(admin)
         .await
         .unwrap();
@@ -143,7 +175,7 @@ async fn monde() -> Monde {
     let env = env().await;
     // Restes d'un essai précédent (interrompu) : sans objet pour celui-ci.
     retirer_panne_d_essai(&env.admin).await;
-    sqlx::query("DELETE FROM tache WHERE nature = 'analyse'")
+    sqlx::query("DELETE FROM tache WHERE nature IN ('analyse', 'purge')")
         .execute(&env.admin)
         .await
         .unwrap();
@@ -153,6 +185,7 @@ async fn monde() -> Monde {
         pool: env.application.clone(),
         admin: env.admin.clone(),
         stockage: StockageMemoire::default(),
+        derives: DerivesMemoire::default(),
         horloge: HorlogeTest::default(),
     }
 }
@@ -251,6 +284,7 @@ impl Monde {
         demarrer(
             self.pool.clone(),
             stockage,
+            Some(Arc::new(self.derives.clone())),
             bac,
             Some(av),
             Arc::new(self.horloge.clone()),
@@ -1016,6 +1050,7 @@ async fn deux_cabinets_ne_voient_ni_ne_touchent_les_traitements_l_un_de_l_autre(
         pool: a.pool.clone(),
         admin: a.admin.clone(),
         stockage: a.stockage.clone(),
+        derives: a.derives.clone(),
         horloge: a.horloge.clone(),
     };
     let piece_a = a.recevoir(&pdf_une_page()).await;
@@ -1102,7 +1137,10 @@ async fn deux_cabinets_ne_voient_ni_ne_touchent_les_traitements_l_un_de_l_autre(
 
 // --- Dépôt par la route ----------------------------------------------------------------------------
 
-async fn deposer_par_la_route(analyse_active: bool, octets: &[u8]) -> (Monde, String) {
+async fn deposer_par_la_route(
+    analyse_active: bool,
+    octets: &[u8],
+) -> (Monde, String, axum::Router) {
     let m = monde().await;
     let env = env().await;
     let etat = Application::new(
@@ -1129,10 +1167,11 @@ async fn deposer_par_la_route(analyse_active: bool, octets: &[u8]) -> (Monde, St
         .header(EN_TETE_UTILISATEUR, m.cabinet.collaborateur.to_string())
         .body(Body::from(octets.to_vec()))
         .unwrap();
-    let r = appeler(&routeur(&etat), requete).await;
+    let routeur = routeur(&etat);
+    let r = appeler(&routeur, requete).await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
     let id = r.json()["id"].as_str().unwrap().to_owned();
-    (m, id)
+    (m, id, routeur)
 }
 
 #[tokio::test]
@@ -1143,7 +1182,7 @@ async fn le_depot_ne_planifie_l_analyse_que_si_le_pipeline_a_demarre() {
         (true, png_de_controle()),
         (true, b"\xFF\xD8\xFF\xE0\0\x10JFIF\0".to_vec()),
     ] {
-        let (m, id) = deposer_par_la_route(active, &octets).await;
+        let (m, id, _) = deposer_par_la_route(active, &octets).await;
         let id: Uuid = id.parse().unwrap();
         let (taches,): (i64,) =
             sqlx::query_as("SELECT count(*) FROM tache WHERE nature = 'analyse' AND objet = $1")
@@ -1174,4 +1213,413 @@ async fn le_depot_ne_planifie_l_analyse_que_si_le_pipeline_a_demarre() {
 #[test]
 fn les_bornes_de_test_sont_valides() {
     limites().valider().unwrap();
+}
+
+// --- Dérivés (L4 PR 4b) -------------------------------------------------------------------------
+
+impl Monde {
+    async fn derives_de(&self, piece: Uuid) -> Vec<api::base::traitement::Derive> {
+        let mut tx = ouvrir_transaction(&self.pool, self.contexte())
+            .await
+            .unwrap();
+        let d = lister_derives(&mut tx, piece).await.unwrap();
+        tx.annuler().await.unwrap();
+        d
+    }
+
+    async fn taches_de_purge(&self, piece: Uuid) -> Vec<String> {
+        sqlx::query_scalar("SELECT etat FROM tache WHERE nature = 'purge' AND objet = $1")
+            .bind(piece)
+            .fetch_all(&self.admin)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn les_pages_ne_sont_ecrites_qu_apres_un_verdict_sain_puis_purgees() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let piece = m.recevoir(&pdf_une_page()).await;
+    let (av, _) = antivirus(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac, av, 3).await;
+    assert_eq!(sup.passer().await.unwrap().analysees, 1);
+
+    // Une page, un objet PNG sous `<cabinet>/<dossier>/derive/<uuid>`, une ligne, une purge due.
+    let derives = m.derives_de(piece).await;
+    assert_eq!(derives.len(), 1);
+    let d = &derives[0];
+    assert!(d.cle.starts_with(&format!(
+        "{}/{}/derive/",
+        m.cabinet.cabinet, m.cabinet.dossier
+    )));
+    let png = m.derives.contenu(&d.cle).expect("objet écrit");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(i32::try_from(png.len()).unwrap(), d.taille);
+    assert_eq!((d.tentative, d.page, d.purgee_le), (1, 1, None));
+    assert_eq!(
+        m.taches_de_purge(piece).await,
+        vec!["en_attente".to_owned()]
+    );
+    assert!(
+        m.audit()
+            .await
+            .iter()
+            .any(|c| c.contains("AnalyserPiece") && c.contains("derives"))
+    );
+
+    // Avant l'échéance : rien n'est purgé.
+    assert_eq!(sup.passer().await.unwrap().purgees, 0);
+    assert!(m.derives.contient(&d.cle));
+    // À l'échéance (72 h) : objet supprimé, ligne marquée, audit, tâche terminée ; une fois.
+    m.horloge.avancer(time::Duration::hours(73));
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.purgees, bilan.erreurs), (1, 0));
+    assert!(!m.derives.contient(&d.cle));
+    assert!(m.derives_de(piece).await[0].purgee_le.is_some());
+    assert_eq!(m.taches_de_purge(piece).await, vec!["terminee".to_owned()]);
+    assert!(
+        m.audit()
+            .await
+            .iter()
+            .any(|c| c.contains("PurgerDerivesPiece"))
+    );
+    assert_eq!(sup.passer().await.unwrap().purgees, 0);
+}
+
+#[tokio::test]
+async fn aucun_derive_pour_une_piece_infectee_indeterminee_ou_refusee() {
+    let Some(bac) = bac_reel().await else { return };
+    for contenu in [pdf_une_page(), pdf_une_page()[..60].to_vec()] {
+        for verdict in [Verdict::Infecte, Verdict::Indetermine] {
+            let m = monde().await;
+            let piece = m.recevoir(&contenu).await;
+            let (av, _) = antivirus(Ok(verdict));
+            let sup = m.superviseur(bac.clone(), av, 3).await;
+            sup.passer().await.unwrap();
+            assert_eq!(m.derives.nombre(), 0);
+            assert_eq!(m.derives_de(piece).await.len(), 0);
+            assert_eq!(m.taches_de_purge(piece).await.len(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn un_compartiment_de_derives_en_panne_est_rejoue_puis_la_piece_passe_en_manuel() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let piece = m.recevoir(&pdf_une_page()).await;
+    let (av, _) = antivirus(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac, av, 2).await;
+    m.derives.panne_ecriture.store(true, Ordering::SeqCst);
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.reportees, bilan.analysees), (1, 0));
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Recue);
+    // Rétabli : la reprise aboutit, rien d'orphelin.
+    m.derives.panne_ecriture.store(false, Ordering::SeqCst);
+    m.horloge.avancer(time::Duration::minutes(2));
+    assert_eq!(sup.passer().await.unwrap().analysees, 1);
+    assert_eq!(m.derives.nombre(), 1);
+
+    // Panne persistante : à la dernière tentative, repli manuel `stockage`.
+    let autre = m.recevoir(&pdf_une_page()).await;
+    m.derives.panne_ecriture.store(true, Ordering::SeqCst);
+    sup.passer().await.unwrap();
+    m.horloge.avancer(time::Duration::minutes(2));
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!(bilan.manuelles, 1);
+    assert_eq!(
+        m.etat(autre).await,
+        (EtatTraitement::Manuelle, Some("stockage".to_owned()), 1)
+    );
+    assert_eq!(m.derives.nombre(), 1, "aucune page orpheline");
+}
+
+#[tokio::test]
+async fn une_purge_impossible_est_reportee_sans_rien_marquer() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let piece = m.recevoir(&pdf_une_page()).await;
+    let (av, _) = antivirus(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac, av, 3).await;
+    sup.passer().await.unwrap();
+    m.horloge.avancer(time::Duration::hours(73));
+    m.derives.panne_suppression.store(true, Ordering::SeqCst);
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.purgees, bilan.purges_reportees), (0, 1));
+    assert!(m.derives_de(piece).await[0].purgee_le.is_none());
+    assert_eq!(m.derives.nombre(), 1);
+    m.derives.panne_suppression.store(false, Ordering::SeqCst);
+    m.horloge.avancer(time::Duration::minutes(5));
+    assert_eq!(sup.passer().await.unwrap().purgees, 1);
+    assert_eq!(m.derives.nombre(), 0);
+}
+
+#[tokio::test]
+async fn des_pages_ecrites_dont_l_inscription_echoue_sont_retirees() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let piece = m.recevoir(&pdf_une_page()).await;
+    // L'inscription des dérivés échoue après l'écriture des objets (déclencheur d'essai).
+    for requete in [
+        "CREATE OR REPLACE FUNCTION essai_echec() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'essai : panne persistante'; END $$",
+        "CREATE TRIGGER essai_echec BEFORE INSERT ON derive_piece \
+         FOR EACH ROW EXECUTE FUNCTION essai_echec()",
+    ] {
+        sqlx::query(requete).execute(&m.admin).await.unwrap();
+    }
+    let (av, _) = antivirus(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac, av, 3).await;
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.erreurs, bilan.analysees), (1, 0));
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Recue);
+    assert_eq!(m.derives.nombre(), 0, "aucune page orpheline");
+    assert_eq!(m.derives_de(piece).await.len(), 0);
+    retirer_panne_d_essai(&m.admin).await;
+    // Panne levée : la reprise au bail aboutit et conserve ses pages.
+    m.horloge.avancer(time::Duration::minutes(11));
+    assert_eq!(sup.passer().await.unwrap().analysees, 1);
+    assert_eq!(m.derives.nombre(), 1);
+}
+
+#[tokio::test]
+async fn des_signatures_perimees_suspendent_les_analyses_sans_perdre_les_taches() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let piece = m.recevoir(&pdf_une_page()).await;
+    let (av, appels, disponible) = antivirus_commutable(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac, av, 3).await;
+    disponible.store(false, Ordering::SeqCst);
+    let bilan = sup.passer().await.unwrap();
+    assert!(bilan.suspendu);
+    assert_eq!(bilan.prises, 0);
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Recue);
+    assert_eq!(m.tache(piece).await.0, "en_attente");
+    assert_eq!(appels.load(Ordering::SeqCst), 0);
+    disponible.store(true, Ordering::SeqCst);
+    let bilan = sup.passer().await.unwrap();
+    assert!(!bilan.suspendu);
+    assert_eq!(bilan.analysees, 1);
+}
+
+#[tokio::test]
+async fn les_derives_sont_sous_rls_forcee_et_seule_la_purge_est_modifiable() {
+    let Some(bac) = bac_reel().await else { return };
+    let a = monde().await;
+    let piece = a.recevoir(&pdf_une_page()).await;
+    let (av, _) = antivirus(Ok(Verdict::Sain));
+    let sup = a.superviseur(bac, av, 3).await;
+    sup.passer().await.unwrap();
+    let env = env().await;
+    let b = Monde {
+        _garde: None,
+        cabinet: creer_cabinet(&env.admin, "Autre cabinet").await,
+        pool: a.pool.clone(),
+        admin: a.admin.clone(),
+        stockage: a.stockage.clone(),
+        derives: a.derives.clone(),
+        horloge: a.horloge.clone(),
+    };
+    // Un autre cabinet ne voit aucun dérivé de A, et ne peut ni en écrire ni en toucher.
+    assert_eq!(b.derives_de(piece).await.len(), 0);
+    let mut tx = ouvrir_transaction(&b.pool, b.contexte()).await.unwrap();
+    for sql in [
+        "UPDATE derive_piece SET purgee_le = now()",
+        "DELETE FROM derive_piece",
+    ] {
+        let n = sqlx::query(sql).execute(tx.connexion()).await;
+        match n {
+            Ok(r) => assert_eq!(r.rows_affected(), 0, "{sql}"),
+            Err(e) => assert_eq!(code_sql(&e).as_deref(), Some("42501"), "{sql}"),
+        }
+        tx = ouvrir_transaction(&b.pool, b.contexte()).await.unwrap();
+    }
+    tx.annuler().await.unwrap();
+    // Dans son propre contexte : DELETE refusé, UPDATE d'une autre colonne refusé (droit), la
+    // purge se fait une fois seulement (déclencheur).
+    let mut tx = ouvrir_transaction(&a.pool, a.contexte()).await.unwrap();
+    let e = sqlx::query("DELETE FROM derive_piece")
+        .execute(tx.connexion())
+        .await
+        .unwrap_err();
+    assert_eq!(code_sql(&e).as_deref(), Some("42501"));
+    let mut tx = ouvrir_transaction(&a.pool, a.contexte()).await.unwrap();
+    let e = sqlx::query("UPDATE derive_piece SET page = 2")
+        .execute(tx.connexion())
+        .await
+        .unwrap_err();
+    assert_eq!(code_sql(&e).as_deref(), Some("42501"));
+    let mut tx = ouvrir_transaction(&a.pool, a.contexte()).await.unwrap();
+    sqlx::query("UPDATE derive_piece SET purgee_le = now()")
+        .execute(tx.connexion())
+        .await
+        .unwrap();
+    let e = sqlx::query("UPDATE derive_piece SET purgee_le = now()")
+        .execute(tx.connexion())
+        .await
+        .unwrap_err();
+    assert_eq!(code_sql(&e).as_deref(), Some("23514"));
+}
+
+#[tokio::test]
+async fn une_piece_en_quarantaine_n_est_jamais_servie_une_piece_analysee_l_est() {
+    let Some(bac) = bac_reel().await else { return };
+    for (verdict, statut) in [
+        (Verdict::Infecte, StatusCode::CONFLICT),
+        (Verdict::Indetermine, StatusCode::CONFLICT),
+        (Verdict::Sain, StatusCode::OK),
+    ] {
+        let (m, id, routeur) = deposer_par_la_route(true, &pdf_une_page()).await;
+        let (av, _) = antivirus(Ok(verdict));
+        let sup = m.superviseur(bac.clone(), av, 3).await;
+        assert_eq!(sup.passer().await.unwrap().prises, 1);
+        let chemin = format!(
+            "/api/cabinets/{}/dossiers/{}/pieces/{id}/contenu",
+            m.cabinet.cabinet, m.cabinet.dossier
+        );
+        let r = lire(&routeur, &chemin, Some(m.cabinet.collaborateur)).await;
+        assert_eq!(r.statut, statut, "{verdict:?} : {}", r.texte());
+        if statut == StatusCode::CONFLICT {
+            assert_eq!(r.texte(), r#"{"erreur":"piece_en_quarantaine"}"#);
+            assert!(
+                r.corps.is_empty() || r.texte().len() < 100,
+                "aucun contenu servi"
+            );
+        }
+    }
+}
+
+/// Choix Sigma, justifié dans l'ADR 0035 §K : seules les pièces **en quarantaine** (verdict
+/// `infecte` ou `indetermine`, L4.md ligne « Antivirus ») ne sont jamais servies. Une pièce `recue`
+/// (analyse en attente) ou `manuelle` (refusée par le bac à sable, jamais vue par l'antivirus) reste
+/// téléchargeable comme en L2 : Odoo (`ir_binary.py:98`) et Tryton (`ir/attachment.py:39`) servent
+/// tout attachement sans analyse, et la réponse est toujours une pièce jointe (`nosniff`, CSP
+/// `sandbox`). Bloquer rendrait illisible une pièce légitime refusée pour une borne (nombre de pages)
+/// sans voie de libération avant la plage `0690`–`0699`.
+#[tokio::test]
+async fn une_piece_recue_ou_manuelle_reste_servie_comme_en_l2() {
+    let (m, id, routeur) = deposer_par_la_route(true, &pdf_une_page()).await;
+    let chemin = format!(
+        "/api/cabinets/{}/dossiers/{}/pieces/{id}/contenu",
+        m.cabinet.cabinet, m.cabinet.dossier
+    );
+    // Reçue, pas encore analysée.
+    let piece: Uuid = id.parse().unwrap();
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Recue);
+    let r = lire(&routeur, &chemin, Some(m.cabinet.collaborateur)).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    // Manuelle : le bac à sable a refusé le fichier (ici par un repli `bac_a_sable`).
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    ajouter_etat(
+        &mut tx,
+        piece,
+        EtatTraitement::Manuelle,
+        Some(CodeManuel::BacASable.nom()),
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    tx.confirmer().await.unwrap();
+    let r = lire(&routeur, &chemin, Some(m.cabinet.collaborateur)).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+}
+
+async fn planifier(m: &Monde, piece: Uuid, echeance: time::OffsetDateTime) -> bool {
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    let ajoutee = planifier_purge(&mut tx, piece, echeance).await.unwrap();
+    tx.confirmer().await.unwrap();
+    ajoutee
+}
+
+#[tokio::test]
+async fn une_nouvelle_analyse_pendant_une_purge_en_cours_a_sa_propre_purge() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let piece = m.recevoir(&pdf_une_page()).await;
+    let (av, _) = antivirus(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac, av, 3).await;
+    assert_eq!(sup.passer().await.unwrap().analysees, 1);
+    assert_eq!(
+        m.taches_de_purge(piece).await,
+        vec!["en_attente".to_owned()]
+    );
+    let plus_tard = time::OffsetDateTime::now_utc() + time::Duration::days(10);
+    // Une purge attend déjà : elle couvrira aussi les nouveaux dérivés, rien n'est ajouté.
+    assert!(!planifier(&m, piece, plus_tard).await);
+    // La purge est prise (en cours) : ses dérivés ont pu être listés avant ceux d'une nouvelle
+    // analyse, qui planifie donc la sienne ; une troisième ne s'ajoute pas.
+    sqlx::query(
+        "UPDATE tache SET etat = 'en_cours', prise = gen_random_uuid(), \
+         reserve_jusqua = '2000-01-01T00:00:00Z' WHERE nature = 'purge' AND objet = $1",
+    )
+    .bind(piece)
+    .execute(&m.admin)
+    .await
+    .unwrap();
+    assert!(planifier(&m, piece, plus_tard).await);
+    assert!(!planifier(&m, piece, plus_tard).await);
+    // La purge en cours échoue (compartiment injoignable) : elle se **fusionne** dans celle qui
+    // attend au lieu de se heurter à l'unicité, et rien n'est marqué purgé.
+    m.horloge.avancer(time::Duration::hours(73));
+    m.derives.panne_suppression.store(true, Ordering::SeqCst);
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.purgees, bilan.erreurs), (0, 0));
+    let mut etats = m.taches_de_purge(piece).await;
+    etats.sort();
+    assert_eq!(etats, vec!["en_attente".to_owned(), "terminee".to_owned()]);
+    let (issue,): (Option<String>,) = sqlx::query_as(
+        "SELECT derniere_issue FROM tache WHERE nature = 'purge' AND objet = $1 \
+         AND etat = 'terminee'",
+    )
+    .bind(piece)
+    .fetch_one(&m.admin)
+    .await
+    .unwrap();
+    assert_eq!(issue.as_deref(), Some("fusionnee"));
+    assert!(m.derives_de(piece).await[0].purgee_le.is_none());
+    // La purge restante aboutit à son échéance.
+    m.derives.panne_suppression.store(false, Ordering::SeqCst);
+    m.horloge.avancer(time::Duration::days(11));
+    assert_eq!(sup.passer().await.unwrap().purgees, 1);
+    assert_eq!(m.derives.nombre(), 0);
+}
+
+#[tokio::test]
+async fn le_pipeline_complet_avec_le_vrai_clamd() {
+    let Ok(adresse) = std::env::var("SIGMA_TEST_CLAMAV_ADRESSE") else {
+        assert!(
+            std::env::var_os("SIGMA_TEST_CLAMAV_EXIGE").is_none(),
+            "SIGMA_TEST_CLAMAV_ADRESSE absente alors que SIGMA_TEST_CLAMAV_EXIGE est définie"
+        );
+        eprintln!("SAUT : aucun service clamd");
+        return;
+    };
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let piece = m.recevoir(&pdf_une_page()).await;
+    let clamav: Arc<dyn Antivirus> = Arc::new(api::superviseur::clamav::Clamav::new(
+        api::superviseur::clamav::ReglagesClamav {
+            adresse,
+            delai: Duration::from_secs(60),
+            age_max: time::Duration::hours(24 * 14),
+        },
+        Arc::new(api::serveur::HorlogeSysteme),
+    ));
+    // Horloge du système : les signatures du service sont datées de l'heure réelle.
+    let sup = demarrer(
+        m.pool.clone(),
+        Arc::new(m.stockage.clone()),
+        Some(Arc::new(m.derives.clone())),
+        bac,
+        Some(clamav),
+        Arc::new(api::serveur::HorlogeSysteme),
+        reglages(3),
+    )
+    .await
+    .expect("le pipeline démarre avec le vrai clamd");
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.analysees, bilan.quarantaines), (1, 0), "{bilan:?}");
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Analysee);
+    assert_eq!(m.derives.nombre(), 1);
 }

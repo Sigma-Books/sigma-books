@@ -106,6 +106,10 @@ pub enum ErreurStockage {
     /// La version écrite ne porte pas la rétention demandée (mode gouvernance, date de fin).
     #[error("stockage objet : rétention absente ou différente sur la version écrite")]
     RetentionNonPosee,
+    /// Le compartiment des dérivés est versionné (ou verrouillé) : supprimer un objet n'en retire
+    /// pas les versions, la purge ne purgerait rien.
+    #[error("compartiment des dérivés versionné ou verrouillé : purge impossible")]
+    CompartimentVersionne,
     /// Les identifiants du serveur peuvent contourner le mode gouvernance (droit
     /// `s3:BypassGovernanceRetention`, ou identifiants racine).
     #[error("les identifiants du stockage peuvent contourner le verrou (mode gouvernance)")]

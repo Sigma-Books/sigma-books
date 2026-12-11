@@ -218,3 +218,86 @@ pub async fn traiter_script(
     }
     essai
 }
+
+/// Compartiment des dérivés **en mémoire**, avec pannes réglables (écriture, suppression).
+#[derive(Debug, Clone, Default)]
+pub struct DerivesMemoire {
+    pub objets: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    pub panne_ecriture: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub panne_suppression: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DerivesMemoire {
+    pub fn nombre(&self) -> usize {
+        self.objets.lock().unwrap().len()
+    }
+
+    pub fn contient(&self, cle: &str) -> bool {
+        self.objets.lock().unwrap().contains_key(cle)
+    }
+
+    pub fn contenu(&self, cle: &str) -> Option<Vec<u8>> {
+        self.objets.lock().unwrap().get(cle).cloned()
+    }
+}
+
+impl api::pieces::StockageDerives for DerivesMemoire {
+    fn deposer<'a>(
+        &'a self,
+        cle: &'a api::pieces::CleDerive,
+        png: &'a [u8],
+    ) -> api::pieces::stockage::Futur<'a, Result<(), api::pieces::ErreurStockage>> {
+        Box::pin(async move {
+            if self
+                .panne_ecriture
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(api::pieces::ErreurStockage::Injoignable);
+            }
+            let mut objets = self.objets.lock().unwrap();
+            if objets.contains_key(cle.as_str()) {
+                return Err(api::pieces::ErreurStockage::Refus(412));
+            }
+            objets.insert(cle.as_str().to_owned(), png.to_vec());
+            Ok(())
+        })
+    }
+
+    fn lire<'a>(
+        &'a self,
+        cle: &'a api::pieces::CleDerive,
+        taille_max: usize,
+    ) -> api::pieces::stockage::Futur<'a, Result<Vec<u8>, api::pieces::ErreurStockage>> {
+        Box::pin(async move {
+            let c = self
+                .contenu(cle.as_str())
+                .ok_or(api::pieces::ErreurStockage::Absent)?;
+            if c.len() > taille_max {
+                return Err(api::pieces::ErreurStockage::TropGrand);
+            }
+            Ok(c)
+        })
+    }
+
+    fn supprimer<'a>(
+        &'a self,
+        cle: &'a api::pieces::CleDerive,
+    ) -> api::pieces::stockage::Futur<'a, Result<(), api::pieces::ErreurStockage>> {
+        Box::pin(async move {
+            if self
+                .panne_suppression
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(api::pieces::ErreurStockage::Injoignable);
+            }
+            self.objets.lock().unwrap().remove(cle.as_str());
+            Ok(())
+        })
+    }
+
+    fn verifier(
+        &self,
+    ) -> api::pieces::stockage::Futur<'_, Result<(), api::pieces::ErreurStockage>> {
+        Box::pin(async { Ok(()) })
+    }
+}
