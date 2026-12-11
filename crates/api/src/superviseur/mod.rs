@@ -70,7 +70,7 @@ use crate::base::{
     ContexteTenant, ErreurBase, IdCabinet, IdDossier, ouvrir_transaction,
     ouvrir_transaction_lecture,
 };
-use crate::pieces::base::lire_piece;
+use crate::pieces::base::{Piece, lire_piece};
 use crate::pieces::{ErreurStockage, Stockage, TypePiece};
 use crate::serveur::journal::CIBLE;
 use crate::serveur::session::Horloge;
@@ -90,6 +90,10 @@ pub struct Reglages {
     pub bail: time::Duration,
     /// Attente avant de relancer la boucle après son arrêt inattendu (panique).
     pub relance: Duration,
+    /// Délai de **chaque** appel hors du bac à sable : lecture de l'objet, antivirus. Un appel qui
+    /// ne répond pas ne doit pas arrêter la boucle séquentielle, donc tout le pipeline ; un délai
+    /// dépassé vaut une panne de l'appel (rejeu, puis repli).
+    pub delai_externe: Duration,
 }
 
 /// Raison pour laquelle le pipeline ne démarre pas (échec fermé). Codes stables, visibles à
@@ -158,6 +162,9 @@ pub struct Bilan {
     pub sans_objet: u32,
     /// Erreurs de base : la tâche reste prise, reprise au bail.
     pub erreurs: u32,
+    /// Analyses **abandonnées** après [`Reglages::tentatives_max`] prises toutes en erreur : la
+    /// tâche est terminée (issue `abandon`), la pièce reste à l'état `recue`, sans verdict.
+    pub abandonnees: u32,
 }
 
 /// Superviseur du bac à sable : prend les tâches `analyse` et les traite.
@@ -222,17 +229,68 @@ impl Superviseur {
             }
             for tache in prises {
                 bilan.prises += 1;
-                match self.traiter(tache).await {
+                match self.traiter(&tache).await {
                     Ok(Fin::Analysee) => bilan.analysees += 1,
                     Ok(Fin::Quarantaine) => bilan.quarantaines += 1,
                     Ok(Fin::Manuelle) => bilan.manuelles += 1,
                     Ok(Fin::Reportee) => bilan.reportees += 1,
                     Ok(Fin::SansObjet) => bilan.sans_objet += 1,
-                    Err(_) => bilan.erreurs += 1,
+                    Err(erreur) => {
+                        bilan.erreurs += 1;
+                        if self.abandonner_si_epuisee(&tache, &erreur).await {
+                            bilan.abandonnees += 1;
+                        }
+                    }
                 }
             }
         }
         Ok(bilan)
+    }
+
+    /// Journalise l'erreur d'une tâche (code stable, jamais la valeur) et, si la tâche a été
+    /// prise [`Reglages::tentatives_max`] fois sans jamais aboutir, la **termine** (issue
+    /// `abandon`) : une tâche qui échoue toujours ne se reprend pas sans fin. La pièce reste à
+    /// l'état `recue` (aucun verdict), comme au dépôt sans analyse. Rend `true` si la tâche est
+    /// abandonnée.
+    async fn abandonner_si_epuisee(&self, tache: &AnalysePrise, erreur: &ErreurBase) -> bool {
+        let prises = tache.tentatives + 1;
+        let epuisee = prises >= self.reglages.tentatives_max;
+        tracing::error!(
+            target: CIBLE,
+            piece = %tache.piece,
+            tache = %tache.id,
+            erreur = code_erreur(erreur),
+            prises,
+            epuisee,
+            "analyse d'une pièce en erreur"
+        );
+        if !epuisee {
+            return false;
+        }
+        let maintenant = self.horloge.maintenant();
+        let abandon = async {
+            let mut tx = ouvrir_transaction_travailleur(&self.pool).await?;
+            let terminee = tx
+                .terminer(tache.id, tache.prise, "abandon", maintenant)
+                .await?;
+            tx.confirmer().await?;
+            Ok::<bool, ErreurBase>(terminee)
+        };
+        match abandon.await {
+            Ok(terminee) => {
+                if terminee {
+                    tracing::error!(
+                        target: CIBLE,
+                        piece = %tache.piece,
+                        tache = %tache.id,
+                        "analyse d'une pièce abandonnée : tentatives épuisées"
+                    );
+                }
+                terminee
+            }
+            // La base ne répond pas : la tâche reste prise, reprise au bail.
+            Err(_) => false,
+        }
     }
 
     /// Boucle **supervisée** : une panique est journalisée (sans détail) et la boucle relancée.
@@ -283,13 +341,13 @@ impl Superviseur {
         }
     }
 
-    async fn traiter(&self, tache: AnalysePrise) -> Result<Fin, ErreurBase> {
+    async fn traiter(&self, tache: &AnalysePrise) -> Result<Fin, ErreurBase> {
         let contexte = ContexteTenant::systeme(
             IdCabinet::depuis_uuid(tache.cabinet),
             IdDossier::depuis_uuid(tache.dossier),
         );
         let derniere = tache.tentatives + 1 >= self.reglages.tentatives_max;
-        let sortie = self.analyser(&tache, contexte, derniere).await?;
+        let sortie = self.analyser(tache, contexte, derniere).await?;
         let maintenant = self.horloge.maintenant();
         let (fin, issue) = match sortie {
             Sortie::Rejouer(issue) => {
@@ -314,13 +372,13 @@ impl Superviseur {
             }
             Sortie::SansObjet => (Fin::SansObjet, "sans_objet"),
             Sortie::Analysee(a) => {
-                self.enregistrer(&tache, contexte, EtatTraitement::Analysee, None, Some(a))
+                self.enregistrer(tache, contexte, EtatTraitement::Analysee, None, Some(a))
                     .await?;
                 (Fin::Analysee, "analysee")
             }
             Sortie::Quarantaine(a, verdict) => {
                 self.enregistrer(
-                    &tache,
+                    tache,
                     contexte,
                     EtatTraitement::Quarantaine,
                     Some(verdict.nom()),
@@ -331,7 +389,7 @@ impl Superviseur {
             }
             Sortie::Manuelle(code, analyse) => {
                 self.enregistrer(
-                    &tache,
+                    tache,
                     contexte,
                     EtatTraitement::Manuelle,
                     Some(code.nom()),
@@ -369,13 +427,9 @@ impl Superviseur {
         let tentative = etat.tentative;
         // 2. L'objet, hors de toute transaction ; l'empreinte est recalculée (F3.1).
         let taille = usize::try_from(piece.taille).map_err(|_| ErreurBase::Donnee("taille"))?;
-        let octets = match self.stockage.lire(&piece.cle, &piece.version, taille).await {
+        let octets = match self.lire_objet(&piece, taille, derniere).await {
             Ok(o) => o,
-            Err(ErreurStockage::Absent) => {
-                return Ok(Sortie::Manuelle(CodeManuel::Stockage, None));
-            }
-            Err(_) if derniere => return Ok(Sortie::Manuelle(CodeManuel::Stockage, None)),
-            Err(_) => return Ok(Sortie::Rejouer("stockage")),
+            Err(sortie) => return Ok(sortie),
         };
         if Empreinte::calculer(&octets) != piece.empreinte {
             return Ok(Sortie::Manuelle(CodeManuel::Empreinte, None));
@@ -442,10 +496,9 @@ impl Superviseur {
         let largeur_max = pages.images.iter().map(|i| i.largeur).max().unwrap_or(1);
         let hauteur_max = pages.images.iter().map(|i| i.hauteur).max().unwrap_or(1);
         // 4. L'antivirus, sur les octets de la pièce, **après** le bac à sable.
-        let verdict = match self.antivirus.analyser(&octets).await {
+        let verdict = match self.verdict_antivirus(&octets, derniere).await {
             Ok(v) => v,
-            Err(_) if !derniere => return Ok(Sortie::Rejouer("antivirus")),
-            Err(_) => Verdict::Indetermine,
+            Err(sortie) => return Ok(sortie),
         };
         let admis = analyse(IssueBacASable::Admis {
             type_reel: pages.type_reel.mime(),
@@ -458,6 +511,40 @@ impl Superviseur {
             Verdict::Sain => Sortie::Analysee(admis),
             Verdict::Infecte | Verdict::Indetermine => Sortie::Quarantaine(admis, verdict),
         })
+    }
+
+    /// Lit l'objet dans le stockage, **sous délai** ([`Reglages::delai_externe`]) : un appel qui ne
+    /// répond pas ne bloque pas la boucle. Absent : repli `stockage` ; panne ou délai dépassé :
+    /// rejeu, puis repli à la dernière tentative.
+    async fn lire_objet(
+        &self,
+        piece: &Piece,
+        taille: usize,
+        derniere: bool,
+    ) -> Result<Vec<u8>, Sortie> {
+        let lecture = tokio::time::timeout(
+            self.reglages.delai_externe,
+            self.stockage.lire(&piece.cle, &piece.version, taille),
+        )
+        .await;
+        match lecture {
+            Ok(Ok(o)) => Ok(o),
+            Ok(Err(ErreurStockage::Absent)) => Err(Sortie::Manuelle(CodeManuel::Stockage, None)),
+            Ok(Err(_)) | Err(_) if derniere => Err(Sortie::Manuelle(CodeManuel::Stockage, None)),
+            Ok(Err(_)) | Err(_) => Err(Sortie::Rejouer("stockage")),
+        }
+    }
+
+    /// Interroge l'antivirus **sous délai** ([`Reglages::delai_externe`]) : panne ou délai dépassé
+    /// rejouent la tâche, puis valent `indetermine` à la dernière tentative.
+    async fn verdict_antivirus(&self, octets: &[u8], derniere: bool) -> Result<Verdict, Sortie> {
+        match tokio::time::timeout(self.reglages.delai_externe, self.antivirus.analyser(octets))
+            .await
+        {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(_)) | Err(_) if !derniere => Err(Sortie::Rejouer("antivirus")),
+            Ok(Err(_)) | Err(_) => Ok(Verdict::Indetermine),
+        }
     }
 
     /// Écrit l'analyse, la transition et l'audit dans **une** transaction de tenant, sous le
@@ -525,6 +612,18 @@ impl Superviseur {
             "pièce analysée"
         );
         Ok(())
+    }
+}
+
+/// Code stable d'une erreur de base pour le journal (jamais le message : il peut citer une valeur).
+const fn code_erreur(erreur: &ErreurBase) -> &'static str {
+    match erreur {
+        ErreurBase::Sqlx(_) => "base",
+        ErreurBase::Audit(_) => "audit",
+        ErreurBase::Donnee(_) => "donnee",
+        ErreurBase::RoleTropPrivilegie(_)
+        | ErreurBase::ContexteDeDossier
+        | ErreurBase::VersionParametresIllisible => "contexte",
     }
 }
 

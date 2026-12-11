@@ -43,6 +43,9 @@ use worker_documents::{
 
 /// Signal `SIGXCPU` : temps processeur épuisé (`RLIMIT_CPU` du worker).
 const SIGXCPU: i32 = 24;
+/// Signal `SIGSYS` : appel système refusé par le filtre seccomp (le worker a tenté ce que son
+/// confinement interdit : fichier piégé qui a pris la main, ou régression du worker).
+const SIGSYS: i32 = 31;
 
 /// Issue d'un traitement par le bac à sable.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,7 +193,19 @@ impl BacASable {
         };
         if let Some(signal) = statut.signal() {
             // L'épuisement de la mémoire se termine par un signal (ADR 0035, amendement D) ;
-            // `SIGXCPU` est le temps processeur.
+            // `SIGXCPU` est le temps processeur. `SIGSYS` est une **violation du filtre seccomp** :
+            // le code rendu à la pièce reste celui d'un échec du bac à sable (`memoire_depassee`,
+            // le tampon ne dit pas la cause et la pièce part en traitement manuel dans tous les
+            // cas), mais l'événement est **journalisé à part** pour l'exploitant (code
+            // `confinement_viole`, sans contenu) : un filtre qui tue le worker mérite une
+            // enquête, il peut signaler un fichier hostile abouti ou une régression du worker.
+            if signal == SIGSYS {
+                tracing::error!(
+                    target: crate::serveur::journal::CIBLE,
+                    erreur = "confinement_viole",
+                    "le bac à sable a violé son filtre seccomp (SIGSYS)"
+                );
+            }
             return Ok(Issue::Echec(if signal == SIGXCPU {
                 CodeErreur::DelaiDepasse
             } else {

@@ -24,7 +24,7 @@ use api::base::traitement::{
 };
 use api::base::{ContexteTenant, ouvrir_transaction};
 use api::pieces::stockage::Futur;
-use api::pieces::{CleObjet, Pieces, ReglagesPieces};
+use api::pieces::{CleObjet, Pieces, ReglagesPieces, Stockage};
 use api::serveur::{Application, Reglages as ReglagesServeur, routeur};
 use api::superviseur::antivirus::{Antivirus, ErreurAntivirus, Verdict};
 use api::superviseur::bac_a_sable::{BacASable, png_de_controle};
@@ -74,6 +74,40 @@ fn reglages(tentatives_max: i32) -> Reglages {
         tentatives_max,
         bail: time::Duration::minutes(10),
         relance: Duration::from_secs(1),
+        delai_externe: Duration::from_secs(30),
+    }
+}
+
+/// Antivirus qui ne répond jamais (service bloqué).
+#[derive(Debug)]
+struct AntivirusBloque;
+
+impl Antivirus for AntivirusBloque {
+    fn analyser<'a>(&'a self, _octets: &'a [u8]) -> Futur<'a, Result<Verdict, ErreurAntivirus>> {
+        Box::pin(std::future::pending())
+    }
+    fn verifier(&self) -> Futur<'_, Result<(), ErreurAntivirus>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Stockage dont la lecture ne répond jamais (service bloqué).
+struct StockageBloque;
+
+impl Stockage for StockageBloque {
+    fn deposer<'a>(
+        &'a self,
+        _objet: api::pieces::stockage::ObjetADeposer<'a>,
+    ) -> Futur<'a, Result<api::pieces::stockage::Depot, api::pieces::ErreurStockage>> {
+        Box::pin(std::future::pending())
+    }
+    fn lire<'a>(
+        &'a self,
+        _cle: &'a CleObjet,
+        _version: &'a str,
+        _taille_max: usize,
+    ) -> Futur<'a, Result<Vec<u8>, api::pieces::ErreurStockage>> {
+        Box::pin(std::future::pending())
     }
 }
 
@@ -91,10 +125,24 @@ struct Monde {
     cabinet: CabinetTest,
 }
 
+/// Retire le déclencheur et la fonction de la panne d'essai (le catalogue refuse une fonction
+/// exécutable par PUBLIC : rien ne doit rester).
+async fn retirer_panne_d_essai(admin: &PgPool) {
+    sqlx::query("DROP TRIGGER IF EXISTS essai_echec ON analyse_piece")
+        .execute(admin)
+        .await
+        .unwrap();
+    sqlx::query("DROP FUNCTION IF EXISTS essai_echec()")
+        .execute(admin)
+        .await
+        .unwrap();
+}
+
 async fn monde() -> Monde {
     let garde = VERROU.lock().await;
     let env = env().await;
     // Restes d'un essai précédent (interrompu) : sans objet pour celui-ci.
+    retirer_panne_d_essai(&env.admin).await;
     sqlx::query("DELETE FROM tache WHERE nature = 'analyse'")
         .execute(&env.admin)
         .await
@@ -121,6 +169,11 @@ impl Monde {
     /// Dépose une pièce (objet en mémoire, ligne par le super-utilisateur) sans la recevoir dans
     /// le traitement.
     async fn deposer(&self, contenu: &[u8]) -> Uuid {
+        self.deposer_typee(contenu, "application/pdf").await
+    }
+
+    /// Comme [`Self::deposer`], avec le type de contenu **déclaré** de la ligne de la pièce.
+    async fn deposer_typee(&self, contenu: &[u8], type_contenu: &str) -> Uuid {
         let id = Uuid::new_v4();
         let cle = CleObjet::nouvelle(self.cabinet.cabinet, self.cabinet.dossier);
         let version = Uuid::new_v4().to_string();
@@ -134,7 +187,7 @@ impl Monde {
             "INSERT INTO piece (cabinet_id, dossier_id, id, nature, type_contenu, taille, \
              empreinte, nom_origine, cle_objet, version_objet, retenue_jusqu_au, deposee_par, \
              deposee_le, source) \
-             VALUES ($1, $2, $3, 'externe', 'application/pdf', $4, $5, 'facture-secrete.pdf', \
+             VALUES ($1, $2, $3, 'externe', $11, $4, $5, 'facture-secrete.pdf', \
              $6, $7, $8, $9, $10, 'cabinet')",
         )
         .bind(self.cabinet.cabinet.uuid())
@@ -147,6 +200,7 @@ impl Monde {
         .bind(api::pieces::ajouter_annees(maintenant, 11))
         .bind(self.cabinet.collaborateur.uuid())
         .bind(maintenant)
+        .bind(type_contenu)
         .execute(&self.admin)
         .await
         .unwrap();
@@ -156,6 +210,10 @@ impl Monde {
     /// Dépose et reçoit dans le traitement (ligne `recue` et tâche, une transaction).
     async fn recevoir(&self, contenu: &[u8]) -> Uuid {
         let id = self.deposer(contenu).await;
+        self.recevoir_deposee(id).await
+    }
+
+    async fn recevoir_deposee(&self, id: Uuid) -> Uuid {
         let mut tx = ouvrir_transaction(&self.pool, self.contexte())
             .await
             .unwrap();
@@ -174,13 +232,29 @@ impl Monde {
         av: Arc<dyn Antivirus>,
         tentatives_max: i32,
     ) -> Superviseur {
+        self.superviseur_avec(
+            Arc::new(self.stockage.clone()),
+            bac,
+            av,
+            reglages(tentatives_max),
+        )
+        .await
+    }
+
+    async fn superviseur_avec(
+        &self,
+        stockage: Arc<dyn Stockage>,
+        bac: BacASable,
+        av: Arc<dyn Antivirus>,
+        reglages: Reglages,
+    ) -> Superviseur {
         demarrer(
             self.pool.clone(),
-            Arc::new(self.stockage.clone()),
+            stockage,
             bac,
             Some(av),
             Arc::new(self.horloge.clone()),
-            reglages(tentatives_max),
+            reglages,
         )
         .await
         .expect("le pipeline démarre")
@@ -460,6 +534,204 @@ async fn un_bac_a_sable_qui_ne_se_confine_plus_est_rejoue_puis_la_piece_passe_en
     assert_eq!(m.etat(piece).await, (EtatTraitement::Recue, None, 2));
 }
 
+#[tokio::test]
+async fn un_stockage_ou_un_antivirus_qui_ne_repond_pas_ne_bloque_pas_la_boucle() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let court = Reglages {
+        delai_externe: Duration::from_millis(300),
+        ..reglages(2)
+    };
+    // Stockage bloqué : le délai coupe l'appel, la tâche est rejouée puis la pièce est rangée.
+    let piece = m.recevoir(&pdf_une_page()).await;
+    let (av, _) = antivirus(Ok(Verdict::Sain));
+    let sup = m
+        .superviseur_avec(Arc::new(StockageBloque), bac.clone(), av, court)
+        .await;
+    let borne = Duration::from_secs(20);
+    let bilan = tokio::time::timeout(borne, sup.passer())
+        .await
+        .expect("la boucle ne reste pas bloquée")
+        .unwrap();
+    assert_eq!((bilan.reportees, bilan.manuelles), (1, 0));
+    m.horloge.avancer(time::Duration::minutes(2));
+    let bilan = tokio::time::timeout(borne, sup.passer())
+        .await
+        .expect("la boucle ne reste pas bloquée")
+        .unwrap();
+    assert_eq!((bilan.reportees, bilan.manuelles), (0, 1));
+    assert_eq!(
+        m.etat(piece).await,
+        (EtatTraitement::Manuelle, Some("stockage".to_owned()), 1)
+    );
+    // Antivirus bloqué : rejeu, puis quarantaine `indetermine` (jamais servi ni envoyé au modèle).
+    let piece = m.recevoir(&pdf_une_page()).await;
+    let sup = m
+        .superviseur_avec(
+            Arc::new(m.stockage.clone()),
+            bac,
+            Arc::new(AntivirusBloque),
+            court,
+        )
+        .await;
+    let bilan = tokio::time::timeout(borne, sup.passer())
+        .await
+        .expect("la boucle ne reste pas bloquée")
+        .unwrap();
+    assert_eq!((bilan.reportees, bilan.quarantaines), (1, 0));
+    m.horloge.avancer(time::Duration::minutes(2));
+    let bilan = tokio::time::timeout(borne, sup.passer())
+        .await
+        .expect("la boucle ne reste pas bloquée")
+        .unwrap();
+    assert_eq!((bilan.reportees, bilan.quarantaines), (0, 1));
+    assert_eq!(
+        m.etat(piece).await,
+        (
+            EtatTraitement::Quarantaine,
+            Some("indetermine".to_owned()),
+            1
+        )
+    );
+}
+
+#[tokio::test]
+async fn un_type_reel_incoherent_avec_la_piece_est_refuse_sans_antivirus() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    // Un vrai PDF déposé sous le type `image/png` : le bac à sable voit un PDF, la pièce dit PNG
+    // (ADR 0035 point 4 : message incohérent avec la pièce).
+    let id = m.deposer_typee(&pdf_une_page(), "image/png").await;
+    let piece = m.recevoir_deposee(id).await;
+    let (av, appels) = antivirus(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac, av, 3).await;
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.manuelles, bilan.analysees), (1, 0));
+    assert_eq!(
+        m.etat(piece).await,
+        (EtatTraitement::Manuelle, Some("bac_a_sable".to_owned()), 1)
+    );
+    let a = m.analyse(piece, 1).await.unwrap();
+    assert_eq!(a.bac_issue, "echec");
+    assert_eq!(a.code_erreur.as_deref(), Some("sortie_invalide"));
+    assert_eq!(a.antivirus, None);
+    assert_eq!(appels.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn un_plantage_apres_l_etat_et_avant_la_fin_de_la_tache_ne_refait_rien() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let piece = m.recevoir(&pdf_une_page()).await;
+    // Un superviseur a pris la tâche et inscrit l'état `analysee`, puis s'est arrêté avant
+    // `terminer` : la tâche reste `en_cours`, son bail échu.
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    ajouter_etat(
+        &mut tx,
+        piece,
+        EtatTraitement::Analysee,
+        None,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    tx.confirmer().await.unwrap();
+    sqlx::query(
+        "UPDATE tache SET etat = 'en_cours', prise = gen_random_uuid(), \
+         reserve_jusqua = '2000-01-01T00:00:00Z', tentatives = 1 \
+         WHERE nature = 'analyse' AND objet = $1",
+    )
+    .bind(piece)
+    .execute(&m.admin)
+    .await
+    .unwrap();
+    let (av, appels) = antivirus(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac, av, 3).await;
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.prises, bilan.sans_objet, bilan.erreurs), (1, 1, 0));
+    assert_eq!(appels.load(Ordering::SeqCst), 0, "rien n'est refait");
+    assert_eq!(m.etat(piece).await, (EtatTraitement::Analysee, None, 1));
+    assert!(m.analyse(piece, 1).await.is_none());
+    assert_eq!(
+        m.tache(piece).await,
+        ("terminee".to_owned(), Some("sans_objet".to_owned()), 2)
+    );
+}
+
+#[tokio::test]
+async fn deux_superviseurs_concurrents_n_analysent_jamais_deux_fois_la_meme_piece() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let mut pieces = Vec::new();
+    for _ in 0..6 {
+        pieces.push(m.recevoir(&pdf_une_page()).await);
+    }
+    let (av, appels) = antivirus(Ok(Verdict::Sain));
+    let a = m.superviseur(bac.clone(), Arc::clone(&av), 3).await;
+    let b = m.superviseur(bac, av, 3).await;
+    let (ra, rb) = tokio::join!(a.passer(), b.passer());
+    let (ra, rb) = (ra.unwrap(), rb.unwrap());
+    assert_eq!(ra.analysees + rb.analysees, 6, "{ra:?} {rb:?}");
+    assert_eq!((ra.erreurs, rb.erreurs), (0, 0));
+    assert_eq!(appels.load(Ordering::SeqCst), 6, "une analyse par pièce");
+    for piece in pieces {
+        assert_eq!(m.etat(piece).await, (EtatTraitement::Analysee, None, 1));
+        let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM analyse_piece WHERE piece_id = $1")
+            .bind(piece)
+            .fetch_one(&m.admin)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(m.tache(piece).await.0, "terminee");
+    }
+}
+
+#[tokio::test]
+async fn une_tache_qui_echoue_toujours_est_abandonnee_au_plafond_des_prises() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let piece = m.recevoir(&pdf_une_page()).await;
+    // Une panne persistante de l'écriture du verdict : un déclencheur d'essai (posé par
+    // l'administrateur, retiré en fin d'essai et au début de chaque essai de ce fichier) refuse
+    // toute ligne `analyse_piece`.
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION essai_echec() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'essai : panne persistante'; END $$",
+    )
+    .execute(&m.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER essai_echec BEFORE INSERT ON analyse_piece \
+         FOR EACH ROW EXECUTE FUNCTION essai_echec()",
+    )
+    .execute(&m.admin)
+    .await
+    .unwrap();
+    let (av, _) = antivirus(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac, av, 2).await;
+    let issue = async {
+        // Première prise : erreur, la tâche reste prise (reprise au bail).
+        let bilan = sup.passer().await.unwrap();
+        assert_eq!((bilan.erreurs, bilan.abandonnees), (1, 0));
+        assert_eq!(m.tache(piece).await.0, "en_cours");
+        // Bail échu : seconde prise, plafond atteint, la tâche est abandonnée.
+        m.horloge.avancer(time::Duration::minutes(11));
+        let bilan = sup.passer().await.unwrap();
+        assert_eq!((bilan.erreurs, bilan.abandonnees), (1, 1));
+        assert_eq!(
+            m.tache(piece).await,
+            ("terminee".to_owned(), Some("abandon".to_owned()), 2)
+        );
+        // Plus aucune reprise ; la pièce reste sans verdict.
+        m.horloge.avancer(time::Duration::minutes(11));
+        assert_eq!(sup.passer().await.unwrap().prises, 0);
+        assert_eq!(m.etat(piece).await, (EtatTraitement::Recue, None, 1));
+    };
+    issue.await;
+    retirer_panne_d_essai(&m.admin).await;
+}
+
 // --- États, tâches, droits ----------------------------------------------------------------------
 
 #[tokio::test]
@@ -550,6 +822,114 @@ async fn les_transitions_suivent_l_adr_0039_en_rust_comme_en_base() {
     ] {
         assert_eq!(code.nom(), nom);
     }
+}
+
+/// Insère une ligne de traitement par du SQL direct (le rôle applicatif, sous RLS) : seules les
+/// contraintes et le déclencheur de la base s'appliquent.
+async fn inserer_brut(
+    m: &Monde,
+    piece: Uuid,
+    rang: i32,
+    etat: &str,
+    code: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    let r = sqlx::query(
+        "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, \
+         etat, code, cree_le) VALUES ($1, $2, $3, $4, 1, $5, $6, now())",
+    )
+    .bind(m.cabinet.cabinet.uuid())
+    .bind(m.cabinet.dossier.uuid())
+    .bind(piece)
+    .bind(rang)
+    .bind(etat)
+    .bind(code)
+    .execute(tx.connexion())
+    .await
+    .map(|_| ());
+    if r.is_ok() {
+        tx.confirmer().await.unwrap();
+    } else {
+        tx.annuler().await.unwrap();
+    }
+    r
+}
+
+#[tokio::test]
+async fn les_contraintes_du_code_et_les_etats_terminaux_tiennent_par_sql_direct() {
+    let m = monde().await;
+    let piece = m.deposer(b"%PDF-1.7\n").await;
+    inserer_brut(&m, piece, 1, "recue", None).await.unwrap();
+    // `code` : jamais un texte libre (casse, espace, accent, longueur, vide).
+    let long = "a".repeat(41);
+    for code in [
+        "Bac_A_Sable",
+        "bac a sable",
+        "bac-à-sable",
+        long.as_str(),
+        "",
+    ] {
+        assert!(
+            inserer_brut(&m, piece, 2, "manuelle", Some(code))
+                .await
+                .is_err(),
+            "code `{code}` admis"
+        );
+    }
+    // `manuelle` exige un code ; `analysee` n'en admet pas.
+    assert!(inserer_brut(&m, piece, 2, "manuelle", None).await.is_err());
+    assert!(
+        inserer_brut(&m, piece, 2, "analysee", Some("x"))
+            .await
+            .is_err()
+    );
+    // Les états terminaux n'ont aucune sortie : `quarantaine` ...
+    inserer_brut(&m, piece, 2, "quarantaine", Some("infecte"))
+        .await
+        .unwrap();
+    for vers in EtatTraitement::TOUS {
+        let code = matches!(vers.nom(), "manuelle" | "quarantaine" | "refusee").then_some("x");
+        assert!(
+            inserer_brut(&m, piece, 3, vers.nom(), code).await.is_err(),
+            "quarantaine vers {}",
+            vers.nom()
+        );
+    }
+    // ... et `refusee`.
+    let autre = m.deposer(b"%PDF-1.7\n").await;
+    for (rang, etat) in [
+        (1, "recue"),
+        (2, "analysee"),
+        (3, "classee"),
+        (4, "refusee"),
+    ] {
+        inserer_brut(&m, autre, rang, etat, None).await.unwrap();
+    }
+    for vers in EtatTraitement::TOUS {
+        let code = matches!(vers.nom(), "manuelle" | "quarantaine" | "refusee").then_some("x");
+        assert!(
+            inserer_brut(&m, autre, 5, vers.nom(), code).await.is_err(),
+            "refusee vers {}",
+            vers.nom()
+        );
+    }
+    // Ajout seul : ni UPDATE ni DELETE, même sous le contexte du dossier.
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    assert!(
+        sqlx::query("UPDATE traitement_piece SET etat = 'recue'")
+            .execute(tx.connexion())
+            .await
+            .is_err()
+    );
+    tx.annuler().await.unwrap();
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    assert!(
+        sqlx::query("DELETE FROM traitement_piece")
+            .execute(tx.connexion())
+            .await
+            .is_err()
+    );
+    tx.annuler().await.unwrap();
 }
 
 #[tokio::test]

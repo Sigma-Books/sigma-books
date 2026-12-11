@@ -186,6 +186,7 @@ fn reglages() -> Reglages {
         tentatives_max: 3,
         bail: time::Duration::minutes(5),
         relance: Duration::from_secs(1),
+        delai_externe: Duration::from_secs(30),
     }
 }
 

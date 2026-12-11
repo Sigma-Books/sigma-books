@@ -18,10 +18,15 @@
 //! | `SIGMA_ANALYSE_MEMOIRE_MIO` | oui | Mémoire (virtuelle) maximale du worker, en Mio (64 à 65 536) |
 //! | `SIGMA_ANALYSE_RESOLUTION_DPI` | oui | Résolution de rasterisation des PDF (1 à 1 200) |
 //! | `SIGMA_ANALYSE_PERIODE_SECONDES` | non | Délai entre deux passages de la boucle : 5 par défaut (1 à 3 600) |
-//! | `SIGMA_ANALYSE_TENTATIVES_MAX` | non | Échecs d'infrastructure avant de ranger la pièce : 5 par défaut (1 à 50) |
+//! | `SIGMA_ANALYSE_TENTATIVES_MAX` | non | Prises d'une même analyse avant de la ranger ou de l'abandonner : 5 par défaut (1 à 50) |
+//! | `SIGMA_ANALYSE_LOT` | non | Analyses prises par passage : 10 par défaut (1 à 1 000) |
+//! | `SIGMA_ANALYSE_RELANCE_SECONDES` | non | Attente avant de relancer la boucle arrêtée par une panique : 5 par défaut (1 à 3 600) |
+//! | `SIGMA_ANALYSE_DELAI_EXTERNE_SECONDES` | non | Délai de chacun des deux appels hors du bac à sable (lecture de l'objet, antivirus) : 120 par défaut (1 à 3 600) |
+//! | `SIGMA_ANALYSE_BAIL_MARGE_SECONDES` | non | Marge du bail pour les écritures en base : 120 par défaut (10 à 3 600) |
 //!
 //! La taille maximale du fichier est celle des pièces (`SIGMA_PIECES_TAILLE_MAX`). Le bail d'une
-//! analyse est la durée maximale du bac à sable plus dix minutes (lecture de l'objet, antivirus).
+//! analyse est la somme des délais qu'elle peut consommer : durée maximale du bac à sable, deux
+//! fois le délai externe (lecture de l'objet, antivirus) et la marge.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -91,14 +96,25 @@ pub fn configurer(
         .map_err(|_| ErreurConfiguration::Invalide("SIGMA_ANALYSE_*"))?;
     let periode = facultatif(env, "SIGMA_ANALYSE_PERIODE_SECONDES", 1, 3600)?.unwrap_or(5);
     let tentatives = facultatif(env, "SIGMA_ANALYSE_TENTATIVES_MAX", 1, 50)?.unwrap_or(5);
+    let lot = facultatif(env, "SIGMA_ANALYSE_LOT", 1, 1000)?.unwrap_or(10);
+    let relance = facultatif(env, "SIGMA_ANALYSE_RELANCE_SECONDES", 1, 3600)?.unwrap_or(5);
+    let externe = facultatif(env, "SIGMA_ANALYSE_DELAI_EXTERNE_SECONDES", 1, 3600)?.unwrap_or(120);
+    let marge = facultatif(env, "SIGMA_ANALYSE_BAIL_MARGE_SECONDES", 10, 3600)?.unwrap_or(120);
+    let secondes = |n: u64, nom: &'static str| {
+        i64::try_from(n).map_err(|_| ErreurConfiguration::Invalide(nom))
+    };
     let reglages = Reglages {
         periode: Duration::from_secs(periode),
-        lot: 10,
+        lot: i64::try_from(lot).map_err(|_| ErreurConfiguration::Invalide("SIGMA_ANALYSE_LOT"))?,
         tentatives_max: i32::try_from(tentatives)
             .map_err(|_| ErreurConfiguration::Invalide("SIGMA_ANALYSE_TENTATIVES_MAX"))?,
-        bail: time::Duration::seconds(i64::try_from(delai).unwrap_or(600))
-            + time::Duration::minutes(10),
-        relance: Duration::from_secs(5),
+        bail: time::Duration::seconds(
+            secondes(delai, "SIGMA_ANALYSE_DELAI_SECONDES")?
+                + 2 * secondes(externe, "SIGMA_ANALYSE_DELAI_EXTERNE_SECONDES")?
+                + secondes(marge, "SIGMA_ANALYSE_BAIL_MARGE_SECONDES")?,
+        ),
+        relance: Duration::from_secs(relance),
+        delai_externe: Duration::from_secs(externe),
     };
     Ok(Some(ConfigurationAnalyse {
         binaire,
@@ -180,12 +196,31 @@ mod tests {
         assert_eq!(c.limites.taille_sortie, 64 * 1024 * 1024);
         assert_eq!(c.limites.delai_ms, 60_000);
         assert_eq!(c.reglages.periode, Duration::from_secs(5));
-        assert_eq!(c.reglages.bail, time::Duration::seconds(660));
+        assert_eq!(c.reglages.bail, time::Duration::seconds(60 + 240 + 120));
+        assert_eq!(c.reglages.lot, 10);
+        assert_eq!(c.reglages.relance, Duration::from_secs(5));
+        assert_eq!(c.reglages.delai_externe, Duration::from_secs(120));
         for i in 1..COMPLETE.len() {
             let mut paires = COMPLETE.to_vec();
             let (nom, _) = paires.remove(i);
             assert_eq!(lire(&paires), Err(ErreurConfiguration::Manquante(nom)));
         }
+    }
+
+    #[test]
+    fn les_reglages_facultatifs_se_posent() {
+        let mut paires = COMPLETE.to_vec();
+        paires.extend([
+            ("SIGMA_ANALYSE_LOT", "3"),
+            ("SIGMA_ANALYSE_RELANCE_SECONDES", "7"),
+            ("SIGMA_ANALYSE_DELAI_EXTERNE_SECONDES", "30"),
+            ("SIGMA_ANALYSE_BAIL_MARGE_SECONDES", "20"),
+        ]);
+        let c = lire(&paires).unwrap().unwrap();
+        assert_eq!(c.reglages.lot, 3);
+        assert_eq!(c.reglages.relance, Duration::from_secs(7));
+        assert_eq!(c.reglages.delai_externe, Duration::from_secs(30));
+        assert_eq!(c.reglages.bail, time::Duration::seconds(60 + 60 + 20));
     }
 
     #[test]
@@ -198,6 +233,10 @@ mod tests {
             ("SIGMA_ANALYSE_DELAI_SECONDES", "601"),
             ("SIGMA_ANALYSE_MEMOIRE_MIO", "8"),
             ("SIGMA_ANALYSE_RESOLUTION_DPI", "1201"),
+            ("SIGMA_ANALYSE_LOT", "0"),
+            ("SIGMA_ANALYSE_RELANCE_SECONDES", "3601"),
+            ("SIGMA_ANALYSE_DELAI_EXTERNE_SECONDES", "0"),
+            ("SIGMA_ANALYSE_BAIL_MARGE_SECONDES", "9"),
         ] {
             let mut paires = COMPLETE.to_vec();
             paires.retain(|(n, _)| *n != nom);
