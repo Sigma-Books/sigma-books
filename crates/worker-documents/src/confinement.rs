@@ -71,10 +71,7 @@ pub enum ErreurConfinement {
     Seccomp,
 }
 
-/// Code de sortie du processus quand le confinement échoue (`EX_CONFIG` de `sysexits.h`) : le
-/// fichier n'a **pas** été lu, aucun message n'est écrit (le superviseur traite la pièce en
-/// manuel et signale le bac à sable indisponible).
-pub const CODE_SORTIE_CONFINEMENT_ECHOUE: u8 = 78;
+pub use crate::erreur::CODE_SORTIE_CONFINEMENT_ECHOUE;
 
 /// Applique le confinement. **Irréversible** pour le processus.
 ///
