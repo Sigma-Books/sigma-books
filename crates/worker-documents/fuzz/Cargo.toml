@@ -1,0 +1,39 @@
+# Cibles de fuzzing de `worker-documents` (cargo-fuzz, chaîne nightly). Hors du workspace :
+# `cargo +nightly fuzz run reponse` depuis `crates/worker-documents/`. Voir `fuzz/README.md`.
+[package]
+name = "worker-documents-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+worker-documents = { path = ".." }
+libfuzzer-sys = "0.4.13"
+
+[[bin]]
+name = "type_reel"
+path = "fuzz_targets/type_reel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reponse"
+path = "fuzz_targets/reponse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "requete"
+path = "fuzz_targets/requete.rs"
+test = false
+doc = false
+bench = false
+
+# Paquet autonome : n'appartient pas au workspace racine.
+[workspace]
