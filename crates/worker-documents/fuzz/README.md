@@ -33,9 +33,9 @@ celui du workspace après un changement des dépendances du crate :
 `cp ../../Cargo.lock fuzz/Cargo.lock && cargo +nightly metadata --format-version 1
 --manifest-path fuzz/Cargo.toml > /dev/null`, puis vérifier avec `--locked`.
 
-**CI :** le job `rust-fuzz-smoke` de `.github/workflows/rust.yml` ne couvre aujourd'hui que
-`crates/formats/`. L'étendre à ces cibles exige l'autorisation du mainteneur de modifier un
-workflow (plan L4, point B5) ; **elle n'est pas encore donnée**, l'ajout est une suite de la PR 3a.
-En attendant, la preuve d'exécution locale est jointe à la PR. Le corpus et les plantages
+**CI :** le job `rust-fuzz-smoke` de `.github/workflows/rust.yml` lance aussi ces trois cibles
+(60 secondes chacune, sur changement de `crates/worker-documents/` seulement ; ajout fait avec
+l'autorisation du mainteneur du 2026-12-11, plan L4 B5, sans toucher aux étapes de `formats`).
+Les plantages sont conservés en artefact `fuzz-plantages-worker-documents`. Le corpus et les plantages
 (`corpus/`, `artifacts/`) ne sont pas versionnés ; un plantage trouvé devient un test de
 non-régression dans `tests/`.

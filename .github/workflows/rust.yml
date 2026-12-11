@@ -304,3 +304,52 @@ jobs:
           path: crates/formats/fuzz/artifacts/
           if-no-files-found: ignore
           retention-days: 14
+      # --- Ajout (L4 PR 3a, suite ; autorisation du mainteneur du 2026-12-11, plan L4 B5) ---
+      # Les trois cibles de `worker-documents` (type_reel, reponse, requete) s'exécutent dans le
+      # même job, à la suite de `formats`, dont les étapes ci-dessus sont inchangées.
+      - name: Repérer un changement de crates/worker-documents
+        id: chemins_worker
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- crates/worker-documents; then
+            echo "modifie=false" >> "$GITHUB_OUTPUT"
+            echo "crates/worker-documents inchangé : fuzzing non lancé."
+          else
+            echo "modifie=true" >> "$GITHUB_OUTPUT"
+          fi
+      # Même installation, mêmes versions épinglées ; sautée si l'étape de `formats` l'a déjà faite.
+      - name: Installer nightly et cargo-fuzz pour worker-documents (versions épinglées)
+        if: steps.chemins_worker.outputs.modifie == 'true' && steps.chemins.outputs.modifie != 'true'
+        run: |
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          cargo +"$NIGHTLY" install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+      # `crates/worker-documents/fuzz/Cargo.lock` est versionné, complet (`--locked`) et non modifié
+      # par la compilation (vérifié après l'exécution).
+      - name: Fuzzing smoke de worker-documents, 60 secondes par cible
+        if: steps.chemins_worker.outputs.modifie == 'true'
+        working-directory: crates/worker-documents
+        run: |
+          cargo +"$NIGHTLY" metadata --locked --format-version 1 \
+            --manifest-path fuzz/Cargo.toml > /dev/null
+          # Une liste vide ou incomplète ne doit pas passer au vert : l'échec de `fuzz list`
+          # (code `set -e` de l'affectation) et l'absence d'une cible attendue font échouer l'étape.
+          cibles="$(cargo +"$NIGHTLY" fuzz list)"
+          for attendue in type_reel reponse requete; do
+            if ! printf '%s\n' "$cibles" | grep -qx "$attendue"; then
+              echo "::error::cible de fuzzing attendue absente : $attendue"
+              exit 1
+            fi
+          done
+          for cible in $cibles; do
+            mkdir -p "fuzz/corpus/$cible" "fuzz/seeds/$cible"
+            cargo +"$NIGHTLY" fuzz run "$cible" "fuzz/corpus/$cible" "fuzz/seeds/$cible" \
+              -- -max_total_time=60
+          done
+          git diff --exit-code -- fuzz/Cargo.lock
+      - name: Conserver les plantages de worker-documents
+        if: failure() && steps.chemins_worker.outputs.modifie == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-plantages-worker-documents
+          path: crates/worker-documents/fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
