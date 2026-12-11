@@ -47,6 +47,7 @@
 
 pub mod antivirus;
 pub mod bac_a_sable;
+pub mod clamav;
 pub mod config;
 
 use std::sync::Arc;
@@ -55,6 +56,7 @@ use std::time::Duration;
 use integrite::Empreinte;
 use integrite::audit::{Acteur, Evenement, Ressource, Symbole, Texte, Uuid as UuidAudit};
 use sqlx::PgPool;
+use uuid::Uuid;
 use worker_documents::{CodeErreur, TypeReel};
 
 use self::antivirus::{Antivirus, Verdict};
@@ -63,15 +65,16 @@ use crate::alertes::delai_de_rejeu;
 use crate::base::audit::{PorteeAudit, inscrire};
 use crate::base::taches::{AnalysePrise, ouvrir_transaction_travailleur};
 use crate::base::traitement::{
-    CodeManuel, EtatTraitement, IssueBacASable, NouvelleAnalyse, ajouter_etat, etat_courant,
-    inserer_analyse, verrouiller_piece,
+    CodeManuel, EtatTraitement, IssueBacASable, NouveauDerive, NouvelleAnalyse, ajouter_etat,
+    etat_courant, inserer_analyse, inserer_derive, lister_derives, marquer_derive_purge,
+    planifier_purge, verrouiller_piece,
 };
 use crate::base::{
     ContexteTenant, ErreurBase, IdCabinet, IdDossier, ouvrir_transaction,
     ouvrir_transaction_lecture,
 };
 use crate::pieces::base::{Piece, lire_piece};
-use crate::pieces::{ErreurStockage, Stockage, TypePiece};
+use crate::pieces::{CleDerive, ErreurStockage, Stockage, StockageDerives, TypePiece};
 use crate::serveur::journal::CIBLE;
 use crate::serveur::session::Horloge;
 
@@ -94,6 +97,9 @@ pub struct Reglages {
     /// ne répond pas ne doit pas arrêter la boucle séquentielle, donc tout le pipeline ; un délai
     /// dépassé vaut une panne de l'appel (rejeu, puis repli).
     pub delai_externe: Duration,
+    /// Durée de conservation des dérivés (pages rasterisées) avant leur purge : réglage d'instance
+    /// (`SIGMA_DERIVES_PURGE_HEURES`), jamais une valeur de pays.
+    pub conservation_derives: time::Duration,
 }
 
 /// Raison pour laquelle le pipeline ne démarre pas (échec fermé). Codes stables, visibles à
@@ -110,6 +116,13 @@ pub enum RefusDemarrage {
     /// L'antivirus ne répond pas ou ses signatures sont périmées.
     #[error("antivirus indisponible : le pipeline des pièces ne démarre pas")]
     AntivirusIndisponible,
+    /// Aucun compartiment de dérivés n'est configuré : les pages rasterisées n'auraient pas de
+    /// destination.
+    #[error("dérivés non configurés : le pipeline des pièces ne démarre pas")]
+    DerivesAbsents,
+    /// Le compartiment des dérivés ne répond pas ou ne permet pas de supprimer (purge impossible).
+    #[error("dérivés indisponibles : le pipeline des pièces ne démarre pas")]
+    DerivesIndisponibles,
 }
 
 /// Contrôles de démarrage du pipeline (ADR 0035 point 3). Rend le superviseur prêt à tourner,
@@ -122,6 +135,7 @@ pub enum RefusDemarrage {
 pub async fn demarrer(
     pool: PgPool,
     stockage: Arc<dyn Stockage>,
+    derives: Option<Arc<dyn StockageDerives>>,
     bac: BacASable,
     antivirus: Option<Arc<dyn Antivirus>>,
     horloge: Arc<dyn Horloge>,
@@ -135,9 +149,15 @@ pub async fn demarrer(
         .verifier()
         .await
         .map_err(|_| RefusDemarrage::AntivirusIndisponible)?;
+    let derives = derives.ok_or(RefusDemarrage::DerivesAbsents)?;
+    derives
+        .verifier()
+        .await
+        .map_err(|_| RefusDemarrage::DerivesIndisponibles)?;
     Ok(Superviseur {
         pool,
         stockage,
+        derives,
         bac,
         antivirus,
         horloge,
@@ -165,6 +185,13 @@ pub struct Bilan {
     /// Analyses **abandonnées** après [`Reglages::tentatives_max`] prises toutes en erreur : la
     /// tâche est terminée (issue `abandon`), la pièce reste à l'état `recue`, sans verdict.
     pub abandonnees: u32,
+    /// Passage **suspendu** : l'antivirus ne répond pas ou ses signatures sont périmées ; aucune
+    /// analyse n'a été prise.
+    pub suspendu: bool,
+    /// Dérivés purgés (pièces dont la conservation est échue).
+    pub purgees: u32,
+    /// Purges reportées (compartiment des dérivés injoignable).
+    pub purges_reportees: u32,
 }
 
 /// Superviseur du bac à sable : prend les tâches `analyse` et les traite.
@@ -172,6 +199,7 @@ pub struct Bilan {
 pub struct Superviseur {
     pool: PgPool,
     stockage: Arc<dyn Stockage>,
+    derives: Arc<dyn StockageDerives>,
     bac: BacASable,
     antivirus: Arc<dyn Antivirus>,
     horloge: Arc<dyn Horloge>,
@@ -189,7 +217,7 @@ impl std::fmt::Debug for Superviseur {
 /// Ce qu'une analyse décide pour la pièce.
 enum Sortie {
     /// Pièce saine : état `analysee`.
-    Analysee(NouvelleAnalyse),
+    Analysee(NouvelleAnalyse, Vec<NouveauDerive>),
     /// Antivirus : `infecte` ou `indetermine`, état `quarantaine`.
     Quarantaine(NouvelleAnalyse, Verdict),
     /// Repli manuel : code stable, et l'analyse du bac à sable s'il a parlé.
@@ -218,7 +246,20 @@ impl Superviseur {
     /// est comptée dans [`Bilan::erreurs`].
     pub async fn passer(&self) -> Result<Bilan, ErreurBase> {
         let mut bilan = Bilan::default();
-        for _ in 0..self.reglages.lot {
+        // Des pièces ne sont pas déclarées saines sur un antivirus muet ou des signatures
+        // périmées : le passage est suspendu (journal d'erreur), les tâches restent en attente.
+        let analyses = if self.antivirus.verifier().await.is_ok() {
+            self.reglages.lot
+        } else {
+            bilan.suspendu = true;
+            tracing::error!(
+                target: CIBLE,
+                erreur = "antivirus",
+                "antivirus indisponible ou signatures périmées : analyses suspendues"
+            );
+            0
+        };
+        for _ in 0..analyses {
             let mut tx = ouvrir_transaction_travailleur(&self.pool).await?;
             let prises = tx
                 .prendre_analyses(self.horloge.maintenant(), self.reglages.bail, 1)
@@ -244,6 +285,7 @@ impl Superviseur {
                 }
             }
         }
+        self.purger_les_derives(&mut bilan).await?;
         Ok(bilan)
     }
 
@@ -291,6 +333,92 @@ impl Superviseur {
             // La base ne répond pas : la tâche reste prise, reprise au bail.
             Err(_) => false,
         }
+    }
+
+    /// Purge les dérivés des pièces dont la conservation est échue (tâches `purge`).
+    async fn purger_les_derives(&self, bilan: &mut Bilan) -> Result<(), ErreurBase> {
+        for _ in 0..self.reglages.lot {
+            let mut tx = ouvrir_transaction_travailleur(&self.pool).await?;
+            let prises = tx
+                .prendre_purges(self.horloge.maintenant(), self.reglages.bail, 1)
+                .await?;
+            tx.confirmer().await?;
+            if prises.is_empty() {
+                break;
+            }
+            for tache in prises {
+                match self.purger(&tache).await {
+                    Ok(true) => bilan.purgees += 1,
+                    Ok(false) => bilan.purges_reportees += 1,
+                    Err(_) => bilan.erreurs += 1,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Supprime les objets des dérivés non purgés de la pièce, puis les marque purgés et inscrit
+    /// l'audit. Rend `false` si le compartiment n'a pas répondu : la tâche est reportée (rien n'est
+    /// marqué purgé tant que l'objet existe).
+    async fn purger(&self, tache: &AnalysePrise) -> Result<bool, ErreurBase> {
+        let cabinet = IdCabinet::depuis_uuid(tache.cabinet);
+        let dossier = IdDossier::depuis_uuid(tache.dossier);
+        let contexte = ContexteTenant::systeme(cabinet, dossier);
+        let mut lecture = ouvrir_transaction_lecture(&self.pool, contexte).await?;
+        let derives = lister_derives(&mut lecture, tache.piece).await?;
+        lecture.annuler().await?;
+        let mut cles = Vec::new();
+        for d in derives.iter().filter(|d| d.purgee_le.is_none()) {
+            // Une clé qui ne porte pas le cabinet et le dossier de la tâche n'est jamais supprimée.
+            if let Some(cle) = CleDerive::relue(&d.cle, cabinet, dossier) {
+                cles.push(cle);
+            }
+        }
+        for cle in &cles {
+            if self.derives.supprimer(cle).await.is_err() {
+                let maintenant = self.horloge.maintenant();
+                let mut tx = ouvrir_transaction_travailleur(&self.pool).await?;
+                tx.reporter(
+                    tache.id,
+                    tache.prise,
+                    "derives",
+                    maintenant + delai_de_rejeu(tache.tentatives),
+                    maintenant,
+                )
+                .await?;
+                tx.confirmer().await?;
+                tracing::warn!(
+                    target: CIBLE,
+                    piece = %tache.piece,
+                    issue = "derives",
+                    "purge des dérivés reportée"
+                );
+                return Ok(false);
+            }
+        }
+        let instant = self.horloge.maintenant();
+        let mut tx = ouvrir_transaction(&self.pool, contexte).await?;
+        let mut n = 0u32;
+        for cle in &cles {
+            if marquer_derive_purge(&mut tx, tache.piece, cle.as_str(), instant).await? {
+                n += 1;
+            }
+        }
+        if n > 0 {
+            let evenement = evenement_audit(
+                "PurgerDerivesPiece",
+                tache.piece,
+                &[("derives", &n.to_string())],
+            )?;
+            inscrire(&mut tx, PorteeAudit::Dossier(dossier), instant, evenement).await?;
+        }
+        tx.confirmer().await?;
+        let mut tx = ouvrir_transaction_travailleur(&self.pool).await?;
+        tx.terminer(tache.id, tache.prise, "purgee", self.horloge.maintenant())
+            .await?;
+        tx.confirmer().await?;
+        tracing::info!(target: CIBLE, piece = %tache.piece, derives = n, "dérivés purgés");
+        Ok(true)
     }
 
     /// Boucle **supervisée** : une panique est journalisée (sans détail) et la boucle relancée.
@@ -371,9 +499,16 @@ impl Superviseur {
                 return Ok(Fin::Reportee);
             }
             Sortie::SansObjet => (Fin::SansObjet, "sans_objet"),
-            Sortie::Analysee(a) => {
-                self.enregistrer(tache, contexte, EtatTraitement::Analysee, None, Some(a))
-                    .await?;
+            Sortie::Analysee(a, derives) => {
+                self.enregistrer(
+                    tache,
+                    contexte,
+                    EtatTraitement::Analysee,
+                    None,
+                    Some(a),
+                    &derives,
+                )
+                .await?;
                 (Fin::Analysee, "analysee")
             }
             Sortie::Quarantaine(a, verdict) => {
@@ -383,6 +518,7 @@ impl Superviseur {
                     EtatTraitement::Quarantaine,
                     Some(verdict.nom()),
                     Some(a),
+                    &[],
                 )
                 .await?;
                 (Fin::Quarantaine, "quarantaine")
@@ -394,6 +530,7 @@ impl Superviseur {
                     EtatTraitement::Manuelle,
                     Some(code.nom()),
                     analyse,
+                    &[],
                 )
                 .await?;
                 (Fin::Manuelle, "manuelle")
@@ -507,10 +644,58 @@ impl Superviseur {
             hauteur_max,
             antivirus: verdict,
         });
-        Ok(match verdict {
-            Verdict::Sain => Sortie::Analysee(admis),
-            Verdict::Infecte | Verdict::Indetermine => Sortie::Quarantaine(admis, verdict),
-        })
+        if verdict != Verdict::Sain {
+            return Ok(Sortie::Quarantaine(admis, verdict));
+        }
+        // 5. Les pages rasterisées ne sont écrites **qu'après** un verdict `sain` (ADR 0035
+        // point 5) : jamais pour un fichier infecté, indéterminé ou refusé.
+        self.ecrire_les_derives(tache, tentative, &pages, admis, derniere)
+            .await
+    }
+
+    /// Écrit une page rasterisée par image dans le compartiment des dérivés (clé neuve chacune).
+    async fn ecrire_les_derives(
+        &self,
+        tache: &AnalysePrise,
+        tentative: i32,
+        pages: &worker_documents::Succes,
+        admis: NouvelleAnalyse,
+        derniere: bool,
+    ) -> Result<Sortie, ErreurBase> {
+        let cabinet = IdCabinet::depuis_uuid(tache.cabinet);
+        let dossier = IdDossier::depuis_uuid(tache.dossier);
+        let mut ecrites: Vec<(CleDerive, NouveauDerive)> = Vec::new();
+        for (i, image) in pages.images.iter().enumerate() {
+            let cle = CleDerive::nouvelle(cabinet, dossier);
+            if self.derives.deposer(&cle, &image.octets).await.is_err() {
+                // Écriture partielle : les pages déjà écrites sont retirées (au mieux ; sans lien
+                // en base, elles seraient orphelines), puis la tâche est rejouée ou rangée.
+                for (cle, _) in &ecrites {
+                    let _ = self.derives.supprimer(cle).await;
+                }
+                return Ok(if derniere {
+                    Sortie::Manuelle(CodeManuel::Stockage, Some(admis))
+                } else {
+                    Sortie::Rejouer("derives")
+                });
+            }
+            let derive = NouveauDerive {
+                piece: tache.piece,
+                tentative,
+                page: u32::try_from(i + 1).map_err(|_| ErreurBase::Donnee("page"))?,
+                cle: cle.as_str().to_owned(),
+                taille: image.octets.len(),
+                empreinte: Empreinte::calculer(&image.octets),
+                largeur: image.largeur,
+                hauteur: image.hauteur,
+                cree_le: self.horloge.maintenant(),
+            };
+            ecrites.push((cle, derive));
+        }
+        Ok(Sortie::Analysee(
+            admis,
+            ecrites.into_iter().map(|(_, d)| d).collect(),
+        ))
     }
 
     /// Lit l'objet dans le stockage, **sous délai** ([`Reglages::delai_externe`]) : un appel qui ne
@@ -557,6 +742,7 @@ impl Superviseur {
         etat: EtatTraitement,
         code: Option<&str>,
         analyse: Option<NouvelleAnalyse>,
+        derives: &[NouveauDerive],
     ) -> Result<(), ErreurBase> {
         let instant = self.horloge.maintenant();
         let mut tx = ouvrir_transaction(&self.pool, contexte).await?;
@@ -571,31 +757,29 @@ impl Superviseur {
             inserer_analyse(&mut tx, a).await?;
         }
         ajouter_etat(&mut tx, tache.piece, etat, code, instant).await?;
-        let invalide = || ErreurBase::Audit("événement d'analyse invalide");
-        let mut evenement = Evenement::new(
-            Acteur::Systeme,
-            Symbole::parse("AnalyserPiece").map_err(|_| invalide())?,
-            Ressource {
-                genre: Symbole::parse("piece").map_err(|_| invalide())?,
-                id: UuidAudit::depuis_octets(*tache.piece.as_bytes()),
-            },
-        );
-        let mut donnee = |nom: &str, valeur: &str| -> Result<(), ErreurBase> {
-            let (nom, valeur) = (
-                Symbole::parse(nom).map_err(|_| invalide())?,
-                Texte::parse(valeur).map_err(|_| invalide())?,
-            );
-            evenement = evenement
-                .clone()
-                .avec_donnee(nom, valeur)
-                .map_err(|_| invalide())?;
-            Ok(())
-        };
-        donnee("etat", etat.nom())?;
-        if let Some(code) = code {
-            donnee("code", code)?;
+        for d in derives {
+            inserer_derive(&mut tx, d).await?;
         }
-        donnee("tentative", &courant.tentative.to_string())?;
+        if !derives.is_empty() {
+            // Les dérivés sont purgés à la fin de leur conservation (tâche `purge`, même
+            // transaction : elle n'existe que si l'analyse est enregistrée).
+            planifier_purge(
+                &mut tx,
+                tache.piece,
+                instant + self.reglages.conservation_derives,
+            )
+            .await?;
+        }
+        let tentative = courant.tentative.to_string();
+        let nombre = derives.len().to_string();
+        let mut donnees = vec![("etat", etat.nom()), ("tentative", tentative.as_str())];
+        if let Some(code) = code {
+            donnees.push(("code", code));
+        }
+        if !derives.is_empty() {
+            donnees.push(("derives", nombre.as_str()));
+        }
+        let evenement = evenement_audit("AnalyserPiece", tache.piece, &donnees)?;
         inscrire(
             &mut tx,
             PorteeAudit::Dossier(IdDossier::depuis_uuid(tache.dossier)),
@@ -625,6 +809,33 @@ const fn code_erreur(erreur: &ErreurBase) -> &'static str {
         | ErreurBase::ContexteDeDossier
         | ErreurBase::VersionParametresIllisible => "contexte",
     }
+}
+
+/// Événement d'audit de l'acteur système sur une pièce : l'action, la pièce, des codes et des
+/// nombres seulement (jamais un nom de fichier ni un contenu, F2.11).
+fn evenement_audit(
+    action: &str,
+    piece: Uuid,
+    donnees: &[(&str, &str)],
+) -> Result<Evenement, ErreurBase> {
+    let invalide = || ErreurBase::Audit("événement d'analyse invalide");
+    let mut evenement = Evenement::new(
+        Acteur::Systeme,
+        Symbole::parse(action).map_err(|_| invalide())?,
+        Ressource {
+            genre: Symbole::parse("piece").map_err(|_| invalide())?,
+            id: UuidAudit::depuis_octets(*piece.as_bytes()),
+        },
+    );
+    for (nom, valeur) in donnees {
+        evenement = evenement
+            .avec_donnee(
+                Symbole::parse(nom).map_err(|_| invalide())?,
+                Texte::parse(valeur).map_err(|_| invalide())?,
+            )
+            .map_err(|_| invalide())?;
+    }
+    Ok(evenement)
 }
 
 /// Abandonne la tâche si la supervision est abandonnée : la boucle ne lui survit pas.

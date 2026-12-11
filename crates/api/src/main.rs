@@ -120,14 +120,23 @@ async fn demarrer_analyse(
         );
         return None;
     };
-    // Aucun antivirus n'est encore branché (PR 4b) : le pipeline refuse de démarrer, comme sans
-    // bac à sable (ADR 0035 point 3 : un fichier non analysé n'est jamais traité).
+    // Antivirus `clamd` (composant séparé et confiné) et compartiment des dérivés : le pipeline ne
+    // démarre pas sans eux, comme sans bac à sable (ADR 0035 point 3).
+    let horloge = Arc::new(HorlogeSysteme);
+    let antivirus: Arc<dyn api::superviseur::antivirus::Antivirus> = Arc::new(
+        api::superviseur::clamav::Clamav::new(analyse.antivirus.clone(), horloge.clone()),
+    );
+    let derives: Option<Arc<dyn api::pieces::StockageDerives>> =
+        api::pieces::derives::StockageDerivesS3::new(analyse.derives.clone())
+            .ok()
+            .map(|d| Arc::new(d) as Arc<dyn api::pieces::StockageDerives>);
     match api::superviseur::demarrer(
         pool.clone(),
         Arc::clone(stockage),
+        derives,
         bac,
-        None,
-        Arc::new(HorlogeSysteme),
+        Some(antivirus),
+        horloge,
         analyse.reglages,
     )
     .await

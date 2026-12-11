@@ -157,6 +157,7 @@ impl Configuration {
             &env,
             u64::try_from(pieces.reglages.taille_max)
                 .map_err(|_| ErreurConfiguration::Invalide("SIGMA_PIECES_TAILLE_MAX"))?,
+            &pieces.s3,
         )?;
         let mut lettrage_evenements =
             crate::serveur::routes::lettrage::evenements::configurer(&env)?;

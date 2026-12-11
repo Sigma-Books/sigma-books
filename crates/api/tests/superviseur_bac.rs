@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aide_bac::{
-    bac_reel, bac_script, binaire_sonde, binaire_worker, exige, limites, pdf_une_page,
-    traiter_script,
+    DerivesMemoire, bac_reel, bac_script, binaire_sonde, binaire_worker, exige, limites,
+    pdf_une_page, traiter_script,
 };
 use api::superviseur::antivirus::{Antivirus, ErreurAntivirus, Verdict};
 use api::superviseur::bac_a_sable::{BacASable, ErreurBac, Issue, commande, png_de_controle};
@@ -187,6 +187,7 @@ fn reglages() -> Reglages {
         bail: time::Duration::minutes(5),
         relance: Duration::from_secs(1),
         delai_externe: Duration::from_secs(30),
+        conservation_derives: time::Duration::hours(72),
     }
 }
 
@@ -226,9 +227,18 @@ async fn essai_demarrage(
     bac: BacASable,
     antivirus: Option<Arc<dyn Antivirus>>,
 ) -> Result<(), RefusDemarrage> {
+    essai_demarrage_derives(bac, antivirus, Some(Arc::new(DerivesMemoire::default()))).await
+}
+
+async fn essai_demarrage_derives(
+    bac: BacASable,
+    antivirus: Option<Arc<dyn Antivirus>>,
+    derives: Option<Arc<dyn api::pieces::StockageDerives>>,
+) -> Result<(), RefusDemarrage> {
     demarrer(
         pool_paresseux(),
         stockage(),
+        derives,
         bac,
         antivirus,
         Arc::new(api::serveur::HorlogeSysteme),
@@ -273,6 +283,54 @@ async fn le_pipeline_refuse_de_demarrer_sans_antivirus_ou_avec_un_antivirus_en_p
     );
     let sain: Arc<dyn Antivirus> = Arc::new(AntivirusDeTest(Ok(Verdict::Sain), true));
     essai_demarrage(bac, Some(sain)).await.unwrap();
+}
+
+#[derive(Debug)]
+struct Muet;
+impl api::pieces::StockageDerives for Muet {
+    fn deposer<'a>(
+        &'a self,
+        _c: &'a api::pieces::CleDerive,
+        _p: &'a [u8],
+    ) -> api::pieces::stockage::Futur<'a, Result<(), api::pieces::ErreurStockage>> {
+        Box::pin(async { Err(api::pieces::ErreurStockage::Injoignable) })
+    }
+    fn lire<'a>(
+        &'a self,
+        _c: &'a api::pieces::CleDerive,
+        _t: usize,
+    ) -> api::pieces::stockage::Futur<'a, Result<Vec<u8>, api::pieces::ErreurStockage>> {
+        Box::pin(async { Err(api::pieces::ErreurStockage::Injoignable) })
+    }
+    fn supprimer<'a>(
+        &'a self,
+        _c: &'a api::pieces::CleDerive,
+    ) -> api::pieces::stockage::Futur<'a, Result<(), api::pieces::ErreurStockage>> {
+        Box::pin(async { Err(api::pieces::ErreurStockage::Injoignable) })
+    }
+    fn verifier(
+        &self,
+    ) -> api::pieces::stockage::Futur<'_, Result<(), api::pieces::ErreurStockage>> {
+        Box::pin(async { Err(api::pieces::ErreurStockage::Injoignable) })
+    }
+}
+
+#[tokio::test]
+async fn le_pipeline_refuse_de_demarrer_sans_compartiment_de_derives_utilisable() {
+    let Some(bac) = bac_reel().await else { return };
+    let sain: Arc<dyn Antivirus> = Arc::new(AntivirusDeTest(Ok(Verdict::Sain), true));
+    assert_eq!(
+        essai_demarrage_derives(bac.clone(), Some(sain.clone()), None)
+            .await
+            .unwrap_err(),
+        RefusDemarrage::DerivesAbsents
+    );
+    assert_eq!(
+        essai_demarrage_derives(bac, Some(sain), Some(Arc::new(Muet)))
+            .await
+            .unwrap_err(),
+        RefusDemarrage::DerivesIndisponibles
+    );
 }
 
 // --- Vrai worker --------------------------------------------------------------------------------

@@ -17,6 +17,12 @@
 //! | `SIGMA_ANALYSE_DELAI_SECONDES` | oui | Durée réelle maximale d'un traitement (1 à 600) |
 //! | `SIGMA_ANALYSE_MEMOIRE_MIO` | oui | Mémoire (virtuelle) maximale du worker, en Mio (64 à 65 536) |
 //! | `SIGMA_ANALYSE_RESOLUTION_DPI` | oui | Résolution de rasterisation des PDF (1 à 1 200) |
+//! | `SIGMA_ANTIVIRUS_ADRESSE` | oui | Adresse `hôte:port` de `clamd` (composant séparé et confiné, [`super::clamav`]) |
+//! | `SIGMA_ANTIVIRUS_DELAI_SECONDES` | oui | Délai d'un échange avec `clamd` (1 à 600) |
+//! | `SIGMA_ANTIVIRUS_SIGNATURES_AGE_MAX_HEURES` | oui | Âge maximal des signatures avant suspension des analyses (1 à 720) |
+//! | `SIGMA_DERIVES_S3_COMPARTIMENT` | oui | Compartiment **sans verrou** des dérivés, distinct de celui des pièces ; mêmes point d'accès, région et style que les pièces |
+//! | `SIGMA_DERIVES_S3_CLE`, `SIGMA_DERIVES_S3_SECRET` | non | Identifiants propres aux dérivés (les deux ou aucun) ; à défaut, ceux des pièces |
+//! | `SIGMA_DERIVES_PURGE_HEURES` | oui | Conservation des dérivés avant purge (1 à 8 760) |
 //! | `SIGMA_ANALYSE_PERIODE_SECONDES` | non | Délai entre deux passages de la boucle : 5 par défaut (1 à 3 600) |
 //! | `SIGMA_ANALYSE_TENTATIVES_MAX` | non | Prises d'une même analyse avant de la ranger ou de l'abandonner : 5 par défaut (1 à 50) |
 //! | `SIGMA_ANALYSE_LOT` | non | Analyses prises par passage : 10 par défaut (1 à 1 000) |
@@ -34,7 +40,10 @@ use std::time::Duration;
 use worker_documents::Limites;
 
 use super::Reglages;
+use super::clamav::ReglagesClamav;
+use crate::pieces::s3::ConfigurationS3;
 use crate::serveur::config::{Environnement, ErreurConfiguration};
+use rusty_s3::Credentials;
 
 /// Configuration du pipeline activé.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +54,10 @@ pub struct ConfigurationAnalyse {
     pub limites: Limites,
     /// Réglages du superviseur.
     pub reglages: Reglages,
+    /// Client de `clamd`.
+    pub antivirus: ReglagesClamav,
+    /// Compartiment des dérivés.
+    pub derives: ConfigurationS3,
 }
 
 /// Lit la configuration du pipeline ; `None` s'il n'est pas activé. `taille_fichier` : taille
@@ -55,6 +68,7 @@ pub struct ConfigurationAnalyse {
 pub fn configurer(
     env: &Environnement<'_>,
     taille_fichier: u64,
+    pieces: &ConfigurationS3,
 ) -> Result<Option<ConfigurationAnalyse>, ErreurConfiguration> {
     match env
         .facultative("SIGMA_ANALYSE_ACTIVE")
@@ -94,12 +108,37 @@ pub fn configurer(
     limites
         .valider()
         .map_err(|_| ErreurConfiguration::Invalide("SIGMA_ANALYSE_*"))?;
+    let adresse = env
+        .obligatoire("SIGMA_ANTIVIRUS_ADRESSE")?
+        .trim()
+        .to_owned();
+    let adresse_admise = adresse.rsplit_once(':').is_some_and(|(hote, port)| {
+        !hote.is_empty()
+            && port.parse::<u16>().is_ok_and(|p| p > 0)
+            && hote
+                .bytes()
+                .all(|o| o.is_ascii_alphanumeric() || matches!(o, b'.' | b'-' | b'[' | b']' | b':'))
+    });
+    if !adresse_admise {
+        return Err(ErreurConfiguration::Invalide("SIGMA_ANTIVIRUS_ADRESSE"));
+    }
+    let delai_av = obligatoire(env, "SIGMA_ANTIVIRUS_DELAI_SECONDES", 1, 600)?;
+    let age_max = obligatoire(env, "SIGMA_ANTIVIRUS_SIGNATURES_AGE_MAX_HEURES", 1, 720)?;
+    let purge = obligatoire(env, "SIGMA_DERIVES_PURGE_HEURES", 1, 8_760)?;
+    let derives = derives_s3(env, pieces)?;
     let periode = facultatif(env, "SIGMA_ANALYSE_PERIODE_SECONDES", 1, 3600)?.unwrap_or(5);
     let tentatives = facultatif(env, "SIGMA_ANALYSE_TENTATIVES_MAX", 1, 50)?.unwrap_or(5);
     let lot = facultatif(env, "SIGMA_ANALYSE_LOT", 1, 1000)?.unwrap_or(10);
     let relance = facultatif(env, "SIGMA_ANALYSE_RELANCE_SECONDES", 1, 3600)?.unwrap_or(5);
     let externe = facultatif(env, "SIGMA_ANALYSE_DELAI_EXTERNE_SECONDES", 1, 3600)?.unwrap_or(120);
     let marge = facultatif(env, "SIGMA_ANALYSE_BAIL_MARGE_SECONDES", 10, 3600)?.unwrap_or(120);
+    // Le délai externe borne l'appel entier à l'antivirus : il ne peut pas être plus court que le
+    // délai du client (sinon l'appel serait coupé avant que le client ne conclue).
+    if externe < delai_av {
+        return Err(ErreurConfiguration::Invalide(
+            "SIGMA_ANALYSE_DELAI_EXTERNE_SECONDES",
+        ));
+    }
     let secondes = |n: u64, nom: &'static str| {
         i64::try_from(n).map_err(|_| ErreurConfiguration::Invalide(nom))
     };
@@ -115,12 +154,56 @@ pub fn configurer(
         ),
         relance: Duration::from_secs(relance),
         delai_externe: Duration::from_secs(externe),
+        conservation_derives: time::Duration::hours(i64::try_from(purge).unwrap_or(24)),
     };
     Ok(Some(ConfigurationAnalyse {
         binaire,
         limites,
         reglages,
+        antivirus: ReglagesClamav {
+            adresse,
+            delai: Duration::from_secs(delai_av),
+            age_max: time::Duration::hours(i64::try_from(age_max).unwrap_or(24)),
+        },
+        derives,
     }))
+}
+
+/// Compartiment des dérivés : celui de `SIGMA_DERIVES_S3_COMPARTIMENT` (distinct de celui des
+/// pièces), avec le point d'accès, la région et le style des pièces ; identifiants propres
+/// facultatifs (par paire), sinon ceux des pièces.
+fn derives_s3(
+    env: &Environnement<'_>,
+    pieces: &ConfigurationS3,
+) -> Result<ConfigurationS3, ErreurConfiguration> {
+    let compartiment = env
+        .obligatoire("SIGMA_DERIVES_S3_COMPARTIMENT")?
+        .trim()
+        .to_owned();
+    let nom_admis = (3..=63).contains(&compartiment.len())
+        && compartiment
+            .bytes()
+            .all(|o| o.is_ascii_lowercase() || o.is_ascii_digit() || o == b'.' || o == b'-');
+    // Un seul compartiment pour les pièces (verrouillé) et les dérivés (purgés) est refusé.
+    if !nom_admis || compartiment == pieces.compartiment {
+        return Err(ErreurConfiguration::Invalide(
+            "SIGMA_DERIVES_S3_COMPARTIMENT",
+        ));
+    }
+    let identifiants = match (
+        env.facultative("SIGMA_DERIVES_S3_CLE"),
+        env.facultative("SIGMA_DERIVES_S3_SECRET"),
+    ) {
+        (Some(cle), Some(secret)) => Credentials::new(cle.trim(), secret.trim()),
+        (None, None) => pieces.identifiants.clone(),
+        (Some(_), None) => return Err(ErreurConfiguration::Manquante("SIGMA_DERIVES_S3_SECRET")),
+        (None, Some(_)) => return Err(ErreurConfiguration::Manquante("SIGMA_DERIVES_S3_CLE")),
+    };
+    Ok(ConfigurationS3 {
+        compartiment,
+        identifiants,
+        ..pieces.clone()
+    })
 }
 
 fn facultatif(
@@ -157,7 +240,7 @@ mod tests {
 
     use super::*;
 
-    const COMPLETE: [(&str, &str); 10] = [
+    const COMPLETE: [(&str, &str); 15] = [
         ("SIGMA_ANALYSE_ACTIVE", "1"),
         ("SIGMA_ANALYSE_BINAIRE", "/opt/sigma/worker-documents"),
         ("SIGMA_ANALYSE_PAGES_MAX", "20"),
@@ -168,7 +251,22 @@ mod tests {
         ("SIGMA_ANALYSE_DELAI_SECONDES", "60"),
         ("SIGMA_ANALYSE_MEMOIRE_MIO", "1024"),
         ("SIGMA_ANALYSE_RESOLUTION_DPI", "150"),
+        ("SIGMA_ANTIVIRUS_ADRESSE", "127.0.0.1:3310"),
+        ("SIGMA_ANTIVIRUS_DELAI_SECONDES", "30"),
+        ("SIGMA_ANTIVIRUS_SIGNATURES_AGE_MAX_HEURES", "48"),
+        ("SIGMA_DERIVES_S3_COMPARTIMENT", "sigma-derives"),
+        ("SIGMA_DERIVES_PURGE_HEURES", "72"),
     ];
+
+    fn s3_pieces() -> ConfigurationS3 {
+        ConfigurationS3 {
+            point_acces: "http://127.0.0.1:9100".parse().unwrap(),
+            compartiment: "sigma-pieces".to_owned(),
+            region: "us-east-1".to_owned(),
+            style_chemin: true,
+            identifiants: Credentials::new("cle-pieces", "secret-pieces"),
+        }
+    }
 
     fn lire(paires: &[(&str, &str)]) -> Result<Option<ConfigurationAnalyse>, ErreurConfiguration> {
         let table: HashMap<String, String> = paires
@@ -176,7 +274,7 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         let f = move |nom: &str| table.get(nom).cloned();
-        configurer(&Environnement::new(&f), 1_000_000)
+        configurer(&Environnement::new(&f), 1_000_000, &s3_pieces())
     }
 
     #[test]
@@ -200,6 +298,13 @@ mod tests {
         assert_eq!(c.reglages.lot, 10);
         assert_eq!(c.reglages.relance, Duration::from_secs(5));
         assert_eq!(c.reglages.delai_externe, Duration::from_secs(120));
+        assert_eq!(c.reglages.conservation_derives, time::Duration::hours(72));
+        assert_eq!(c.antivirus.adresse, "127.0.0.1:3310");
+        assert_eq!(c.antivirus.age_max, time::Duration::hours(48));
+        // Les dérivés : autre compartiment, mêmes point d'accès et identifiants que les pièces.
+        assert_eq!(c.derives.compartiment, "sigma-derives");
+        assert_eq!(c.derives.point_acces, s3_pieces().point_acces);
+        assert!(!format!("{c:?}").contains("secret-pieces"));
         for i in 1..COMPLETE.len() {
             let mut paires = COMPLETE.to_vec();
             let (nom, _) = paires.remove(i);
@@ -237,6 +342,15 @@ mod tests {
             ("SIGMA_ANALYSE_RELANCE_SECONDES", "3601"),
             ("SIGMA_ANALYSE_DELAI_EXTERNE_SECONDES", "0"),
             ("SIGMA_ANALYSE_BAIL_MARGE_SECONDES", "9"),
+            ("SIGMA_ANTIVIRUS_ADRESSE", "clamd"),
+            ("SIGMA_ANTIVIRUS_ADRESSE", "hote:0"),
+            ("SIGMA_ANTIVIRUS_ADRESSE", "hote/chemin:3310"),
+            ("SIGMA_ANTIVIRUS_DELAI_SECONDES", "0"),
+            ("SIGMA_ANTIVIRUS_SIGNATURES_AGE_MAX_HEURES", "721"),
+            ("SIGMA_DERIVES_PURGE_HEURES", "0"),
+            ("SIGMA_DERIVES_S3_COMPARTIMENT", "Majuscules"),
+            // Le même compartiment que les pièces (verrouillé) est refusé.
+            ("SIGMA_DERIVES_S3_COMPARTIMENT", "sigma-pieces"),
         ] {
             let mut paires = COMPLETE.to_vec();
             paires.retain(|(n, _)| *n != nom);
@@ -245,5 +359,69 @@ mod tests {
             assert_eq!(erreur, ErreurConfiguration::Invalide(nom), "{nom}={valeur}");
             assert!(!erreur.to_string().contains(valeur));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_identifiants {
+    use super::*;
+
+    #[test]
+    fn les_identifiants_des_derives_vont_par_paire() {
+        let table = |extra: &[(&str, &str)]| {
+            let mut t: std::collections::HashMap<String, String> = [
+                ("SIGMA_ANALYSE_ACTIVE", "1"),
+                ("SIGMA_ANALYSE_BINAIRE", "/opt/w"),
+                ("SIGMA_ANALYSE_PAGES_MAX", "20"),
+                ("SIGMA_ANALYSE_LARGEUR_MAX", "5000"),
+                ("SIGMA_ANALYSE_HAUTEUR_MAX", "5000"),
+                ("SIGMA_ANALYSE_PIXELS_MAX", "20000000"),
+                ("SIGMA_ANALYSE_TAILLE_SORTIE_MIO", "64"),
+                ("SIGMA_ANALYSE_DELAI_SECONDES", "60"),
+                ("SIGMA_ANALYSE_MEMOIRE_MIO", "1024"),
+                ("SIGMA_ANALYSE_RESOLUTION_DPI", "150"),
+                ("SIGMA_ANTIVIRUS_ADRESSE", "127.0.0.1:3310"),
+                ("SIGMA_ANTIVIRUS_DELAI_SECONDES", "30"),
+                ("SIGMA_ANTIVIRUS_SIGNATURES_AGE_MAX_HEURES", "48"),
+                ("SIGMA_DERIVES_S3_COMPARTIMENT", "sigma-derives"),
+                ("SIGMA_DERIVES_PURGE_HEURES", "72"),
+            ]
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+            t.extend(
+                extra
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+            );
+            t
+        };
+        let pieces = ConfigurationS3 {
+            point_acces: "http://127.0.0.1:9100".parse().unwrap(),
+            compartiment: "sigma-pieces".to_owned(),
+            region: "us-east-1".to_owned(),
+            style_chemin: true,
+            identifiants: Credentials::new("cle-pieces", "secret-pieces"),
+        };
+        let lire = |extra: &[(&str, &str)]| {
+            let t = table(extra);
+            let f = move |n: &str| t.get(n).cloned();
+            configurer(&Environnement::new(&f), 1_000, &pieces)
+        };
+        assert_eq!(
+            lire(&[("SIGMA_DERIVES_S3_CLE", "x")]),
+            Err(ErreurConfiguration::Manquante("SIGMA_DERIVES_S3_SECRET"))
+        );
+        assert_eq!(
+            lire(&[("SIGMA_DERIVES_S3_SECRET", "x")]),
+            Err(ErreurConfiguration::Manquante("SIGMA_DERIVES_S3_CLE"))
+        );
+        let c = lire(&[
+            ("SIGMA_DERIVES_S3_CLE", "cle-d"),
+            ("SIGMA_DERIVES_S3_SECRET", "sec-d"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(c.derives.identifiants.key(), "cle-d");
     }
 }
