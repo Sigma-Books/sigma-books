@@ -7,8 +7,15 @@
 //! à un client par URL : l'API seule la sert (clé non devinable, aucune URL signée sortante).
 //!
 //! Écriture seulement après un verdict d'antivirus `sain` (superviseur). Si l'inscription en base
-//! échoue après l'écriture, l'objet reste orphelin : sans lien en base, non devinable, et il
-//! disparaît avec la règle de cycle de vie du compartiment (exploitation, ADR 0035).
+//! échoue après l'écriture, le superviseur retire les objets sans lien en base (au mieux) ; ce
+//! qu'il ne peut retirer reste non devinable et disparaît avec la règle de cycle de vie du
+//! compartiment (exploitation, ADR 0035).
+//!
+//! **Compartiment sans versionnement ni verrou** : sur un compartiment versionné, `DeleteObject`
+//! sans version n'ajoute qu'un marqueur de suppression et les images restent lisibles par leur
+//! version ; sous verrou, une version ne se supprime pas. Le contrôle de démarrage
+//! ([`StockageDerives::verifier`]) refuse donc tout compartiment qui rend un identifiant de
+//! version à l'écriture.
 
 use std::fmt;
 
@@ -141,7 +148,8 @@ impl StockageDerivesS3 {
         }
     }
 
-    async fn deposer_cle(&self, cle: &str, png: &[u8]) -> Result<(), ErreurStockage> {
+    /// Écrit le PNG ; rend l'identifiant de version annoncé par le service, s'il y en a un.
+    async fn deposer_cle(&self, cle: &str, png: &[u8]) -> Result<Option<String>, ErreurStockage> {
         let entetes = [
             ("content-type", "image/png".to_owned()),
             ("if-none-match", "*".to_owned()),
@@ -160,6 +168,30 @@ impl StockageDerivesS3 {
         )
         .await?;
         if r.statut == StatusCode::OK {
+            Ok(r.entetes
+                .get("x-amz-version-id")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| !v.is_empty() && *v != "null" && v.len() <= 1024)
+                .map(str::to_owned))
+        } else {
+            Err(ErreurStockage::Refus(r.statut.as_u16()))
+        }
+    }
+
+    /// Supprime une **version** précise (nettoyage de la sentinelle d'un compartiment versionné).
+    async fn supprimer_version(&self, cle: &str, version: &str) -> Result<(), ErreurStockage> {
+        let mut action = DeleteObject::new(&self.compartiment, Some(&self.identifiants), cle);
+        action.query_mut().insert("versionId", version);
+        let url = action.sign(VALIDITE_SIGNATURE);
+        let r = echanger(
+            Method::DELETE,
+            &url,
+            &[],
+            Bytes::new(),
+            TAILLE_REPONSE_CONFIGURATION,
+        )
+        .await?;
+        if r.statut.is_success() || r.statut == StatusCode::NOT_FOUND {
             Ok(())
         } else {
             Err(ErreurStockage::Refus(r.statut.as_u16()))
@@ -173,7 +205,7 @@ impl StockageDerives for StockageDerivesS3 {
         cle: &'a CleDerive,
         png: &'a [u8],
     ) -> Futur<'a, Result<(), ErreurStockage>> {
-        Box::pin(self.deposer_cle(cle.as_str(), png))
+        Box::pin(async move { self.deposer_cle(cle.as_str(), png).await.map(|_| ()) })
     }
 
     fn lire<'a>(
@@ -199,11 +231,19 @@ impl StockageDerives for StockageDerivesS3 {
 
     fn verifier(&self) -> Futur<'_, Result<(), ErreurStockage>> {
         Box::pin(async move {
-            // Sentinelle : écrite puis supprimée. Un compartiment verrouillé ou sans droit de
-            // suppression refuse la suppression : les dérivés ne pourraient pas être purgés.
+            // Sentinelle : écrite, puis supprimée. Un compartiment sans droit de suppression la
+            // refuse. Un compartiment **versionné** (donc le seul qui puisse être verrouillé)
+            // rend un identifiant de version à l'écriture : la suppression sans version y
+            // réussirait sans rien purger, ce qu'une simple suppression ne prouve pas. Il est
+            // refusé, après un nettoyage au mieux de la version écrite.
             let cle = format!("sentinelle/{}", Uuid::new_v4());
-            self.deposer_cle(&cle, b"sigma-books sentinelle des derives\n")
+            let version = self
+                .deposer_cle(&cle, b"sigma-books sentinelle des derives\n")
                 .await?;
+            if let Some(version) = version {
+                let _ = self.supprimer_version(&cle, &version).await;
+                return Err(ErreurStockage::CompartimentVersionne);
+            }
             self.supprimer_cle(&cle).await
         })
     }

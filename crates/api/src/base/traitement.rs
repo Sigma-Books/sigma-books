@@ -683,7 +683,10 @@ pub async fn marquer_derive_purge(
 }
 
 /// Crée la tâche `purge` de la pièce, due à `echeance` (fin de la conservation des dérivés). Une
-/// tâche non terminée existe déjà : rien n'est ajouté (`false`). Ne porte que des identifiants.
+/// tâche **en attente** existe déjà : rien n'est ajouté (`false`) ; elle liste les dérivés non
+/// purgés à son exécution et couvre aussi les nouveaux. Une purge **en cours** ne compte pas : elle
+/// a pu lire la liste avant les dérivés de cette analyse, qui ont donc leur propre purge. Ne porte
+/// que des identifiants.
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, ou erreur de PostgreSQL.

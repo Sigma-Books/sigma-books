@@ -1240,8 +1240,8 @@ impl TransactionTravailleur {
     /// (rejeu différé : échec de toutes les autorités, ou rappel du lendemain). Sans effet
     /// (`false`) si la prise n'est plus celle de l'appelant.
     ///
-    /// Si une tâche du même sujet attend déjà pour ce dossier (planifiée pendant l'appel), les
-    /// deux sont fusionnées : celle-ci se termine (`fusionnee`) et l'autre reprend la plus
+    /// Si une tâche du même sujet attend déjà pour ce dossier (planifiée pendant l'appel ; pour une
+    /// `purge`, pour la même pièce), les deux sont fusionnées : celle-ci se termine (`fusionnee`) et l'autre reprend la plus
     /// ancienne date de création, qui sert au retard.
     ///
     /// # Errors
@@ -1258,10 +1258,11 @@ impl TransactionTravailleur {
             "UPDATE tache a SET cree_le = LEAST(a.cree_le, t.cree_le) \
              FROM tache t \
              WHERE t.id = $1 AND t.etat = 'en_cours' AND t.prise = $2 \
-               AND a.nature = t.nature AND a.nature IN ('horodatage', 'lettrage') \
+               AND a.nature = t.nature AND a.nature IN ('horodatage', 'lettrage', 'purge') \
                AND a.etat = 'en_attente' \
                AND a.cabinet_cible = t.cabinet_cible AND a.dossier_cible = t.dossier_cible \
-               AND a.sujet = t.sujet",
+               AND a.sujet = t.sujet \
+               AND (a.nature <> 'purge' OR a.objet = t.objet)",
             id,
             prise,
         )

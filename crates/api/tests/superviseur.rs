@@ -22,7 +22,7 @@ use aide_bac::{
 };
 use api::base::traitement::{
     CodeManuel, EtatTraitement, VerdictAntivirus, ajouter_etat, etat_courant, lire_analyse,
-    lister_derives, planifier_analyse, recevoir_piece,
+    lister_derives, planifier_analyse, planifier_purge, recevoir_piece,
 };
 use api::base::{ContexteTenant, ouvrir_transaction};
 use api::pieces::stockage::Futur;
@@ -157,6 +157,10 @@ struct Monde {
 /// exécutable par PUBLIC : rien ne doit rester).
 async fn retirer_panne_d_essai(admin: &PgPool) {
     sqlx::query("DROP TRIGGER IF EXISTS essai_echec ON analyse_piece")
+        .execute(admin)
+        .await
+        .unwrap();
+    sqlx::query("DROP TRIGGER IF EXISTS essai_echec ON derive_piece")
         .execute(admin)
         .await
         .unwrap();
@@ -1352,6 +1356,34 @@ async fn une_purge_impossible_est_reportee_sans_rien_marquer() {
 }
 
 #[tokio::test]
+async fn des_pages_ecrites_dont_l_inscription_echoue_sont_retirees() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let piece = m.recevoir(&pdf_une_page()).await;
+    // L'inscription des dérivés échoue après l'écriture des objets (déclencheur d'essai).
+    for requete in [
+        "CREATE OR REPLACE FUNCTION essai_echec() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'essai : panne persistante'; END $$",
+        "CREATE TRIGGER essai_echec BEFORE INSERT ON derive_piece \
+         FOR EACH ROW EXECUTE FUNCTION essai_echec()",
+    ] {
+        sqlx::query(requete).execute(&m.admin).await.unwrap();
+    }
+    let (av, _) = antivirus(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac, av, 3).await;
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.erreurs, bilan.analysees), (1, 0));
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Recue);
+    assert_eq!(m.derives.nombre(), 0, "aucune page orpheline");
+    assert_eq!(m.derives_de(piece).await.len(), 0);
+    retirer_panne_d_essai(&m.admin).await;
+    // Panne levée : la reprise au bail aboutit et conserve ses pages.
+    m.horloge.avancer(time::Duration::minutes(11));
+    assert_eq!(sup.passer().await.unwrap().analysees, 1);
+    assert_eq!(m.derives.nombre(), 1);
+}
+
+#[tokio::test]
 async fn des_signatures_perimees_suspendent_les_analyses_sans_perdre_les_taches() {
     let Some(bac) = bac_reel().await else { return };
     let m = monde().await;
@@ -1456,6 +1488,101 @@ async fn une_piece_en_quarantaine_n_est_jamais_servie_une_piece_analysee_l_est()
             );
         }
     }
+}
+
+/// Choix Sigma, justifié dans l'ADR 0035 §K : seules les pièces **en quarantaine** (verdict
+/// `infecte` ou `indetermine`, L4.md ligne « Antivirus ») ne sont jamais servies. Une pièce `recue`
+/// (analyse en attente) ou `manuelle` (refusée par le bac à sable, jamais vue par l'antivirus) reste
+/// téléchargeable comme en L2 : Odoo (`ir_binary.py:98`) et Tryton (`ir/attachment.py:39`) servent
+/// tout attachement sans analyse, et la réponse est toujours une pièce jointe (`nosniff`, CSP
+/// `sandbox`). Bloquer rendrait illisible une pièce légitime refusée pour une borne (nombre de pages)
+/// sans voie de libération avant la plage `0690`–`0699`.
+#[tokio::test]
+async fn une_piece_recue_ou_manuelle_reste_servie_comme_en_l2() {
+    let (m, id, routeur) = deposer_par_la_route(true, &pdf_une_page()).await;
+    let chemin = format!(
+        "/api/cabinets/{}/dossiers/{}/pieces/{id}/contenu",
+        m.cabinet.cabinet, m.cabinet.dossier
+    );
+    // Reçue, pas encore analysée.
+    let piece: Uuid = id.parse().unwrap();
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Recue);
+    let r = lire(&routeur, &chemin, Some(m.cabinet.collaborateur)).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    // Manuelle : le bac à sable a refusé le fichier (ici par un repli `bac_a_sable`).
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    ajouter_etat(
+        &mut tx,
+        piece,
+        EtatTraitement::Manuelle,
+        Some(CodeManuel::BacASable.nom()),
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    tx.confirmer().await.unwrap();
+    let r = lire(&routeur, &chemin, Some(m.cabinet.collaborateur)).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+}
+
+async fn planifier(m: &Monde, piece: Uuid, echeance: time::OffsetDateTime) -> bool {
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    let ajoutee = planifier_purge(&mut tx, piece, echeance).await.unwrap();
+    tx.confirmer().await.unwrap();
+    ajoutee
+}
+
+#[tokio::test]
+async fn une_nouvelle_analyse_pendant_une_purge_en_cours_a_sa_propre_purge() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let piece = m.recevoir(&pdf_une_page()).await;
+    let (av, _) = antivirus(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac, av, 3).await;
+    assert_eq!(sup.passer().await.unwrap().analysees, 1);
+    assert_eq!(
+        m.taches_de_purge(piece).await,
+        vec!["en_attente".to_owned()]
+    );
+    let plus_tard = time::OffsetDateTime::now_utc() + time::Duration::days(10);
+    // Une purge attend déjà : elle couvrira aussi les nouveaux dérivés, rien n'est ajouté.
+    assert!(!planifier(&m, piece, plus_tard).await);
+    // La purge est prise (en cours) : ses dérivés ont pu être listés avant ceux d'une nouvelle
+    // analyse, qui planifie donc la sienne ; une troisième ne s'ajoute pas.
+    sqlx::query(
+        "UPDATE tache SET etat = 'en_cours', prise = gen_random_uuid(), \
+         reserve_jusqua = '2000-01-01T00:00:00Z' WHERE nature = 'purge' AND objet = $1",
+    )
+    .bind(piece)
+    .execute(&m.admin)
+    .await
+    .unwrap();
+    assert!(planifier(&m, piece, plus_tard).await);
+    assert!(!planifier(&m, piece, plus_tard).await);
+    // La purge en cours échoue (compartiment injoignable) : elle se **fusionne** dans celle qui
+    // attend au lieu de se heurter à l'unicité, et rien n'est marqué purgé.
+    m.horloge.avancer(time::Duration::hours(73));
+    m.derives.panne_suppression.store(true, Ordering::SeqCst);
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.purgees, bilan.erreurs), (0, 0));
+    let mut etats = m.taches_de_purge(piece).await;
+    etats.sort();
+    assert_eq!(etats, vec!["en_attente".to_owned(), "terminee".to_owned()]);
+    let (issue,): (Option<String>,) = sqlx::query_as(
+        "SELECT derniere_issue FROM tache WHERE nature = 'purge' AND objet = $1 \
+         AND etat = 'terminee'",
+    )
+    .bind(piece)
+    .fetch_one(&m.admin)
+    .await
+    .unwrap();
+    assert_eq!(issue.as_deref(), Some("fusionnee"));
+    assert!(m.derives_de(piece).await[0].purgee_le.is_none());
+    // La purge restante aboutit à son échéance.
+    m.derives.panne_suppression.store(false, Ordering::SeqCst);
+    m.horloge.avancer(time::Duration::days(11));
+    assert_eq!(sup.passer().await.unwrap().purgees, 1);
+    assert_eq!(m.derives.nombre(), 0);
 }
 
 #[tokio::test]

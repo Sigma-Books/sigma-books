@@ -70,8 +70,12 @@ CREATE TRIGGER derive_piece_purge_definitive
     BEFORE UPDATE ON derive_piece
     FOR EACH ROW EXECUTE FUNCTION derive_piece_purge_definitive();
 
--- Tâche `purge` (sujet `derives`) : une par pièce, due à la fin du délai de conservation des
--- dérivés ; elle supprime les objets puis marque `purgee_le`. Ne porte que des identifiants.
+-- Tâche `purge` (sujet `derives`) : une **en attente** par pièce, due à la fin du délai de
+-- conservation des dérivés ; elle supprime les objets puis marque `purgee_le`. Ne porte que des
+-- identifiants. L'unicité ne vise que l'état `en_attente` : une nouvelle analyse de la pièce
+-- (retraitement) pendant qu'une purge est **en cours** planifie sa propre purge, sans quoi ses
+-- dérivés, écrits après la lecture de la purge en cours, n'auraient aucune purge. Une purge en
+-- cours qui se reporte alors qu'une autre attend se fusionne dans celle-ci (`reporter`).
 ALTER TABLE tache DROP CONSTRAINT tache_nature_check;
 ALTER TABLE tache ADD CONSTRAINT tache_nature_check
     CHECK (nature IN ('horodatage', 'notification', 'courriel', 'surveillance', 'lettrage',
@@ -104,7 +108,7 @@ ALTER TABLE tache ADD CONSTRAINT tache_check CHECK (
 
 CREATE UNIQUE INDEX tache_purge_unique
     ON tache (cabinet_cible, dossier_cible, objet)
-    WHERE nature = 'purge' AND etat <> 'terminee';
+    WHERE nature = 'purge' AND etat = 'en_attente';
 CREATE INDEX tache_purge_echeance
     ON tache (prochaine_tentative)
     WHERE nature = 'purge' AND etat <> 'terminee';

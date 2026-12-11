@@ -248,7 +248,11 @@ impl Superviseur {
         let mut bilan = Bilan::default();
         // Des pièces ne sont pas déclarées saines sur un antivirus muet ou des signatures
         // périmées : le passage est suspendu (journal d'erreur), les tâches restent en attente.
-        let analyses = if self.antivirus.verifier().await.is_ok() {
+        let antivirus_pret =
+            tokio::time::timeout(self.reglages.delai_externe, self.antivirus.verifier())
+                .await
+                .is_ok_and(|r| r.is_ok());
+        let analyses = if antivirus_pret {
             self.reglages.lot
         } else {
             bilan.suspendu = true;
@@ -350,7 +354,16 @@ impl Superviseur {
                 match self.purger(&tache).await {
                     Ok(true) => bilan.purgees += 1,
                     Ok(false) => bilan.purges_reportees += 1,
-                    Err(_) => bilan.erreurs += 1,
+                    Err(erreur) => {
+                        bilan.erreurs += 1;
+                        tracing::error!(
+                            target: CIBLE,
+                            piece = %tache.piece,
+                            tache = %tache.id,
+                            erreur = code_erreur(&erreur),
+                            "purge des dérivés en erreur"
+                        );
+                    }
                 }
             }
         }
@@ -375,7 +388,7 @@ impl Superviseur {
             }
         }
         for cle in &cles {
-            if self.derives.supprimer(cle).await.is_err() {
+            if self.supprimer_derive(cle).await.is_err() {
                 let maintenant = self.horloge.maintenant();
                 let mut tx = ouvrir_transaction_travailleur(&self.pool).await?;
                 tx.reporter(
@@ -500,15 +513,21 @@ impl Superviseur {
             }
             Sortie::SansObjet => (Fin::SansObjet, "sans_objet"),
             Sortie::Analysee(a, derives) => {
-                self.enregistrer(
-                    tache,
-                    contexte,
-                    EtatTraitement::Analysee,
-                    None,
-                    Some(a),
-                    &derives,
-                )
-                .await?;
+                let ecrit = self
+                    .enregistrer(
+                        tache,
+                        contexte,
+                        EtatTraitement::Analysee,
+                        None,
+                        Some(a),
+                        &derives,
+                    )
+                    .await;
+                if !matches!(ecrit, Ok(true)) {
+                    // Rien n'est inscrit : les pages déjà écrites n'ont aucun lien en base.
+                    self.retirer_orphelins(tache, contexte, &derives).await;
+                }
+                ecrit?;
                 (Fin::Analysee, "analysee")
             }
             Sortie::Quarantaine(a, verdict) => {
@@ -667,11 +686,30 @@ impl Superviseur {
         let mut ecrites: Vec<(CleDerive, NouveauDerive)> = Vec::new();
         for (i, image) in pages.images.iter().enumerate() {
             let cle = CleDerive::nouvelle(cabinet, dossier);
-            if self.derives.deposer(&cle, &image.octets).await.is_err() {
-                // Écriture partielle : les pages déjà écrites sont retirées (au mieux ; sans lien
-                // en base, elles seraient orphelines), puis la tâche est rejouée ou rangée.
+            let depot = tokio::time::timeout(
+                self.reglages.delai_externe,
+                self.derives.deposer(&cle, &image.octets),
+            )
+            .await;
+            if !matches!(depot, Ok(Ok(()))) {
+                // Écriture partielle : les pages déjà écrites sont retirées (au mieux), puis la
+                // tâche est rejouée ou rangée. Un retrait qui échoue laisse des objets sans lien
+                // en base : consigné (nombre seulement), l'exploitant les retire par la règle de
+                // cycle de vie du compartiment.
+                let mut restes = 0u32;
                 for (cle, _) in &ecrites {
-                    let _ = self.derives.supprimer(cle).await;
+                    if self.supprimer_derive(cle).await.is_err() {
+                        restes += 1;
+                    }
+                }
+                if restes > 0 {
+                    tracing::error!(
+                        target: CIBLE,
+                        piece = %tache.piece,
+                        restes,
+                        erreur = "derives_orphelins",
+                        "dérivés écrits sans lien en base, retrait impossible"
+                    );
                 }
                 return Ok(if derniere {
                     Sortie::Manuelle(CodeManuel::Stockage, Some(admis))
@@ -696,6 +734,70 @@ impl Superviseur {
             admis,
             ecrites.into_iter().map(|(_, d)| d).collect(),
         ))
+    }
+
+    /// Supprime un dérivé **sous délai** ([`Reglages::delai_externe`]) ; un délai dépassé vaut une
+    /// panne du compartiment.
+    async fn supprimer_derive(&self, cle: &CleDerive) -> Result<(), ErreurStockage> {
+        tokio::time::timeout(self.reglages.delai_externe, self.derives.supprimer(cle))
+            .await
+            .unwrap_or(Err(ErreurStockage::Injoignable))
+    }
+
+    /// Retire les objets des dérivés dont l'inscription en base n'a **pas** abouti (erreur après
+    /// l'écriture, ou état de la pièce changé entre-temps). Un échec de la base est ambigu (la
+    /// validation a pu réussir) : seuls les objets **absents de la liste des dérivés de la pièce**
+    /// sont supprimés, jamais un objet inscrit. Au mieux : ce qui ne peut être retiré est consigné
+    /// (nombre seulement, jamais une clé : elle cite le cabinet et le dossier) pour que
+    /// l'exploitant le retire par la règle de cycle de vie du compartiment.
+    async fn retirer_orphelins(
+        &self,
+        tache: &AnalysePrise,
+        contexte: ContexteTenant,
+        derives: &[NouveauDerive],
+    ) {
+        if derives.is_empty() {
+            return;
+        }
+        let (cabinet, dossier) = (
+            IdCabinet::depuis_uuid(tache.cabinet),
+            IdDossier::depuis_uuid(tache.dossier),
+        );
+        let inscrites = async {
+            let mut lecture = ouvrir_transaction_lecture(&self.pool, contexte).await?;
+            let l = lister_derives(&mut lecture, tache.piece).await?;
+            lecture.annuler().await?;
+            Ok::<_, ErreurBase>(l)
+        }
+        .await;
+        let mut restes = 0u32;
+        match inscrites {
+            Ok(inscrites) => {
+                for d in derives {
+                    if inscrites.iter().any(|i| i.cle == d.cle) {
+                        continue;
+                    }
+                    let retire = match CleDerive::relue(&d.cle, cabinet, dossier) {
+                        Some(cle) => self.supprimer_derive(&cle).await.is_ok(),
+                        None => false,
+                    };
+                    if !retire {
+                        restes += 1;
+                    }
+                }
+            }
+            // La base ne répond pas : on ne sait pas lesquels sont inscrits, aucun n'est supprimé.
+            Err(_) => restes = u32::try_from(derives.len()).unwrap_or(u32::MAX),
+        }
+        if restes > 0 {
+            tracing::error!(
+                target: CIBLE,
+                piece = %tache.piece,
+                restes,
+                erreur = "derives_orphelins",
+                "dérivés écrits sans lien en base, non retirés"
+            );
+        }
     }
 
     /// Lit l'objet dans le stockage, **sous délai** ([`Reglages::delai_externe`]) : un appel qui ne
@@ -734,7 +836,7 @@ impl Superviseur {
 
     /// Écrit l'analyse, la transition et l'audit dans **une** transaction de tenant, sous le
     /// verrou de la pièce. Si l'état de la pièce a changé entre-temps (autre passage), rien n'est
-    /// écrit.
+    /// écrit (`false`).
     async fn enregistrer(
         &self,
         tache: &AnalysePrise,
@@ -743,15 +845,17 @@ impl Superviseur {
         code: Option<&str>,
         analyse: Option<NouvelleAnalyse>,
         derives: &[NouveauDerive],
-    ) -> Result<(), ErreurBase> {
+    ) -> Result<bool, ErreurBase> {
         let instant = self.horloge.maintenant();
         let mut tx = ouvrir_transaction(&self.pool, contexte).await?;
         if !verrouiller_piece(&mut tx, tache.piece).await? {
-            return tx.annuler().await;
+            tx.annuler().await?;
+            return Ok(false);
         }
         let courant = etat_courant(&mut tx, tache.piece).await?;
         let Some(courant) = courant.filter(|c| c.etat == EtatTraitement::Recue) else {
-            return tx.annuler().await;
+            tx.annuler().await?;
+            return Ok(false);
         };
         if let Some(a) = &analyse {
             inserer_analyse(&mut tx, a).await?;
@@ -795,7 +899,7 @@ impl Superviseur {
             code = code.unwrap_or("aucun"),
             "pièce analysée"
         );
-        Ok(())
+        Ok(true)
     }
 }
 

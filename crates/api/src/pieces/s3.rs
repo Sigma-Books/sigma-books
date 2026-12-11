@@ -355,7 +355,7 @@ impl Stockage for StockageS3 {
 /// Réponse lue d'un échange.
 pub(super) struct Reponse {
     pub(super) statut: StatusCode,
-    entetes: HeaderMap,
+    pub(super) entetes: HeaderMap,
     pub(super) corps: Vec<u8>,
 }
 
