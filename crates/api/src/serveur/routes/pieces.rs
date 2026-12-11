@@ -24,13 +24,14 @@ use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, R
 use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
+use crate::base::traitement::recevoir_piece;
 use crate::parametres_fiscaux::{ParametresDuDossier, lire_propres};
 use crate::pieces::base::{
     IssueEcart, NouvellePiece, Piece, ecarter_piece, inserer_piece, lire_piece, lister_pieces,
     pieces_de_meme_empreinte, verrouiller_dossier,
 };
 use crate::pieces::interne::{self, NoteOd};
-use crate::pieces::{CleObjet, Nature, ObjetADeposer, Pieces, TypePiece};
+use crate::pieces::{CleObjet, Nature, ObjetADeposer, Pieces, SourcePiece, TypePiece};
 use crate::serveur::audit::Trace;
 use crate::serveur::erreur::{CategorieErreur, ErreurApi, MotifConflit};
 use crate::serveur::journal::CIBLE;
@@ -448,8 +449,21 @@ async fn enregistrer(
         version: depot.version,
         retenue_jusqu_au: retenir,
         deposee_le: instant,
+        source: SourcePiece::Cabinet,
     };
     inserer_piece(tx, &nouvelle).await?;
+    // Pièce externe analysable (PDF, JPEG, PNG) et pipeline en marche : une ligne `recue` et la
+    // tâche `analyse`, dans la transaction du dépôt (ADR 0039 point 1) ; elles n'existent que si
+    // le dépôt est validé. Pipeline arrêté : dépôt de L2 inchangé, traitement manuel.
+    if pieces.analyse_active()
+        && nouvelle.nature == Nature::Externe
+        && matches!(
+            nouvelle.type_piece,
+            TypePiece::Pdf | TypePiece::Jpeg | TypePiece::Png
+        )
+    {
+        recevoir_piece(tx, nouvelle.id, instant).await?;
+    }
     let piece = lire_piece(tx, nouvelle.id)
         .await?
         .ok_or(ErreurApi::Interne(CategorieErreur::Donnee))?;

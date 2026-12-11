@@ -60,6 +60,7 @@ pub mod releves;
 pub mod session;
 pub mod taches;
 pub mod tiers;
+pub mod traitement;
 pub mod tresorerie;
 pub mod validation;
 

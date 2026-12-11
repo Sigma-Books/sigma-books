@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM tache WHERE nature IN ('horodatage', 'courriel', 'notification', 'surveillance', 'lettrage', 'analyse') AND etat = 'terminee' AND termine_le < $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e60cacd32dcbf34df63d595bf5933a7fff5e030151949353679d482cfe4eb8cd"
+}

@@ -24,6 +24,7 @@ pub mod s3;
 pub mod stockage;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use time::OffsetDateTime;
@@ -63,6 +64,10 @@ impl Default for ReglagesPieces {
 pub struct Pieces {
     stockage: Arc<dyn Stockage>,
     reglages: ReglagesPieces,
+    /// Vrai quand le superviseur du bac à sable tourne (auto-test réussi, ADR 0035 point 3) : le
+    /// dépôt d'une pièce analysable crée alors sa tâche `analyse`. Faux (défaut) : dépôt de L2
+    /// inchangé, la pièce reste en traitement manuel.
+    analyse_active: AtomicBool,
 }
 
 impl std::fmt::Debug for Pieces {
@@ -77,7 +82,23 @@ impl Pieces {
     /// Service sur ce stockage, avec ces réglages.
     #[must_use]
     pub fn new(stockage: Arc<dyn Stockage>, reglages: ReglagesPieces) -> Self {
-        Self { stockage, reglages }
+        Self {
+            stockage,
+            reglages,
+            analyse_active: AtomicBool::new(false),
+        }
+    }
+
+    /// Déclare que l'analyse des pièces tourne : les prochains dépôts planifient leur analyse.
+    /// À appeler **après** l'auto-test du bac à sable ([`crate::superviseur`]).
+    pub fn activer_analyse(&self) {
+        self.analyse_active.store(true, Ordering::Release);
+    }
+
+    /// L'analyse des pièces tourne-t-elle ?
+    #[must_use]
+    pub fn analyse_active(&self) -> bool {
+        self.analyse_active.load(Ordering::Acquire)
     }
 
     /// Le stockage objet.
@@ -195,6 +216,31 @@ impl Nature {
         [Self::Externe, Self::Interne]
             .into_iter()
             .find(|n| n.nom() == nom)
+    }
+}
+
+/// Origine du dépôt d'une pièce (colonne `source`, migration `0605`). Écrite à l'insertion, jamais
+/// modifiée. Seule `Cabinet` est en service (route de dépôt du cabinet) ; `Portail` et `Courriel`
+/// sont posées par les routes de la PR 13a et de la PR 14.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourcePiece {
+    /// Déposée par un membre du cabinet.
+    Cabinet,
+    /// Déposée par un client depuis le portail.
+    Portail,
+    /// Reçue par courriel.
+    Courriel,
+}
+
+impl SourcePiece {
+    /// Valeur de la colonne `source`.
+    #[must_use]
+    pub const fn nom(self) -> &'static str {
+        match self {
+            Self::Cabinet => "cabinet",
+            Self::Portail => "portail",
+            Self::Courriel => "courriel",
+        }
     }
 }
 

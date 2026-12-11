@@ -1,0 +1,23 @@
+# Catalogue « traitement des pièces » (ADR 0035, 0039 ; L4 PR 4) : exceptions et listes du test de
+# catalogue (ADR 0011 ; crates/api/tests/catalogue.rs). Un fichier par module ; chaque entrée est
+# justifiée ; toute modification passe par la revue de l'équipe core.
+#
+# Aucune exception de politique : `traitement_piece` et `analyse_piece` sont des tables de dossier
+# ordinaires, sous la politique exacte « cabinet ET dossier du contexte » (USING et WITH CHECK),
+# sans SECURITY DEFINER. Seule la liste `ajout_seul` s'applique (vérifiée par le test : ni UPDATE
+# ni DELETE pour le rôle applicatif).
+
+[[ajout_seul]]
+nom = "traitement_piece"
+justification = """
+États successifs du traitement d'une pièce (ADR 0039 point 3) : INSERT et SELECT seuls pour le rôle \
+applicatif. Une ligne n'est jamais modifiée ni supprimée ; le déclencheur \
+`traitement_piece_transition` (fonction ordinaire, sans SECURITY DEFINER) n'admet que les transitions \
+de l'ADR 0039 et la reprise `manuelle` vers `recue` en tentative suivante."""
+
+[[ajout_seul]]
+nom = "analyse_piece"
+justification = """
+Verdict du bac à sable et de l'antivirus pour une tentative d'analyse (ADR 0035 points 4 et 5) : \
+INSERT et SELECT seuls pour le rôle applicatif ; un verdict n'est jamais récrit. Ne porte ni nom de \
+fichier ni contenu : type réel, nombre de pages, dimensions, code stable."""

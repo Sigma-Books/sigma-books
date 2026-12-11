@@ -10,7 +10,7 @@ use integrite::Empreinte;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{CleObjet, Nature, TypePiece};
+use super::{CleObjet, Nature, SourcePiece, TypePiece};
 use crate::base::{ErreurBase, IdCabinet, IdDossier, IdUtilisateur, TransactionTenant};
 
 /// Une pièce, telle que relue en base.
@@ -76,6 +76,8 @@ pub struct NouvellePiece {
     pub retenue_jusqu_au: OffsetDateTime,
     /// Instant du dépôt.
     pub deposee_le: OffsetDateTime,
+    /// Origine du dépôt.
+    pub source: SourcePiece,
 }
 
 /// Cabinet et dossier du contexte ; sans dossier, rien n'est lu.
@@ -155,8 +157,8 @@ pub async fn inserer_piece(
         r#"
         INSERT INTO piece (cabinet_id, dossier_id, id, nature, type_contenu, taille, empreinte,
                            nom_origine, cle_objet, version_objet, retenue_jusqu_au,
-                           deposee_par, deposee_le)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                           deposee_par, deposee_le, source)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
         "#,
         cabinet.uuid(),
         dossier.uuid(),
@@ -171,6 +173,7 @@ pub async fn inserer_piece(
         piece.retenue_jusqu_au,
         deposant,
         piece.deposee_le,
+        piece.source.nom(),
     )
     .execute(tx.connexion())
     .await?;
