@@ -13,5 +13,5 @@
 - **Type réel** : signature à l'offset 0 seulement ; ni l'extension, ni le nom, ni le type annoncé ne comptent. Types admis : PDF, JPEG, PNG.
 - **Protocole** : format binaire canonique (un message = une seule représentation), version, numéro de corrélation opaque, codes d'erreur d'une **liste fermée** (`CodeErreur`, valeurs stables). Taille contrôlée **avant** la lecture ; la mémoire suit les octets reçus, jamais la longueur annoncée ; aucune erreur ne porte un octet du fichier (F2.11). Le superviseur revérifie chaque image par son en-tête (`lire_dimensions`) sans décoder un pixel.
 - Toute modification du format du message est une nouvelle `VERSION_PROTOCOLE` (la version 1 est provisoire jusqu'à la PR 3b).
-- **Fuzzing** des entrées : `fuzz/` (cibles `type_reel`, `reponse`, `requete`) ; le plan prévoit d'étendre le job `rust-fuzz-smoke` (autorisation du mainteneur requise pour modifier un workflow, plan L4 B5).
+- **Fuzzing** des entrées : `fuzz/` (cibles `type_reel`, `reponse`, `requete`) ; le job `rust-fuzz-smoke` de `rust.yml` les lance (60 s par cible, sur changement du crate).
 - Aucun `unsafe` (`#![forbid(unsafe_code)]`), aucun `unwrap`/`expect` hors tests.
