@@ -25,8 +25,9 @@ pub struct Limites {
     /// Durée réelle maximale, en millisecondes. **Appliquée par le superviseur et le noyau**
     /// (processus tué au-delà) ; transmise au worker pour qu'il règle ses propres étapes.
     pub delai_ms: u32,
-    /// Mémoire maximale, en octets. **Appliquée par le noyau** (cgroup ou équivalent) ;
-    /// transmise pour le même motif.
+    /// Mémoire maximale, en octets. **Appliquée par le noyau** (`RLIMIT_AS`, mémoire
+    /// virtuelle, posée par le worker lui-même avant de lire le fichier ; un cgroup du déploiement
+    /// s'y ajoute éventuellement) ; transmise au worker pour ce motif.
     pub memoire_octets: u64,
     /// Résolution de rasterisation des pages d'un PDF, en points par pouce (réglage d'instance,
     /// jamais codé dans le worker). Une page trop grande pour les bornes de dimensions est

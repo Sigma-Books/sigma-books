@@ -195,3 +195,34 @@ fn la_reponse_porte_la_correlation_de_la_requete() {
         Err(ErreurMessage::CorrelationInattendue)
     ));
 }
+
+/// Échec fermé, au niveau de `executer` : si `confiner` échoue, le fichier n'est **pas lu** (le
+/// lecteur n'avance pas au-delà de l'en-tête), rien n'est écrit, et l'erreur est
+/// `ErreurExecution::Confinement`.
+#[test]
+fn executer_ne_lit_pas_le_fichier_quand_le_confinement_echoue() {
+    use std::io::Cursor;
+
+    use worker_documents::{ErreurConfinement, ErreurExecution, LONGUEUR_ENTETE_REQUETE, executer};
+
+    let octets = requete(png(1, 1));
+    let mut entree = Cursor::new(octets.clone());
+    let mut sortie = Vec::new();
+    let mut appels = 0;
+    let resultat = executer(&mut entree, &mut sortie, |_| {
+        appels += 1;
+        Err(ErreurConfinement::Seccomp)
+    });
+    assert_eq!(
+        resultat,
+        Err(ErreurExecution::Confinement(ErreurConfinement::Seccomp))
+    );
+    assert_eq!(appels, 1);
+    assert_eq!(sortie, Vec::<u8>::new());
+    let lus = usize::try_from(entree.position()).unwrap();
+    assert!(
+        lus <= LONGUEUR_ENTETE_REQUETE && lus < octets.len(),
+        "{lus} octets lus sur {} : le fichier a été lu",
+        octets.len()
+    );
+}

@@ -132,7 +132,7 @@ pub fn lancer_brut(entree: &[u8], limites: &Limites, delai: Duration) -> Issue {
     }
 }
 
-fn requete(fichier: &[u8], limites: &Limites) -> Vec<u8> {
+pub fn requete(fichier: &[u8], limites: &Limites) -> Vec<u8> {
     let mut tube = Vec::new();
     ecrire_requete(
         &mut tube,

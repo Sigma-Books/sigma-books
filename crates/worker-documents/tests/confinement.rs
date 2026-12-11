@@ -119,7 +119,15 @@ fn aucun_reseau() {
     // seccomp seul suffit.
     let r = sonde("seccomp", "reseau", &port);
     assert_eq!(r.signal, Some(SIGSYS), "{}", r.stdout);
-    // Landlock seul suffit (noyau 6.7 ou plus), sans passer par seccomp.
+    // Landlock seul suffit (noyau 6.7 ou plus), sans passer par seccomp. Sur l'intégration
+    // continue (`SIGMA_BAC_A_SABLE_EXIGE`), le noyau de l'exécuteur doit l'offrir : le contrôle
+    // ne peut pas être sauté en silence.
+    if std::env::var_os("SIGMA_BAC_A_SABLE_EXIGE").is_some() {
+        assert!(
+            landlock_reseau(),
+            "SIGMA_BAC_A_SABLE_EXIGE est posée mais Landlock réseau (ABI 4) est indisponible"
+        );
+    }
     if landlock_reseau() {
         let r = sonde("landlock", "reseau", &port);
         assert!(r.stdout.contains("REFUSE reseau"), "{}", r.stdout);
@@ -258,4 +266,59 @@ fn plafond_de_temps_processeur() {
         debut.elapsed() < Duration::from_secs(15),
         "boucle non interrompue"
     );
+}
+
+/// Échec fermé : si le confinement ne peut pas être posé, le **vrai binaire** du worker sort avec
+/// le code 78, n'écrit rien sur la sortie standard et n'a pas traité le fichier. L'échec est
+/// provoqué en interdisant `landlock_create_ruleset` (filtre seccomp hérité par `execve`).
+#[test]
+fn le_worker_sort_avec_78_quand_le_confinement_echoue() {
+    use std::io::Write;
+    use std::path::Path;
+
+    let worker = env!("CARGO_BIN_EXE_worker-documents");
+    assert!(Path::new(worker).exists());
+    let requete = commun::processus::requete(&commun::png(2, 2), &commun::LIMITES);
+    let mut enfant = Command::new(env!("CARGO_BIN_EXE_sonde-confinement"))
+        .args(["sans_landlock", "exec", worker])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut entree = enfant.stdin.take().unwrap();
+    // Le worker sort sans lire : l'écriture peut échouer (tube fermé), ce n'est pas l'objet.
+    let _ = entree.write_all(&requete);
+    drop(entree);
+    let sortie = enfant.wait_with_output().unwrap();
+    assert_eq!(sortie.status.code(), Some(78), "{:?}", sortie.status);
+    assert!(
+        sortie.stdout.is_empty(),
+        "aucun message sur la sortie standard"
+    );
+}
+
+/// Témoin du test précédent : sans le filtre qui interdit Landlock, le même chemin (la sonde qui
+/// exécute le worker) ne donne pas 78 — l'échec observé vient bien du confinement refusé.
+#[test]
+fn temoin_le_worker_confine_normalement_sans_le_filtre_qui_interdit_landlock() {
+    exiger!();
+    let worker = env!("CARGO_BIN_EXE_worker-documents");
+    let requete = commun::processus::requete(&commun::png(2, 2), &commun::LIMITES);
+    let mut enfant = Command::new(worker)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut entree = enfant.stdin.take().unwrap();
+        entree.write_all(&requete).unwrap();
+    }
+    let sortie = enfant.wait_with_output().unwrap();
+    assert_eq!(sortie.status.code(), Some(0), "{:?}", sortie.status);
+    assert_ne!(sortie.stdout, Vec::<u8>::new());
 }

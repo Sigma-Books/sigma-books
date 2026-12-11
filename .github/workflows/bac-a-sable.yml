@@ -8,19 +8,15 @@
 # **fait échouer** les essais au lieu de les ignorer.
 name: Bac à sable
 
+# Aucun filtre `paths:` au niveau du workflow : si ce contrôle devient « requis » (décision du
+# mainteneur), un workflow qui ne se lance pas laisserait la PR en attente indéfinie. Le job
+# `bac-a-sable-detecter` tourne toujours (quelques secondes) ; les jobs lourds sont **ignorés**
+# (état « skipped », qui satisfait un contrôle requis) quand aucun chemin concerné n'a changé.
 on:
   pull_request:
-    paths:
-      - "crates/worker-documents/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/bac-a-sable.yml"
   merge_group:
   push:
     branches: [main]
-    paths:
-      - "crates/worker-documents/**"
-      - ".github/workflows/bac-a-sable.yml"
   # Mesure des capacités de l'exécuteur et des alternatives (ADR 0035, amendement du 2026-12-11).
   workflow_dispatch:
 
@@ -37,10 +33,49 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  # Tourne toujours. Dans le doute (événement inconnu, base introuvable, échec de `git diff`),
+  # conclut « modifié » : on lance les essais plutôt que de les sauter.
+  detecter:
+    name: bac-a-sable-detecter
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      modifie: ${{ steps.diff.outputs.modifie }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Les chemins du bac à sable ont-ils changé ?
+        id: diff
+        env:
+          EVENEMENT: ${{ github.event_name }}
+          BASE_PR: ${{ github.event.pull_request.base.sha }}
+          BASE_GROUPE: ${{ github.event.merge_group.base_sha }}
+          AVANT: ${{ github.event.before }}
+        run: |
+          case "$EVENEMENT" in
+            pull_request) base="$BASE_PR" ;;
+            merge_group) base="$BASE_GROUPE" ;;
+            push) base="$AVANT" ;;
+            *) base="" ;;
+          esac
+          modifie=true
+          if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            if fichiers="$(git diff --name-only "$base" HEAD)"; then
+              if ! printf '%s\n' "$fichiers" | grep -Eq '^(crates/worker-documents/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/bac-a-sable\.yml$)'; then
+                modifie=false
+              fi
+            fi
+          fi
+          echo "modifie=$modifie" | tee -a "$GITHUB_OUTPUT" > /dev/null
+          echo "modifie=$modifie"
   # Confinement natif (Landlock, limites du noyau, seccomp), sans privilège, sans binaire externe :
   # la technologie retenue. Tous les essais doivent passer, aucun n'est ignoré.
   confinement:
     name: bac-a-sable-confinement
+    needs: detecter
+    if: needs.detecter.outputs.modifie == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -65,6 +100,8 @@ jobs:
   # superposent et que le réseau est coupé par le noyau même sans seccomp ni Landlock.
   espaces-de-noms:
     name: bac-a-sable-espaces-de-noms
+    needs: detecter
+    if: needs.detecter.outputs.modifie == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -124,24 +161,42 @@ jobs:
           PY
           stat -fc %T /sys/fs/cgroup; cat /sys/fs/cgroup/cgroup.controllers
           apt-cache policy nsjail bubblewrap | grep -E "^[a-z]|Candidat|Candidate"
-      - name: nsjail (compilé depuis l'étiquette 3.4) et bubblewrap, après levée de la restriction AppArmor
+      # Récupération **épinglée** : la compilation et `sudo` ne démarrent que si le commit est
+      # exactement celui de l'étiquette 3.4 examinée (shell strict : toute erreur arrête l'étape).
+      - name: nsjail 3.4 (commit épinglé)
+        run: |
+          git clone --quiet --depth 1 --branch 3.4 https://github.com/google/nsjail /tmp/nsjail-src
+          obtenu="$(git -C /tmp/nsjail-src rev-parse HEAD)"
+          attendu=079d70dda4aa1edd9512cfd25ff1e47e316dc355
+          if [ "$obtenu" != "$attendu" ]; then
+            echo "::error::commit nsjail inattendu : $obtenu (attendu $attendu)"
+            exit 1
+          fi
+      - name: nsjail (compilation) et bubblewrap, après levée de la restriction AppArmor
         run: |
           set +e
           sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo -n apt-get install -y --no-install-recommends bubblewrap protobuf-compiler libprotobuf-dev libnl-route-3-dev bison flex pkg-config g++ make > /dev/null 2>&1
-          git clone --quiet --depth 1 --branch 3.4 https://github.com/google/nsjail /tmp/nsjail-src && test "$(git -C /tmp/nsjail-src rev-parse HEAD)" = 079d70dda4aa1edd9512cfd25ff1e47e316dc355
           ( cd /tmp/nsjail-src && time make -j4 > /tmp/nsjail-build.log 2>&1 ); echo "compilation nsjail : code $?"
           /tmp/nsjail-src/nsjail -Mo -q --user 0:$(id -u):1 --group 0:$(id -g):1 -R /usr -R /lib -R /lib64 -R /bin -T /tmp --rlimit_as 256 --disable_clone_newcgroup -- /usr/bin/id; echo "nsjail sans privilège : code $?"
           sudo -n /tmp/nsjail-src/nsjail -Mo -q --user 65534 --group 65534 -R /usr -R /lib -R /lib64 -R /bin -T /tmp --use_cgroupv2 --cgroup_mem_max 268435456 --cgroup_pids_max 8 -- /usr/bin/id; echo "nsjail avec cgroup v2 (sudo) : code $?"
           bwrap --unshare-all --ro-bind / / true && echo "bwrap : OK"
           sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
           bwrap --unshare-all --ro-bind / / true && echo "bwrap (restriction active) : OK" || echo "bwrap (restriction active) : REFUSÉ"
-      - name: gVisor (version épinglée, somme de contrôle vérifiée)
+      # La somme SHA-512 est **épinglée dans ce fichier** (calculée le 2026-12-11 sur l'archive
+      # de la version 20261207.3) : elle ne vient pas du serveur qui sert l'archive. Un écart
+      # arrête l'étape avant toute extraction ou exécution.
+      - name: gVisor (version et somme SHA-512 épinglées)
+        run: |
+          mkdir -p /tmp/gv && cd /tmp/gv
+          B=https://storage.googleapis.com/gvisor/releases/release/20261207.3/x86_64
+          curl -fsSL -o gvisor.tar.bz2 $B/gvisor.tar.bz2
+          echo "6cad8708a0adcbf4e197749c8e32247f0ece8f9c9871182a96a09f32688aded71b5511fae22e7091d99153d478de6037518b4fffac47f4bd28fa35388914f6b9  gvisor.tar.bz2" | sha512sum -c -
+          tar xjf gvisor.tar.bz2
+      - name: gVisor (essai)
         run: |
           set +e
           sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          mkdir -p /tmp/gv && cd /tmp/gv
-          B=https://storage.googleapis.com/gvisor/releases/release/20261207.3/x86_64
-          curl -fsSL -o gvisor.tar.bz2 $B/gvisor.tar.bz2 && curl -fsSL -o gvisor.tar.bz2.sha512 $B/gvisor.tar.bz2.sha512 && sha512sum -c gvisor.tar.bz2.sha512 && tar xjf gvisor.tar.bz2
+          cd /tmp/gv
           ./runsc --version
           ./runsc --rootless --network=none --ignore-cgroups do /usr/bin/id; echo "runsc sans privilège : code $?"

@@ -32,6 +32,9 @@ fn traiter_fichier(fichier: &[u8], limites: &Limites) -> Resultat {
     traiter(CORRELATION_TEST, fichier, limites).resultat
 }
 
+/// Signal de `seccomp` (`KILL_PROCESS`).
+const SIGSYS: i32 = 31;
+
 fn succes(fichier: &[u8], limites: &Limites) -> Succes {
     match traiter_fichier(fichier, limites) {
         Resultat::Succes(s) => s,
@@ -444,24 +447,34 @@ fn fichiers_illisibles_ou_tronques() {
 }
 
 /// Bombes et structures pathologiques : dans le **vrai binaire confiné**, plafond de mémoire du
-/// noyau de 256 Mio. Le processus doit s'arrêter vite, par une réponse d'erreur ou par le
-/// noyau ; il ne doit ni boucler ni dépasser son plafond. (Ce qui compte ici est l'arrêt borné ;
-/// le détail de l'issue dépend du rastériseur.)
+/// noyau de 256 Mio (`RLIMIT_AS`, posé par le worker avant de lire le fichier).
+///
+/// Issues **admises**, et seulement celles-ci :
+/// - une réponse d'**erreur typée** (`document_invalide`, `dimensions_excessives`,
+///   `sortie_trop_grande`) : le worker a refusé ;
+/// - la **mort par `SIGSYS`** : l'allocation refusée par le plafond de mémoire fait abandonner
+///   le processus de la bibliothèque (abandon, puis `tgkill` interdit par seccomp). C'est la
+///   fin voulue d'un dépassement de mémoire (ADR 0035, section D) : elle est **attendue**, pas
+///   tolérée.
+///
+/// Sont des échecs : un **succès** (la bombe n'a pas été arrêtée), le délai du test, toute autre
+/// sortie (code, `SIGSEGV`, `SIGKILL`…). Que le plafond soit bien celui du noyau est prouvé à
+/// part, par la sonde (`tests/confinement.rs::plafond_de_memoire`) : une allocation au-delà de la
+/// limite échoue.
 fn borne(issue: &Issue, nom: &str) {
-    let resume = match issue {
-        Issue::Reponse(r) => match &r.resultat {
-            Resultat::Succes(s) => format!("succès ({} page(s))", s.pages),
-            Resultat::Erreur(c) => format!("erreur {c}"),
-        },
-        Issue::Sortie { code, .. } => format!("sortie code {code}"),
-        Issue::Signal(s) => format!("tué par le signal {s}"),
-        Issue::Delai => "délai dépassé".to_owned(),
+    let admise = match issue {
+        Issue::Reponse(r) => matches!(
+            &r.resultat,
+            Resultat::Erreur(
+                CodeErreur::DocumentInvalide
+                    | CodeErreur::DimensionsExcessives
+                    | CodeErreur::SortieTropGrande
+            )
+        ),
+        Issue::Signal(signal) => *signal == SIGSYS,
+        Issue::Sortie { .. } | Issue::Delai => false,
     };
-    eprintln!("{nom} : {resume}");
-    assert!(
-        !matches!(issue, Issue::Delai),
-        "{nom} : le processus n'a pas fini à temps"
-    );
+    assert!(admise, "{nom} : issue inattendue : {issue:?}");
 }
 
 #[test]
