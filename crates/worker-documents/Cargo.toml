@@ -16,26 +16,38 @@ workspace = true
 # justifiée dans l'ADR 0035 (amendement) et la PR 3b. `thiserror` : erreurs typées.
 [dependencies]
 thiserror.workspace = true
-hayro.workspace = true
-png.workspace = true
-zune-jpeg.workspace = true
+# Moteur du worker (fonctionnalité `moteur`, active par défaut) : rastériseur, décodeurs d'images
+# et confinement. Le superviseur de `api` n'a besoin que du protocole (messages, tubes, limites,
+# codes d'erreur) et dépend de ce crate avec `default-features = false` : le code qui lit un
+# fichier non fiable n'entre ainsi pas dans le binaire `api` (ADR 0035, PR 4).
+hayro = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
+zune-jpeg = { workspace = true, optional = true }
 
 # Confinement natif : Linux seulement ; ailleurs le worker refuse de s'exécuter (aucun mode
 # dégradé, ADR 0035 point 3).
 [target.'cfg(target_os = "linux")'.dependencies]
-landlock.workspace = true
-seccompiler.workspace = true
-rustix.workspace = true
-libc.workspace = true
+landlock = { workspace = true, optional = true }
+seccompiler = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
 
 [features]
+default = ["moteur"]
+# Rasterisation, décodage et confinement : tout ce que le binaire du bac à sable exécute.
+moteur = ["dep:hayro", "dep:png", "dep:zune-jpeg", "dep:landlock", "dep:seccompiler", "dep:rustix", "dep:libc"]
 # Binaire d'essai du confinement (tests/confinement.rs) : applique le MÊME confinement que le
 # worker puis tente des actions interdites. Jamais livré : absent d'une construction sans cette
 # fonctionnalité.
-sonde = []
+sonde = ["moteur"]
+
+[[bin]]
+name = "worker-documents"
+path = "src/main.rs"
+required-features = ["moteur"]
 
 [[bin]]
 name = "sonde-confinement"

@@ -592,6 +592,23 @@ pub struct SurveillancePrise {
     pub prise: Uuid,
 }
 
+/// Analyse d'une pièce prise par le superviseur du bac à sable (L4, ADR 0039 point 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalysePrise {
+    /// Identifiant de la tâche.
+    pub id: Uuid,
+    /// Cabinet visé.
+    pub cabinet: Uuid,
+    /// Dossier visé.
+    pub dossier: Uuid,
+    /// Pièce à analyser.
+    pub piece: Uuid,
+    /// Échecs déjà subis (cette prise non comprise).
+    pub tentatives: i32,
+    /// Jeton de cette prise : lui seul termine ou reporte la tâche.
+    pub prise: Uuid,
+}
+
 /// Passage de lettrage automatique d'un dossier pris par le travailleur.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LettragePris {
@@ -870,6 +887,51 @@ impl TransactionTravailleur {
                 id: l.id,
                 cabinet: l.cabinet_cible,
                 dossier: l.dossier_cible,
+                tentatives: l.avant,
+                prise,
+            })
+            .collect())
+    }
+
+    /// Prend au plus `limite` analyses de pièce échues (nature `analyse`, ADR 0039), comme
+    /// [`Self::prendre_surveillances`] : bail, jeton de prise, `SKIP LOCKED`.
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL ou ligne incohérente.
+    pub async fn prendre_analyses(
+        &mut self,
+        maintenant: OffsetDateTime,
+        bail: time::Duration,
+        limite: i64,
+    ) -> Result<Vec<AnalysePrise>, ErreurBase> {
+        let jusqua = maintenant + bail;
+        let prise = Uuid::new_v4();
+        let lignes = sqlx::query!(
+            "WITH choisies AS MATERIALIZED ( \
+                 SELECT id FROM tache \
+                 WHERE nature = 'analyse' \
+                   AND ((etat = 'en_attente' AND prochaine_tentative <= GREATEST($1::timestamptz, now())) \
+                        OR (etat = 'en_cours' AND reserve_jusqua <= $1)) \
+                 ORDER BY prochaine_tentative, id LIMIT $3 FOR UPDATE SKIP LOCKED) \
+             UPDATE tache SET etat = 'en_cours', reserve_jusqua = $2, prise = $4, \
+                              tentatives = tache.tentatives + 1 \
+             FROM choisies WHERE tache.id = choisies.id \
+             RETURNING tache.id, tache.cabinet_cible, tache.dossier_cible AS \"dossier_cible!\", \
+                       tache.objet AS \"objet!\", tache.tentatives - 1 AS \"avant!\"",
+            maintenant,
+            jusqua,
+            limite,
+            prise,
+        )
+        .fetch_all(self.connexion())
+        .await?;
+        Ok(lignes
+            .into_iter()
+            .map(|l| AnalysePrise {
+                id: l.id,
+                cabinet: l.cabinet_cible,
+                dossier: l.dossier_cible,
+                piece: l.objet,
                 tentatives: l.avant,
                 prise,
             })
@@ -1265,15 +1327,15 @@ impl TransactionTravailleur {
         .await?)
     }
 
-    /// Supprime les tâches d'horodatage, d'envoi de courriel, de notification, de surveillance et
-    /// de lettrage terminées avant `avant`. Rend leur nombre.
+    /// Supprime les tâches d'horodatage, d'envoi de courriel, de notification, de surveillance, de
+    /// lettrage et d'analyse de pièce terminées avant `avant`. Rend leur nombre.
     ///
     /// # Errors
     /// Erreur de PostgreSQL.
     pub async fn purger(&mut self, avant: OffsetDateTime) -> Result<u64, ErreurBase> {
         Ok(sqlx::query!(
             "DELETE FROM tache WHERE nature IN ('horodatage', 'courriel', 'notification', \
-                                                'surveillance', 'lettrage') \
+                                                'surveillance', 'lettrage', 'analyse') \
                                  AND etat = 'terminee' AND termine_le < $1",
             avant,
         )

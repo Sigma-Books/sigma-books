@@ -114,6 +114,11 @@ impl fmt::Display for CodeErreur {
     }
 }
 
+/// Code de sortie du processus quand le confinement échoue (`EX_CONFIG` de `sysexits.h`) : le
+/// fichier n'a **pas** été lu, aucun message n'est écrit (le superviseur traite la pièce en
+/// manuel et signale le bac à sable indisponible).
+pub const CODE_SORTIE_CONFINEMENT_ECHOUE: u8 = 78;
+
 /// Erreur de lecture d'un en-tête d'image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ErreurEntete {

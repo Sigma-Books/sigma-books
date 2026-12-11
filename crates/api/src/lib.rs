@@ -7,6 +7,8 @@
 //! - [`horodatage`] : client des autorités d'horodatage RFC 3161 (ADR 0010) ;
 //! - [`verification`] : vérification de la chaîne d'un dossier depuis la base (ADR 0007, 0010) ;
 //! - [`pieces`] : pièces justificatives, stockage objet WORM compatible S3 (ADR 0015) ;
+//! - [`superviseur`] : bac à sable des pièces (processus confiné, antivirus, états de traitement ;
+//!   ADR 0035, 0039) ;
 //! - [`serveur`] : serveur HTTP, pipeline authentification → contexte → Cedar → transaction →
 //!   cas d'usage, en-têtes, anti-CSRF, erreurs uniformes, journaux en liste blanche, limites.
 
@@ -23,4 +25,5 @@ pub mod instance;
 pub mod parametres_fiscaux;
 pub mod pieces;
 pub mod serveur;
+pub mod superviseur;
 pub mod verification;

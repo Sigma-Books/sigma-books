@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, objet, etat, cree_le, prochaine_tentative) VALUES ($1, 'analyse', 'piece', $2, $3, $4, 'en_attente', now(), now()) ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3bde39492691aa92f8b942cafe2773908f523365d125f3180aa5cac80037ad13"
+}

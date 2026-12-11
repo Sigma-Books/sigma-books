@@ -91,7 +91,7 @@ Sous-plages de la voie L4 (réservées par la PR 2 du lot, après vérification 
 | Sous-plage | Contenu |
 |---|---|
 | `0600`–`0604` | Acteur IA : utilisateurs techniques (colonne `technique` et ses contraintes), rôle PostgreSQL `sigma_ia` et ses droits, colonnes `origine`, `confiance`, `alertes` du brouillon (PR 5) |
-| `0605`–`0609` | Traitement des pièces : `traitement_piece`, `analyse_piece` (verdicts), natures et sujets de `tache`, source de la pièce (PR 4) |
+| `0605`–`0609` | Traitement des pièces : source de la pièce (`0605`), nature `analyse` de `tache` (`0606`), `traitement_piece` (`0607`), `analyse_piece` (`0608`) : PR 4a ; `0609` (`derive_piece`) : PR 4b |
 | `0610`–`0619` | Fournisseur : politique de localisation, attestations, `appel_ia`, plafonds, interrupteurs du dossier (PR 7) |
 | `0620`–`0629` | Extraction et propositions : `extraction`, `proposition_ia` (PR 8 : `0620`–`0624` ; PR 9 : `0625`–`0629`) |
 | `0630`–`0639` | Déduplication : `doublon_piece`, décisions (PR 10) |
@@ -197,6 +197,7 @@ Chaque module lit ses variables et les documente dans une table de sa documentat
 | `SIGMA_PIECES_S3_POINT_ACCES`, `SIGMA_PIECES_S3_COMPARTIMENT`, `SIGMA_PIECES_S3_CLE`, `SIGMA_PIECES_S3_SECRET` | oui | pièces (`src/pieces/config.rs`) |
 | `SIGMA_PIECES_S3_HTTP_ASSUME` | oui (point d'accès `http://`) | pièces (`src/pieces/config.rs`) |
 | `SIGMA_PIECES_S3_REGION`, `SIGMA_PIECES_S3_STYLE`, `SIGMA_PIECES_TAILLE_MAX`, `SIGMA_PIECES_RETENTION_ANS`, `SIGMA_PIECES_DELAI_DEPOT` | non | pièces (`src/pieces/config.rs`) |
+| `SIGMA_ANALYSE_ACTIVE` (`1` active) puis, **si actif et sans valeur par défaut**, `SIGMA_ANALYSE_BINAIRE` (chemin absolu), `_PAGES_MAX`, `_LARGEUR_MAX`, `_HAUTEUR_MAX`, `_PIXELS_MAX`, `_TAILLE_SORTIE_MIO`, `_DELAI_SECONDES`, `_MEMOIRE_MIO`, `_RESOLUTION_DPI` ; facultatives : `_PERIODE_SECONDES`, `_TENTATIVES_MAX`, `_LOT`, `_RELANCE_SECONDES`, `_DELAI_EXTERNE_SECONDES` (délai de chaque appel au stockage et à l'antivirus), `_BAIL_MARGE_SECONDES` | non | analyse des pièces par le bac à sable (`src/superviseur/config.rs` ; L4, ADR 0035) : pipeline optionnel, refus de démarrer sans bac à sable ni antivirus |
 | `SIGMA_ALERTES_FREQUENCE_HEURES`, `SIGMA_ALERTES_RAPPEL_JOURS`, `SIGMA_ALERTES_ECHEANCE_GRACE_JOURS`, `SIGMA_ALERTES_FIN_DE_MOIS_DELAI_JOURS`, `SIGMA_ALERTES_TENTATIVES_MAX`, `SIGMA_ALERTES_DELAI_REQUETE_SECONDES` | non | alertes de L3 (`src/alertes.rs`) |
 | `SIGMA_LETTRAGE_EVENEMENTS_ACTIF`, `SIGMA_LETTRAGE_EVENEMENTS_PERIODE_SECONDES`, `SIGMA_LETTRAGE_EVENEMENTS_TENTATIVES_MAX`, `SIGMA_LETTRAGE_EVENEMENTS_DELAI_REQUETE_SECONDES`, `SIGMA_LETTRAGE_EVENEMENTS_PAGES_MAX`, `SIGMA_LETTRAGE_EVENEMENTS_GROUPES_PAR_PAGE` | non | lettrage automatique par événements (`src/serveur/routes/lettrage/evenements.rs`) |
 

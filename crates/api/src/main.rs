@@ -95,6 +95,59 @@ fn lancer_lettrage(
     }
 }
 
+/// Pipeline d'analyse des pièces (L4 PR 4) : contrôles de démarrage, puis boucle du superviseur.
+/// Désactivé, ou refusé (journal d'erreur, code stable) : aucune boucle, aucune analyse planifiée.
+async fn demarrer_analyse(
+    config: &Configuration,
+    pool: &sqlx::PgPool,
+    stockage: &Arc<dyn api::pieces::Stockage>,
+    pieces: &Pieces,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let Some(analyse) = &config.analyse else {
+        tracing::info!(
+            target: journal::CIBLE,
+            "analyse des pièces désactivée (SIGMA_ANALYSE_ACTIVE) : traitement manuel"
+        );
+        return None;
+    };
+    let Ok(bac) =
+        api::superviseur::bac_a_sable::BacASable::new(analyse.binaire.clone(), analyse.limites)
+    else {
+        tracing::error!(
+            target: journal::CIBLE,
+            erreur = "bac_a_sable",
+            "analyse des pièces : configuration du bac à sable refusée, pipeline arrêté"
+        );
+        return None;
+    };
+    // Aucun antivirus n'est encore branché (PR 4b) : le pipeline refuse de démarrer, comme sans
+    // bac à sable (ADR 0035 point 3 : un fichier non analysé n'est jamais traité).
+    match api::superviseur::demarrer(
+        pool.clone(),
+        Arc::clone(stockage),
+        bac,
+        None,
+        Arc::new(HorlogeSysteme),
+        analyse.reglages,
+    )
+    .await
+    {
+        Ok(superviseur) => {
+            pieces.activer_analyse();
+            tracing::info!(target: journal::CIBLE, "analyse des pièces démarrée");
+            Some(tokio::spawn(async move { superviseur.superviser().await }))
+        }
+        Err(refus) => {
+            tracing::error!(
+                target: journal::CIBLE,
+                erreur = "analyse_refusee",
+                "{refus}"
+            );
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)] // Composition du binaire : une ligne par module démarré.
 async fn demarrer() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -130,6 +183,7 @@ async fn demarrer() -> Result<(), String> {
     let pool_expediteur = pool.clone();
     let pool_surveillant = pool.clone();
     let pool_lettrage = pool.clone();
+    let pool_analyse = pool.clone();
     let travailleur = Travailleur::new(
         pool.clone(),
         Arc::new(client),
@@ -155,10 +209,13 @@ async fn demarrer() -> Result<(), String> {
         .verifier_worm()
         .await
         .map_err(|e| format!("pièces : {e} ; le serveur refuse de démarrer (ADR 0015)"))?;
-    if application
-        .brancher_pieces(Pieces::new(Arc::new(stockage), config.pieces.reglages))
-        .is_err()
-    {
+    let stockage: Arc<dyn api::pieces::Stockage> = Arc::new(stockage);
+    let pieces = Pieces::new(Arc::clone(&stockage), config.pieces.reglages);
+    // Voie L4, traitement des pièces (PR 4) : le pipeline est optionnel et **échoue fermé**
+    // (ADR 0035 point 3). Sans bac à sable qui se confine, sans antivirus, il ne démarre pas :
+    // aucune analyse n'est planifiée, les pièces restent en traitement manuel, l'instance démarre.
+    let boucle_analyse = demarrer_analyse(&config, &pool_analyse, &stockage, &pieces).await;
+    if application.brancher_pieces(pieces).is_err() {
         return Err("pièces : service déjà branché".to_owned());
     }
     let routeur = routeur(&application);
@@ -205,6 +262,9 @@ async fn demarrer() -> Result<(), String> {
     .await;
     boucle.abort();
     boucle_alertes.abort();
+    if let Some(b) = boucle_analyse {
+        b.abort();
+    }
     boucle_lettrage
         .iter()
         .for_each(tokio::task::JoinHandle::abort);

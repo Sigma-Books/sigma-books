@@ -6,6 +6,10 @@
 //! ni base, ni fichier, ni variable d'environnement : le processus ne parle que par deux tubes
 //! (entrée et sortie standard) créés par le superviseur, et se confine avant de lire le fichier.
 //!
+//! Le **protocole** (messages, tubes, limites, codes d'erreur, type réel, en-têtes) est toujours
+//! compilé ; le **moteur** (analyse, rasterisation, confinement) l'est avec la fonctionnalité
+//! `moteur` (active par défaut) : le superviseur de `api` n'en a pas besoin et ne l'embarque pas.
+//!
 //! - [`message`] : [`Requete`] (limites + octets du fichier) et [`Reponse`] (un seul message
 //!   borné), format binaire canonique, tout champ validé au décodage ;
 //! - [`tube`] : lecture et écriture bornées sur un tube (taille contrôlée **avant** la lecture) ;
@@ -18,25 +22,31 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "moteur")]
 pub mod analyse;
+#[cfg(feature = "moteur")]
 pub mod confinement;
 pub mod entete;
 pub mod erreur;
 pub mod limites;
 pub mod message;
+#[cfg(feature = "moteur")]
 pub mod rasterisation;
 pub mod tube;
 pub mod type_reel;
 
+#[cfg(feature = "moteur")]
 pub use analyse::{Analyse, ErreurExecution, analyser_entree, executer, traiter};
-pub use confinement::{CODE_SORTIE_CONFINEMENT_ECHOUE, Couches, ErreurConfinement};
+#[cfg(feature = "moteur")]
+pub use confinement::{Couches, ErreurConfinement};
 pub use entete::{Dimensions, lire_dimensions};
-pub use erreur::{CodeErreur, ErreurEntete, ErreurMessage};
+pub use erreur::{CODE_SORTIE_CONFINEMENT_ECHOUE, CodeErreur, ErreurEntete, ErreurMessage};
 pub use limites::Limites;
 pub use message::{
     EnteteRequete, FormatImage, ImagePage, LONGUEUR_ENTETE_REQUETE, Reponse, Requete, Resultat,
     Succes, VERSION_PROTOCOLE,
 };
+#[cfg(feature = "moteur")]
 pub use rasterisation::rasteriser;
 pub use tube::{
     ecrire_message, ecrire_requete, lire_entete_requete, lire_fichier_requete, lire_message,

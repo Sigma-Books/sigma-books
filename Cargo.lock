@@ -147,6 +147,7 @@ dependencies = [
  "webauthn-authenticator-rs",
  "webauthn-rs",
  "webauthn-rs-proto",
+ "worker-documents",
  "x509-cert",
  "x509-tsp",
  "zeroize",
