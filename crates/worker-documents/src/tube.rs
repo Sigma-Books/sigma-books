@@ -108,6 +108,44 @@ pub fn ecrire_requete<W: Write>(tube: &mut W, requete: &Requete) -> Result<(), E
     Ok(())
 }
 
+/// Lit l'**en-tête** d'une requête (version, corrélation, bornes, taille annoncée) et vérifie
+/// la taille annoncée contre la borne **avant** toute lecture du fichier. Seul le superviseur
+/// écrit cet en-tête : le worker peut s'en servir pour se confiner (limites de mémoire et de
+/// temps) **avant** de lire le premier octet du fichier non fiable.
+///
+/// # Errors
+/// [`ErreurMessage`] : en-tête tronqué ou invalide (version, borne nulle),
+/// [`ErreurMessage::TropLong`] si le fichier annoncé dépasse la borne.
+pub fn lire_entete_requete<R: Read>(tube: &mut R) -> Result<EnteteRequete, ErreurMessage> {
+    let mut brut = [0u8; LONGUEUR_ENTETE_REQUETE];
+    tube.read_exact(&mut brut)?;
+    let entete = EnteteRequete::decoder(&brut)?;
+    if entete
+        .limites
+        .verifier_taille(entete.taille_fichier)
+        .is_err()
+    {
+        return Err(ErreurMessage::TropLong {
+            annonce: entete.taille_fichier,
+            borne: entete.limites.taille_fichier,
+        });
+    }
+    Ok(entete)
+}
+
+/// Lit le fichier d'une requête : exactement la taille annoncée par `entete`, puis la fin du
+/// flux.
+///
+/// # Errors
+/// [`ErreurMessage::Tronque`] si le flux s'arrête avant, [`ErreurMessage::OctetsEnTrop`] si un
+/// octet suit le fichier.
+pub fn lire_fichier_requete<R: Read>(
+    tube: &mut R,
+    entete: &EnteteRequete,
+) -> Result<Vec<u8>, ErreurMessage> {
+    lire_puis_finir(tube, entete.taille_fichier)
+}
+
 /// Lit une requête : l'en-tête, puis exactement la taille annoncée, puis la fin du flux.
 /// La taille annoncée est comparée à la borne **avant** de lire le fichier.
 ///
@@ -115,23 +153,11 @@ pub fn ecrire_requete<W: Write>(tube: &mut W, requete: &Requete) -> Result<(), E
 /// [`ErreurMessage`] : en-tête invalide (version, borne nulle), [`ErreurMessage::TropLong`] si
 /// le fichier annoncé dépasse la borne, tronqué, octets en trop.
 pub fn lire_requete<R: Read>(tube: &mut R) -> Result<Requete, ErreurMessage> {
-    let mut brut = [0u8; LONGUEUR_ENTETE_REQUETE];
-    tube.read_exact(&mut brut)?;
-    let EnteteRequete {
-        correlation,
-        limites,
-        taille_fichier,
-    } = EnteteRequete::decoder(&brut)?;
-    if limites.verifier_taille(taille_fichier).is_err() {
-        return Err(ErreurMessage::TropLong {
-            annonce: taille_fichier,
-            borne: limites.taille_fichier,
-        });
-    }
-    let fichier = lire_puis_finir(tube, taille_fichier)?;
+    let entete = lire_entete_requete(tube)?;
+    let fichier = lire_fichier_requete(tube, &entete)?;
     Ok(Requete {
-        correlation,
-        limites,
+        correlation: entete.correlation,
+        limites: entete.limites,
         fichier,
     })
 }

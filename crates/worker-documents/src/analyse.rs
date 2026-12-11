@@ -1,16 +1,19 @@
-//! Traitement d'une requête dans le bac à sable : contrôles d'entrée, puis (PR 3b) rasterisation.
+//! Traitement d'une requête dans le bac à sable : contrôles d'entrée, puis rasterisation.
 //!
-//! La PR 3a pose les **contrôles d'entrée** : type réel, dimensions d'une image dans ses
-//! bornes. Un fichier admis reçoit pour l'instant le code [`CodeErreur::RasterisationIndisponible`],
-//! que la PR 3b remplace par les pages rasterisées.
+//! Les **contrôles d'entrée** (type réel, dimensions d'une image dans ses bornes) précèdent la
+//! [`rasterisation`](crate::rasterisation), qui produit les pages PNG.
 
 use std::io::{Read, Write};
 
+use thiserror::Error;
+
+use crate::confinement::ErreurConfinement;
 use crate::entete::{Dimensions, lire_dimensions};
 use crate::erreur::{CodeErreur, ErreurMessage};
 use crate::limites::Limites;
 use crate::message::{Reponse, Resultat};
-use crate::tube::{ecrire_message, lire_requete};
+use crate::rasterisation::rasteriser;
+use crate::tube::{ecrire_message, lire_entete_requete, lire_fichier_requete};
 use crate::type_reel::{TypeReel, detecter};
 
 /// Ce que les contrôles d'entrée apprennent d'un fichier admis.
@@ -52,27 +55,55 @@ pub fn analyser_entree(octets: &[u8], limites: &Limites) -> Result<Analyse, Code
 /// Traite une requête et rend l'unique réponse.
 #[must_use]
 pub fn traiter(correlation: u64, fichier: &[u8], limites: &Limites) -> Reponse {
-    let code = match analyser_entree(fichier, limites) {
-        // La rasterisation arrive avec la PR 3b.
-        Ok(_) => CodeErreur::RasterisationIndisponible,
-        Err(code) => code,
+    let resultat = match analyser_entree(fichier, limites)
+        .and_then(|analyse| rasteriser(analyse.type_reel, fichier, limites))
+    {
+        Ok(succes) => Resultat::Succes(succes),
+        Err(code) => Resultat::Erreur(code),
     };
     Reponse {
         correlation,
-        resultat: Resultat::Erreur(code),
+        resultat,
     }
 }
 
 /// Corps du processus : lit **une** requête sur `entree`, écrit **un** message sur `sortie`.
+///
+/// `confiner` est appelé **entre** l'en-tête (écrit par le superviseur : bornes de mémoire et de
+/// temps) et le fichier (non fiable) : le fichier n'est lu qu'**après** le confinement. S'il
+/// échoue, rien n'est lu ni écrit de plus.
 ///
 /// Une requête illisible (en-tête invalide, fichier plus grand que la borne, tronqué) n'a
 /// **aucune réponse** : le superviseur, qui ne reçoit pas de message, traite la pièce en
 /// manuel. Rien n'est écrit sur l'erreur standard (F2.11).
 ///
 /// # Errors
-/// [`ErreurMessage`] : requête invalide ou erreur d'écriture.
-pub fn executer<R: Read, W: Write>(entree: &mut R, sortie: &mut W) -> Result<(), ErreurMessage> {
-    let requete = lire_requete(entree)?;
-    let reponse = traiter(requete.correlation, &requete.fichier, &requete.limites);
-    ecrire_message(sortie, &reponse.encoder()?, requete.limites.taille_sortie)
+/// [`ErreurExecution`] : confinement refusé, requête invalide ou erreur d'écriture.
+pub fn executer<R, W, C>(entree: &mut R, sortie: &mut W, confiner: C) -> Result<(), ErreurExecution>
+where
+    R: Read,
+    W: Write,
+    C: FnOnce(&Limites) -> Result<(), ErreurConfinement>,
+{
+    let entete = lire_entete_requete(entree)?;
+    confiner(&entete.limites)?;
+    let fichier = lire_fichier_requete(entree, &entete)?;
+    let reponse = traiter(entete.correlation, &fichier, &entete.limites);
+    drop(fichier);
+    Ok(ecrire_message(
+        sortie,
+        &reponse.encoder()?,
+        entete.limites.taille_sortie,
+    )?)
+}
+
+/// Échec de [`executer`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ErreurExecution {
+    /// Le confinement n'a pas pu être appliqué : le fichier n'a pas été lu.
+    #[error(transparent)]
+    Confinement(#[from] ErreurConfinement),
+    /// Requête ou réponse invalide.
+    #[error(transparent)]
+    Message(#[from] ErreurMessage),
 }

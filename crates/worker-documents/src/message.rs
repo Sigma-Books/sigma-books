@@ -9,7 +9,7 @@
 //! fermée l'est.
 //!
 //! ```text
-//! Requête  : version u16 | corrélation u64 | limites (44 octets) | taille u64 | fichier
+//! Requête  : version u16 | corrélation u64 | limites (48 octets) | taille u64 | fichier
 //! Réponse  : version u16 | corrélation u64 | 0 | code u8                         (erreur)
 //!                                         | 1 | type u8 | pages u32 | images u32 (succès)
 //!                                           puis pour chaque image :
@@ -27,9 +27,10 @@ use crate::erreur::{CodeErreur, ErreurMessage};
 use crate::limites::Limites;
 use crate::type_reel::{TypeReel, detecter};
 
-/// Version du protocole. **Provisoire jusqu'à la PR 3b** du lot L4 (les indicateurs de qualité
-/// d'image y sont ajoutés, ADR 0035 point 4) : rien n'est déployé avant la PR 4.
-pub const VERSION_PROTOCOLE: u16 = 1;
+/// Version du protocole. Version 2 (PR 3b) : la requête porte la résolution de rasterisation.
+/// Les indicateurs de qualité d'image (ADR 0035 point 4) seront une version 3 (PR 8 ou 9, avec
+/// les seuils de l'ADR 0039) ; rien n'est déployé avant la PR 4.
+pub const VERSION_PROTOCOLE: u16 = 2;
 
 /// Longueur de l'en-tête d'une requête : version, corrélation, limites, taille du fichier.
 pub const LONGUEUR_ENTETE_REQUETE: usize = 2 + 8 + Limites::LONGUEUR_ENCODEE + 8;
@@ -217,6 +218,7 @@ impl EnteteRequete {
         o.extend_from_slice(&l.taille_sortie.to_be_bytes());
         o.extend_from_slice(&l.delai_ms.to_be_bytes());
         o.extend_from_slice(&l.memoire_octets.to_be_bytes());
+        o.extend_from_slice(&l.resolution_dpi.to_be_bytes());
         o.extend_from_slice(&self.taille_fichier.to_be_bytes());
         o
     }
@@ -240,6 +242,7 @@ impl EnteteRequete {
             taille_sortie: l.u32()?,
             delai_ms: l.u32()?,
             memoire_octets: l.u64()?,
+            resolution_dpi: l.u32()?,
         };
         let taille_fichier = l.u64()?;
         l.terminer()?;
@@ -385,11 +388,8 @@ impl Reponse {
             let erreur_image = |code| ErreurMessage::Image { rang, code };
             let format = FormatImage::depuis_code(l.u8()?)
                 .ok_or_else(|| erreur_image(CodeErreur::TypeNonAdmis))?;
-            // Une image source n'est pas transcodée : son format est celui du type réel (choix
-            // Sigma, provisoire jusqu'à la PR 3b ; un changement serait une nouvelle version).
-            if type_reel.est_image() && format.type_reel() != type_reel {
-                return Err(ErreurMessage::ChampInvalide("format d'image et type réel"));
-            }
+            // Une image source est ré-encodée en PNG par le worker (désarmement et
+            // reconstruction, PR 3b) : son format n'est pas celui du type réel.
             let annonce = Dimensions {
                 largeur: l.u32()?,
                 hauteur: l.u32()?,

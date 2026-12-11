@@ -91,6 +91,21 @@ webauthn-rs-proto = { version = "0.6.2", default-features = false }
 # enrôlement et connexion de bout en bout, sans matériel. Pas de nfc, usb, bluetooth.
 # Copie corrigée de `crypto-glue` (voir `[patch.crates-io]`), citée directement par un test RS256.
 crypto-glue = "0.2.2"
+# Worker de documents (L4 PR 3b, ADR 0035 amendé ; `crates/worker-documents/CLAUDE.md`) : tout ce
+# qui lit un fichier non fiable est en Rust sûr de bout en bout (aucune bibliothèque C ou C++).
+# `hayro` (rastériseur de PDF, Apache-2.0 ou MIT) ; `png` (décodeur et encodeur PNG, MIT ou
+# Apache-2.0) ; `zune-jpeg` (décodeur JPEG, MIT, Apache-2.0 ou Zlib, déjà tiré par `hayro`).
+hayro = { version = "0.10.0", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
+png = { version = "0.18.1", default-features = false }
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
+# Confinement natif du processus, sans privilège (ADR 0035 amendé) : Landlock (MIT ou
+# Apache-2.0), filtre seccomp (Apache-2.0 ou BSD-3-Clause, projet rust-vmm de Firecracker),
+# appels système sûrs (rustix : limites de ressources, `no_new_privs`, non-vidage), numéros
+# d'appels système (libc : constantes seulement).
+landlock = { version = "0.4.8", default-features = false }
+seccompiler = { version = "0.5.0", default-features = false }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "thread"] }
+libc = { version = "0.2.191", default-features = false }
 webauthn-authenticator-rs = { version = "0.6.2", default-features = false, features = ["softpasskey"] }
 
 # ADR 0018 : copie corrigée de `crypto-glue` 0.2.2 (`rsa` 0.10.0 au lieu d'une préversion visée
@@ -113,6 +128,44 @@ debug = false
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+# Rasterisation de PDF et décodage d'images (worker de documents, L4 PR 3b) : sans optimisation,
+# un rendu de page prend des dizaines de secondes en test (le délai du bac à sable est borné).
+[profile.dev.package.hayro]
+opt-level = 3
+
+[profile.dev.package.hayro-interpret]
+opt-level = 3
+
+[profile.dev.package.hayro-syntax]
+opt-level = 3
+
+[profile.dev.package.vello_cpu]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
+[profile.dev.package.fearless_simd]
+opt-level = 3
+
+[profile.dev.package.kurbo]
+opt-level = 3
+
+[profile.dev.package.skrifa]
+opt-level = 3
+
+[profile.dev.package.read-fonts]
 opt-level = 3
 
 [workspace.lints.rust]
