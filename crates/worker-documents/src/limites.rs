@@ -25,9 +25,14 @@ pub struct Limites {
     /// Durée réelle maximale, en millisecondes. **Appliquée par le superviseur et le noyau**
     /// (processus tué au-delà) ; transmise au worker pour qu'il règle ses propres étapes.
     pub delai_ms: u32,
-    /// Mémoire maximale, en octets. **Appliquée par le noyau** (cgroup ou équivalent) ;
-    /// transmise pour le même motif.
+    /// Mémoire maximale, en octets. **Appliquée par le noyau** (`RLIMIT_AS`, mémoire
+    /// virtuelle, posée par le worker lui-même avant de lire le fichier ; un cgroup du déploiement
+    /// s'y ajoute éventuellement) ; transmise au worker pour ce motif.
     pub memoire_octets: u64,
+    /// Résolution de rasterisation des pages d'un PDF, en points par pouce (réglage d'instance,
+    /// jamais codé dans le worker). Une page trop grande pour les bornes de dimensions est
+    /// rasterisée à une résolution plus basse, jamais refusée pour cette seule raison.
+    pub resolution_dpi: u32,
 }
 
 impl Limites {
@@ -38,8 +43,12 @@ impl Limites {
     /// réglages avec ses propres bornes, plus basses.
     pub const TAILLE_SORTIE_MAX: u32 = 256 * 1024 * 1024;
 
-    /// Longueur de l'encodage binaire d'une limite (8 + 4 + 4 + 4 + 8 + 4 + 4 + 8).
-    pub(crate) const LONGUEUR_ENCODEE: usize = 44;
+    /// Plafond **structurel** de `resolution_dpi` (choix Sigma) : au-delà, une page A4 dépasse
+    /// déjà les dimensions que les bornes d'instance admettent.
+    pub const RESOLUTION_DPI_MAX: u32 = 1200;
+
+    /// Longueur de l'encodage binaire d'une limite (8 + 4 + 4 + 4 + 8 + 4 + 4 + 8 + 4).
+    pub(crate) const LONGUEUR_ENCODEE: usize = 48;
 
     /// Vérifie que chaque borne est non nulle (une borne nulle refuserait tout, ou signalerait
     /// un réglage oublié) et que `taille_sortie` ne dépasse pas son plafond structurel.
@@ -69,6 +78,9 @@ impl Limites {
         }
         if self.memoire_octets == 0 {
             return Err(ErreurMessage::ChampInvalide("limite memoire_octets nulle"));
+        }
+        if self.resolution_dpi == 0 || self.resolution_dpi > Self::RESOLUTION_DPI_MAX {
+            return Err(ErreurMessage::ChampInvalide("résolution hors plage"));
         }
         Ok(())
     }
@@ -125,6 +137,7 @@ pub(crate) mod tests {
         taille_sortie: 2_000_000,
         delai_ms: 30_000,
         memoire_octets: 512 * 1024 * 1024,
+        resolution_dpi: 150,
     };
 
     #[test]
@@ -152,6 +165,14 @@ pub(crate) mod tests {
             Limites { delai_ms: 0, ..l },
             Limites {
                 memoire_octets: 0,
+                ..l
+            },
+            Limites {
+                resolution_dpi: 0,
+                ..l
+            },
+            Limites {
+                resolution_dpi: Limites::RESOLUTION_DPI_MAX + 1,
                 ..l
             },
         ] {

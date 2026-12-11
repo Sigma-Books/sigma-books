@@ -35,5 +35,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "rasterisation"
+path = "fuzz_targets/rasterisation.rs"
+test = false
+doc = false
+bench = false
+
 # Paquet autonome : n'appartient pas au workspace racine.
 [workspace]

@@ -12,10 +12,32 @@ publish.workspace = true
 workspace = true
 
 # Liste fermée : le worker n'a besoin d'aucune bibliothèque réseau, base de données ni async,
-# et ne dépend pas de `api` (le test `tests/isolement.rs` l'impose). `thiserror` : erreurs
-# typées, déjà dans le workspace (MIT ou Apache-2.0).
+# et ne dépend pas de `api` (le test `tests/isolement.rs` l'impose). Chaque dépendance est
+# justifiée dans l'ADR 0035 (amendement) et la PR 3b. `thiserror` : erreurs typées.
 [dependencies]
 thiserror.workspace = true
+hayro.workspace = true
+png.workspace = true
+zune-jpeg.workspace = true
+
+# Confinement natif : Linux seulement ; ailleurs le worker refuse de s'exécuter (aucun mode
+# dégradé, ADR 0035 point 3).
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+seccompiler.workspace = true
+rustix.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+
+[features]
+# Binaire d'essai du confinement (tests/confinement.rs) : applique le MÊME confinement que le
+# worker puis tente des actions interdites. Jamais livré : absent d'une construction sans cette
+# fonctionnalité.
+sonde = []
+
+[[bin]]
+name = "sonde-confinement"
+path = "src/bin/sonde_confinement.rs"
+required-features = ["sonde"]

@@ -13,6 +13,7 @@ pub const LIMITES: Limites = Limites {
     taille_sortie: 1_000_000,
     delai_ms: 30_000,
     memoire_octets: 256 * 1024 * 1024,
+    resolution_dpi: 150,
 };
 
 pub fn png(largeur: u32, hauteur: u32) -> Vec<u8> {
@@ -32,3 +33,9 @@ pub fn jpeg(largeur: u16, hauteur: u16) -> Vec<u8> {
     o.extend_from_slice(&[1, 1, 0x11, 0]);
     o
 }
+
+pub mod fabrique;
+pub mod processus;
+
+/// Numéro de corrélation des essais en processus.
+pub const CORRELATION_TEST: u64 = 4242;

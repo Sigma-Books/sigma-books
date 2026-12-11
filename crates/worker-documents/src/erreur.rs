@@ -11,7 +11,7 @@ use thiserror::Error;
 /// Code d'erreur d'un traitement : liste **fermée**, valeurs numériques et identifiants
 /// **stables** (ils sont stockés par le superviseur et affichés à l'utilisateur).
 ///
-/// Les cinq premiers sont ceux du bac à sable (un fichier refusé) ; les derniers sont décidés
+/// Les premiers sont ceux du bac à sable (un fichier refusé) ; les derniers sont décidés
 /// par le **superviseur** quand le processus est tué ou que son message est refusé : un message
 /// du worker qui porterait l'un d'eux est refusé ([`CodeErreur::emis_par_le_worker`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,8 +29,8 @@ pub enum CodeErreur {
     DocumentChiffre = 5,
     /// Le document est illisible : structure invalide, en-tête tronqué, hors bornes.
     DocumentInvalide = 6,
-    /// La rasterisation n'est pas disponible (provisoire : retirée avec la PR 3b).
-    RasterisationIndisponible = 7,
+    // 7 : réservé (ancien code provisoire « rasterisation indisponible », retiré par la PR 3b,
+    // jamais déployé) ; ne pas le réutiliser.
     /// Erreur interne du worker.
     ErreurInterne = 8,
     /// Délai dépassé : processus tué par le superviseur.
@@ -39,20 +39,21 @@ pub enum CodeErreur {
     MemoireDepassee = 10,
     /// Message de sortie refusé (version, schéma, borne, image invalide).
     SortieInvalide = 11,
-    /// Message de sortie plus long que la borne.
+    /// Les pages rasterisées ne tiennent pas dans le message de sortie (la borne `taille_sortie`) :
+    /// émis par le worker quand il le sait avant d'écrire, décidé par le superviseur quand un
+    /// message plus long que la borne se présente.
     SortieTropGrande = 12,
 }
 
 impl CodeErreur {
     /// Tous les codes, dans l'ordre numérique.
-    pub const TOUS: [Self; 12] = [
+    pub const TOUS: [Self; 11] = [
         Self::TypeNonAdmis,
         Self::FichierTropGros,
         Self::TropDePages,
         Self::DimensionsExcessives,
         Self::DocumentChiffre,
         Self::DocumentInvalide,
-        Self::RasterisationIndisponible,
         Self::ErreurInterne,
         Self::DelaiDepasse,
         Self::MemoireDepassee,
@@ -82,7 +83,6 @@ impl CodeErreur {
             Self::DimensionsExcessives => "dimensions_excessives",
             Self::DocumentChiffre => "document_chiffre",
             Self::DocumentInvalide => "document_invalide",
-            Self::RasterisationIndisponible => "rasterisation_indisponible",
             Self::ErreurInterne => "erreur_interne",
             Self::DelaiDepasse => "delai_depasse",
             Self::MemoireDepassee => "memoire_depassee",
@@ -102,7 +102,7 @@ impl CodeErreur {
                 | Self::DimensionsExcessives
                 | Self::DocumentChiffre
                 | Self::DocumentInvalide
-                | Self::RasterisationIndisponible
+                | Self::SortieTropGrande
                 | Self::ErreurInterne
         )
     }
