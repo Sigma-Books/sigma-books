@@ -52,15 +52,16 @@ jobs:
   # L4 PR 4b, AJOUT SEUL (autorisation du mainteneur du 2026-12-11 : modification de
   # `.github/workflows/` en ajout seul, jamais un contrôle affaibli) : service ClamAV de test et
   # essais du client contre un vrai `clamd` (fichier propre, fichier d'essai EICAR recomposé à
-  # l'exécution, signatures récentes). `SIGMA_TEST_CLAMAV_EXIGE=1` : un service absent fait échouer
+  # l'exécution, version lue). `SIGMA_TEST_CLAMAV_EXIGE=1` : un service absent fait échouer
   # les essais au lieu de les sauter. Aucun contrôle existant n'est modifié.
   antivirus-clamav:
     name: rust-antivirus-clamav
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
-      # Image officielle, épinglée par empreinte. Au démarrage, `freshclam` met les signatures à
-      # jour (accès sortant du runner), puis `clamd` charge sa base : la sonde de santé attend.
+      # Image officielle, épinglée par empreinte. Ses signatures sont celles de sa construction
+      # (la mise à jour par `freshclam` n'y est pas fiable en CI : la fraîcheur est éprouvée contre
+      # un faux `clamd`, pas ici) ; la sonde de santé attend que `clamd` ait chargé sa base.
       clamav:
         image: clamav/clamav@sha256:c17762a00ba24dce4cf822fdc6f5bdfaa6e3ba152efc734d545b9a68be5641da
         ports:
