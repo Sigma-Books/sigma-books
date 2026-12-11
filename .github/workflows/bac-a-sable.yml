@@ -55,3 +55,49 @@ jobs:
           sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>&1
           unshare --user --map-root-user --net true && echo "unshare -Urn : OK" || echo "unshare -Urn : REFUSÉ"
           bwrap --unshare-all --ro-bind / / true && echo "bwrap : OK" || echo "bwrap : REFUSÉ"
+      - name: Option A, bubblewrap (espaces de noms) après levée de la restriction
+        run: |
+          set +e
+          sudo -n apt-get install -y --no-install-recommends bubblewrap > /dev/null 2>&1
+          bwrap --version
+          echo "-- sans sudo sysctl (restriction rétablie)"
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=1 > /dev/null
+          bwrap --unshare-all --ro-bind / / true && echo "bwrap (restriction active) : OK" || echo "bwrap (restriction active) : REFUSÉ"
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 > /dev/null
+          echo "-- réseau coupé, racine en lecture seule, utilisateur nobody"
+          python3 -m http.server 18080 --bind 127.0.0.1 > /dev/null 2>&1 &
+          sleep 1
+          bwrap --unshare-all --die-with-parent --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --tmpfs /tmp --proc /proc --dev /dev \
+            python3 -c "
+          import socket, sys
+          try:
+              socket.create_connection(('127.0.0.1', 18080), timeout=2); print('RÉSEAU : ACCESSIBLE')
+          except OSError as e: print('réseau coupé :', e)
+          try:
+              open('/etc/hostname'); print('FICHIER HORS RACINE : LISIBLE')
+          except OSError as e: print('fichier hors racine :', e)
+          try:
+              open('/usr/x', 'w'); print('ÉCRITURE : POSSIBLE')
+          except OSError as e: print('écriture racine :', e)
+          "
+          kill %1
+      - name: Option A bis, nsjail (compilé depuis la source, étiquette épinglée)
+        run: |
+          set +e
+          sudo -n apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev libnl-route-3-dev bison flex pkg-config g++ make > /dev/null 2>&1
+          git clone --quiet --depth 1 --branch 3.4 https://github.com/google/nsjail /tmp/nsjail-src && git -C /tmp/nsjail-src rev-parse HEAD
+          ( cd /tmp/nsjail-src && make -j4 > /tmp/nsjail-build.log 2>&1 ) ; echo "compilation nsjail : code $?"; tail -3 /tmp/nsjail-build.log
+          ls -l /tmp/nsjail-src/nsjail
+          echo "-- nsjail sans privilège (espace de noms utilisateur)"
+          /tmp/nsjail-src/nsjail -Mo -q --user 0:$(id -u):1 --group 0:$(id -g):1 -R /usr -R /lib -R /lib64 -R /bin -T /tmp --rlimit_as 256 --disable_clone_newcgroup -- /usr/bin/id; echo "code $?"
+          echo "-- nsjail avec cgroups v2 (sudo)"
+          sudo -n /tmp/nsjail-src/nsjail -Mo -q --user 65534 --group 65534 -R /usr -R /lib -R /lib64 -R /bin -T /tmp --use_cgroupv2 --cgroup_mem_max 268435456 --cgroup_pids_max 8 -- /usr/bin/id; echo "code $?"
+      - name: Option C, gVisor (essai d'installation, mesure seulement)
+        continue-on-error: true
+        run: |
+          set +e
+          cd /tmp && curl -fsSL -o runsc https://storage.googleapis.com/gvisor/releases/release/latest/x86_64/runsc && curl -fsSL -o runsc.sha512 https://storage.googleapis.com/gvisor/releases/release/latest/x86_64/runsc.sha512 && sha512sum -c runsc.sha512 && chmod +x runsc && ./runsc --version
+          echo "-- runsc rootless (espace de noms utilisateur)"
+          ./runsc --rootless --network=none --ignore-cgroups do /usr/bin/id; echo "code $?"
+          echo "-- runsc avec sudo"
+          sudo -n ./runsc --network=none --ignore-cgroups do /usr/bin/id; echo "code $?"
