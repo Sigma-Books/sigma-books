@@ -330,7 +330,16 @@ jobs:
         run: |
           cargo +"$NIGHTLY" metadata --locked --format-version 1 \
             --manifest-path fuzz/Cargo.toml > /dev/null
-          for cible in $(cargo +"$NIGHTLY" fuzz list); do
+          # Une liste vide ou incomplète ne doit pas passer au vert : l'échec de `fuzz list`
+          # (code `set -e` de l'affectation) et l'absence d'une cible attendue font échouer l'étape.
+          cibles="$(cargo +"$NIGHTLY" fuzz list)"
+          for attendue in type_reel reponse requete; do
+            if ! printf '%s\n' "$cibles" | grep -qx "$attendue"; then
+              echo "::error::cible de fuzzing attendue absente : $attendue"
+              exit 1
+            fi
+          done
+          for cible in $cibles; do
             mkdir -p "fuzz/corpus/$cible" "fuzz/seeds/$cible"
             cargo +"$NIGHTLY" fuzz run "$cible" "fuzz/corpus/$cible" "fuzz/seeds/$cible" \
               -- -max_total_time=60
