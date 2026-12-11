@@ -45,10 +45,19 @@ fn sonde(couches: &str, scenario: &str, argument: &str) -> Resultat {
         .stderr(Stdio::null())
         .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&sortie.stdout).into_owned();
+    // Un `SIGSYS` n'a de valeur que s'il tombe **après** la pose du confinement, donc sur
+    // l'appel du scénario et non sur une initialisation.
+    if sortie.status.signal() == Some(SIGSYS) {
+        assert!(
+            stdout.contains("CONFINE"),
+            "SIGSYS avant la fin du confinement : {couches} {scenario}"
+        );
+    }
     Resultat {
         signal: sortie.status.signal(),
         code: sortie.status.code(),
-        stdout: String::from_utf8_lossy(&sortie.stdout).into_owned(),
+        stdout,
     }
 }
 

@@ -1,10 +1,23 @@
 use proptest::prelude::*;
 
 use super::*;
-use crate::entete::fabrique::{jpeg, png};
+use crate::entete::fabrique::png as png_entete;
 use crate::limites::tests::POUR_LES_TESTS;
 
 const L: Limites = POUR_LES_TESTS;
+
+/// PNG complet au sens du superviseur : IHDR, un IDAT, IEND, rien après.
+fn png(largeur: u32, hauteur: u32) -> Vec<u8> {
+    let mut o = png_entete(largeur, hauteur);
+    o.extend_from_slice(&[0; 4]); // somme de contrôle de IHDR
+    o.extend_from_slice(&[0; 4]); // longueur de IDAT
+    o.extend_from_slice(b"IDAT");
+    o.extend_from_slice(&[0; 4]);
+    o.extend_from_slice(&[0; 4]); // longueur de IEND
+    o.extend_from_slice(b"IEND");
+    o.extend_from_slice(&[0; 4]);
+    o
+}
 
 fn image_png(largeur: u32, hauteur: u32) -> ImagePage {
     ImagePage {
@@ -39,15 +52,7 @@ fn aller_retour_d_un_succes_et_d_une_erreur() {
         resultat: Resultat::Succes(Succes {
             type_reel: TypeReel::Pdf,
             pages: 2,
-            images: vec![
-                image_png(10, 20),
-                ImagePage {
-                    format: FormatImage::Jpeg,
-                    largeur: 30,
-                    hauteur: 40,
-                    octets: jpeg(30, 40),
-                },
-            ],
+            images: vec![image_png(10, 20), image_png(30, 40)],
         }),
     };
     assert_eq!(decoder(&mixte.encoder().unwrap()), Ok(mixte));
@@ -280,25 +285,74 @@ fn image_dont_les_dimensions_mentent_ou_depassent_refusee() {
 }
 
 #[test]
-fn image_source_et_pdf_peuvent_produire_l_un_ou_l_autre_format() {
-    // Le worker ré-encode toujours en PNG, mais le décodeur du superviseur n'impose pas le
-    // format de la source : il vérifie signature et dimensions de ce qu'il reçoit.
+fn le_png_reconstruit_est_admis_quel_que_soit_le_type_source() {
+    // Le worker ré-encode toujours en PNG : le type de la source ne change rien.
     for type_reel in [TypeReel::Pdf, TypeReel::Png, TypeReel::Jpeg] {
         let r = Reponse {
             correlation: 7,
             resultat: Resultat::Succes(Succes {
                 type_reel,
                 pages: 1,
-                images: vec![ImagePage {
-                    format: FormatImage::Jpeg,
-                    largeur: 30,
-                    hauteur: 40,
-                    octets: jpeg(30, 40),
-                }],
+                images: vec![image_png(30, 40)],
             }),
         };
         assert_eq!(decoder(&r.encoder().unwrap()), Ok(r));
     }
+}
+
+fn avec_octets(octets: Vec<u8>) -> Vec<u8> {
+    let mut r = succes(1);
+    if let Resultat::Succes(s) = &mut r.resultat {
+        s.images[0].octets = octets;
+    }
+    r.encoder().unwrap()
+}
+
+#[test]
+fn png_avec_bloc_auxiliaire_ou_queue_refuse() {
+    let attendu = Err(ErreurMessage::Image {
+        rang: 0,
+        code: CodeErreur::DocumentInvalide,
+    });
+    let base = png(10, 20);
+    // Octet après IEND.
+    let mut queue = base.clone();
+    queue.push(0);
+    assert_eq!(decoder(&avec_octets(queue)), attendu);
+    // Bloc auxiliaire (tEXt) inséré avant IDAT.
+    let mut texte = png_entete(10, 20);
+    texte.extend_from_slice(&[0; 4]);
+    texte.extend_from_slice(&[0, 0, 0, 0]);
+    texte.extend_from_slice(b"tEXt");
+    texte.extend_from_slice(&[0; 4]);
+    texte.extend_from_slice(&base[texte.len() - 12..]);
+    assert_eq!(decoder(&avec_octets(texte)), attendu);
+    // Pas de fin, pas de données.
+    let mut sans_fin = base.clone();
+    sans_fin.truncate(base.len() - 12);
+    assert_eq!(decoder(&avec_octets(sans_fin)), attendu);
+    let mut sans_donnees = png_entete(10, 20);
+    sans_donnees.extend_from_slice(&[0; 4]);
+    sans_donnees.extend_from_slice(&[0, 0, 0, 0]);
+    sans_donnees.extend_from_slice(b"IEND");
+    sans_donnees.extend_from_slice(&[0; 4]);
+    assert_eq!(decoder(&avec_octets(sans_donnees)), attendu);
+}
+
+#[test]
+fn image_jpeg_refusee_par_le_superviseur() {
+    let mut r = succes(1);
+    if let Resultat::Succes(s) = &mut r.resultat {
+        s.images[0].format = FormatImage::Jpeg;
+        s.images[0].octets = crate::entete::fabrique::jpeg(10, 20);
+    }
+    assert_eq!(
+        decoder(&r.encoder().unwrap()),
+        Err(ErreurMessage::Image {
+            rang: 0,
+            code: CodeErreur::TypeNonAdmis
+        })
+    );
 }
 
 #[test]
@@ -356,15 +410,7 @@ fn entete_de_requete_aller_retour_et_refus() {
 }
 
 fn image_arbitraire() -> impl Strategy<Value = ImagePage> {
-    prop_oneof![
-        (1u32..=4_000, 1u32..=2_000).prop_map(|(l, h)| image_png(l, h)),
-        (1u16..=4_000, 1u16..=2_000).prop_map(|(l, h)| ImagePage {
-            format: FormatImage::Jpeg,
-            largeur: u32::from(l),
-            hauteur: u32::from(h),
-            octets: jpeg(l, h),
-        }),
-    ]
+    (1u32..=4_000, 1u32..=2_000).prop_map(|(l, h)| image_png(l, h))
 }
 
 proptest! {

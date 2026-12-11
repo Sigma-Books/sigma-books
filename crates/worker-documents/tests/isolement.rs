@@ -84,7 +84,8 @@ fn usages_interdits(source: &str) -> Vec<String> {
     // seccomp de `confinement.rs`) : aucune fonction de `libc` n'est admise.
     let aplati = aplati
         .replace("libc::SYS_", "")
-        .replace("libc::PROT_EXEC", "");
+        .replace("libc::PROT_EXEC", "")
+        .replace("libc::MAP_ANONYMOUS", "");
     for chemin in CHEMINS_INTERDITS {
         if aplati.contains(chemin) {
             trouves.push(chemin.to_owned());
@@ -188,7 +189,7 @@ fn le_balayage_trouve_les_ecritures_courantes_et_groupees() {
     for source in [
         "use std::process::ExitCode;\nuse std::io::{self, Read, Write};",
         "// use std::net::TcpStream;\n#![forbid(unsafe_code)]",
-        "regles.insert(libc::SYS_read, vec![]);\nlet p = libc::PROT_EXEC;",
+        "regles.insert(libc::SYS_read, vec![]);\nlet p = libc::PROT_EXEC;\nlet q = libc::MAP_ANONYMOUS;",
     ] {
         assert_eq!(usages_interdits(source), Vec::<String>::new(), "{source:?}");
     }

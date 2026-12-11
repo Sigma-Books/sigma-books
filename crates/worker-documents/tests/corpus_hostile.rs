@@ -322,20 +322,49 @@ fn scripts_fichiers_joints_et_actions_de_lancement_sont_sans_effet() {
     }
 }
 
-#[test]
-fn pdf_chiffre_refuse_meme_sans_mot_de_passe() {
+/// PDF chiffré (RC4 40 bits, révision 2), dont `/U` est la valeur `valide` ou une valeur
+/// arbitraire. La valeur valide (algorithme 4 de la norme PDF 1.7, avec ce `/O`, ce `/P` et cet
+/// `/ID`) correspond au **mot de passe utilisateur vide**.
+fn pdf_chiffre(u_valide: bool) -> Pdf {
     let mut pdf = Pdf::nouveau();
     let e = pdf.premier_extra();
+    let u = if u_valide {
+        "7a5c2c1866190e378a4961429d34bb280fc7774dff79f4155b570402b8dd0044".to_owned()
+    } else {
+        "11".repeat(32)
+    };
     pdf.extras.push(
         format!(
             "<< /Filter /Standard /V 1 /R 2 /O <{o}> /U <{u}> /P -4 >>",
-            o = "00".repeat(32),
-            u = "11".repeat(32)
+            o = "00".repeat(32)
         )
         .into_bytes(),
     );
     pdf.trailer = format!("/Encrypt {e} 0 R /ID [<{id}> <{id}>]", id = "22".repeat(16));
+    pdf
+}
+
+#[test]
+fn pdf_protege_par_mot_de_passe_refuse() {
+    // `/U` arbitraire : aucun mot de passe connu ne l'ouvre.
+    let pdf = pdf_chiffre(false);
+    assert!(
+        hayro::hayro_syntax::Pdf::new_with_password(pdf.octets(), "").is_err(),
+        "le mot de passe vide ne doit pas ouvrir ce document"
+    );
     assert_eq!(erreur(&pdf.octets(), &LIMITES), CodeErreur::DocumentChiffre);
+}
+
+#[test]
+fn pdf_chiffre_sans_mot_de_passe_utilisateur_est_rasterise() {
+    // Constat (ADR 0035, amendement, section I) : la bibliothèque retombe sur le mot de passe
+    // vide quand le mot de passe fourni échoue ; un PDF « protégé en impression » (mot de
+    // passe utilisateur vide) s'ouvre donc, comme dans tout lecteur. Il n'y a aucune barrière à
+    // franchir, et la sortie reste un PNG reconstruit. Ce test fixe ce comportement.
+    let pdf = pdf_chiffre(true);
+    assert!(hayro::hayro_syntax::Pdf::new_with_password(pdf.octets(), "").is_ok());
+    let s = succes(&pdf.octets(), &LIMITES);
+    assert_eq!(s.pages, 1);
 }
 
 // ---------------------------------------------------------------------------------------------

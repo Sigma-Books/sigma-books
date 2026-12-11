@@ -129,7 +129,7 @@ jobs:
           set +e
           sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo -n apt-get install -y --no-install-recommends bubblewrap protobuf-compiler libprotobuf-dev libnl-route-3-dev bison flex pkg-config g++ make > /dev/null 2>&1
-          git clone --quiet --depth 1 --branch 3.4 https://github.com/google/nsjail /tmp/nsjail-src && git -C /tmp/nsjail-src rev-parse HEAD
+          git clone --quiet --depth 1 --branch 3.4 https://github.com/google/nsjail /tmp/nsjail-src && test "$(git -C /tmp/nsjail-src rev-parse HEAD)" = 079d70dda4aa1edd9512cfd25ff1e47e316dc355
           ( cd /tmp/nsjail-src && time make -j4 > /tmp/nsjail-build.log 2>&1 ); echo "compilation nsjail : code $?"
           /tmp/nsjail-src/nsjail -Mo -q --user 0:$(id -u):1 --group 0:$(id -g):1 -R /usr -R /lib -R /lib64 -R /bin -T /tmp --rlimit_as 256 --disable_clone_newcgroup -- /usr/bin/id; echo "nsjail sans privilège : code $?"
           sudo -n /tmp/nsjail-src/nsjail -Mo -q --user 65534 --group 65534 -R /usr -R /lib -R /lib64 -R /bin -T /tmp --use_cgroupv2 --cgroup_mem_max 268435456 --cgroup_pids_max 8 -- /usr/bin/id; echo "nsjail avec cgroup v2 (sudo) : code $?"

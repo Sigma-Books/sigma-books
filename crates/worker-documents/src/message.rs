@@ -388,8 +388,11 @@ impl Reponse {
             let erreur_image = |code| ErreurMessage::Image { rang, code };
             let format = FormatImage::depuis_code(l.u8()?)
                 .ok_or_else(|| erreur_image(CodeErreur::TypeNonAdmis))?;
-            // Une image source est ré-encodée en PNG par le worker (désarmement et
-            // reconstruction, PR 3b) : son format n'est pas celui du type réel.
+            // Le worker ne produit que du PNG reconstruit (désarmement et reconstruction,
+            // PR 3b), quel que soit le type du fichier source.
+            if format != FormatImage::Png {
+                return Err(erreur_image(CodeErreur::TypeNonAdmis));
+            }
             let annonce = Dimensions {
                 largeur: l.u32()?,
                 hauteur: l.u32()?,
@@ -398,6 +401,9 @@ impl Reponse {
             let octets = l.prendre(longueur)?;
             if detecter(octets) != Some(format.type_reel()) {
                 return Err(erreur_image(CodeErreur::TypeNonAdmis));
+            }
+            if !structure_png_minimale(octets) {
+                return Err(erreur_image(CodeErreur::DocumentInvalide));
             }
             let dimensions = lire_dimensions(format.type_reel(), octets)
                 .map_err(|_| erreur_image(CodeErreur::DocumentInvalide))?;
@@ -424,3 +430,48 @@ impl Reponse {
 
 #[cfg(test)]
 mod tests;
+
+/// Le PNG fabriqué par le worker n'a que trois sortes de blocs : `IHDR` (13 octets, en premier),
+/// au moins un `IDAT`, `IEND` (vide, en dernier), et **rien après**. Un bloc auxiliaire
+/// (`tEXt`, `eXIf`…) ou un octet de queue révèle un worker compromis. Les sommes de contrôle
+/// ne sont pas vérifiées : le décodeur qui affichera l'image le fait.
+fn structure_png_minimale(octets: &[u8]) -> bool {
+    let mut position = 8usize;
+    let mut rang = 0usize;
+    let mut donnees = 0usize;
+    loop {
+        let Some(entete) = octets.get(position..position.saturating_add(8)) else {
+            return false;
+        };
+        let (Some(longueur), Some(type_bloc)) = (
+            entete
+                .get(..4)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map(u32::from_be_bytes),
+            entete.get(4..8),
+        ) else {
+            return false;
+        };
+        let Ok(longueur) = usize::try_from(longueur) else {
+            return false;
+        };
+        let Some(suivant) = position
+            .checked_add(12)
+            .and_then(|p| p.checked_add(longueur))
+        else {
+            return false;
+        };
+        if suivant > octets.len() {
+            return false;
+        }
+        match (rang, type_bloc) {
+            (0, b"IHDR") if longueur == 13 => {}
+            (0, _) => return false,
+            (_, b"IDAT") => donnees += 1,
+            (_, b"IEND") => return longueur == 0 && donnees > 0 && suivant == octets.len(),
+            _ => return false,
+        }
+        position = suivant;
+        rang += 1;
+    }
+}

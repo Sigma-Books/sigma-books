@@ -206,17 +206,15 @@ mod linux {
         let sans_condition = |regles: &mut BTreeMap<i64, Vec<SeccompRule>>, appel: i64| {
             regles.insert(appel, Vec::new());
         };
-        // Entrée standard seulement (lecture), sortie et erreur standard seulement (écriture).
+        // Entrée standard seulement (lecture), sortie standard seulement (écriture) : le worker
+        // n'écrit jamais sur l'erreur standard.
         regles.insert(
             libc::SYS_read,
             vec![regle(vec![condition(0, SeccompCmpOp::Eq, 0)?])?],
         );
         regles.insert(
             libc::SYS_write,
-            vec![
-                regle(vec![condition(0, SeccompCmpOp::Eq, 1)?])?,
-                regle(vec![condition(0, SeccompCmpOp::Eq, 2)?])?,
-            ],
+            vec![regle(vec![condition(0, SeccompCmpOp::Eq, 1)?])?],
         );
         // Mémoire : jamais exécutable (aucune génération de code à l'exécution).
         let sans_exec = || -> Result<Vec<SeccompRule>, ErreurConfinement> {
@@ -227,7 +225,16 @@ mod linux {
                 0,
             )?])?])
         };
-        regles.insert(libc::SYS_mmap, sans_exec()?);
+        // `mmap` : de plus **anonyme seulement** (aucune projection d'un descripteur hérité).
+        let anonyme = u64::try_from(libc::MAP_ANONYMOUS).map_err(|_| ErreurConfinement::Seccomp)?;
+        let exec = u64::try_from(libc::PROT_EXEC).map_err(|_| ErreurConfinement::Seccomp)?;
+        regles.insert(
+            libc::SYS_mmap,
+            vec![regle(vec![
+                condition(2, SeccompCmpOp::MaskedEq(exec), 0)?,
+                condition(3, SeccompCmpOp::MaskedEq(anonyme), anonyme)?,
+            ])?],
+        );
         regles.insert(libc::SYS_mprotect, sans_exec()?);
         for appel in [
             libc::SYS_brk,

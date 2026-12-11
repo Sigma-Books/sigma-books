@@ -90,9 +90,11 @@ impl Budget {
 }
 
 fn rasteriser_pdf(fichier: &[u8], limites: &Limites) -> Result<Succes, CodeErreur> {
-    // Mot de passe tiré au hasard : un document chiffré (même avec un mot de passe utilisateur
-    // vide, fréquent pour les PDF « protégés en impression ») ne s'ouvre pas, et un document
-    // dont l'auteur aurait choisi un mot de passe connu du code non plus.
+    // Mot de passe tiré au hasard : un document protégé par un mot de passe ne s'ouvre pas, et un
+    // document dont l'auteur aurait choisi un mot de passe connu du code non plus. La
+    // bibliothèque retombe sur le mot de passe vide : un PDF dont le mot de passe utilisateur
+    // est vide (« protégé en impression ») s'ouvre, comme dans tout lecteur (ADR 0035,
+    // amendement, section I).
     let mot_de_passe = format!("{:016x}", RandomState::new().build_hasher().finish());
     let pdf = match Pdf::new_with_password(fichier.to_vec(), &mot_de_passe) {
         Ok(pdf) => pdf,
