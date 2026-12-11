@@ -1,5 +1,5 @@
 # Contrôles de l'interface (web/) et du site public (site/) :
-# lint, vérification de types, build, audit des dépendances.
+# lint, vérification de types, build, tests (web), audit des dépendances.
 # docs/lots/L0.md §4 — checks requis sur main (docs/github.md).
 name: Web
 
@@ -50,4 +50,8 @@ jobs:
       - run: pnpm lint
       - run: pnpm check
       - run: pnpm build
+      # Doit suivre `pnpm build` : web/src/csp.test.ts lit les pages compilées
+      # (modèle de menaces v0.7, Q7). `site` n'a pas de script `test`.
+      - run: pnpm test
+        if: matrix.projet == 'web'
       - run: pnpm audit --audit-level high
