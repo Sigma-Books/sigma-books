@@ -96,8 +96,11 @@ jobs:
         continue-on-error: true
         run: |
           set +e
-          cd /tmp && curl -fsSL -o runsc https://storage.googleapis.com/gvisor/releases/release/latest/x86_64/runsc && curl -fsSL -o runsc.sha512 https://storage.googleapis.com/gvisor/releases/release/latest/x86_64/runsc.sha512 && sha512sum -c runsc.sha512 && chmod +x runsc && ./runsc --version
+          mkdir -p /tmp/gv && cd /tmp/gv
+          B=https://storage.googleapis.com/gvisor/releases/release/20261207.3/x86_64
+          curl -fsSL -o gvisor.tar.bz2 $B/gvisor.tar.bz2 && curl -fsSL -o gvisor.tar.bz2.sha512 $B/gvisor.tar.bz2.sha512 && sha512sum -c gvisor.tar.bz2.sha512 && tar xjf gvisor.tar.bz2 && ls -R . | head -20
+          RUNSC=$(find /tmp/gv -name runsc -type f | head -1); echo "runsc : $RUNSC"; chmod +x "$RUNSC"; "$RUNSC" --version
           echo "-- runsc rootless (espace de noms utilisateur)"
-          ./runsc --rootless --network=none --ignore-cgroups do /usr/bin/id; echo "code $?"
+          "$RUNSC" --rootless --network=none --ignore-cgroups do /usr/bin/id; echo "code $?"
           echo "-- runsc avec sudo"
-          sudo -n ./runsc --network=none --ignore-cgroups do /usr/bin/id; echo "code $?"
+          sudo -n "$RUNSC" --network=none --ignore-cgroups do /usr/bin/id; echo "code $?"
