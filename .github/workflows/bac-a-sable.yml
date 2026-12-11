@@ -1,12 +1,19 @@
-# Essai du confinement du bac à sable du worker de documents (lot L4, PR 3b ; ADR 0035 point 2).
-# Fichier AJOUTÉ avec l'autorisation du mainteneur du 2026-12-11 (plan L4, point B5) : il
-# n'affaiblit, ne remplace et ne rend facultatif aucun contrôle existant.
+# Essai du confinement du bac à sable du worker de documents (lot L4, PR 3b ; ADR 0035 amendé).
+#
+# Fichier AJOUTÉ avec l'autorisation du mainteneur du 2026-12-11 (plan L4, point B5) : ajout
+# seul, il n'affaiblit, ne remplace et ne rend facultatif aucun contrôle existant (règle absolue
+# 12). Les essais de `crates/worker-documents` (dont `tests/confinement.rs` et
+# `tests/corpus_hostile.rs`) tournent aussi dans `rust-test` ; ce workflow les rejoue avec
+# `SIGMA_BAC_A_SABLE_EXIGE=1` : sur ce workflow, un confinement indisponible sur l'exécuteur
+# **fait échouer** les essais au lieu de les ignorer.
 name: Bac à sable
 
 on:
   pull_request:
     paths:
       - "crates/worker-documents/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/bac-a-sable.yml"
   merge_group:
   push:
@@ -14,6 +21,8 @@ on:
     paths:
       - "crates/worker-documents/**"
       - ".github/workflows/bac-a-sable.yml"
+  # Mesure des capacités de l'exécuteur et des alternatives (ADR 0035, amendement du 2026-12-11).
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,85 +31,117 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-D warnings"
+
 jobs:
+  # Confinement natif (Landlock, limites du noyau, seccomp), sans privilège, sans binaire externe :
+  # la technologie retenue. Tous les essais doivent passer, aucun n'est ignoré.
+  confinement:
+    name: bac-a-sable-confinement
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SIGMA_BAC_A_SABLE_EXIGE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Capacités de l'exécuteur (pour mémoire)
+        run: |
+          uname -r
+          cat /sys/kernel/security/lsm; echo
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          id -un
+      # `--all-features` : construit aussi la sonde d'essai (fonctionnalité `sonde`, jamais livrée).
+      - name: Essais du bac à sable (confinement, corpus hostile, protocole)
+        run: cargo test -p worker-documents --all-features --locked
+
+  # Couche supplémentaire : le même worker, lancé DANS un espace de noms (bubblewrap : réseau
+  # vide, racine en lecture seule, processus et IPC isolés). Montre que les deux couches se
+  # superposent et que le réseau est coupé par le noyau même sans seccomp ni Landlock.
+  espaces-de-noms:
+    name: bac-a-sable-espaces-de-noms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SIGMA_BAC_A_SABLE_EXIGE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Ubuntu 24.04 restreint les espaces de noms utilisateur par AppArmor
+      # (`kernel.apparmor_restrict_unprivileged_userns=1`) : sur l'exécuteur, bubblewrap échoue
+      # tant que cette restriction est active (mesure du 2026-12-11, ADR 0035). La lever est un
+      # réglage de l'exécuteur jetable, propre à ce job ; elle n'affecte aucun autre contrôle.
+      - name: Installer bubblewrap et autoriser les espaces de noms utilisateur
+        run: |
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --version
+      - name: Réseau coupé par l'espace de noms seul (sans aucune couche du worker)
+        run: |
+          cargo build -p worker-documents --features sonde --bins --locked
+          python3 -m http.server 18080 --bind 127.0.0.1 > /dev/null 2>&1 &
+          sleep 1
+          # Sans espace de noms, la sonde sans couche se connecte (témoin) ; dans l'espace de noms réseau vide, non.
+          temoin=$(target/debug/sonde-confinement aucune reseau 18080)
+          echo "$temoin"; grep -q "ACCES reseau" <<< "$temoin"
+          isole=$(bwrap --unshare-all --die-with-parent --ro-bind / / --proc /proc --dev /dev target/debug/sonde-confinement aucune reseau 18080)
+          echo "$isole"; grep -q "REFUSE reseau" <<< "$isole"
+          kill %1
+      - name: Essais du worker lancé dans bubblewrap (les deux couches superposées)
+        env:
+          SIGMA_WORKER_PREFIXE: bwrap --unshare-all --die-with-parent --ro-bind / / --proc /proc --dev /dev
+        run: cargo test -p worker-documents --all-features --locked --test processus --test corpus_hostile
+
+  # Mesure (manuelle) des capacités de l'exécuteur et des alternatives, pour documenter ou
+  # rouvrir le choix de la technologie (ADR 0035 amendé). Ne tourne jamais sur une PR.
   mesure:
     name: bac-a-sable-mesure
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Capacités de confinement de l'exécuteur
         run: |
           set +e
-          echo "== noyau et système"; uname -r; . /etc/os-release; echo "$PRETTY_NAME"; nproc; free -m | head -2
-          echo "== LSM"; cat /sys/kernel/security/lsm; echo
-          echo "== sysctl"; sysctl kernel.unprivileged_userns_clone kernel.apparmor_restrict_unprivileged_userns user.max_user_namespaces kernel.yama.ptrace_scope 2>&1
-          echo "== utilisateur"; id; sudo -n true && echo "sudo sans mot de passe : oui" || echo "sudo : non"
-          echo "== espaces de noms utilisateur sans privilège"
-          unshare --user true && echo "unshare --user : OK" || echo "unshare --user : REFUSÉ"
+          uname -r; . /etc/os-release; echo "$PRETTY_NAME"; nproc
+          cat /sys/kernel/security/lsm; echo
+          sysctl kernel.unprivileged_userns_clone kernel.apparmor_restrict_unprivileged_userns user.max_user_namespaces kernel.yama.ptrace_scope
+          id; sudo -n true && echo "sudo sans mot de passe : oui"
+          unshare --user true && echo "unshare --user : OK"
           unshare --user --map-root-user --net true && echo "unshare -Urn : OK" || echo "unshare -Urn : REFUSÉ"
-          echo "== landlock (version d'ABI)"
           python3 - <<'PY'
           import ctypes, os
           libc = ctypes.CDLL(None, use_errno=True)
           r = libc.syscall(444, None, 0, 1)
-          print("ABI", r if r >= 0 else "indisponible (%s)" % os.strerror(ctypes.get_errno()))
+          print("Landlock ABI", r if r >= 0 else "indisponible (%s)" % os.strerror(ctypes.get_errno()))
           PY
-          echo "== seccomp"; grep -i seccomp /proc/self/status
-          echo "== cgroups"; stat -fc %T /sys/fs/cgroup; cat /proc/self/cgroup; ls -ld /sys/fs/cgroup; cat /sys/fs/cgroup/cgroup.controllers 2>&1
-          echo "== paquets disponibles"; apt-cache policy nsjail bubblewrap 2>&1 | grep -E "^[a-z]|Candidat|Candidate"
-          which bwrap nsjail runsc docker 2>&1
-          echo "== bubblewrap sans privilège (déjà installé ?)"
-          bwrap --unshare-all --ro-bind / / true && echo "bwrap : OK" || echo "bwrap : REFUSÉ"
-          echo "== après levée de la restriction AppArmor (sudo sysctl)"
-          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>&1
-          unshare --user --map-root-user --net true && echo "unshare -Urn : OK" || echo "unshare -Urn : REFUSÉ"
-          bwrap --unshare-all --ro-bind / / true && echo "bwrap : OK" || echo "bwrap : REFUSÉ"
-      - name: Option A, bubblewrap (espaces de noms) après levée de la restriction
+          stat -fc %T /sys/fs/cgroup; cat /sys/fs/cgroup/cgroup.controllers
+          apt-cache policy nsjail bubblewrap | grep -E "^[a-z]|Candidat|Candidate"
+      - name: nsjail (compilé depuis l'étiquette 3.4) et bubblewrap, après levée de la restriction AppArmor
         run: |
           set +e
-          sudo -n apt-get install -y --no-install-recommends bubblewrap > /dev/null 2>&1
-          bwrap --version
-          echo "-- sans sudo sysctl (restriction rétablie)"
-          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=1 > /dev/null
-          bwrap --unshare-all --ro-bind / / true && echo "bwrap (restriction active) : OK" || echo "bwrap (restriction active) : REFUSÉ"
-          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 > /dev/null
-          echo "-- réseau coupé, racine en lecture seule, utilisateur nobody"
-          python3 -m http.server 18080 --bind 127.0.0.1 > /dev/null 2>&1 &
-          sleep 1
-          bwrap --unshare-all --die-with-parent --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --tmpfs /tmp --proc /proc --dev /dev \
-            python3 -c "
-          import socket, sys
-          try:
-              socket.create_connection(('127.0.0.1', 18080), timeout=2); print('RÉSEAU : ACCESSIBLE')
-          except OSError as e: print('réseau coupé :', e)
-          try:
-              open('/etc/hostname'); print('FICHIER HORS RACINE : LISIBLE')
-          except OSError as e: print('fichier hors racine :', e)
-          try:
-              open('/usr/x', 'w'); print('ÉCRITURE : POSSIBLE')
-          except OSError as e: print('écriture racine :', e)
-          "
-          kill %1
-      - name: Option A bis, nsjail (compilé depuis la source, étiquette épinglée)
-        run: |
-          set +e
-          sudo -n apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev libnl-route-3-dev bison flex pkg-config g++ make > /dev/null 2>&1
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo -n apt-get install -y --no-install-recommends bubblewrap protobuf-compiler libprotobuf-dev libnl-route-3-dev bison flex pkg-config g++ make > /dev/null 2>&1
           git clone --quiet --depth 1 --branch 3.4 https://github.com/google/nsjail /tmp/nsjail-src && git -C /tmp/nsjail-src rev-parse HEAD
-          ( cd /tmp/nsjail-src && make -j4 > /tmp/nsjail-build.log 2>&1 ) ; echo "compilation nsjail : code $?"; tail -3 /tmp/nsjail-build.log
-          ls -l /tmp/nsjail-src/nsjail
-          echo "-- nsjail sans privilège (espace de noms utilisateur)"
-          /tmp/nsjail-src/nsjail -Mo -q --user 0:$(id -u):1 --group 0:$(id -g):1 -R /usr -R /lib -R /lib64 -R /bin -T /tmp --rlimit_as 256 --disable_clone_newcgroup -- /usr/bin/id; echo "code $?"
-          echo "-- nsjail avec cgroups v2 (sudo)"
-          sudo -n /tmp/nsjail-src/nsjail -Mo -q --user 65534 --group 65534 -R /usr -R /lib -R /lib64 -R /bin -T /tmp --use_cgroupv2 --cgroup_mem_max 268435456 --cgroup_pids_max 8 -- /usr/bin/id; echo "code $?"
-      - name: Option C, gVisor (essai d'installation, mesure seulement)
-        continue-on-error: true
+          ( cd /tmp/nsjail-src && time make -j4 > /tmp/nsjail-build.log 2>&1 ); echo "compilation nsjail : code $?"
+          /tmp/nsjail-src/nsjail -Mo -q --user 0:$(id -u):1 --group 0:$(id -g):1 -R /usr -R /lib -R /lib64 -R /bin -T /tmp --rlimit_as 256 --disable_clone_newcgroup -- /usr/bin/id; echo "nsjail sans privilège : code $?"
+          sudo -n /tmp/nsjail-src/nsjail -Mo -q --user 65534 --group 65534 -R /usr -R /lib -R /lib64 -R /bin -T /tmp --use_cgroupv2 --cgroup_mem_max 268435456 --cgroup_pids_max 8 -- /usr/bin/id; echo "nsjail avec cgroup v2 (sudo) : code $?"
+          bwrap --unshare-all --ro-bind / / true && echo "bwrap : OK"
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          bwrap --unshare-all --ro-bind / / true && echo "bwrap (restriction active) : OK" || echo "bwrap (restriction active) : REFUSÉ"
+      - name: gVisor (version épinglée, somme de contrôle vérifiée)
         run: |
           set +e
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           mkdir -p /tmp/gv && cd /tmp/gv
           B=https://storage.googleapis.com/gvisor/releases/release/20261207.3/x86_64
-          curl -fsSL -o gvisor.tar.bz2 $B/gvisor.tar.bz2 && curl -fsSL -o gvisor.tar.bz2.sha512 $B/gvisor.tar.bz2.sha512 && sha512sum -c gvisor.tar.bz2.sha512 && tar xjf gvisor.tar.bz2 && ls -R . | head -20
-          RUNSC=$(find /tmp/gv -name runsc -type f | head -1); echo "runsc : $RUNSC"; chmod +x "$RUNSC"; "$RUNSC" --version
-          echo "-- runsc rootless (espace de noms utilisateur)"
-          "$RUNSC" --rootless --network=none --ignore-cgroups do /usr/bin/id; echo "code $?"
-          echo "-- runsc avec sudo"
-          sudo -n "$RUNSC" --network=none --ignore-cgroups do /usr/bin/id; echo "code $?"
+          curl -fsSL -o gvisor.tar.bz2 $B/gvisor.tar.bz2 && curl -fsSL -o gvisor.tar.bz2.sha512 $B/gvisor.tar.bz2.sha512 && sha512sum -c gvisor.tar.bz2.sha512 && tar xjf gvisor.tar.bz2
+          ./runsc --version
+          ./runsc --rootless --network=none --ignore-cgroups do /usr/bin/id; echo "runsc sans privilège : code $?"
