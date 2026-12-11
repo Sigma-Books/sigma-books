@@ -1,0 +1,797 @@
+//! Superviseur du bac à sable contre PostgreSQL (L4 PR 4 ; ADR 0035, 0039 ; menaces F4.x, F2.17,
+//! R33) : migrations `0605` à `0608`, RLS et droits des tables, transitions d'état, tâches de la
+//! file en acteur système, analyse de bout en bout avec le **vrai** worker confiné, replis manuels,
+//! quarantaine, dépôt par la route, isolation entre tenants.
+//!
+//! Les essais qui lancent le vrai worker se sautent (message) s'il est absent ou si le noyau ne
+//! permet pas le confinement, sauf si `SIGMA_BAC_A_SABLE_EXIGE` est définie. Aucune donnée réelle :
+//! documents construits à la main. Rien ne dépend du pays (aucun paramètre fiscal ni compte).
+#![cfg(feature = "tests-postgres")]
+// Fichier de test : les `expect`/`unwrap` y sont voulus.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+mod aide_bac;
+mod commun;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use aide_bac::{bac_reel, bac_script, binaire_worker, drapeau_bascule, limites, pdf_une_page};
+use api::base::traitement::{
+    CodeManuel, EtatTraitement, VerdictAntivirus, ajouter_etat, etat_courant, lire_analyse,
+    planifier_analyse, recevoir_piece,
+};
+use api::base::{ContexteTenant, ouvrir_transaction};
+use api::pieces::stockage::Futur;
+use api::pieces::{CleObjet, Pieces, ReglagesPieces};
+use api::serveur::{Application, Reglages as ReglagesServeur, routeur};
+use api::superviseur::antivirus::{Antivirus, ErreurAntivirus, Verdict};
+use api::superviseur::bac_a_sable::{BacASable, png_de_controle};
+use api::superviseur::{Reglages, Superviseur, demarrer};
+use authz::Autorisation;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use commun::pieces::StockageMemoire;
+use commun::serveur::{AuthentificationTest, EN_TETE_UTILISATEUR, HorlogeTest, ORIGINE, appeler};
+use commun::{CabinetTest, code_sql, creer_cabinet, env};
+use integrite::Empreinte;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// Antivirus de test : verdict (ou panne) fixe, appels comptés.
+#[derive(Debug)]
+struct FauxAntivirus {
+    reponse: Result<Verdict, ErreurAntivirus>,
+    appels: Arc<AtomicUsize>,
+}
+
+impl Antivirus for FauxAntivirus {
+    fn analyser<'a>(&'a self, _octets: &'a [u8]) -> Futur<'a, Result<Verdict, ErreurAntivirus>> {
+        self.appels.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { self.reponse })
+    }
+    fn verifier(&self) -> Futur<'_, Result<(), ErreurAntivirus>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn antivirus(reponse: Result<Verdict, ErreurAntivirus>) -> (Arc<dyn Antivirus>, Arc<AtomicUsize>) {
+    let appels = Arc::new(AtomicUsize::new(0));
+    (
+        Arc::new(FauxAntivirus {
+            reponse,
+            appels: Arc::clone(&appels),
+        }),
+        appels,
+    )
+}
+
+fn reglages(tentatives_max: i32) -> Reglages {
+    Reglages {
+        periode: Duration::from_secs(1),
+        lot: 20,
+        tentatives_max,
+        bail: time::Duration::minutes(10),
+        relance: Duration::from_secs(1),
+    }
+}
+
+/// La file des analyses est **de l'instance** : un superviseur prend la tâche de n'importe quel
+/// cabinet. Les essais de ce fichier se déroulent donc l'un après l'autre.
+static VERROU: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Monde d'un essai : un cabinet, son stockage, son horloge, un superviseur.
+struct Monde {
+    _garde: Option<tokio::sync::MutexGuard<'static, ()>>,
+    pool: PgPool,
+    admin: PgPool,
+    stockage: StockageMemoire,
+    horloge: HorlogeTest,
+    cabinet: CabinetTest,
+}
+
+async fn monde() -> Monde {
+    let garde = VERROU.lock().await;
+    let env = env().await;
+    // Restes d'un essai précédent (interrompu) : sans objet pour celui-ci.
+    sqlx::query("DELETE FROM tache WHERE nature = 'analyse'")
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    Monde {
+        _garde: Some(garde),
+        cabinet: creer_cabinet(&env.admin, "Cabinet").await,
+        pool: env.application.clone(),
+        admin: env.admin.clone(),
+        stockage: StockageMemoire::default(),
+        horloge: HorlogeTest::default(),
+    }
+}
+
+impl Monde {
+    fn contexte(&self) -> ContexteTenant {
+        ContexteTenant::dossier(
+            self.cabinet.cabinet,
+            self.cabinet.dossier,
+            self.cabinet.collaborateur,
+        )
+    }
+
+    /// Dépose une pièce (objet en mémoire, ligne par le super-utilisateur) sans la recevoir dans
+    /// le traitement.
+    async fn deposer(&self, contenu: &[u8]) -> Uuid {
+        let id = Uuid::new_v4();
+        let cle = CleObjet::nouvelle(self.cabinet.cabinet, self.cabinet.dossier);
+        let version = Uuid::new_v4().to_string();
+        self.stockage
+            .0
+            .lock()
+            .unwrap()
+            .insert((cle.as_str().to_owned(), version.clone()), contenu.to_vec());
+        let maintenant = time::OffsetDateTime::now_utc();
+        sqlx::query(
+            "INSERT INTO piece (cabinet_id, dossier_id, id, nature, type_contenu, taille, \
+             empreinte, nom_origine, cle_objet, version_objet, retenue_jusqu_au, deposee_par, \
+             deposee_le, source) \
+             VALUES ($1, $2, $3, 'externe', 'application/pdf', $4, $5, 'facture-secrete.pdf', \
+             $6, $7, $8, $9, $10, 'cabinet')",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .bind(self.cabinet.dossier.uuid())
+        .bind(id)
+        .bind(i64::try_from(contenu.len()).unwrap())
+        .bind(Empreinte::calculer(contenu).octets().to_vec())
+        .bind(cle.as_str())
+        .bind(version)
+        .bind(api::pieces::ajouter_annees(maintenant, 11))
+        .bind(self.cabinet.collaborateur.uuid())
+        .bind(maintenant)
+        .execute(&self.admin)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// Dépose et reçoit dans le traitement (ligne `recue` et tâche, une transaction).
+    async fn recevoir(&self, contenu: &[u8]) -> Uuid {
+        let id = self.deposer(contenu).await;
+        let mut tx = ouvrir_transaction(&self.pool, self.contexte())
+            .await
+            .unwrap();
+        assert!(
+            recevoir_piece(&mut tx, id, time::OffsetDateTime::now_utc())
+                .await
+                .unwrap()
+        );
+        tx.confirmer().await.unwrap();
+        id
+    }
+
+    async fn superviseur(
+        &self,
+        bac: BacASable,
+        av: Arc<dyn Antivirus>,
+        tentatives_max: i32,
+    ) -> Superviseur {
+        demarrer(
+            self.pool.clone(),
+            Arc::new(self.stockage.clone()),
+            bac,
+            Some(av),
+            Arc::new(self.horloge.clone()),
+            reglages(tentatives_max),
+        )
+        .await
+        .expect("le pipeline démarre")
+    }
+
+    async fn etat(&self, piece: Uuid) -> (EtatTraitement, Option<String>, i32) {
+        let mut tx = ouvrir_transaction(&self.pool, self.contexte())
+            .await
+            .unwrap();
+        let e = etat_courant(&mut tx, piece).await.unwrap().expect("état");
+        tx.annuler().await.unwrap();
+        (e.etat, e.code, e.tentative)
+    }
+
+    async fn analyse(&self, piece: Uuid, tentative: i32) -> Option<api::base::traitement::Analyse> {
+        let mut tx = ouvrir_transaction(&self.pool, self.contexte())
+            .await
+            .unwrap();
+        let a = lire_analyse(&mut tx, piece, tentative).await.unwrap();
+        tx.annuler().await.unwrap();
+        a
+    }
+
+    async fn tache(&self, piece: Uuid) -> (String, Option<String>, i32) {
+        sqlx::query_as(
+            "SELECT etat, derniere_issue, tentatives FROM tache \
+             WHERE nature = 'analyse' AND objet = $1",
+        )
+        .bind(piece)
+        .fetch_one(&self.admin)
+        .await
+        .unwrap()
+    }
+
+    async fn audit(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT contenu FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2 \
+             ORDER BY rang",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .bind(self.cabinet.dossier.uuid())
+        .fetch_all(&self.admin)
+        .await
+        .unwrap()
+    }
+}
+
+// --- Flux nominal et quarantaine ---------------------------------------------------------------
+
+#[tokio::test]
+async fn une_piece_saine_est_analysee_par_le_systeme_sans_rien_ecrire_d_autre() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let pdf = pdf_une_page();
+    let piece = m.recevoir(&pdf).await;
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Recue);
+    let (av, appels) = antivirus(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac, av, 3).await;
+
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.prises, bilan.analysees, bilan.erreurs), (1, 1, 0));
+    assert_eq!(m.etat(piece).await, (EtatTraitement::Analysee, None, 1));
+    let a = m.analyse(piece, 1).await.expect("analyse inscrite");
+    assert_eq!(a.bac_issue, "admis");
+    assert_eq!(a.type_reel.as_deref(), Some("application/pdf"));
+    assert_eq!(
+        (a.pages, a.antivirus),
+        (Some(1), Some(VerdictAntivirus::Sain))
+    );
+    assert_eq!(appels.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        m.tache(piece).await,
+        ("terminee".to_owned(), Some("analysee".to_owned()), 1)
+    );
+    // Audit : acteur système, code d'état seulement, ni nom de fichier ni contenu (F2.11).
+    let audit = m.audit().await;
+    let entree = audit.iter().find(|c| c.contains("AnalyserPiece")).unwrap();
+    assert!(entree.contains("analysee"), "{entree}");
+    assert!(!entree.contains("facture-secrete"), "{entree}");
+    // Idempotence : un second passage ne reprend rien, n'interroge plus l'antivirus.
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!(bilan.prises, 0);
+    assert_eq!(appels.load(Ordering::SeqCst), 1);
+    // La pièce n'a pas bougé (aucune écriture sur la pièce).
+    let (empreinte,): (Vec<u8>,) = sqlx::query_as("SELECT empreinte FROM piece WHERE id = $1")
+        .bind(piece)
+        .fetch_one(&m.admin)
+        .await
+        .unwrap();
+    assert_eq!(empreinte, Empreinte::calculer(&pdf).octets().to_vec());
+}
+
+#[tokio::test]
+async fn un_verdict_infecte_ou_indetermine_met_la_piece_en_quarantaine() {
+    let Some(bac) = bac_reel().await else { return };
+    for (verdict, code) in [
+        (Verdict::Infecte, "infecte"),
+        (Verdict::Indetermine, "indetermine"),
+    ] {
+        let m = monde().await;
+        let piece = m.recevoir(&pdf_une_page()).await;
+        let (av, _) = antivirus(Ok(verdict));
+        let sup = m.superviseur(bac.clone(), av, 3).await;
+        let bilan = sup.passer().await.unwrap();
+        assert_eq!((bilan.quarantaines, bilan.analysees), (1, 0));
+        assert_eq!(
+            m.etat(piece).await,
+            (EtatTraitement::Quarantaine, Some(code.to_owned()), 1)
+        );
+        let a = m.analyse(piece, 1).await.unwrap();
+        assert_eq!(a.bac_issue, "admis");
+        assert_eq!(a.antivirus.map(VerdictAntivirus::nom), Some(code));
+        // Aucune sortie de la quarantaine (ADR 0039 point 3).
+        let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+        for vers in EtatTraitement::TOUS {
+            assert!(
+                ajouter_etat(
+                    &mut tx,
+                    piece,
+                    vers,
+                    Some("x"),
+                    time::OffsetDateTime::now_utc()
+                )
+                .await
+                .is_err(),
+                "quarantaine vers {}",
+                vers.nom()
+            );
+        }
+        tx.annuler().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn une_panne_de_l_antivirus_est_rejouee_puis_la_piece_est_en_quarantaine() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let piece = m.recevoir(&pdf_une_page()).await;
+    let (av, appels) = antivirus(Err(ErreurAntivirus::Indisponible));
+    let sup = m.superviseur(bac, av, 2).await;
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.reportees, bilan.quarantaines), (1, 0));
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Recue);
+    assert_eq!(m.tache(piece).await.0, "en_attente");
+    // Pas de nouvelle prise avant l'échéance (délai exponentiel de l'ADR 0022).
+    assert_eq!(sup.passer().await.unwrap().prises, 0);
+    m.horloge.avancer(time::Duration::minutes(2));
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.quarantaines, bilan.reportees), (1, 0));
+    assert_eq!(
+        m.etat(piece).await,
+        (
+            EtatTraitement::Quarantaine,
+            Some("indetermine".to_owned()),
+            1
+        )
+    );
+    assert_eq!(appels.load(Ordering::SeqCst), 2);
+}
+
+// --- Fichiers hostiles et replis manuels --------------------------------------------------------
+
+#[tokio::test]
+async fn un_fichier_refuse_par_le_bac_a_sable_n_atteint_pas_l_antivirus() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    // Un « PDF » tronqué et un exécutable stockés sous le type PDF (le dépôt les aurait refusés :
+    // ici la défense en profondeur est éprouvée).
+    for (contenu, code) in [
+        (pdf_une_page()[..60].to_vec(), None),
+        (
+            b"MZ\x90\0\x03\0\0\0\x04\0\0\0\xff\xff".to_vec(),
+            Some("type_non_admis"),
+        ),
+    ] {
+        let piece = m.recevoir(&contenu).await;
+        let (av, appels) = antivirus(Ok(Verdict::Sain));
+        let sup = m.superviseur(bac.clone(), av, 3).await;
+        let bilan = sup.passer().await.unwrap();
+        assert_eq!(bilan.manuelles, 1);
+        assert_eq!(
+            m.etat(piece).await,
+            (EtatTraitement::Manuelle, Some("bac_a_sable".to_owned()), 1)
+        );
+        let a = m.analyse(piece, 1).await.unwrap();
+        assert_eq!(a.bac_issue, "refuse");
+        if let Some(code) = code {
+            assert_eq!(a.code_erreur.as_deref(), Some(code));
+        }
+        assert_eq!(a.antivirus, None, "l'antivirus n'est pas interrogé");
+        assert_eq!(appels.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn un_objet_altere_ou_absent_range_la_piece_en_traitement_manuel() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let (av, appels) = antivirus(Ok(Verdict::Sain));
+    // Objet altéré : l'empreinte recalculée ne correspond plus (F3.1).
+    let altere = m.recevoir(&pdf_une_page()).await;
+    let cle: String = sqlx::query_scalar("SELECT cle_objet FROM piece WHERE id = $1")
+        .bind(altere)
+        .fetch_one(&m.admin)
+        .await
+        .unwrap();
+    assert_eq!(m.stockage.alterer(&cle, b"%PDF-1.7 autre contenu"), 1);
+    // Objet absent : après les tentatives permises (une seule ici).
+    let absent = m.recevoir(&pdf_une_page()).await;
+    let cle: String = sqlx::query_scalar("SELECT cle_objet FROM piece WHERE id = $1")
+        .bind(absent)
+        .fetch_one(&m.admin)
+        .await
+        .unwrap();
+    m.stockage.supprimer(&cle);
+    let sup = m.superviseur(bac, av, 1).await;
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!(bilan.manuelles, 2);
+    assert_eq!(
+        m.etat(altere).await,
+        (EtatTraitement::Manuelle, Some("empreinte".to_owned()), 1)
+    );
+    assert_eq!(
+        m.etat(absent).await,
+        (EtatTraitement::Manuelle, Some("stockage".to_owned()), 1)
+    );
+    assert!(m.analyse(altere, 1).await.is_none());
+    assert_eq!(appels.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn un_bac_a_sable_qui_ne_se_confine_plus_est_rejoue_puis_la_piece_passe_en_manuel() {
+    // Le faux worker se comporte comme le vrai tant que le drapeau existe (auto-test passé), puis
+    // sort 78 : c'est un noyau ou un hôte qui a changé après le démarrage.
+    let (Some(_), Some(_)) = (binaire_worker(), bac_reel().await) else {
+        return;
+    };
+    let drapeau = drapeau_bascule();
+    std::fs::write(&drapeau, b"").unwrap();
+    let bac = bac_script("bascule", 20_000);
+    let m = monde().await;
+    let piece = m.recevoir(&pdf_une_page()).await;
+    let (av, appels) = antivirus(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac, av, 2).await;
+    std::fs::remove_file(&drapeau).unwrap();
+
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.reportees, bilan.manuelles), (1, 0));
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Recue);
+    m.horloge.avancer(time::Duration::minutes(2));
+    let bilan = sup.passer().await.unwrap();
+    assert_eq!((bilan.reportees, bilan.manuelles), (0, 1));
+    assert_eq!(
+        m.etat(piece).await,
+        (EtatTraitement::Manuelle, Some("bac_a_sable".to_owned()), 1)
+    );
+    let a = m.analyse(piece, 1).await.unwrap();
+    assert_eq!(a.bac_issue, "echec");
+    assert_eq!(
+        appels.load(Ordering::SeqCst),
+        0,
+        "rien n'est analysé sans bac à sable"
+    );
+    // Reprise : un traitement manuel peut être relancé (tentative suivante), jamais deux à la fois.
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    assert!(
+        recevoir_piece(&mut tx, piece, time::OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !recevoir_piece(&mut tx, piece, time::OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+    );
+    tx.confirmer().await.unwrap();
+    assert_eq!(m.etat(piece).await, (EtatTraitement::Recue, None, 2));
+}
+
+// --- États, tâches, droits ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn les_transitions_suivent_l_adr_0039_en_rust_comme_en_base() {
+    let m = monde().await;
+    let piece = m.deposer(b"%PDF-1.7\n").await;
+    let maintenant = time::OffsetDateTime::now_utc();
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    // Le premier état est `recue` ; rien d'autre.
+    assert!(
+        ajouter_etat(&mut tx, piece, EtatTraitement::Analysee, None, maintenant)
+            .await
+            .is_err()
+    );
+    tx.annuler().await.unwrap();
+
+    // Le déclencheur refuse de lui-même ce que le Rust refuserait, même par du SQL direct.
+    let cas: [(&str, Option<&str>, i32, i32); 3] = [
+        ("analysee", None, 1, 1),
+        ("proposee", None, 1, 1),
+        ("recue", None, 2, 1),
+    ];
+    for (etat, code, rang, tentative) in cas {
+        let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+        let e = sqlx::query(
+            "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, \
+             etat, code, cree_le) VALUES ($1, $2, $3, $4, $5, $6, $7, now())",
+        )
+        .bind(m.cabinet.cabinet.uuid())
+        .bind(m.cabinet.dossier.uuid())
+        .bind(piece)
+        .bind(rang)
+        .bind(tentative)
+        .bind(etat)
+        .bind(code)
+        .execute(tx.connexion())
+        .await;
+        assert!(e.is_err(), "première ligne `{etat}` rang {rang} admise");
+        tx.annuler().await.unwrap();
+    }
+
+    // Chemin nominal jusqu'à `proposee`, puis plus aucune sortie.
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    for (etat, code) in [
+        (EtatTraitement::Recue, None),
+        (EtatTraitement::Analysee, None),
+        (EtatTraitement::Classee, None),
+        (EtatTraitement::Extraite, None),
+        (EtatTraitement::Proposee, None),
+    ] {
+        ajouter_etat(&mut tx, piece, etat, code, maintenant)
+            .await
+            .unwrap();
+    }
+    for vers in EtatTraitement::TOUS {
+        assert!(
+            ajouter_etat(&mut tx, piece, vers, Some("x"), maintenant)
+                .await
+                .is_err(),
+            "proposee vers {}",
+            vers.nom()
+        );
+    }
+    tx.confirmer().await.unwrap();
+    assert_eq!(m.etat(piece).await, (EtatTraitement::Proposee, None, 1));
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    assert!(!recevoir_piece(&mut tx, piece, maintenant).await.unwrap());
+    tx.annuler().await.unwrap();
+
+    // `manuelle` exige un code ; `manuelle` puis `recue` ouvre la tentative suivante.
+    let autre = m.deposer(b"%PDF-1.7\n").await;
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    ajouter_etat(&mut tx, autre, EtatTraitement::Recue, None, maintenant)
+        .await
+        .unwrap();
+    assert!(
+        ajouter_etat(&mut tx, autre, EtatTraitement::Manuelle, None, maintenant)
+            .await
+            .is_err()
+    );
+    tx.annuler().await.unwrap();
+    // Codes stables (ADR 0039 point 3, plus `stockage` et `empreinte` de l'amendement de la PR 4).
+    for (code, nom) in [
+        (CodeManuel::BacASable, "bac_a_sable"),
+        (CodeManuel::Antivirus, "antivirus"),
+        (CodeManuel::Stockage, "stockage"),
+        (CodeManuel::Empreinte, "empreinte"),
+    ] {
+        assert_eq!(code.nom(), nom);
+    }
+}
+
+#[tokio::test]
+async fn la_planification_est_unique_par_piece_et_la_tache_ne_porte_que_des_identifiants() {
+    let m = monde().await;
+    let piece = m.recevoir(b"%PDF-1.7\n").await;
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    assert!(
+        !planifier_analyse(&mut tx, piece).await.unwrap(),
+        "déjà planifiée"
+    );
+    tx.annuler().await.unwrap();
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM tache WHERE nature = 'analyse' AND objet = $1")
+            .bind(piece)
+            .fetch_one(&m.admin)
+            .await
+            .unwrap();
+    assert_eq!(n, 1);
+    let (sujet, cab, dos): (String, Uuid, Uuid) = sqlx::query_as(
+        "SELECT sujet, cabinet_cible, dossier_cible FROM tache WHERE nature = 'analyse' AND objet = $1",
+    )
+    .bind(piece)
+    .fetch_one(&m.admin)
+    .await
+    .unwrap();
+    assert_eq!(sujet, "piece");
+    assert_eq!(
+        (cab, dos),
+        (m.cabinet.cabinet.uuid(), m.cabinet.dossier.uuid())
+    );
+}
+
+#[tokio::test]
+async fn les_tables_sont_sous_rls_forcee_en_ajout_seul_pour_le_role_applicatif() {
+    let m = monde().await;
+    for table in ["traitement_piece", "analyse_piece"] {
+        let (rls, force): (bool, bool) = sqlx::query_as(
+            "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = $1",
+        )
+        .bind(table)
+        .fetch_one(&m.admin)
+        .await
+        .unwrap();
+        assert!(rls && force, "{table} : RLS activée et forcée");
+        for (droit, attendu) in [
+            ("SELECT", true),
+            ("INSERT", true),
+            ("UPDATE", false),
+            ("DELETE", false),
+            ("TRUNCATE", false),
+        ] {
+            let (a,): (bool,) =
+                sqlx::query_as("SELECT has_table_privilege('sigma_application', $1, $2)")
+                    .bind(table)
+                    .bind(droit)
+                    .fetch_one(&m.admin)
+                    .await
+                    .unwrap();
+            assert_eq!(a, attendu, "{table} {droit}");
+        }
+    }
+    // Aucune fonction SECURITY DEFINER dans les migrations de la PR.
+    let (n,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM pg_proc WHERE proname = 'traitement_piece_transition' AND prosecdef",
+    )
+    .fetch_one(&m.admin)
+    .await
+    .unwrap();
+    assert_eq!(n, 0);
+}
+
+// --- Isolation entre tenants ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn deux_cabinets_ne_voient_ni_ne_touchent_les_traitements_l_un_de_l_autre() {
+    let Some(bac) = bac_reel().await else { return };
+    let a = monde().await;
+    let env = env().await;
+    let b_cab = creer_cabinet(&env.admin, "Autre cabinet").await;
+    let b = Monde {
+        _garde: None,
+        cabinet: b_cab,
+        pool: a.pool.clone(),
+        admin: a.admin.clone(),
+        stockage: a.stockage.clone(),
+        horloge: a.horloge.clone(),
+    };
+    let piece_a = a.recevoir(&pdf_une_page()).await;
+    let piece_b = b.recevoir(&pdf_une_page()).await;
+    let (av, _) = antivirus(Ok(Verdict::Sain));
+    // Un seul superviseur traite les deux : chaque tâche s'exécute dans le contexte de SON dossier.
+    let sup = a.superviseur(bac, av, 3).await;
+    assert_eq!(sup.passer().await.unwrap().analysees, 2);
+
+    // Lecture : le contexte de B ne voit rien de A (et inversement), ni état ni analyse.
+    for (courant, autre, piece_autre) in [(&b, &a, piece_a), (&a, &b, piece_b)] {
+        let mut tx = ouvrir_transaction(&courant.pool, courant.contexte())
+            .await
+            .unwrap();
+        assert!(etat_courant(&mut tx, piece_autre).await.unwrap().is_none());
+        assert!(
+            lire_analyse(&mut tx, piece_autre, 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Écriture : ni dans l'autre cabinet, ni dans un autre dossier du même cabinet (WITH CHECK).
+        for (cab, dos) in [
+            (autre.cabinet.cabinet.uuid(), autre.cabinet.dossier.uuid()),
+            (
+                courant.cabinet.cabinet.uuid(),
+                courant.cabinet.autre_dossier.uuid(),
+            ),
+        ] {
+            let e = sqlx::query(
+                "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, \
+                 etat, cree_le) VALUES ($1, $2, $3, 1, 1, 'recue', now())",
+            )
+            .bind(cab)
+            .bind(dos)
+            .bind(piece_autre)
+            .execute(tx.connexion())
+            .await
+            .unwrap_err();
+            assert_eq!(code_sql(&e).as_deref(), Some("42501"));
+            tx = ouvrir_transaction(&courant.pool, courant.contexte())
+                .await
+                .unwrap();
+        }
+        // Le rôle applicatif ne modifie ni ne supprime (ajout seul).
+        for sql in [
+            "UPDATE traitement_piece SET etat = 'recue'",
+            "DELETE FROM traitement_piece",
+            "UPDATE analyse_piece SET pages = 1",
+            "DELETE FROM analyse_piece",
+        ] {
+            let e = sqlx::query(sql).execute(tx.connexion()).await.unwrap_err();
+            assert_eq!(code_sql(&e).as_deref(), Some("42501"), "{sql}");
+            tx = ouvrir_transaction(&courant.pool, courant.contexte())
+                .await
+                .unwrap();
+        }
+        tx.annuler().await.unwrap();
+    }
+    // Chaque chaîne d'audit ne porte que ses propres entrées (acteur système, dossier du tenant).
+    for (m, piece) in [(&a, piece_a), (&b, piece_b)] {
+        let audit = m.audit().await;
+        let propres = audit.iter().filter(|c| c.contains("AnalyserPiece")).count();
+        assert_eq!(propres, 1);
+        assert!(
+            audit
+                .iter()
+                .all(|c| !c.contains(&piece.to_string()) || c.contains("AnalyserPiece"))
+        );
+    }
+    assert!(
+        a.audit()
+            .await
+            .iter()
+            .all(|c| !c.contains(&piece_b.to_string()))
+    );
+    assert!(
+        b.audit()
+            .await
+            .iter()
+            .all(|c| !c.contains(&piece_a.to_string()))
+    );
+}
+
+// --- Dépôt par la route ----------------------------------------------------------------------------
+
+async fn deposer_par_la_route(analyse_active: bool, octets: &[u8]) -> (Monde, String) {
+    let m = monde().await;
+    let env = env().await;
+    let etat = Application::new(
+        env.application.clone(),
+        env.lecture_audit.clone(),
+        Arc::new(Autorisation::charger().unwrap()),
+        Arc::new(AuthentificationTest::default()),
+        ReglagesServeur::new(ORIGINE.to_owned()),
+    );
+    let pieces = Pieces::new(Arc::new(m.stockage.clone()), ReglagesPieces::default());
+    if analyse_active {
+        pieces.activer_analyse();
+    }
+    etat.brancher_pieces(pieces).unwrap();
+    let chemin = format!(
+        "/api/cabinets/{}/dossiers/{}/pieces",
+        m.cabinet.cabinet, m.cabinet.dossier
+    );
+    let requete = Request::post(chemin)
+        .header("origin", ORIGINE)
+        .header("sec-fetch-site", "same-origin")
+        .header("x-sigma-csrf", "1")
+        .header("content-type", "application/octet-stream")
+        .header(EN_TETE_UTILISATEUR, m.cabinet.collaborateur.to_string())
+        .body(Body::from(octets.to_vec()))
+        .unwrap();
+    let r = appeler(&routeur(&etat), requete).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let id = r.json()["id"].as_str().unwrap().to_owned();
+    (m, id)
+}
+
+#[tokio::test]
+async fn le_depot_ne_planifie_l_analyse_que_si_le_pipeline_a_demarre() {
+    for (active, octets) in [
+        (false, pdf_une_page()),
+        (true, pdf_une_page()),
+        (true, png_de_controle()),
+        (true, b"\xFF\xD8\xFF\xE0\0\x10JFIF\0".to_vec()),
+    ] {
+        let (m, id) = deposer_par_la_route(active, &octets).await;
+        let id: Uuid = id.parse().unwrap();
+        let (taches,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM tache WHERE nature = 'analyse' AND objet = $1")
+                .bind(id)
+                .fetch_one(&m.admin)
+                .await
+                .unwrap();
+        let (etats,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM traitement_piece WHERE piece_id = $1")
+                .bind(id)
+                .fetch_one(&m.admin)
+                .await
+                .unwrap();
+        let (source,): (Option<String>,) = sqlx::query_as("SELECT source FROM piece WHERE id = $1")
+            .bind(id)
+            .fetch_one(&m.admin)
+            .await
+            .unwrap();
+        assert_eq!(source.as_deref(), Some("cabinet"));
+        assert_eq!(
+            (taches, etats),
+            if active { (1, 1) } else { (0, 0) },
+            "pipeline actif : {active}"
+        );
+    }
+}
+
+#[test]
+fn les_bornes_de_test_sont_valides() {
+    limites().valider().unwrap();
+}

@@ -107,6 +107,10 @@ pub struct Configuration {
     /// Application automatique du lettrage par événements
     /// ([`crate::serveur::routes::lettrage::evenements::configurer`]).
     pub lettrage_evenements: crate::serveur::routes::lettrage::evenements::ReglagesEvenements,
+    // Voie L4, traitement des pièces (PR 4).
+    /// Analyse des pièces par le bac à sable ([`crate::superviseur::config`]) ; `None` : pipeline
+    /// désactivé, dépôt de L2 inchangé.
+    pub analyse: Option<crate::superviseur::config::ConfigurationAnalyse>,
 }
 
 impl Configuration {
@@ -148,6 +152,12 @@ impl Configuration {
         //
         // Voie L3, alertes (PR 15 de L3).
         let alertes = crate::alertes::configurer(&env)?;
+        // Voie L4, traitement des pièces (PR 4) : bornes du bac à sable, jamais de défaut.
+        let analyse = crate::superviseur::config::configurer(
+            &env,
+            u64::try_from(pieces.reglages.taille_max)
+                .map_err(|_| ErreurConfiguration::Invalide("SIGMA_PIECES_TAILLE_MAX"))?,
+        )?;
         let mut lettrage_evenements =
             crate::serveur::routes::lettrage::evenements::configurer(&env)?;
         lettrage_evenements.calcul = reglages.lettrage;
@@ -160,6 +170,7 @@ impl Configuration {
             pieces,
             alertes,
             lettrage_evenements,
+            analyse,
         })
     }
 }

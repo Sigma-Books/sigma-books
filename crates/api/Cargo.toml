@@ -33,6 +33,11 @@ fiscal = { path = "../fiscal" }
 # Relevés CSV (L3-22, ADR 0034 §4 et §6) : profil, reconnaissance du type texte, analyse (aperçu).
 # Crate du dépôt, analyseur pur ; aucune dépendance externe de plus.
 formats = { path = "../formats" }
+# Protocole du bac à sable (messages, tubes, limites, codes d'erreur ; L4 PR 4, ADR 0035) : le
+# superviseur lance le worker et valide son message. **Sans** la fonctionnalité `moteur` : ni
+# rastériseur, ni décodeur d'image, ni confinement dans le binaire `api` (le code qui lit un
+# fichier non fiable ne s'exécute que dans le processus confiné).
+worker-documents = { path = "../worker-documents", default-features = false }
 aes-gcm.workspace = true
 argon2.workspace = true
 axum.workspace = true
@@ -58,7 +63,7 @@ sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
