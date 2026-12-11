@@ -112,6 +112,19 @@ jobs:
         env:
           SQLX_OFFLINE: "true"
           SIGMA_TEST_ADMIN_URL: postgres://postgres@localhost:5432/sigma_books
+      # L4 PR 4, AJOUT SEUL (autorisation du mainteneur du 2026-12-11 : modification de
+      # `.github/workflows/` en ajout seul, jamais un contrôle affaibli). Les essais du superviseur
+      # qui lancent le vrai worker confiné se sautent sans confinement ; ici ils sont REJOUÉS avec
+      # `SIGMA_BAC_A_SABLE_EXIGE=1` : un worker introuvable ou un noyau qui refuse le confinement les
+      # fait échouer au lieu de les sauter. Aucun contrôle existant n'est modifié.
+      - name: Essais du superviseur du bac à sable (confinement exigé, jamais sauté)
+        run: |
+          export SIGMA_TEST_APPLICATION_URL="postgres://sigma_application:${SIGMA_MDP_APPLICATION}@localhost:5432/sigma_books"
+          cargo test -p api --all-features --locked --test superviseur --test superviseur_bac
+        env:
+          SQLX_OFFLINE: "true"
+          SIGMA_TEST_ADMIN_URL: postgres://postgres@localhost:5432/sigma_books
+          SIGMA_BAC_A_SABLE_EXIGE: "1"
       # Tests des pièces contre un vrai stockage S3 avec verrouillage d'objet (ADR 0015). Silo est
       # lancé par `docker run` et non comme service du job : `server /data` est une commande de
       # démarrage, que `services:` ne permet pas de fournir (seules `options` du conteneur le
