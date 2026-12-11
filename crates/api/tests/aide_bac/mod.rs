@@ -141,6 +141,9 @@ pub fn script(nom: &str) -> PathBuf {
             std::fs::set_permissions(&chemin, std::fs::Permissions::from_mode(0o755))
                 .expect("droits");
         }
+        // Un autre fil a pu lancer un processus pendant l'écriture : il en garde un instant le
+        // descripteur ouvert (« Text file busy » à l'exécution). On lui laisse le temps d'exécuter.
+        std::thread::sleep(std::time::Duration::from_millis(200));
         dossier
     });
     dossier.join(nom)
@@ -196,4 +199,22 @@ pub fn pdf_une_page() -> Vec<u8> {
         .as_bytes(),
     );
     o
+}
+
+/// Traite `fichier` avec le bac à sable d'un faux worker, en réessayant quelques fois si le
+/// lancement échoue (« Text file busy » : un autre fil a lancé un processus pendant l'écriture du
+/// script). Le chemin de production, lui, ne réessaie pas : l'échec de lancement y est une issue.
+pub async fn traiter_script(
+    bac: &BacASable,
+    fichier: &[u8],
+) -> Result<api::superviseur::bac_a_sable::Traitement, ErreurBac> {
+    let mut essai = bac.traiter(fichier).await;
+    for _ in 0..10 {
+        if !matches!(essai, Err(ErreurBac::Lancement)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        essai = bac.traiter(fichier).await;
+    }
+    essai
 }

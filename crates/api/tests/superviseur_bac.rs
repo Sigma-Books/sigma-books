@@ -18,7 +18,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aide_bac::{bac_reel, bac_script, binaire_sonde, binaire_worker, exige, limites, pdf_une_page};
+use aide_bac::{
+    bac_reel, bac_script, binaire_sonde, binaire_worker, exige, limites, pdf_une_page,
+    traiter_script,
+};
 use api::superviseur::antivirus::{Antivirus, ErreurAntivirus, Verdict};
 use api::superviseur::bac_a_sable::{BacASable, ErreurBac, Issue, commande, png_de_controle};
 use api::superviseur::{RefusDemarrage, Reglages, demarrer};
@@ -39,7 +42,7 @@ fn echec(issue: &Issue) -> Option<CodeErreur> {
 async fn un_worker_qui_sort_78_est_un_bac_a_sable_indisponible_jamais_un_fichier_refuse() {
     let bac = bac_script("confinement_refuse", 5_000);
     assert_eq!(
-        bac.traiter(&png_de_controle()).await.unwrap_err(),
+        traiter_script(&bac, &png_de_controle()).await.unwrap_err(),
         ErreurBac::ConfinementIndisponible
     );
     // L'auto-test échoue de même : le pipeline ne démarre pas.
@@ -68,7 +71,7 @@ async fn un_binaire_absent_ou_non_executable_est_un_lancement_impossible() {
 async fn le_delai_reel_tue_le_processus() {
     let bac = bac_script("lent", 1_000);
     let debut = Instant::now();
-    let t = bac.traiter(&png_de_controle()).await.unwrap();
+    let t = traiter_script(&bac, &png_de_controle()).await.unwrap();
     assert_eq!(echec(&t.issue), Some(CodeErreur::DelaiDepasse));
     assert!(
         debut.elapsed() < Duration::from_secs(10),
@@ -79,14 +82,13 @@ async fn le_delai_reel_tue_le_processus() {
 #[tokio::test]
 async fn un_signal_est_une_memoire_depassee() {
     let bac = bac_script("signal", 5_000);
-    let t = bac.traiter(&png_de_controle()).await.unwrap();
+    let t = traiter_script(&bac, &png_de_controle()).await.unwrap();
     assert_eq!(echec(&t.issue), Some(CodeErreur::MemoireDepassee));
 }
 
 #[tokio::test]
 async fn un_code_de_sortie_inattendu_est_une_erreur_interne() {
-    let t = bac_script("code_3", 5_000)
-        .traiter(&png_de_controle())
+    let t = traiter_script(&bac_script("code_3", 5_000), &png_de_controle())
         .await
         .unwrap();
     assert_eq!(echec(&t.issue), Some(CodeErreur::ErreurInterne));
@@ -95,8 +97,7 @@ async fn un_code_de_sortie_inattendu_est_une_erreur_interne() {
 #[tokio::test]
 async fn une_sortie_vide_ou_incoherente_est_refusee_sans_etre_decodee() {
     for nom in ["sortie_vide", "sortie_incoherente"] {
-        let t = bac_script(nom, 5_000)
-            .traiter(&png_de_controle())
+        let t = traiter_script(&bac_script(nom, 5_000), &png_de_controle())
             .await
             .unwrap();
         let code = echec(&t.issue).unwrap_or_else(|| panic!("{nom} : {:?}", t.issue));
@@ -113,8 +114,7 @@ async fn une_sortie_vide_ou_incoherente_est_refusee_sans_etre_decodee() {
 #[tokio::test]
 async fn une_sortie_sans_fin_est_bornee_et_le_processus_tue() {
     let debut = Instant::now();
-    let t = bac_script("sortie_infinie", 15_000)
-        .traiter(&png_de_controle())
+    let t = traiter_script(&bac_script("sortie_infinie", 15_000), &png_de_controle())
         .await
         .unwrap();
     assert_eq!(echec(&t.issue), Some(CodeErreur::SortieTropGrande));
@@ -140,9 +140,7 @@ async fn le_worker_est_lance_sans_environnement_en_racine_sans_descripteur_herit
     // SIGMA_*, AWS_*), aucun descripteur hérité autre que les tubes, `/dev/null` et le script. Tout autre code
     // serait une `Issue::Echec(ErreurInterne)`. Le processus de test, lui, a un environnement.
     assert!(std::env::var_os("PATH").is_some());
-    let r = bac_script("conditions", 5_000)
-        .traiter(&png_de_controle())
-        .await;
+    let r = traiter_script(&bac_script("conditions", 5_000), &png_de_controle()).await;
     assert_eq!(
         r.unwrap_err(),
         ErreurBac::ConfinementIndisponible,
@@ -332,7 +330,7 @@ async fn un_noyau_qui_refuse_landlock_donne_un_bac_a_sable_indisponible_sans_lec
     }
     let bac = bac_script("sans_landlock", 15_000);
     assert_eq!(
-        bac.traiter(&pdf_une_page()).await.unwrap_err(),
+        traiter_script(&bac, &pdf_une_page()).await.unwrap_err(),
         ErreurBac::ConfinementIndisponible
     );
 }
