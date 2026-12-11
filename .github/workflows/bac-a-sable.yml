@@ -1,0 +1,57 @@
+# Essai du confinement du bac à sable du worker de documents (lot L4, PR 3b ; ADR 0035 point 2).
+# Fichier AJOUTÉ avec l'autorisation du mainteneur du 2026-12-11 (plan L4, point B5) : il
+# n'affaiblit, ne remplace et ne rend facultatif aucun contrôle existant.
+name: Bac à sable
+
+on:
+  pull_request:
+    paths:
+      - "crates/worker-documents/**"
+      - ".github/workflows/bac-a-sable.yml"
+  merge_group:
+  push:
+    branches: [main]
+    paths:
+      - "crates/worker-documents/**"
+      - ".github/workflows/bac-a-sable.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mesure:
+    name: bac-a-sable-mesure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Capacités de confinement de l'exécuteur
+        run: |
+          set +e
+          echo "== noyau et système"; uname -r; . /etc/os-release; echo "$PRETTY_NAME"; nproc; free -m | head -2
+          echo "== LSM"; cat /sys/kernel/security/lsm; echo
+          echo "== sysctl"; sysctl kernel.unprivileged_userns_clone kernel.apparmor_restrict_unprivileged_userns user.max_user_namespaces kernel.yama.ptrace_scope 2>&1
+          echo "== utilisateur"; id; sudo -n true && echo "sudo sans mot de passe : oui" || echo "sudo : non"
+          echo "== espaces de noms utilisateur sans privilège"
+          unshare --user true && echo "unshare --user : OK" || echo "unshare --user : REFUSÉ"
+          unshare --user --map-root-user --net true && echo "unshare -Urn : OK" || echo "unshare -Urn : REFUSÉ"
+          echo "== landlock (version d'ABI)"
+          python3 - <<'PY'
+          import ctypes, os
+          libc = ctypes.CDLL(None, use_errno=True)
+          r = libc.syscall(444, None, 0, 1)
+          print("ABI", r if r >= 0 else "indisponible (%s)" % os.strerror(ctypes.get_errno()))
+          PY
+          echo "== seccomp"; grep -i seccomp /proc/self/status
+          echo "== cgroups"; stat -fc %T /sys/fs/cgroup; cat /proc/self/cgroup; ls -ld /sys/fs/cgroup; cat /sys/fs/cgroup/cgroup.controllers 2>&1
+          echo "== paquets disponibles"; apt-cache policy nsjail bubblewrap 2>&1 | grep -E "^[a-z]|Candidat|Candidate"
+          which bwrap nsjail runsc docker 2>&1
+          echo "== bubblewrap sans privilège (déjà installé ?)"
+          bwrap --unshare-all --ro-bind / / true && echo "bwrap : OK" || echo "bwrap : REFUSÉ"
+          echo "== après levée de la restriction AppArmor (sudo sysctl)"
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>&1
+          unshare --user --map-root-user --net true && echo "unshare -Urn : OK" || echo "unshare -Urn : REFUSÉ"
+          bwrap --unshare-all --ro-bind / / true && echo "bwrap : OK" || echo "bwrap : REFUSÉ"
