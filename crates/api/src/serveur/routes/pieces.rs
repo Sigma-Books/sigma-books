@@ -24,7 +24,7 @@ use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, R
 use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
-use crate::base::traitement::recevoir_piece;
+use crate::base::traitement::{EtatTraitement, etat_courant, recevoir_piece};
 use crate::parametres_fiscaux::{ParametresDuDossier, lire_propres};
 use crate::pieces::base::{
     IssueEcart, NouvellePiece, Piece, ecarter_piece, inserer_piece, lire_piece, lister_pieces,
@@ -711,6 +711,17 @@ async fn telecharger(
 ) -> Result<Resultat, ErreurApi> {
     parametres(requete.parametres, &[])?;
     let piece = piece_du_chemin(tx, requete).await?;
+    // Une pièce en quarantaine (antivirus : infectée ou sans verdict fiable) n'est jamais servie,
+    // pas même à son déposant (ADR 0035 point 5). Lecture sous RLS, avant tout accès à l'objet.
+    if etat_courant(tx, piece.id)
+        .await?
+        .is_some_and(|e| e.etat == EtatTraitement::Quarantaine)
+    {
+        return Err(ErreurApi::Conflit {
+            motif: MotifConflit::PieceEnQuarantaine,
+            nombre: None,
+        });
+    }
     Ok(match relire(dossier, requete, &piece).await? {
         Ok(octets) => Resultat {
             reponse: piece_jointe(&piece, octets),

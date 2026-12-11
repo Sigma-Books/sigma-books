@@ -40,7 +40,7 @@ const DELAI_CONNEXION: Duration = Duration::from_secs(10);
 /// Délai d'un échange complet (20 Mio sur un réseau local ou d'hébergement).
 const DELAI_ECHANGE: Duration = Duration::from_secs(120);
 /// Taille maximale d'une réponse de configuration du compartiment.
-const TAILLE_REPONSE_CONFIGURATION: usize = 64 * 1024;
+pub(super) const TAILLE_REPONSE_CONFIGURATION: usize = 64 * 1024;
 
 /// Accès au compartiment : point d'accès, nom, région, style d'URL, identifiants.
 #[derive(Clone, PartialEq, Eq)]
@@ -353,10 +353,10 @@ impl Stockage for StockageS3 {
 }
 
 /// Réponse lue d'un échange.
-struct Reponse {
-    statut: StatusCode,
+pub(super) struct Reponse {
+    pub(super) statut: StatusCode,
     entetes: HeaderMap,
-    corps: Vec<u8>,
+    pub(super) corps: Vec<u8>,
 }
 
 /// Arrête la tâche qui pilote la connexion quand l'échange se termine ou est abandonné.
@@ -370,7 +370,7 @@ impl Drop for Pilote {
 
 /// Un échange HTTP/1.1 avec le service, dans le délai [`DELAI_ECHANGE`] ; corps de la
 /// réponse lu dans la limite `taille_max` (au-delà : [`ErreurStockage::TropGrand`]).
-async fn echanger(
+pub(super) async fn echanger(
     methode: Method,
     url: &Url,
     entetes: &[(&str, String)],

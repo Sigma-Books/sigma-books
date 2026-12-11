@@ -893,13 +893,37 @@ impl TransactionTravailleur {
             .collect())
     }
 
-    /// Prend au plus `limite` analyses de pièce échues (nature `analyse`, ADR 0039), comme
+    /// Prend au plus `limite` analyses de pièces échues (nature `analyse`), comme
     /// [`Self::prendre_surveillances`] : bail, jeton de prise, `SKIP LOCKED`.
     ///
     /// # Errors
-    /// Erreur de PostgreSQL ou ligne incohérente.
+    /// Erreur de PostgreSQL.
     pub async fn prendre_analyses(
         &mut self,
+        maintenant: OffsetDateTime,
+        bail: time::Duration,
+        limite: i64,
+    ) -> Result<Vec<AnalysePrise>, ErreurBase> {
+        self.prendre_pieces("analyse", maintenant, bail, limite)
+            .await
+    }
+
+    /// Prend au plus `limite` purges de dérivés échues (nature `purge`) : même mécanique.
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL.
+    pub async fn prendre_purges(
+        &mut self,
+        maintenant: OffsetDateTime,
+        bail: time::Duration,
+        limite: i64,
+    ) -> Result<Vec<AnalysePrise>, ErreurBase> {
+        self.prendre_pieces("purge", maintenant, bail, limite).await
+    }
+
+    async fn prendre_pieces(
+        &mut self,
+        nature: &str,
         maintenant: OffsetDateTime,
         bail: time::Duration,
         limite: i64,
@@ -909,7 +933,7 @@ impl TransactionTravailleur {
         let lignes = sqlx::query!(
             "WITH choisies AS MATERIALIZED ( \
                  SELECT id FROM tache \
-                 WHERE nature = 'analyse' \
+                 WHERE nature = $5 \
                    AND ((etat = 'en_attente' AND prochaine_tentative <= GREATEST($1::timestamptz, now())) \
                         OR (etat = 'en_cours' AND reserve_jusqua <= $1)) \
                  ORDER BY prochaine_tentative, id LIMIT $3 FOR UPDATE SKIP LOCKED) \
@@ -922,6 +946,7 @@ impl TransactionTravailleur {
             jusqua,
             limite,
             prise,
+            nature,
         )
         .fetch_all(self.connexion())
         .await?;
@@ -1335,7 +1360,7 @@ impl TransactionTravailleur {
     pub async fn purger(&mut self, avant: OffsetDateTime) -> Result<u64, ErreurBase> {
         Ok(sqlx::query!(
             "DELETE FROM tache WHERE nature IN ('horodatage', 'courriel', 'notification', \
-                                                'surveillance', 'lettrage', 'analyse') \
+                                                'surveillance', 'lettrage', 'analyse', 'purge') \
                                  AND etat = 'terminee' AND termine_le < $1",
             avant,
         )

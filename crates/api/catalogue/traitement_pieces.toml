@@ -6,6 +6,12 @@
 # ordinaires, sous la politique exacte « cabinet ET dossier du contexte » (USING et WITH CHECK),
 # sans SECURITY DEFINER. Seule la liste `ajout_seul` s'applique (vérifiée par le test : ni UPDATE
 # ni DELETE pour le rôle applicatif).
+#
+# `derive_piece` (migration 0609) n'est pas en ajout seul au sens du test, comme `piece` : le rôle
+# applicatif n'y a l'UPDATE que de la colonne `purgee_le`, jamais DELETE ; le déclencheur
+# `derive_piece_purge_definitive` (fonction ordinaire, sans SECURITY DEFINER, EXECUTE retiré à
+# PUBLIC) rend toutes les autres colonnes immuables et la purge définitive, quel que soit le rôle
+# (`tests/superviseur.rs::les_derives_sont_sous_rls_forcee_et_seule_la_purge_est_modifiable`).
 
 [[ajout_seul]]
 nom = "traitement_piece"
