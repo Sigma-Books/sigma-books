@@ -24,6 +24,7 @@ fuzz_target!(|octets: &[u8]| {
         taille_sortie: 1 << 20,
         delai_ms: 1_000,
         memoire_octets: 1 << 28,
+        resolution_dpi: 150,
     };
     let type_reel = detecter(fichier);
     if let Some(t) = type_reel.filter(|t| t.est_image())

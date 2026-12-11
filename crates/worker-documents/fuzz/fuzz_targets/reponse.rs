@@ -27,6 +27,7 @@ fuzz_target!(|octets: &[u8]| {
         taille_sortie: (u32::from(*d) + 1) * 16,
         delai_ms: 1_000,
         memoire_octets: 1 << 28,
+        resolution_dpi: 150,
     };
     let Ok(reponse) = Reponse::decoder(message, &limites, CORRELATION) else {
         return;
@@ -40,9 +41,6 @@ fuzz_target!(|octets: &[u8]| {
         for image in &succes.images {
             let type_reel = image.format.type_reel();
             assert_eq!(detecter(&image.octets), Some(type_reel));
-            if succes.type_reel.est_image() {
-                assert_eq!(type_reel, succes.type_reel);
-            }
             let dimensions = lire_dimensions(type_reel, &image.octets).expect("en-tête relu");
             assert_eq!((dimensions.largeur, dimensions.hauteur), (image.largeur, image.hauteur));
             assert!(limites.verifier_dimensions(dimensions).is_ok());

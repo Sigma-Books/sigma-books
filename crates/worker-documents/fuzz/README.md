@@ -1,6 +1,6 @@
 # Fuzzing de `worker-documents`
 
-Les trois cibles attaquent ce que le superviseur et le bac à sable lisent d'octets non fiables
+Les quatre cibles attaquent ce que le superviseur et le bac à sable lisent d'octets non fiables
 (menaces F4.1, F4.2, F4.4, F4.5, F4.8 ; ADR 0035) :
 
 - Cible `type_reel` : détection du type réel et lecture des en-têtes PNG et JPEG sur des octets
@@ -10,6 +10,7 @@ Les trois cibles attaquent ce que le superviseur et le bac à sable lisent d'oct
   les bornes : pages, dimensions, taille de sortie ; corrélation attendue 7). Aucune panique ;
   un message accepté respecte toutes les bornes, ses images ont la signature et les dimensions
   annoncées, et il se réécrit à l'identique (format canonique).
+- Cible `rasterisation` : rasterisation (`hayro`, `png`, `zune-jpeg`) sur des octets quelconques, sans le confinement du processus (la cible fuzze le code), avec des bornes petites (4 pages, 256 × 256, 20 000 pixels) ; un succès respecte les bornes et se valide par le décodeur du superviseur.
 - Cible `requete` : la requête lue sur le tube (en-tête puis fichier). Aucune panique, la
   mémoire ne suit pas la taille annoncée ; une requête acceptée se réécrit à l'identique.
 
@@ -17,16 +18,17 @@ Les trois cibles attaquent ce que le superviseur et le bac à sable lisent d'oct
 rustup toolchain install nightly --profile minimal
 cargo install cargo-fuzz --locked
 cd crates/worker-documents
-for c in type_reel reponse requete; do mkdir -p fuzz/corpus/$c; done
+for c in type_reel reponse requete rasterisation; do mkdir -p fuzz/corpus/$c; done
 cargo +nightly fuzz run type_reel fuzz/corpus/type_reel fuzz/seeds/type_reel -- -max_total_time=600
 cargo +nightly fuzz run reponse fuzz/corpus/reponse fuzz/seeds/reponse -- -max_total_time=600
 cargo +nightly fuzz run requete fuzz/corpus/requete fuzz/seeds/requete -- -max_total_time=600
+cargo +nightly fuzz run rasterisation fuzz/corpus/rasterisation fuzz/seeds/rasterisation -- -max_total_time=600
 ```
 
 Les semences `fuzz/seeds/` sont **synthétiques** : en-têtes PNG et JPEG minimaux fabriqués,
 quelques octets de PDF inventés, messages valides et invalides construits à la main (aucun
 document réel, aucun fichier de test d'antivirus). Elles portent leurs octets de bornes en tête
-(deux pour `type_reel`, quatre pour `reponse`), puis le fichier ou le message.
+(deux pour `type_reel`, quatre pour `reponse`, aucun pour `rasterisation` : le fichier seul ; `requete` : en-tête de 66 octets, version 2), puis le fichier ou le message.
 
 `fuzz/Cargo.lock` est **versionné** (comme pour `crates/formats/fuzz`) : le régénérer à partir de
 celui du workspace après un changement des dépendances du crate :
