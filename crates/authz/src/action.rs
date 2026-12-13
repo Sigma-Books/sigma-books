@@ -153,13 +153,13 @@ actions! {
     ExporterIntegrite => Dossier,
     /// Reprise de données (§20) : L8, aucune politique.
     ReprendreDonnees => Dossier,
-    /// Activer une règle apprise (§20) : L4, aucune politique.
+    /// Activer une règle apprise (§20) : administrateur, valideur (`roles/ia.cedar`).
     ActiverRegleApprise => Dossier,
     /// Liquider la TVA (§20) : L5, aucune politique.
     LiquiderTva => Dossier,
     /// Travaux de fin d'exercice (§20) : L6, aucune politique.
     TravauxFinExercice => Dossier,
-    /// Répondre aux demandes (§20, portail client) : L4, aucune politique.
+    /// Répondre aux demandes (§20, portail client) : client (`roles/portail.cedar`).
     RepondreDemande => Dossier,
 
     // ---------------------------------------------------------------------
@@ -239,6 +239,40 @@ actions! {
     FigerRapprochement => Dossier,
     /// Reconnaître un prélèvement ou une taxe et en proposer le brouillon (comme la saisie).
     ProposerPrelevement => Dossier,
+
+    // ---------------------------------------------------------------------
+    // Domaine « IA » (`schema/ia.cedarschema`, lot L4 ; ADR 0037 point 6, plan C14). Les deux
+    // actions de l'acteur IA (`AgentIA`) sont à part : [`crate::ActionIa`].
+    // ---------------------------------------------------------------------
+    /// Activer ou désactiver l'IA d'un dossier (administrateur).
+    ParametrerIaDossier => Dossier,
+    /// Voir le coût de l'IA (administrateur).
+    ConsulterCoutIa => Dossier,
+    /// Gérer l'adresse de dépôt par courriel du dossier (administrateur).
+    GererAdresseDepot => Dossier,
+    /// Inviter un client au portail (administrateur ; ré-authentification).
+    InviterClient => Cabinet,
+    /// Affecter un client à un dossier (administrateur ; ré-authentification).
+    AffecterClient => Dossier,
+    /// Retraiter une pièce (administrateur, valideur, collaborateur).
+    RetraiterPiece => Dossier,
+    /// Confirmer ou refuser un doublon ou une fusion proposés (comme la ligne précédente).
+    DecideDoublon => Dossier,
+    /// Rejeter une proposition de l'IA (comme la ligne précédente).
+    RejeterProposition => Dossier,
+    /// Créer une demande au client (comme la ligne précédente).
+    CreerDemandeClient => Dossier,
+
+    // ---------------------------------------------------------------------
+    // Domaine « portail » (`schema/portail.cedarschema`, lot L4 ; ADR 0037 point 6, ADR 0042) :
+    // actions du client, avec `DeposerPiece` et `RepondreDemande`.
+    // ---------------------------------------------------------------------
+    /// Déposer un fichier de relevé ou de données depuis le portail (client).
+    DeposerFichierDonnees => Dossier,
+    /// Lire ses pièces envoyées et leur suivi (client).
+    ConsulterSesPieces => Dossier,
+    /// Consulter les indicateurs du portail, si le cabinet les active (client).
+    ConsulterIndicateursPortail => Dossier,
 }
 
 /// Type de ressource d'une action de l'utilisateur sur lui-même.

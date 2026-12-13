@@ -102,6 +102,10 @@ identifiant!(
     /// Identifiant public d'une session (ADR 0012).
     IdSession
 );
+identifiant!(
+    /// Identifiant de l'utilisateur technique de l'acteur IA (ADR 0037 point 4).
+    IdAgentIa
+);
 
 /// Rôle par défaut du §20. Pas de rôle dérivé en L2 (Q5.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

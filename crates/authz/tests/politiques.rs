@@ -12,7 +12,7 @@ use authz::{
     AccesDossier, Action, Appartenance, Autorisation, Cabinet, Contexte, DUREE_FRAICHEUR, Decision,
     Dossier, EcritureBrouillon, EcritureValidee, Entites, ErreurIdentifiant, IdAccesDossier,
     IdAppartenance, IdCabinet, IdDossier, IdEcriture, IdUtilisateur, Ressource, Role, Session,
-    TypeRessource,
+    TypeRessource, Verdict,
 };
 use proptest::prelude::*;
 use time::OffsetDateTime;
@@ -69,8 +69,8 @@ const MATRICE_L2: &[(Action, [bool; 5])] = &[
         Action::CreerVersionParametresFiscaux,
         [OUI, NON, NON, NON, NON],
     ),
-    // « Déposer des pièces » (client : portail, L4)
-    (Action::DeposerPiece, [OUI, OUI, OUI, NON, NON]),
+    // « Déposer des pièces » (client : « ses dossiers », portail L4, `roles/portail.cedar`)
+    (Action::DeposerPiece, [OUI, OUI, OUI, NON, OUI]),
     // Libération de la quarantaine (L4, PR 4c) : administrateur seul, hors table §20
     (Action::LibererQuarantaine, [OUI, NON, NON, NON, NON]),
     // « Saisir, corriger dans le brouillard »
@@ -107,10 +107,12 @@ const MATRICE_L2: &[(Action, [bool; 5])] = &[
     // client (L4). Lettrer : lot L3, voir `MATRICE_LETTRAGE`.
     (Action::GererFacturation, [NON, NON, NON, NON, NON]),
     (Action::ReprendreDonnees, [NON, NON, NON, NON, NON]),
-    (Action::ActiverRegleApprise, [NON, NON, NON, NON, NON]),
     (Action::LiquiderTva, [NON, NON, NON, NON, NON]),
     (Action::TravauxFinExercice, [NON, NON, NON, NON, NON]),
-    (Action::RepondreDemande, [NON, NON, NON, NON, NON]),
+    // Lot L4 : « Activer une règle apprise » (administrateur, valideur) et « Répondre aux
+    // demandes » (client) ont leur politique depuis la PR 5 (ADR 0037 point 6).
+    (Action::ActiverRegleApprise, [OUI, OUI, NON, NON, NON]),
+    (Action::RepondreDemande, [NON, NON, NON, NON, OUI]),
 ];
 
 // Lot L3 : une matrice par domaine (voie de travail), pour que deux voies n'éditent pas les
@@ -177,12 +179,45 @@ const MATRICE_TRESORERIE: &[(Action, [bool; 5])] = &[
     (Action::FigerRapprochement, [OUI, OUI, NON, NON, NON]),
 ];
 
+/// Domaines « IA » et « portail » (lot L4, ADR 0037 point 6, plan C14 ; spec §20 amendée par #316
+/// pour le client). Les lignes du cabinet sont des propositions du plan, à faire amender.
+const MATRICE_L4: &[(Action, [bool; 5])] = &[
+    // Interrupteur du dossier, coût, adresse de dépôt, accès des clients : administrateur.
+    (Action::ParametrerIaDossier, [OUI, NON, NON, NON, NON]),
+    (Action::ConsulterCoutIa, [OUI, NON, NON, NON, NON]),
+    (Action::GererAdresseDepot, [OUI, NON, NON, NON, NON]),
+    (Action::InviterClient, [OUI, NON, NON, NON, NON]),
+    (Action::AffecterClient, [OUI, NON, NON, NON, NON]),
+    // Traiter les propositions : comme « Saisir, corriger dans le brouillard ».
+    (Action::RetraiterPiece, [OUI, OUI, OUI, NON, NON]),
+    (Action::DecideDoublon, [OUI, OUI, OUI, NON, NON]),
+    (Action::RejeterProposition, [OUI, OUI, OUI, NON, NON]),
+    (Action::CreerDemandeClient, [OUI, OUI, OUI, NON, NON]),
+    // Portail : le client seul (spec §20 amendée).
+    (Action::DeposerFichierDonnees, [NON, NON, NON, NON, OUI]),
+    (Action::ConsulterSesPieces, [NON, NON, NON, NON, OUI]),
+    (
+        Action::ConsulterIndicateursPortail,
+        [NON, NON, NON, NON, OUI],
+    ),
+];
+
 /// Les matrices de tous les domaines.
 const MATRICES: &[&[(Action, [bool; 5])]] = &[
     MATRICE_L2,
     MATRICE_TIERS,
     MATRICE_LETTRAGE,
     MATRICE_TRESORERIE,
+    MATRICE_L4,
+];
+
+/// Les cinq actions du client sur le portail : les seules qu'il obtient (spec §20 amendée).
+const ACTIONS_CLIENT: &[Action] = &[
+    Action::DeposerPiece,
+    Action::RepondreDemande,
+    Action::DeposerFichierDonnees,
+    Action::ConsulterSesPieces,
+    Action::ConsulterIndicateursPortail,
 ];
 
 /// Actions du lot L3 : celles des matrices de ses domaines.
@@ -216,6 +251,9 @@ const SENSIBLES: &[Action] = &[
     Action::FusionnerTiers,
     Action::RompreFusionTiers,
     Action::AnonymiserTiers,
+    // Lot L4 (ADR 0037 point 6) : inviter ou affecter un client change des droits.
+    Action::InviterClient,
+    Action::AffecterClient,
 ];
 
 // ---------------------------------------------------------------------------
@@ -415,8 +453,13 @@ impl Cas {
 
     /// Décision sur la ressource de `action` dans le dossier A1.
     fn decider(self, action: Action) -> Decision {
+        self.verdict(action).decision
+    }
+
+    /// Décision et politiques déterminantes.
+    fn verdict(self, action: Action) -> Verdict {
         let (entites, contexte) = self.entites_et_contexte();
-        AUTORISATION.decider(
+        AUTORISATION.verdict(
             &self.principal(),
             action,
             ressource(action, "A"),
@@ -1279,7 +1322,7 @@ fn les_autres_actions_n_exigent_pas_de_session_fraiche() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn le_client_n_obtient_aucune_action() {
+fn le_client_n_obtient_que_les_cinq_actions_du_portail_sur_ses_dossiers() {
     for action in Action::TOUTES {
         for (affecte, delegation, separation) in [
             (true, true, false),
@@ -1292,8 +1335,31 @@ fn le_client_n_obtient_aucune_action() {
                 separation,
                 ..Cas::nominal(Role::Client)
             };
-            assert_eq!(cas.decider(*action), Decision::Refuse, "{action:?}");
+            // Sur un dossier qui ne lui est pas affecté, rien, pas même le portail.
+            let attendu = affecte && ACTIONS_CLIENT.contains(action);
+            assert_eq!(cas.decider(*action), decision(attendu), "{action:?}");
         }
+    }
+}
+
+/// Le `forbid` du client est une liste blanche : tout le comptable lui est interdit par une
+/// interdiction (et non par simple défaut), dont toute action ajoutée plus tard.
+#[test]
+fn le_client_se_voit_interdire_le_comptable_par_une_interdiction() {
+    for action in Action::TOUTES
+        .iter()
+        .filter(|a| !ACTIONS_CLIENT.contains(a))
+    {
+        let verdict = Cas::nominal(Role::Client).verdict(*action);
+        assert_eq!(verdict.decision, Decision::Refuse, "{action:?}");
+        assert!(
+            verdict
+                .politiques
+                .iter()
+                .any(|p| p == "adr0042-client-aucun-droit-comptable"),
+            "{action:?} : {:?}",
+            verdict.politiques
+        );
     }
 }
 

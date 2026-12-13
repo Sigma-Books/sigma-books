@@ -1,0 +1,53 @@
+// Schéma Cedar de Sigma Books, domaine « IA » (lot L4, ADR 0037) : l'acteur IA, ses deux actions
+// et les actions des rôles du cabinet sur l'IA. Politiques : `agent_ia.cedar` (acteur IA) et
+// `roles/ia.cedar` (rôles du cabinet).
+//
+// Fragment du schéma (`crates/authz/politiques/schema/`) : les fragments forment un seul schéma,
+// composé au chargement (`authz::SCHEMA`) ; un type peut citer ceux d'un autre fragment.
+//
+// L'acteur IA est un principal **distinct** de l'appartenance et de l'utilisateur : l'utilisateur
+// technique de l'IA (ADR 0037 point 4) n'a aucune appartenance, il agit pour la tâche d'un
+// dossier. Il n'a que deux actions, toutes deux sur le dossier de la tâche (règle absolue 6) ;
+// aucune autre action du schéma ne l'admet (contrôlé au chargement, `crates/authz/src/ia.rs`).
+
+namespace Sigma {
+  // L'acteur IA : une seule entité par instance (l'utilisateur technique `ia`), sans attribut.
+  entity AgentIA;
+
+  // Contexte d'une décision de l'acteur IA : le cabinet de la tâche de la file, lu par `api` sur
+  // la tâche (jamais sur une donnée extraite d'un document). Le dossier ciblé doit en descendre.
+  type ContexteIA = {
+    cabinet: Cabinet,
+  };
+
+  // Lecture seule de l'historique validé du tiers, du plan des comptes, des tiers et de leurs
+  // coordonnées bancaires, des journaux, des paramètres, des pièces (métadonnées) et des
+  // règles (ADR 0037 point 2). Une décision par tâche, avant toute lecture.
+  action LireContexteImputation appliesTo { principal: AgentIA, resource: Dossier, context: ContexteIA };
+  // Seule action d'écriture de l'IA : brouillon et lignes, données dérivées, propositions,
+  // coûts (ADR 0037 point 1), toutes sans effet comptable avant la validation humaine.
+  action ProposerAuBrouillard appliesTo { principal: AgentIA, resource: Dossier, context: ContexteIA };
+
+  // ---------------------------------------------------------------------
+  // Actions des rôles du cabinet sur l'IA (spec §20, lignes à amender : ADR 0037 point 6, C14)
+  // ---------------------------------------------------------------------
+
+  // Activer ou désactiver l'IA d'un dossier (interrupteur du dossier, B'9).
+  action ParametrerIaDossier appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  // Voir le coût de l'IA (spec §8.10).
+  action ConsulterCoutIa appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  // Gérer l'adresse de dépôt par courriel du dossier (ADR 0042).
+  action GererAdresseDepot appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  // Inviter un client au portail (changement de droits : ré-authentification).
+  action InviterClient appliesTo { principal: Appartenance, resource: Cabinet, context: Contexte };
+  // Affecter un client à un dossier (changement de droits : ré-authentification).
+  action AffecterClient appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  // Retraiter une pièce.
+  action RetraiterPiece appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  // Confirmer ou refuser un doublon ou une fusion proposés.
+  action DecideDoublon appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  // Rejeter une proposition de l'IA.
+  action RejeterProposition appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  // Créer une demande au client (lignes « à justifier »).
+  action CreerDemandeClient appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+}
