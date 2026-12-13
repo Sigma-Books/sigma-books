@@ -360,7 +360,6 @@ impl RegistreProtection {
     pub fn applicable(&self, pays: &str, jour: Date) -> Option<&ProtectionDonnees> {
         self.versions
             .iter()
-            .filter(|v| v.pays == pays && v.date_effet <= jour)
-            .next_back()
+            .rfind(|v| v.pays == pays && v.date_effet <= jour)
     }
 }

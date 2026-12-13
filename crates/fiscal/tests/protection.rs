@@ -2,6 +2,7 @@
 //! pays factice ZZ, refus des données mal sourcées, sélection par date, immuabilité.
 #![allow(clippy::unwrap_used)]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
@@ -143,10 +144,12 @@ fn les_versions_publiees_sont_figees_et_embarquees() {
                 v.file_name().unwrap().to_string_lossy()
             );
             let octets = fs::read(v.join("protection-donnees.toml")).unwrap();
-            let empreinte: String = Sha256::digest(&octets)
+            let empreinte = Sha256::digest(&octets)
                 .iter()
-                .map(|o| format!("{o:02x}"))
-                .collect();
+                .fold(String::new(), |mut t, o| {
+                    write!(t, "{o:02x}").unwrap();
+                    t
+                });
             assert!(
                 figees
                     .lines()
