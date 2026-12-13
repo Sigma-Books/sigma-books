@@ -753,6 +753,7 @@ Politiques Cedar, refus par défaut. Rôles par défaut (un cabinet peut créer 
 | Déposer ou importer un relevé, arrêter la caisse, pointer ou rompre un pointage, proposer un prélèvement | ✅ | ✅ | ✅ | ❌ | ❌ |
 | Figer un état de rapprochement | ✅ | ✅ | ❌ | ❌ | ❌ |
 | Fusionner des tiers, rompre une fusion, anonymiser un tiers (ré-authentification) | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Libérer une pièce mise en quarantaine par l'antivirus (ré-authentification ; la pièce devient téléchargeable, jamais lue par l'IA) | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Activer une règle apprise | ✅ | ✅ | ❌ | ❌ | ❌ |
 | Liquider la TVA, verrouiller une période | ✅ | ✅ | ❌ | ❌ | ❌ |
 | Déverrouiller une période | ✅ | ❌ | ❌ | ❌ | ❌ |
@@ -775,7 +776,7 @@ Séparation des tâches paramétrable : interdire qu'un utilisateur valide une �
 ## 21. Exigences de sécurité produit
 
 Le détail est dans les Fondations (§3). Exigences visibles côté produit :
-- Passkeys ou TOTP obligatoires pour tous les rôles cabinet ; ré-authentification pour validation par lot, clôture, déverrouillage, export complet, modification des droits, fusion de tiers, rupture de fusion et anonymisation d'un tiers.
+- Passkeys ou TOTP obligatoires pour tous les rôles cabinet ; ré-authentification pour validation par lot, clôture, déverrouillage, export complet, modification des droits, fusion de tiers, rupture de fusion, anonymisation d'un tiers et libération d'une pièce mise en quarantaine.
 - Journal d'audit consultable (qui, quoi, quand, avant/après), exportable, chaîné.
 - Écran Intégrité (§6.4).
 - Sessions actives visibles et révocables par l'utilisateur et l'administrateur.
