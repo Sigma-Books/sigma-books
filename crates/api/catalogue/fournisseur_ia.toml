@@ -1,0 +1,20 @@
+# Catalogue « fournisseur sortant » (ADR 0036, 0039 ; L4 PR 7) : listes du test de catalogue
+# (ADR 0011 ; crates/api/tests/catalogue.rs). Un fichier par module ; chaque entrée est justifiée ;
+# toute modification passe par la revue de l'équipe core.
+#
+# Aucune exception de politique ni SECURITY DEFINER : `appel_ia` et `parametre_ia_dossier` sont des
+# tables de dossier ordinaires (cabinet ET dossier du contexte, USING et WITH CHECK) ;
+# `consommation_ia_cabinet` est une table de cabinet (cabinet du contexte). Les droits de `sigma_ia`
+# sont dans `acteur_ia.toml`.
+#
+# `consommation_ia_cabinet` est un état dérivé (régime « D ») : le rôle applicatif n'a que SELECT ;
+# seul `sigma_ia` met à jour ses colonnes de somme, jamais DELETE.
+
+[[ajout_seul]]
+nom = "appel_ia"
+justification = """
+Réservation puis résultat de chaque appel au modèle (ADR 0039 point 4) : INSERT et SELECT seuls pour \
+les rôles applicatif et `sigma_ia`. Une ligne n'est jamais modifiée ni supprimée ; le déclencheur \
+`appel_ia_resultat` (fonction ordinaire, sans SECURITY DEFINER) impose qu'un résultat solde une \
+réservation de la même pièce, étape, tentative, fournisseur et modèle. Aucun contenu : jetons, durée, \
+issue (code stable), coût."""

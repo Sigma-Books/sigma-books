@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n              COALESCE(SUM(a.cout) FILTER (WHERE a.mois = $3\n                  AND (a.genre = 'resultat' OR NOT EXISTS (\n                      SELECT 1 FROM appel_ia r WHERE r.cabinet_id = a.cabinet_id\n                      AND r.dossier_id = a.dossier_id AND r.reservation_id = a.id))), 0)::text\n                  AS \"cout_dossier!\",\n              COUNT(DISTINCT a.piece_id) FILTER (WHERE a.mois = $3) AS \"pieces_dossier!\",\n              COALESCE(SUM(a.cout) FILTER (WHERE a.piece_id = $4\n                  AND (a.genre = 'resultat' OR NOT EXISTS (\n                      SELECT 1 FROM appel_ia r WHERE r.cabinet_id = a.cabinet_id\n                      AND r.dossier_id = a.dossier_id AND r.reservation_id = a.id))), 0)::text\n                  AS \"cout_piece!\",\n              COUNT(*) FILTER (WHERE a.piece_id = $4 AND a.genre = 'reservation')\n                  AS \"appels_piece!\",\n              COALESCE(BOOL_OR(a.piece_id = $4 AND a.mois = $3), false) AS \"piece_comptee!\"\n           FROM appel_ia a WHERE a.cabinet_id = $1 AND a.dossier_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cout_dossier!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "pieces_dossier!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "cout_piece!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "appels_piece!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "piece_comptee!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Date",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "fe980cfb04d34cf565044639470f061777b93cc757491e0527a4acd0fdc0dcd3"
+}

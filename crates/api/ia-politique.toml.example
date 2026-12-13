@@ -1,0 +1,62 @@
+# Exemple de fichier de déclarations de l'IA (SIGMA_IA_POLITIQUE) : valeurs INVENTÉES, à adapter.
+# Rien n'est autorisé par défaut : tout ce qui n'est pas listé ici est refusé (ADR 0036 point 2).
+# Aucune clé d'API dans ce fichier : elle vient de SIGMA_IA_CLE_<NOM> (secret d'exécution).
+# Le pays « ZZ » et les hôtes « .example » sont fictifs.
+
+[[fournisseur]]
+nom = "modele_ouvert"                    # nom logique (a-z, 0-9, _)
+protocole = "chat_completions"           # famille de protocole (un adaptateur par famille)
+modele = "modele_ouvert_v1"              # nom logique du modèle (écrit dans appel_ia)
+modele_distant = "identifiant-chez-le-fournisseur"
+authentification = "porteur"             # "porteur" (clé SIGMA_IA_CLE_MODELE_OUVERT) ou "aucune" (mode instance seulement)
+etapes = ["classification", "extraction", "imputation"]
+classes = ["images_piece", "champs_extraits", "contexte_imputation"]
+
+[fournisseur.engagements]                # DÉCLARATIONS vérifiées par un humain avant la première pièce réelle
+aucune_retention = true
+aucun_entrainement = true
+sous_traitants = []
+reference_contrat = "contrat-exemple-001"
+
+[fournisseur.tarif]                      # dans la devise d'instance ; jetons_par_page_max = majorant déclaré
+entree_par_million = "1.50"
+sortie_par_million = "6.00"
+jetons_par_page_max = 1600
+
+[[fournisseur.region]]                   # où le traitement a lieu ; hôte EXACT, https toujours
+nom = "interne"
+pays = "ZZ"
+mode = "instance"                        # modèle sous le contrôle de l'exploitant : adresses privées admises pour CET hôte
+hote = "modele.interne.example"
+port = 8443
+chemin = "/v1/chat/completions"
+
+[[fournisseur.region]]
+nom = "etranger"
+pays = "ZY"
+mode = "tiers"
+hote = "api.fournisseur.example"
+chemin = "/v1/chat/completions"
+
+# Triplets (fournisseur, région, étapes) autorisés, par pays de dossier.
+[[autorisation]]
+pays_dossier = "ZZ"
+fournisseur = "modele_ouvert"
+region = "interne"
+etapes = ["classification", "extraction", "imputation"]
+
+[[autorisation]]
+pays_dossier = "ZZ"
+fournisseur = "modele_ouvert"
+region = "etranger"
+etapes = ["imputation"]
+
+# Attestation de formalités (hors territoire) : l'exploitant DÉCLARE les avoir accomplies ; le code
+# n'en vérifie rien. Sans attestation, la région « etranger » reste refusée pour les dossiers ZZ.
+[[attestation]]
+pays_dossier = "ZZ"
+fournisseur = "modele_ouvert"
+region = "etranger"
+reference = "recepisse-exemple-2026-001"
+date = "2026-01-15"
+declarant = "Exploitant exemple"

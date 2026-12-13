@@ -9,6 +9,8 @@
 //! - [`pieces`] : pièces justificatives, stockage objet WORM compatible S3 (ADR 0015) ;
 //! - [`superviseur`] : bac à sable des pièces (processus confiné, antivirus, états de traitement ;
 //!   ADR 0035, 0039) ;
+//! - [`ia`] : fournisseur de modèle sortant (HTTPS, liste blanche, politique de localisation,
+//!   plafonds, coût ; ADR 0036, 0039) ;
 //! - [`serveur`] : serveur HTTP, pipeline authentification → contexte → Cedar → transaction →
 //!   cas d'usage, en-têtes, anti-CSRF, erreurs uniformes, journaux en liste blanche, limites.
 
@@ -21,6 +23,7 @@ pub mod courriel;
 pub mod envoi;
 pub mod facteurs;
 pub mod horodatage;
+pub mod ia;
 pub mod instance;
 pub mod parametres_fiscaux;
 pub mod pieces;
