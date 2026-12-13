@@ -613,3 +613,48 @@ fn les_erreurs_ne_portent_aucun_contenu() {
     assert!(!format!("{e} {e:?}").contains(secret));
     assert_eq!(e.code_repli(), "schema");
 }
+
+#[test]
+fn un_tableau_n_est_jamais_lu_comme_un_objet() {
+    // `serde` lirait `[1]` comme `{"version": 1}` : la sortie doit être UN objet, à tous les niveaux.
+    let l = limites();
+    assert_eq!(
+        valider_classification(br#"[1,"facture_achat","lisible"]"#, &l),
+        Err(ErreurSortie::HorsSchema)
+    );
+    assert_eq!(
+        valider_imputation(b"[1]", &l, &candidats()),
+        Err(ErreurSortie::HorsSchema)
+    );
+    assert_eq!(
+        valider_imputation(br#"[1,"AC",[],"j",[]]"#, &l, &candidats()),
+        Err(ErreurSortie::HorsSchema)
+    );
+    let essai = |v: &Value| extraire(v, TypeDocument::FactureAchat);
+    assert_eq!(
+        valider_extraction(
+            br#"[1,"facture_achat"]"#,
+            TypeDocument::FactureAchat,
+            &l,
+            &contexte()
+        ),
+        Err(ErreurSortie::HorsSchema)
+    );
+    // Sous-structure en tableau : partie, ligne, tva, tableau dans un tableau.
+    let mut v = facture();
+    v["emetteur"] = json!(["Société Exemple", "ID-0001"]);
+    assert_eq!(essai(&v), Err(ErreurSortie::HorsSchema));
+    let mut v = facture();
+    v["lignes"] = json!([["Fournitures", "2"]]);
+    assert_eq!(essai(&v), Err(ErreurSortie::HorsSchema));
+    let mut v = facture();
+    v["tva"] = json!([[{"taux": "20"}]]);
+    assert_eq!(essai(&v), Err(ErreurSortie::HorsSchema));
+    let mut v = facture();
+    v["total_ttc"] = json!(["120.60"]);
+    assert_eq!(essai(&v), Err(ErreurSortie::HorsSchema));
+    // Clé de liste avec un objet : refusé aussi.
+    let mut v = facture();
+    v["lignes"] = json!({"designation": "x"});
+    assert_eq!(essai(&v), Err(ErreurSortie::HorsSchema));
+}

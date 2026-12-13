@@ -49,6 +49,31 @@ proptest! {
         }
     }
 
+    /// Une sortie qui n'est pas un objet (tableau, nombre, texte…) est toujours refusée : `serde`
+    /// lirait sinon un tableau comme une structure (défaut trouvé par la CI de la PR 6a).
+    #[test]
+    fn une_sortie_qui_n_est_pas_un_objet_est_toujours_refusee(
+        elements in proptest::collection::vec(
+            prop_oneof![
+                any::<u32>().prop_map(|n| json!(n)),
+                "[ -~]{0,8}".prop_map(|t| json!(t)),
+                Just(json!(null)),
+                Just(json!([])),
+                Just(json!({})),
+            ],
+            0..6,
+        )
+    ) {
+        let tableau = Value::Array(elements).to_string();
+        let l = limites();
+        prop_assert!(valider_classification(tableau.as_bytes(), &l).is_err());
+        prop_assert!(valider_imputation(tableau.as_bytes(), &l, &candidats()).is_err());
+        for t in [TypeDocument::FactureAchat, TypeDocument::Recu, TypeDocument::ReleveBancaire,
+                  TypeDocument::AvisVirement] {
+            prop_assert!(valider_extraction(tableau.as_bytes(), t, &l, &contexte()).is_err());
+        }
+    }
+
     /// Des structures JSON imbriquées arbitrairement ne font jamais paniquer ; au-delà de la
     /// borne de profondeur elles sont refusées avant l'analyse.
     #[test]

@@ -1,5 +1,5 @@
 //! Validateurs de sortie du modèle sur des octets quelconques (menace F5.2, ADR 0038 point 2) :
-//! aucune panique, aucun dépassement de pile ; une sortie acceptée respecte toutes les bornes
+//! aucune panique, aucun dépassement de pile ; une sortie acceptée est un objet JSON et respecte toutes les bornes
 //! reçues, ses comptes, journaux et étiquettes sont des candidats, ses textes sont conformes.
 //!
 //! Entrée : le premier octet choisit le validateur (type de document ou imputation), les trois
@@ -18,6 +18,11 @@ use libfuzzer_sys::fuzz_target;
 
 fn conforme(texte: &str, max: usize) -> bool {
     texte.chars().count() <= max && !texte.chars().any(char::is_control)
+}
+
+/// Une sortie acceptée est UN objet JSON (jamais un tableau lu comme une structure).
+fn est_un_objet(sortie: &[u8]) -> bool {
+    sortie.iter().find(|o| !o.is_ascii_whitespace()) == Some(&b'{')
 }
 
 fuzz_target!(|octets: &[u8]| {
@@ -65,13 +70,13 @@ fuzz_target!(|octets: &[u8]| {
     match *choix % 8 {
         0 => {
             if let Ok(s) = valider_classification(sortie, &limites) {
-                assert!(sortie.len() <= limites.taille_max_octets);
+                assert!(sortie.len() <= limites.taille_max_octets && est_un_objet(sortie));
                 assert_eq!(s.valeur().version, 1);
             }
         }
         1 => {
             if let Ok(s) = valider_imputation(sortie, &limites, &candidats) {
-                assert!(sortie.len() <= limites.taille_max_octets);
+                assert!(sortie.len() <= limites.taille_max_octets && est_un_objet(sortie));
                 let i = s.valeur();
                 assert!(i.lignes.len() <= limites.lignes_max);
                 assert!(i.alertes.len() <= limites.alertes_max);
@@ -97,7 +102,7 @@ fuzz_target!(|octets: &[u8]| {
         n => {
             let attendu = types[usize::from(n - 2)];
             if let Ok(s) = valider_extraction(sortie, attendu, &limites, &contexte) {
-                assert!(sortie.len() <= limites.taille_max_octets);
+                assert!(sortie.len() <= limites.taille_max_octets && est_un_objet(sortie));
                 match s.valeur() {
                     Extraction::Facture(f) => {
                         assert!(f.lignes.len() <= limites.lignes_max);

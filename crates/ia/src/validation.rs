@@ -110,24 +110,54 @@ fn contient_champ_confiance(valeur: &Value) -> bool {
     }
 }
 
-/// Lecture stricte. L'erreur de `serde_json` peut citer la valeur fautive : elle est
-/// **réduite à une catégorie** ici et jamais conservée.
-fn lire<T: DeserializeOwned>(octets: &[u8]) -> Result<T, ErreurSortie> {
-    match serde_json::from_slice::<T>(octets) {
-        Ok(v) => Ok(v),
-        Err(e) => {
-            let categorie = e.classify();
-            // Distingue l'échec « confiance déclarée » (IA5) pour les métriques. La profondeur
-            // est déjà bornée, donc l'analyse en `Value` aussi.
-            if serde_json::from_slice::<Value>(octets).is_ok_and(|v| contient_champ_confiance(&v)) {
-                return Err(ErreurSortie::ChampConfiance);
+/// Clés dont la valeur est une **liste** dans les schémas de sortie. Toute autre clé reçoit un
+/// objet, un texte ou `null`, jamais un tableau.
+const CLES_LISTES: &[&str] = &[
+    "lignes",
+    "tva",
+    "retenues",
+    "coordonnees_bancaires",
+    "mouvements",
+    "alertes",
+];
+
+/// Forme admise : **objets** à tous les niveaux d'objet, un tableau seulement comme valeur d'une
+/// clé de liste, jamais un tableau dans un tableau.
+///
+/// Sans ce contrôle, la dérivation `Deserialize` de `serde` accepte aussi un **tableau** à la
+/// place d'une structure (`[1]` lu comme `{"version": 1}`, champs suivants par défaut) : une
+/// sortie qui n'est pas « un seul objet » passerait la validation. Défaut trouvé par le test de
+/// propriétés `imbrication_arbitraire` (CI de la PR 6a).
+fn forme_admise(valeur: &Value) -> bool {
+    match valeur {
+        Value::Object(objet) => objet.iter().all(|(cle, v)| match v {
+            Value::Array(elements) => {
+                CLES_LISTES.contains(&cle.as_str()) && elements.iter().all(forme_admise)
             }
-            Err(match categorie {
-                Category::Data => ErreurSortie::HorsSchema,
-                Category::Syntax | Category::Eof | Category::Io => ErreurSortie::JsonInvalide,
-            })
-        }
+            autre => forme_admise(autre),
+        }),
+        Value::Array(_) => false,
+        _ => true,
     }
+}
+
+/// Lecture stricte d'**un seul objet**. L'erreur de `serde_json` peut citer la valeur fautive :
+/// elle est **réduite à une catégorie** ici et jamais conservée.
+fn lire<T: DeserializeOwned>(octets: &[u8]) -> Result<T, ErreurSortie> {
+    // Première lecture en `Value` (profondeur déjà bornée) : syntaxe, confiance déclarée (IA5,
+    // distinguée pour les métriques), puis forme. La seconde lecture, typée, détecte les clés en
+    // double (`Value` garderait la dernière) et applique le schéma.
+    let valeur = serde_json::from_slice::<Value>(octets).map_err(|_| ErreurSortie::JsonInvalide)?;
+    if contient_champ_confiance(&valeur) {
+        return Err(ErreurSortie::ChampConfiance);
+    }
+    if !valeur.is_object() || !forme_admise(&valeur) {
+        return Err(ErreurSortie::HorsSchema);
+    }
+    serde_json::from_slice::<T>(octets).map_err(|e| match e.classify() {
+        Category::Data => ErreurSortie::HorsSchema,
+        Category::Syntax | Category::Eof | Category::Io => ErreurSortie::JsonInvalide,
+    })
 }
 
 fn est_bidirectionnel(c: char) -> bool {
