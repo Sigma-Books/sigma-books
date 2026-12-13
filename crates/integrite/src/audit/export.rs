@@ -1,5 +1,5 @@
 //! Export d'audit d'une portée (ADR 0014, « Rôles et lecture » ; `docs/integrite/audit-v1.md`
-//! §5) : les entrées dans l'ordre de la chaîne, chacune suivie de son empreinte, puis la tête,
+//! §5 et `audit-v2.md` §4) : les entrées dans l'ordre de la chaîne, chacune suivie de son empreinte, puis la tête,
 //! le nombre d'entrées et une **annexe non chaînée** qui associe chaque UUID d'acteur à son nom
 //! au moment de l'export.
 //!
@@ -14,39 +14,48 @@ use crate::chaine::Empreinte;
 use crate::export::{ErreurExport, ErreurLecture, FIN_EXPORT, LIGNE_MAX, lire_nombre};
 
 use super::chaine::{RapportAudit, Verificateur};
-use super::entree::{self, Acteur, ENTREE_MAX, EntreeAudit, Portee, Texte, Uuid};
+use super::entree::{self, Acteur, ENTREE_MAX, EntreeAudit, Portee, Texte, Uuid, VersionAudit};
 
-/// Première ligne d'un export d'audit.
+/// Première ligne d'un export d'audit qui ne contient que des entrées v1.
 pub const ENTETE_EXPORT_AUDIT: &str = "sigma-books export-audit v1";
+/// Première ligne d'un export d'audit qui contient au moins une entrée v2 (acteur IA). Un
+/// vérificateur antérieur à l'audit v2 échoue explicitement sur cet en-tête (ADR 0037 point 3).
+pub const ENTETE_EXPORT_AUDIT_V2: &str = "sigma-books export-audit v2";
+/// Début commun des en-têtes d'export d'audit : le vérificateur reconnaît un export d'audit à ce
+/// préfixe, puis juge la version (une version inconnue est refusée avec un message qui le dit).
+pub const PREFIXE_ENTETE_EXPORT_AUDIT: &str = "sigma-books export-audit v";
 /// Début de l'annexe des acteurs.
 pub const ANNEXE: &str = "annexe-acteurs";
 /// Fin de l'annexe des acteurs.
 pub const FIN_ANNEXE: &str = "fin-annexe";
 
 /// Écrit un export d'audit, entrée par entrée.
+///
+/// L'en-tête dépend du contenu (v1 tant qu'aucune entrée n'est au format v2, v2 dès qu'il y en a
+/// une) : le corps de l'export est donc tenu en mémoire jusqu'à [`Self::terminer`], qui écrit
+/// alors l'en-tête, le corps, la tête, le nombre et l'annexe.
 pub struct EcrivainExportAudit<W: Write> {
     sortie: W,
     portee: Portee,
+    corps: Vec<u8>,
     nombre: u64,
+    version: VersionAudit,
     acteurs: BTreeSet<Uuid>,
 }
 
 impl<W: Write> EcrivainExportAudit<W> {
-    /// Écrit l'en-tête de l'export de la chaîne de `portee`.
+    /// Prépare l'export de la chaîne de `portee`.
     ///
     /// # Errors
-    /// Erreur d'écriture.
-    pub fn nouveau(portee: Portee, mut sortie: W) -> io::Result<Self> {
-        writeln!(sortie, "{ENTETE_EXPORT_AUDIT}")?;
-        writeln!(sortie, "portee={}", portee.nom())?;
-        writeln!(sortie, "cabinet={}", portee.cabinet())?;
-        if let Some(dossier) = portee.dossier() {
-            writeln!(sortie, "dossier={dossier}")?;
-        }
+    /// Aucune aujourd'hui : l'écriture a lieu à [`Self::terminer`] (la signature reste celle de
+    /// l'écriture immédiate de l'en-tête, en v1).
+    pub fn nouveau(portee: Portee, sortie: W) -> io::Result<Self> {
         Ok(Self {
             sortie,
             portee,
+            corps: Vec::new(),
             nombre: 0,
+            version: VersionAudit::V1,
             acteurs: BTreeSet::new(),
         })
     }
@@ -66,13 +75,21 @@ impl<W: Write> EcrivainExportAudit<W> {
                 "entrée d'une autre portée",
             ));
         }
-        if let Acteur::Utilisateur { id, .. } = entree.evenement().acteur() {
+        if let Acteur::Utilisateur { id, .. } | Acteur::Ia { id, .. } = entree.evenement().acteur()
+        {
             self.acteurs.insert(*id);
         }
-        self.sortie.write_all(contenu.as_bytes())?;
-        writeln!(self.sortie, "empreinte={empreinte}")?;
+        self.version = self.version.max(entree.version());
+        self.corps.extend_from_slice(contenu.as_bytes());
+        writeln!(self.corps, "empreinte={empreinte}")?;
         self.nombre += 1;
         Ok(())
+    }
+
+    /// Version de l'export tel qu'il serait écrit : v2 dès qu'une entrée v2 a été ajoutée.
+    #[must_use]
+    pub fn version(&self) -> VersionAudit {
+        self.version
     }
 
     /// UUID des acteurs des entrées écrites, dans l'ordre : ceux dont l'annexe donne le nom.
@@ -91,6 +108,20 @@ impl<W: Write> EcrivainExportAudit<W> {
         tete: &Empreinte,
         noms: &BTreeMap<Uuid, Texte>,
     ) -> io::Result<(W, u64)> {
+        writeln!(
+            self.sortie,
+            "{}",
+            match self.version {
+                VersionAudit::V1 => ENTETE_EXPORT_AUDIT,
+                VersionAudit::V2 => ENTETE_EXPORT_AUDIT_V2,
+            }
+        )?;
+        writeln!(self.sortie, "portee={}", self.portee.nom())?;
+        writeln!(self.sortie, "cabinet={}", self.portee.cabinet())?;
+        if let Some(dossier) = self.portee.dossier() {
+            writeln!(self.sortie, "dossier={dossier}")?;
+        }
+        self.sortie.write_all(&self.corps)?;
         writeln!(self.sortie, "tete={tete}")?;
         writeln!(self.sortie, "nombre={}", self.nombre)?;
         writeln!(self.sortie, "{ANNEXE}")?;
@@ -188,9 +219,16 @@ pub fn verifier_export_audit<R: BufRead>(
         ligne: 0,
         tampon: Vec::with_capacity(LIGNE_MAX + 1),
     };
-    if l.requise()? != ENTETE_EXPORT_AUDIT {
-        return Err(l.erreur(ErreurExport::Attendu(ENTETE_EXPORT_AUDIT)));
-    }
+    let entete = l.requise()?;
+    let version = match entete.as_str() {
+        ENTETE_EXPORT_AUDIT => VersionAudit::V1,
+        ENTETE_EXPORT_AUDIT_V2 => VersionAudit::V2,
+        // Un export d'audit d'une version future : refusé avec un message qui le dit.
+        autre if autre.starts_with(PREFIXE_ENTETE_EXPORT_AUDIT) => {
+            return Err(l.erreur(ErreurExport::VersionExportAuditInconnue));
+        }
+        _ => return Err(l.erreur(ErreurExport::Attendu(ENTETE_EXPORT_AUDIT))),
+    };
     let dossier = match l.valeur("portee")?.as_str() {
         "cabinet" => false,
         "dossier" => true,
@@ -211,6 +249,7 @@ pub fn verifier_export_audit<R: BufRead>(
     };
     let mut verificateur = Verificateur::nouveau(portee);
     let mut acteurs = BTreeSet::new();
+    let mut entrees_v2 = false;
     let (tete, nombre) = loop {
         let premiere = l.requise()?;
         if let Some(tete) = premiere.strip_prefix("tete=") {
@@ -221,8 +260,14 @@ pub fn verifier_export_audit<R: BufRead>(
                 lire_nombre(&nombre).ok_or_else(|| l.erreur(ErreurExport::NombreInvalide))?;
             break (tete, nombre);
         }
-        if premiere != entree::ENTETE {
-            return Err(l.erreur(ErreurExport::Attendu("audit v1 » ou « tete=")));
+        // Le marqueur de chaque entrée dit sa version ; l'en-tête de l'export doit être v2 si et
+        // seulement si une entrée l'est (contrôlé après la lecture).
+        match premiere.as_str() {
+            entree::ENTETE => {}
+            entree::ENTETE_V2 => entrees_v2 = true,
+            _ => {
+                return Err(l.erreur(ErreurExport::Attendu("audit v1 », « audit v2 » ou « tete=")));
+            }
         }
         let mut contenu = premiere;
         contenu.push('\n');
@@ -241,11 +286,14 @@ pub fn verifier_export_audit<R: BufRead>(
         let empreinte =
             Empreinte::parse(&empreinte).map_err(|_| l.erreur(ErreurExport::EmpreinteInvalide))?;
         if let Some(lue) = verificateur.entree(&contenu, &empreinte, None)
-            && let Acteur::Utilisateur { id, .. } = lue.evenement().acteur()
+            && let Acteur::Utilisateur { id, .. } | Acteur::Ia { id, .. } = lue.evenement().acteur()
         {
             acteurs.insert(*id);
         }
     };
+    if (version == VersionAudit::V2) != entrees_v2 {
+        return Err(l.erreur(ErreurExport::EnteteAuditIncoherent));
+    }
     let chaine = verificateur.terminer(Some(&tete), Some(nombre));
 
     let annexe = l.annexe()?;

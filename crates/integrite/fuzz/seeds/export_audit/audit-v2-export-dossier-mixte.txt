@@ -1,0 +1,94 @@
+sigma-books export-audit v2
+portee=dossier
+cabinet=0193e0c2-7d1a-4c4e-9f00-1a2b3c4d5e6f
+dossier=0193e0c3-1111-4a2b-8c3d-000000000001
+audit v1
+portee=dossier
+cabinet=0193e0c2-7d1a-4c4e-9f00-1a2b3c4d5e6f
+dossier=0193e0c3-1111-4a2b-8c3d-000000000001
+rang=1
+instant=2026-12-14T08:00:00.000001Z
+acteur=0193e0c4-aaaa-4bbb-8ccc-000000000001
+role=administrateur
+session=0193e0c5-0000-4000-8000-0000000000a1
+action=CreerDossier
+ressource=dossier:0193e0c3-1111-4a2b-8c3d-000000000001
+politique=s20-creer-dossier
+politiques=526f827b79753f86d781ffa8dffaf6c9dd5f9c3374f69aa2115ca16c20885e90
+reauthentification=non
+champ=nom
+apres=SARL Téranga = Dakar
+fin
+empreinte=91818031445e19a4b03f7d84fe43cbad09e4999d5205265cd7a471b6cb14ba2f
+audit v1
+portee=dossier
+cabinet=0193e0c2-7d1a-4c4e-9f00-1a2b3c4d5e6f
+dossier=0193e0c3-1111-4a2b-8c3d-000000000001
+rang=2
+instant=2026-12-14T08:30:00.000002Z
+acteur=systeme
+action=AnalyserPiece
+ressource=dossier:0193e0c3-1111-4a2b-8c3d-000000000001
+motif=Analyse automatique de la pièce
+donnee=piece
+valeur=0193e0c9-4444-4444-8444-0000000000d4
+fin
+empreinte=a7aa817468a6e9e3ee44c17f635cd47183a5bf7af0869dd4dbaad8cd4b1e8aad
+audit v2
+portee=dossier
+cabinet=0193e0c2-7d1a-4c4e-9f00-1a2b3c4d5e6f
+dossier=0193e0c3-1111-4a2b-8c3d-000000000001
+rang=3
+instant=2026-12-14T09:15:30.250000Z
+acteur=0193e0c7-1111-4111-8111-0000000000a1
+tache=0193e0c8-2222-4222-8222-0000000000b2
+action=ProposerAuBrouillard
+ressource=brouillon:0193e0c9-3333-4333-8333-0000000000c3
+politique=adr0037-agent-ia-deux-actions
+politiques=526f827b79753f86d781ffa8dffaf6c9dd5f9c3374f69aa2115ca16c20885e90
+donnee=confiance
+valeur=moyen
+donnee=alertes
+valeur=tiers_nouveau
+fin
+empreinte=98df7dd066b6bcdcc0be305c0ff0338f0abebbb267b24a2a4acb277eb1740998
+audit v2
+portee=dossier
+cabinet=0193e0c2-7d1a-4c4e-9f00-1a2b3c4d5e6f
+dossier=0193e0c3-1111-4a2b-8c3d-000000000001
+rang=4
+instant=2026-12-14T09:15:31.000000Z
+acteur=0193e0c7-1111-4111-8111-0000000000a1
+tache=0193e0c8-2222-4222-8222-0000000000b2
+action=LireContexteImputation
+ressource=dossier:0193e0c3-1111-4a2b-8c3d-000000000001
+politique=adr0037-agent-ia-deux-actions
+politique=adr0037-agent-ia-deux-actions-du-cabinet-de-la-tache
+politiques=526f827b79753f86d781ffa8dffaf6c9dd5f9c3374f69aa2115ca16c20885e90
+fin
+empreinte=3625e26e0bcb1c9b041ab3c8cad046e14a9d8fe58d7d6fe0834af1ce30181f6e
+audit v1
+portee=dossier
+cabinet=0193e0c2-7d1a-4c4e-9f00-1a2b3c4d5e6f
+dossier=0193e0c3-1111-4a2b-8c3d-000000000001
+rang=5
+instant=2026-12-14T10:00:00.000000Z
+acteur=0193e0c4-aaaa-4bbb-8ccc-000000000001
+role=administrateur
+session=0193e0c5-0000-4000-8000-0000000000a1
+action=ExporterComplet
+ressource=dossier:0193e0c3-1111-4a2b-8c3d-000000000001
+politique=adr0016-audit-dossier
+politiques=526f827b79753f86d781ffa8dffaf6c9dd5f9c3374f69aa2115ca16c20885e90
+reauthentification=oui
+fin
+empreinte=88bf01f139c9811ea8f7e34217527f854af4fe54a9a0780420df7a9ee6aa0dff
+tete=88bf01f139c9811ea8f7e34217527f854af4fe54a9a0780420df7a9ee6aa0dff
+nombre=5
+annexe-acteurs
+acteur=0193e0c4-aaaa-4bbb-8ccc-000000000001
+nom=Awa Ndiaye
+acteur=0193e0c7-1111-4111-8111-0000000000a1
+nom=Assistant IA
+fin-annexe
+fin-export

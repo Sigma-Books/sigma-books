@@ -1,5 +1,6 @@
 //! `sigma-verifier` : vérification hors ligne de la chaîne de hachage d'un export d'intégrité
-//! ou d'un export d'audit (`docs/integrite/audit-v1.md`), reconnu à sa première ligne.
+//! ou d'un export d'audit (`docs/integrite/audit-v1.md` et `audit-v2.md`, versions 1 et 2),
+//! reconnu à sa première ligne.
 //!
 //! Usage : `sigma-verifier [--dossier ID] [--cabinet UUID] [--tete EMPREINTE] [--ancre FICHIER]…
 //! <export | ->`
@@ -13,7 +14,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::process::ExitCode;
 
-use integrite::audit::{AttentesAudit, ENTETE_EXPORT_AUDIT, Uuid, verifier_export_audit};
+use integrite::audit::{AttentesAudit, PREFIXE_ENTETE_EXPORT_AUDIT, Uuid, verifier_export_audit};
 use integrite::{Ancre, Empreinte, IdDossier, Options, verifier};
 
 const USAGE: &str = "\
@@ -23,7 +24,7 @@ Usage : sigma-verifier [--dossier ID] [--cabinet UUID] [--tete EMPREINTE] [--anc
 Vérifie hors ligne un export d'intégrité Sigma Books : recalcule la chaîne de hachage,
 contrôle la numérotation, l'équilibre des écritures et les contre-passations, et vérifie les
 jetons d'horodatage RFC 3161 de l'export. Vérifie aussi un export d'audit (« sigma-books
-export-audit v1 ») : forme des entrées, chaîne, rangs, tête, nombre et annexe des acteurs,
+export-audit v1 » ou « v2 », entrées d'un acteur IA comprises) : forme des entrées, chaîne, rangs, tête, nombre et annexe des acteurs,
 avec les options --dossier, --cabinet et --tete.
 
   --dossier ID         identifiant du dossier attendu (UUID pour un export d'audit)
@@ -139,14 +140,16 @@ fn main() -> ExitCode {
 /// Vérifie un export d'intégrité ou d'audit, selon sa première ligne ; rend le rapport et le
 /// verdict.
 ///
-/// Le début du flux est lu jusqu'à la longueur de l'en-tête d'audit (ou jusqu'à la fin du flux,
-/// quel que soit le découpage des lectures), puis rendu au vérificateur : rien n'est perdu.
+/// Le début du flux est lu jusqu'à la longueur du préfixe commun des en-têtes d'audit (ou
+/// jusqu'à la fin du flux, quel que soit le découpage des lectures), puis rendu au vérificateur :
+/// rien n'est perdu. La version de l'export (1, 2, ou inconnue : refusée avec un message qui
+/// demande de mettre l'outil à jour) est jugée par l'analyseur de l'export d'audit.
 fn verifier_selon_format<R: Read>(
     mut entree: R,
     options: &Options,
     cabinet: Option<Uuid>,
 ) -> io::Result<(String, bool)> {
-    let entete = format!("{ENTETE_EXPORT_AUDIT}\n");
+    let entete = PREFIXE_ENTETE_EXPORT_AUDIT;
     let mut debut = Vec::with_capacity(entete.len());
     (&mut entree)
         .take(entete.len() as u64)
@@ -224,6 +227,10 @@ mod tests {
             verifier_selon_format(OctetParOctet(audit), &Options::default(), None).unwrap();
         assert!(integre, "{texte}");
         assert!(texte.contains("chaîne d'audit intègre"), "{texte}");
+        let audit_v2 = include_bytes!("../../tests/vecteurs/audit-v2/export-dossier-mixte.txt");
+        let (texte, integre) =
+            verifier_selon_format(OctetParOctet(audit_v2), &Options::default(), None).unwrap();
+        assert!(integre, "{texte}");
         let integrite = include_bytes!("../../tests/vecteurs/export-v1.txt");
         let (texte, integre) =
             verifier_selon_format(OctetParOctet(integrite), &Options::default(), None).unwrap();

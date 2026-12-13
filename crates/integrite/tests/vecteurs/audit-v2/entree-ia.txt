@@ -1,0 +1,17 @@
+audit v2
+portee=dossier
+cabinet=0193e0c2-7d1a-4c4e-9f00-1a2b3c4d5e6f
+dossier=0193e0c3-1111-4a2b-8c3d-000000000001
+rang=3
+instant=2026-12-14T09:15:30.250000Z
+acteur=0193e0c7-1111-4111-8111-0000000000a1
+tache=0193e0c8-2222-4222-8222-0000000000b2
+action=ProposerAuBrouillard
+ressource=brouillon:0193e0c9-3333-4333-8333-0000000000c3
+politique=adr0037-agent-ia-deux-actions
+politiques=526f827b79753f86d781ffa8dffaf6c9dd5f9c3374f69aa2115ca16c20885e90
+donnee=confiance
+valeur=moyen
+donnee=alertes
+valeur=tiers_nouveau
+fin

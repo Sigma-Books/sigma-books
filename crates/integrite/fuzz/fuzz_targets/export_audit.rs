@@ -1,5 +1,5 @@
-//! Analyseur d'export d'audit et d'entrée d'audit sur des octets quelconques (menaces F7.3,
-//! F7.5) : aucune panique, et une entrée acceptée est exactement sa forme canonique.
+//! Analyseur d'export d'audit et d'entrée d'audit (formats v1 et v2) sur des octets quelconques
+//! (menaces F7.3, F7.5) : aucune panique, et une entrée acceptée est exactement sa forme canonique.
 
 #![no_main]
 #![forbid(unsafe_code)]
