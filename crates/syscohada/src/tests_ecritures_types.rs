@@ -69,12 +69,15 @@ fn chaque_type_et_chaque_ligne_cite_sa_source_et_sa_confirmation() {
         assert_ne!(t.source().trim(), "", "{}", t.code());
         assert_ne!(t.lignes().len(), 0);
         for l in t.lignes() {
-            assert!(
-                l.source().contains("p. PDF"),
-                "{} : {}",
-                t.code(),
-                l.source()
-            );
+            assert_ne!(l.source().trim(), "", "{}", t.code());
+            if l.categorie() != CategorieLigne::RoleDossier {
+                assert!(
+                    l.source().contains("p. PDF"),
+                    "{} : {}",
+                    t.code(),
+                    l.source()
+                );
+            }
         }
     }
 }
@@ -84,12 +87,30 @@ fn les_pages_de_la_liste_officielle_sont_citees_pour_chaque_tronc() {
     let r = officiel();
     for t in types().types() {
         for l in t.lignes() {
+            let pages = crate::ecritures_types::pages_de_la_liste(l.source());
             for tronc in l.troncs() {
                 let page = r.compte(tronc).unwrap().page();
-                assert!(l.source().contains(&page.to_string()), "{tronc}");
+                assert!(pages.contains(&page), "{tronc} : {pages:?}");
             }
         }
     }
+}
+
+#[test]
+fn les_pages_se_comparent_comme_des_entiers() {
+    use crate::ecritures_types::pages_de_la_liste;
+    let src = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 226 (21), 227 (22) ; Guide, p. PDF 202 (4812)";
+    assert_eq!(pages_de_la_liste(src), [226, 227]);
+    // Ni un numéro de compte entre parenthèses, ni une page du Guide, ni un entier plus long.
+    assert_eq!(pages_de_la_liste("Titre VII §3, p. PDF 2530 (601)"), [2530]);
+    assert_eq!(
+        pages_de_la_liste("Guide, p. PDF 253 (601)"),
+        Vec::<u16>::new()
+    );
+    assert_eq!(
+        pages_de_la_liste("Titre VII §3, p. PDF 25 (253), 26 (254)"),
+        [25, 26]
+    );
 }
 
 #[test]
@@ -234,12 +255,66 @@ fn applicables_suit_les_prelevements_du_pays() {
 
 #[test]
 fn les_donnees_ne_nomment_aucun_pays() {
-    for e in types().types() {
-        let texte = format!("{} {}", e.code(), e.intitule()).to_lowercase();
-        for interdit in ["senegal", "sénégal", "cgi", "xof", "fcfa"] {
-            assert!(!texte.contains(interdit), "{texte}");
+    // Citations de moteurs de référence admises : un nom de fichier d'Odoo, pas une valeur de
+    // pays (le module `l10n_sn` et son fichier de taxes sont les seuls à porter ce suffixe).
+    const LISTE_BLANCHE: [&str; 2] = ["l10n_sn", "account.tax-sn.csv"];
+    const INTERDITS: [&str; 12] = [
+        "senegal",
+        "sénégal",
+        "cgi",
+        "xof",
+        "fcfa",
+        "ninea",
+        "220 ter",
+        "2025-17",
+        "7853",
+        "loi n°",
+        "0,5 %",
+        "uemoa",
+    ];
+    let t = types();
+    let mut textes: Vec<String> = Vec::new();
+    for d in t.documents() {
+        textes.push(format!("{} {} {}", d.code(), d.intitule(), d.source()));
+    }
+    for e in t.types() {
+        textes.push(format!("{} {} {}", e.code(), e.intitule(), e.source()));
+        for l in e.lignes() {
+            textes.push(l.source().to_owned());
         }
     }
+    for texte in textes {
+        let mut texte = texte.to_lowercase();
+        for ok in LISTE_BLANCHE {
+            texte = texte.replace(ok, "");
+        }
+        for interdit in INTERDITS {
+            assert!(!texte.contains(interdit), "« {interdit} » dans : {texte}");
+        }
+    }
+}
+
+#[test]
+fn encaissement_et_reglement_couvrent_les_memes_types_de_tresorerie() {
+    let t = types();
+    let ligne_tresorerie = |code: &str| {
+        t.type_de_code(code)
+            .unwrap()
+            .lignes()
+            .iter()
+            .find(|l| l.categorie() == CategorieLigne::Tresorerie)
+            .unwrap()
+            .types_tresorerie()
+            .to_vec()
+    };
+    assert_eq!(
+        ligne_tresorerie("encaissement_client"),
+        ligne_tresorerie("reglement_fournisseur")
+    );
+    assert_eq!(
+        t.type_de_code("encaissement_client").unwrap().documents(),
+        t.type_de_code("reglement_fournisseur").unwrap().documents()
+    );
 }
 
 #[test]
@@ -279,14 +354,14 @@ prelevement = "PRELEVEMENT_ZZ"
 sens = "debit"
 categorie = "charge"
 troncs = ["605"]
-source = "Liste officielle, p. PDF 254 (605)"
+source = "Liste officielle, Titre VII §3, p. PDF 254 (605)"
 
 [[ecriture_type.ligne]]
 sens = "credit"
 categorie = "tiers"
 tiers = "fournisseur"
 troncs = ["401"]
-source = "Liste officielle, p. PDF 240 (401)"
+source = "Liste officielle, Titre VII §3, p. PDF 240 (401)"
 "#;
 
 #[test]
@@ -329,6 +404,13 @@ fn rejette_une_charge_au_credit_et_un_tronc_de_la_mauvaise_nature() {
 #[test]
 fn rejette_une_page_absente_de_la_source() {
     let texte = TEXTE.replacen("p. PDF 253 (601)", "p. PDF 999 (601)", 1);
+    assert!(rejet(&texte).contains("ne figure pas dans la source"));
+}
+
+#[test]
+fn rejette_une_page_qui_n_est_qu_une_sous_chaine_d_un_autre_nombre() {
+    // 253 est la page de 601 : « 2530 » la contient comme sous-chaîne, pas comme entier.
+    let texte = TEXTE.replacen("p. PDF 253 (601)", "p. PDF 2530 (601)", 1);
     assert!(rejet(&texte).contains("ne figure pas dans la source"));
 }
 

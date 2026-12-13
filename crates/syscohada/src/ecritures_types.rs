@@ -377,6 +377,36 @@ fn code_valide(code: &str, majuscules: bool) -> bool {
         && !code.ends_with('_')
 }
 
+/// Pages PDF de la liste officielle citées par une source : dans chaque clause (séparée par
+/// `;`) qui nomme « Titre VII §3 », les numéros entiers qui suivent « p. PDF », hors des
+/// parenthèses (où figurent les numéros de comptes). Comparer des entiers évite qu'un « 20 »
+/// soit lu dans « 202 » ou dans « 2530 ».
+pub(crate) fn pages_de_la_liste(source: &str) -> Vec<u16> {
+    let mut pages = Vec::new();
+    for clause in source.split(';').filter(|c| c.contains("Titre VII §3")) {
+        let Some((_, apres)) = clause.split_once("p. PDF") else {
+            continue;
+        };
+        let mut hors_parentheses = String::new();
+        let mut profondeur = 0_u32;
+        for c in apres.chars() {
+            match c {
+                '(' => profondeur += 1,
+                ')' => profondeur = profondeur.saturating_sub(1),
+                _ if profondeur == 0 => hors_parentheses.push(c),
+                _ => {}
+            }
+        }
+        pages.extend(
+            hors_parentheses
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|m| !m.is_empty())
+                .filter_map(|m| m.parse::<u16>().ok()),
+        );
+    }
+    pages
+}
+
 fn texte_valide(texte: &str) -> bool {
     !texte.trim().is_empty() && texte.len() <= TEXTE_MAX && !texte.chars().any(char::is_control)
 }
@@ -395,7 +425,7 @@ impl Referentiel {
     /// Contrôles : codes bien formés et uniques ; textes et sources renseignés ; chaque pièce
     /// citée est déclarée ; chaque ligne n'a que les champs de sa catégorie ; chaque tronc est un
     /// compte de la liste officielle, de la bonne nature, au sens attendu, et sa page de la liste
-    /// figure dans la source de la ligne ; un tronc de tiers est collectif et son type de tiers
+    /// figure parmi les pages entières que cite la source de la ligne ; un tronc de tiers est collectif et son type de tiers
     /// admis ; un tronc de TVA a le rôle déclaré (`comptes-tva.toml`) ; les types de trésorerie,
     /// la marque de virement interne et les rôles du dossier existent ; une écriture complète a un
     /// débit et un crédit.
@@ -520,9 +550,13 @@ impl Referentiel {
         };
         let categorie = CategorieLigne::depuis_code(&l.categorie)
             .ok_or_else(|| invalide(&sujet, "catégorie inconnue"))?;
-        if !texte_valide(&l.source) || !l.source.contains("p. PDF") {
+        // Un rôle du dossier renvoie aux sources de `roles-comptes.toml` ; toute autre ligne cite
+        // une page.
+        let page_exigee = categorie != CategorieLigne::RoleDossier;
+        if !texte_valide(&l.source) || (page_exigee && !l.source.contains("p. PDF")) {
             return Err(invalide(&sujet, "source absente ou sans page « p. PDF »"));
         }
+        let pages_liste = pages_de_la_liste(&l.source);
         // Champs admis par catégorie.
         let a_troncs = matches!(
             categorie,
@@ -648,7 +682,7 @@ impl Referentiel {
                     ));
                 }
             }
-            if !l.source.contains(&officiel.page().to_string()) {
+            if !pages_liste.contains(&officiel.page()) {
                 return Err(invalide(
                     &sujet,
                     &format!(
