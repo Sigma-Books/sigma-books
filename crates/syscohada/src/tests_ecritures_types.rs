@@ -1,0 +1,537 @@
+//! Tests des écritures types (L4-18, spec §8.6) et des paramètres par défaut de l'IA. Les sources
+//! sont la spec §8.6, la liste officielle (AUDCIF + SYSCOHADA, JO OHADA 15/02/2017) et le Guide
+//! d'application (1er mai 2017) ; les pages citées ont été relues sur le texte du Guide.
+
+use super::*;
+use compta_core::{Sens, TypeJournal};
+use proptest::prelude::*;
+
+const TEXTE: &str = include_str!("../data/ecritures-types.toml");
+const PARAMETRES: &str = include_str!("../data/parametres-ia.toml");
+
+fn officiel() -> Referentiel {
+    Referentiel::officiel().expect("référentiel embarqué valide")
+}
+
+fn types() -> EcrituresTypes {
+    officiel()
+        .ecritures_types()
+        .expect("écritures types valides")
+}
+
+fn rejet(texte: &str) -> String {
+    match officiel().ecritures_types_depuis_toml(texte) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("données invalides acceptées"),
+    }
+}
+
+fn troncs(t: &[NumeroCompte]) -> Vec<&str> {
+    t.iter().map(NumeroCompte::as_str).collect()
+}
+
+fn tous(t: &EcrituresTypes) -> Vec<&EcritureType> {
+    t.types().iter().collect()
+}
+
+// --- Données embarquées --------------------------------------------------------------------
+
+#[test]
+fn le_tableau_8_6_est_entierement_represente() {
+    let t = types();
+    let codes: Vec<&str> = t.types().iter().map(EcritureType::code).collect();
+    for attendu in [
+        "achat_marchandises",
+        "achat_matieres_fournitures",
+        "transport",
+        "services_exterieurs",
+        "immobilisation",
+        "vente_marchandises",
+        "prestation_services",
+        "retenue_a_la_source",
+        "reglement_fournisseur",
+        "encaissement_client",
+        "frais_bancaires",
+        "frais_operateur_monnaie_electronique",
+        "virement_interne_sortie",
+        "virement_interne_entree",
+        "prelevement_paiement_recu_client",
+        "prelevement_paiement_recu_produit",
+    ] {
+        assert!(codes.contains(&attendu), "type absent : {attendu}");
+    }
+    assert_eq!(codes.len(), 16);
+}
+
+#[test]
+fn chaque_type_et_chaque_ligne_cite_sa_source_et_sa_confirmation() {
+    for t in types().types() {
+        assert_ne!(t.source().trim(), "", "{}", t.code());
+        assert_ne!(t.lignes().len(), 0);
+        for l in t.lignes() {
+            assert!(
+                l.source().contains("p. PDF"),
+                "{} : {}",
+                t.code(),
+                l.source()
+            );
+        }
+    }
+}
+
+#[test]
+fn les_pages_de_la_liste_officielle_sont_citees_pour_chaque_tronc() {
+    let r = officiel();
+    for t in types().types() {
+        for l in t.lignes() {
+            for tronc in l.troncs() {
+                let page = r.compte(tronc).unwrap().page();
+                assert!(l.source().contains(&page.to_string()), "{tronc}");
+            }
+        }
+    }
+}
+
+#[test]
+fn les_troncs_de_tva_ont_le_role_declare() {
+    let r = officiel();
+    let tva = r.comptes_de_tva().unwrap();
+    for t in types().types() {
+        for l in t
+            .lignes()
+            .iter()
+            .filter(|l| l.categorie() == CategorieLigne::Tva)
+        {
+            for tronc in l.troncs() {
+                assert_eq!(tva.role(tronc), l.role_tva(), "{tronc}");
+            }
+        }
+    }
+}
+
+#[test]
+fn tva_par_nature_selon_la_liste_officielle_et_le_guide() {
+    let t = types();
+    let tva = |code: &str| -> Vec<String> {
+        t.type_de_code(code)
+            .unwrap()
+            .lignes()
+            .iter()
+            .filter(|l| l.categorie() == CategorieLigne::Tva)
+            .flat_map(|l| l.troncs().iter().map(|x| x.as_str().to_owned()))
+            .collect()
+    };
+    assert_eq!(tva("achat_marchandises"), ["4452"]);
+    assert_eq!(tva("transport"), ["4453"]);
+    assert_eq!(tva("services_exterieurs"), ["4454"]);
+    assert_eq!(tva("immobilisation"), ["4451"]);
+    assert_eq!(tva("vente_marchandises"), ["4431"]);
+    // Écart de la spec §8.6 (4431) avec la liste officielle et le Guide p. PDF 36 (4432) : les
+    // deux sont candidats, le compte officiel en premier.
+    assert_eq!(tva("prestation_services"), ["4432", "4431"]);
+}
+
+#[test]
+fn troncs_candidats_par_piece_et_categorie() {
+    let t = types();
+    let tous = tous(&t);
+    assert_eq!(
+        troncs(&t.troncs_candidats("facture_achat", CategorieLigne::Charge, &tous)),
+        ["601", "602", "604", "605", "61", "62", "63"]
+    );
+    assert_eq!(
+        troncs(&t.troncs_candidats("facture_achat", CategorieLigne::Immobilisation, &tous)),
+        ["21", "22", "23", "24"]
+    );
+    assert_eq!(
+        troncs(&t.troncs_candidats("facture_vente", CategorieLigne::Produit, &tous)),
+        ["701", "706"]
+    );
+    assert_eq!(
+        t.troncs_candidats("facture_vente", CategorieLigne::Charge, &tous),
+        Vec::<NumeroCompte>::new()
+    );
+    assert_eq!(
+        t.troncs_candidats("piece_inconnue", CategorieLigne::Charge, &tous),
+        Vec::<NumeroCompte>::new()
+    );
+}
+
+#[test]
+fn les_lignes_de_tiers_portent_un_compte_collectif() {
+    let r = officiel();
+    for t in types().types() {
+        for l in t
+            .lignes()
+            .iter()
+            .filter(|l| l.categorie() == CategorieLigne::Tiers)
+        {
+            assert!(l.tiers().is_some());
+            for tronc in l.troncs() {
+                assert!(r.compte(tronc).unwrap().est_collectif(), "{tronc}");
+            }
+        }
+    }
+}
+
+#[test]
+fn la_retenue_est_une_ligne_seule_et_le_reste_est_complet() {
+    let t = types();
+    for e in t.types() {
+        assert_eq!(
+            e.est_complete(),
+            e.code() != "retenue_a_la_source",
+            "{}",
+            e.code()
+        );
+    }
+    let retenue = t.type_de_code("retenue_a_la_source").unwrap();
+    assert_eq!(retenue.lignes().len(), 1);
+    assert_eq!(retenue.lignes()[0].sens(), Sens::Credit);
+    assert_eq!(retenue.a_confirmer_par(), Confirmation::Fiscaliste);
+}
+
+#[test]
+fn le_prelevement_n_apparait_que_par_un_code_generique() {
+    let t = types();
+    let dependants: Vec<&str> = t
+        .types()
+        .iter()
+        .filter(|e| e.prelevement().is_some())
+        .map(EcritureType::code)
+        .collect();
+    assert_eq!(
+        dependants,
+        [
+            "prelevement_paiement_recu_client",
+            "prelevement_paiement_recu_produit"
+        ]
+    );
+    for e in t.types().iter().filter(|e| e.prelevement().is_some()) {
+        assert_eq!(e.prelevement(), Some("PRELEVEMENT_PAIEMENT_RECU"));
+        // Le compte du prélèvement est un rôle du dossier, jamais un numéro.
+        assert!(e.lignes().iter().any(|l| {
+            l.categorie() == CategorieLigne::RoleDossier
+                && l.role_compte() == Some(RoleCompte::ChargePrelevement)
+        }));
+    }
+}
+
+#[test]
+fn applicables_suit_les_prelevements_du_pays() {
+    let t = types();
+    let sans: Vec<&str> = t.applicables(&[]).map(EcritureType::code).collect();
+    assert_eq!(sans.len(), 14);
+    assert!(!sans.iter().any(|c| c.starts_with("prelevement")));
+    let avec: Vec<&str> = t
+        .applicables(&["PRELEVEMENT_PAIEMENT_RECU", "TAXE_TRANSFERT_ARGENT"])
+        .map(EcritureType::code)
+        .collect();
+    assert_eq!(avec.len(), 16);
+    // Un autre prélèvement du pays n'active pas ces types.
+    assert_eq!(t.applicables(&["TAXE_TRANSFERT_ARGENT"]).count(), 14);
+}
+
+#[test]
+fn les_donnees_ne_nomment_aucun_pays() {
+    for e in types().types() {
+        let texte = format!("{} {}", e.code(), e.intitule()).to_lowercase();
+        for interdit in ["senegal", "sénégal", "cgi", "xof", "fcfa"] {
+            assert!(!texte.contains(interdit), "{texte}");
+        }
+    }
+}
+
+#[test]
+fn le_type_de_journal_est_celui_du_document() {
+    let t = types();
+    for e in t.types() {
+        if e.documents().iter().any(|d| d == "facture_achat") && e.est_complete() {
+            assert_eq!(e.type_journal(), Some(TypeJournal::Achats), "{}", e.code());
+        }
+        if e.documents().iter().any(|d| d == "facture_vente") {
+            assert_eq!(e.type_journal(), Some(TypeJournal::Ventes), "{}", e.code());
+        }
+    }
+}
+
+// --- Jeu de données factice (pays ZZ) --------------------------------------------------------
+
+/// Un pays factice (ZZ) ne change pas le socle : il fournit seulement la liste de ses
+/// prélèvements. Ce jeu inventé prouve que le chargeur n'a besoin d'aucun champ de pays.
+const FACTICE_ZZ: &str = r#"
+[[document]]
+code = "facture_zz"
+intitule = "Facture factice"
+source = "Jeu de test ZZ, p. PDF 1"
+
+[[ecriture_type]]
+code = "achat_zz"
+intitule = "Achat factice"
+source = "Jeu de test ZZ"
+documents = ["facture_zz"]
+type_journal = "achats"
+complete = true
+a_confirmer_par = "expert_comptable"
+prelevement = "PRELEVEMENT_ZZ"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "charge"
+troncs = ["605"]
+source = "Liste officielle, p. PDF 254 (605)"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tiers"
+tiers = "fournisseur"
+troncs = ["401"]
+source = "Liste officielle, p. PDF 240 (401)"
+"#;
+
+#[test]
+fn un_jeu_factice_zz_se_charge_sans_toucher_au_socle() {
+    let r = officiel();
+    let zz = r.ecritures_types_depuis_toml(FACTICE_ZZ).unwrap();
+    assert_eq!(zz.types().len(), 1);
+    assert_eq!(zz.applicables(&[]).count(), 0);
+    assert_eq!(zz.applicables(&["PRELEVEMENT_ZZ"]).count(), 1);
+    // Le socle livré reste le même quel que soit le jeu chargé.
+    assert_eq!(r.ecritures_types().unwrap(), types());
+}
+
+// --- Rejets --------------------------------------------------------------------------------
+
+#[test]
+fn rejette_un_champ_inconnu_comme_un_pays() {
+    let texte = TEXTE.replacen("complete = true", "complete = true\npays = \"ZZ\"", 1);
+    assert!(rejet(&texte).contains("pays"));
+}
+
+#[test]
+fn rejette_un_tronc_absent_de_la_liste_officielle() {
+    let texte = TEXTE.replacen("troncs = [\"601\"]", "troncs = [\"6019999\"]", 1);
+    assert!(rejet(&texte).contains("6019999") || rejet(&texte).contains("invalide"));
+}
+
+#[test]
+fn rejette_une_charge_au_credit_et_un_tronc_de_la_mauvaise_nature() {
+    let texte = TEXTE.replacen(
+        "sens = \"debit\"\ncategorie = \"charge\"",
+        "sens = \"credit\"\ncategorie = \"charge\"",
+        1,
+    );
+    assert!(rejet(&texte).contains("sens inattendu"));
+    let texte = TEXTE.replacen("troncs = [\"601\"]", "troncs = [\"701\"]", 1);
+    assert!(rejet(&texte).contains("nature ou rôle inattendu"));
+}
+
+#[test]
+fn rejette_une_page_absente_de_la_source() {
+    let texte = TEXTE.replacen("p. PDF 253 (601)", "p. PDF 999 (601)", 1);
+    assert!(rejet(&texte).contains("ne figure pas dans la source"));
+}
+
+#[test]
+fn rejette_une_source_sans_page() {
+    let texte = TEXTE.replacen(
+        "source = \"Marque `virement_interne` de comptes.toml : 585 (fiche du compte 58, p. PDF 430 ; liste officielle p. PDF 252)\"",
+        "source = \"Marque de comptes.toml\"",
+        1,
+    );
+    assert!(rejet(&texte).contains("sans page"));
+}
+
+#[test]
+fn rejette_un_tiers_sur_un_compte_non_collectif_et_un_type_non_admis() {
+    let texte = TEXTE.replacen(
+        "categorie = \"tiers\"\ntiers = \"fournisseur\"\ntroncs = [\"401\"]",
+        "categorie = \"tiers\"\ntiers = \"fournisseur\"\ntroncs = [\"4452\"]",
+        1,
+    );
+    assert!(rejet(&texte).contains("collectif"));
+    let texte = TEXTE.replacen(
+        "categorie = \"tiers\"\ntiers = \"fournisseur\"\ntroncs = [\"401\"]",
+        "categorie = \"tiers\"\ntiers = \"client\"\ntroncs = [\"401\"]",
+        1,
+    );
+    assert!(rejet(&texte).contains("type de tiers non admis"));
+}
+
+#[test]
+fn rejette_un_compte_de_tva_au_mauvais_role() {
+    let texte = TEXTE.replacen("troncs = [\"4452\"]", "troncs = [\"4431\"]", 1);
+    assert!(rejet(&texte).contains("nature ou rôle inattendu"));
+}
+
+#[test]
+fn rejette_les_champs_incoherents_avec_la_categorie() {
+    let texte = TEXTE.replacen(
+        "categorie = \"tresorerie\"\ntypes_tresorerie = [\"banque\"]",
+        "categorie = \"tresorerie\"\ntypes_tresorerie = [\"banque\"]\ntroncs = [\"521\"]",
+        1,
+    );
+    assert!(rejet(&texte).contains("champs incohérents"));
+}
+
+#[test]
+fn rejette_un_type_de_tresorerie_un_role_et_une_confirmation_inconnus() {
+    assert!(
+        rejet(&TEXTE.replacen(
+            "types_tresorerie = [\"portefeuille\"]",
+            "types_tresorerie = [\"tiroir\"]",
+            1
+        ))
+        .contains("trésorerie")
+    );
+    assert!(
+        rejet(&TEXTE.replacen(
+            "role_compte = \"charge_prelevement\"",
+            "role_compte = \"charge_inventee\"",
+            1
+        ))
+        .contains("rôle inconnu")
+    );
+    assert!(
+        rejet(&TEXTE.replacen(
+            "a_confirmer_par = \"fiscaliste\"",
+            "a_confirmer_par = \"devin\"",
+            1
+        ))
+        .contains("confirmation")
+    );
+}
+
+#[test]
+fn rejette_une_ecriture_complete_sans_credit_et_une_piece_non_declaree() {
+    let texte = TEXTE
+        .replacen(
+            "code = \"retenue_a_la_source\"",
+            "code = \"retenue_a_la_source\"\n# marqueur",
+            1,
+        )
+        .replacen("complete = false", "complete = true", 1);
+    assert!(rejet(&texte).contains("sans débit ou sans crédit"));
+    let texte = TEXTE.replacen(
+        "documents = [\"facture_achat\"]",
+        "documents = [\"facture_x\"]",
+        1,
+    );
+    assert!(rejet(&texte).contains("pièce non déclarée"));
+}
+
+#[test]
+fn rejette_un_doublon_et_un_code_mal_forme() {
+    let double = TEXTE.replacen("code = \"transport\"", "code = \"achat_marchandises\"", 1);
+    assert!(rejet(&double).contains("défini deux fois"));
+    let mal = TEXTE.replacen("code = \"transport\"", "code = \"Transport\"", 1);
+    assert!(rejet(&mal).contains("mal formé"));
+    let prel = TEXTE.replacen(
+        "prelevement = \"PRELEVEMENT_PAIEMENT_RECU\"",
+        "prelevement = \"prelevement\"",
+        1,
+    );
+    assert!(rejet(&prel).contains("prélèvement mal formé"));
+}
+
+#[test]
+fn rejette_une_immobilisation_en_amortissement() {
+    let texte = TEXTE
+        .replacen(
+            "troncs = [\"21\", \"22\", \"23\", \"24\"]",
+            "troncs = [\"28\"]",
+            1,
+        )
+        .replacen("p. PDF 226 (21)", "p. PDF 232 (28), p. PDF 226 (21)", 1);
+    assert!(rejet(&texte).contains("nature ou rôle inattendu"));
+}
+
+proptest! {
+    /// Quels que soient la pièce et la catégorie, les troncs candidats n'ont pas de doublon et
+    /// sont tous des comptes de la liste officielle.
+    #[test]
+    fn troncs_candidats_sans_doublon_et_officiels(d in 0usize..6, c in 0usize..9) {
+        let r = officiel();
+        let t = types();
+        let document = t.documents().get(d).map_or("inconnue", DocumentIa::code);
+        let tous = tous(&t);
+        let candidats = t.troncs_candidats(document, CategorieLigne::TOUTES[c], &tous);
+        for (i, tronc) in candidats.iter().enumerate() {
+            prop_assert!(r.compte(tronc).is_some());
+            prop_assert!(!candidats[..i].contains(tronc));
+        }
+    }
+}
+
+// --- Paramètres de l'IA ----------------------------------------------------------------------
+
+fn rejet_parametres(texte: &str) -> String {
+    match officiel().parametres_ia_depuis_toml(texte) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("données invalides acceptées"),
+    }
+}
+
+#[test]
+fn parametres_par_defaut_sources() {
+    let p = officiel().parametres_ia().unwrap();
+    assert_eq!(p.valeur("corrections_avant_regle"), Some(3));
+    assert_eq!(p.valeur("seuil_suspension_regle"), Some(20));
+    assert_eq!(p.valeur("fenetre_suspension_regle"), Some(30));
+    assert_eq!(p.valeur("echantillon_minimal_suspension"), Some(5));
+    assert_eq!(p.valeur("tolerance_arithmetique"), Some(1));
+    assert_eq!(
+        p.parametre("echantillon_minimal_suspension")
+            .unwrap()
+            .origine(),
+        "choix_sigma"
+    );
+    for e in p.entrees() {
+        assert_ne!(e.source(), "");
+        assert_eq!(
+            e.valeur().is_some(),
+            e.motif_absence().is_none(),
+            "{}",
+            e.code()
+        );
+    }
+}
+
+#[test]
+fn aucun_chiffre_invente_pour_le_seuil_d_immobilisation_ni_les_exemples() {
+    let p = officiel().parametres_ia().unwrap();
+    for code in [
+        "seuil_immobilisation_probable",
+        "exemples_historique_maximum",
+    ] {
+        let e = p.parametre(code).unwrap();
+        assert_eq!(e.valeur(), None);
+        assert!(e.motif_absence().is_some());
+    }
+}
+
+#[test]
+fn rejette_des_parametres_invalides() {
+    assert!(
+        rejet_parametres(&PARAMETRES.replacen("valeur = 20", "valeur = 120", 1)).contains("100")
+    );
+    assert!(
+        rejet_parametres(&PARAMETRES.replacen("valeur = 3", "valeur = 0", 1)).contains("nulle")
+    );
+    assert!(
+        rejet_parametres(&PARAMETRES.replacen("valeur = 3\n", "", 1)).contains("exactement une")
+    );
+    assert!(
+        rejet_parametres(&PARAMETRES.replacen("origine = \"spec\"", "origine = \"ailleurs\"", 1))
+            .contains("origine")
+    );
+    assert!(
+        rejet_parametres(&PARAMETRES.replacen(
+            "corrections_avant_regle",
+            "seuil_suspension_regle",
+            1
+        ))
+        .contains("deux fois")
+    );
+    assert!(rejet_parametres(&format!("{PARAMETRES}\npays = \"ZZ\"")).contains("pays"));
+}

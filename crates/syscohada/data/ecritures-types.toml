@@ -1,0 +1,495 @@
+# Écritures types et troncs candidats de l'imputation (L4-18, spec §8.5 et §8.6, ADR 0030, 0038).
+#
+# Socle commun SYSCOHADA : un seul fichier pour tous les États de l'OHADA (aucun champ de pays ;
+# le chargeur refuse tout champ inconnu). Ce que le Sénégal est seul à prévoir (le prélèvement de
+# 0,5 % de l'art. 220 ter) n'est pas écrit ici : le type cite un code GÉNÉRIQUE de prélèvement du
+# socle fiscal (`crates/fiscal/data/socle/socle.toml`) et ne s'applique qu'aux pays dont le paquet
+# fiscal en publie la version (`EcrituresTypes::applicables`).
+#
+# Aucun numéro de compte dans le code (règle absolue 9) : ce fichier est leur seul lieu. Un
+# « tronc » est un compte de la liste officielle (le parent d'un compte du plan : spec §5.1) ;
+# l'imputation en retient les comptes du plan du dossier qui en descendent (« comptes candidats »,
+# spec §8.5). L'ordre des troncs d'une ligne est l'ordre de préférence ; aucun appariement approximatif.
+#
+# Ce que dit chaque source (instruit le 2026-12-13) :
+# - la spec §8.6 (« défauts Sénégal, modifiables par dossier ») donne le tableau des opérations ;
+#   il est « à valider » par l'expert-comptable (spec §26) : chaque type porte `a_confirmer_par` ;
+# - la liste officielle (AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 219 à 272)
+#   fixe les numéros et intitulés ; le Guide d'application (1er mai 2017) donne les écritures :
+#   achats p. PDF 20 (601, 4451, 4452, 401 ; contrepartie 401 pour les biens et services, 481 ou
+#   404 pour les immobilisations), ventes p. PDF 22 (411, 701, 4431), TVA par nature p. PDF 36
+#   (4431 ventes, 4432 prestations de services, 4451 immobilisations, 4452 achats, 4453
+#   transport), frais bancaires p. PDF 43 (631), monnaie électronique p. PDF 52 (6317), retenues
+#   à la source p. PDF 40 et 42 (447) ;
+# - Odoo `l10n_sn` ne distingue que deux comptes de TVA : 4431 pour toute vente et 4452 pour tout
+#   achat (`account.tax-sn.csv:3, :5, :7, :9`) ; Tryton `account_syscohada` ne désigne ni taxe ni
+#   compte de charge ou de produit (`tryton.cfg:3-9`). Ils ne contredisent pas le tableau : sur la
+#   TVA par nature (4432, 4453, 4454) la liste officielle et le Guide priment (references/README.md :
+#   les textes officiels l'emportent sur les moteurs) ;
+# - Odoo `l10n_syscohada/models/template_syscohada.py:21-23` : préfixes 521 (banque), 571 (caisse),
+#   585 (compte de transfert) ; confirme les types de trésorerie et le compte de virements.
+#
+# ÉCART À FAIRE VALIDER (spec §26) : la spec §8.6 range les « prestations de services » en 4431 ;
+# la liste officielle (p. PDF 243) et le Guide (p. PDF 36, application 7) désignent 4432 « T.V.A.
+# facturée sur prestations de services ». Les deux sont des candidats, 4432 en premier ; la spec
+# n'est pas modifiée.
+#
+# Ce que ce fichier NE couvre PAS (aucune source ni ligne du tableau §8.6, donc aucune invention) :
+# produits finis et ports facturés (702, 707 : Guide p. PDF 22), classes 64 à 69, reçus et tickets
+# réglés en trésorerie, note de frais et paie (L5, plan L4 C8), avoirs.
+#
+# Format.
+# [[document]] : type de pièce traité par l'IA (spec §8.2) ; code, intitulé, source.
+# [[ecriture_type]] :
+# - code (minuscules, chiffres, `_`), intitule, source (spec, liste officielle, Guide, moteurs) ;
+# - documents : codes de `[[document]]` pour lesquels le type est un candidat ;
+# - type_journal (facultatif) : `achats`, `ventes`, `tresorerie` ou `operations_diverses`
+#   (le code du journal est propre au dossier, spec §5.2) ;
+# - complete : `true` si l'écriture est équilibrée à elle seule, `false` pour une ligne qui
+#   s'ajoute à une autre écriture (retenue à la source) ;
+# - a_confirmer_par : `expert_comptable` ou `fiscaliste` ;
+# - prelevement (facultatif) : code générique de prélèvement du socle fiscal ; le type ne vaut que
+#   pour un pays dont le paquet publie ce prélèvement ;
+# - [[ecriture_type.ligne]] : sens (`debit` ou `credit`), categorie, source, puis selon la catégorie :
+#   `charge`, `produit`, `immobilisation`, `retenue` : troncs ; `tiers` : troncs (collectifs) et
+#   `tiers` (type de tiers) ; `tva` : troncs et `role_tva` (`facturee` ou `recuperable`, de
+#   `comptes-tva.toml`) ; `tresorerie` : `types_tresorerie` (de `comptes.toml`) ; `virement_interne` :
+#   le compte marqué `virement_interne` de `comptes.toml` (aucun champ) ; `role_dossier` : `role_compte`
+#   (de `roles-comptes.toml`, désigné par le dossier).
+
+[[document]]
+code = "facture_achat"
+intitule = "Facture d'achat"
+source = "Spécification §8.2 (ligne « Facture d'achat », journal d'achats)"
+
+[[document]]
+code = "facture_vente"
+intitule = "Facture de vente"
+source = "Spécification §8.2 (ligne « Facture de vente », journal de ventes)"
+
+[[document]]
+code = "releve_bancaire"
+intitule = "Relevé bancaire"
+source = "Spécification §8.2 (ligne « Relevé bancaire », mouvements de trésorerie et écritures de banque)"
+
+[[document]]
+code = "releve_mobile_money"
+intitule = "Relevé de monnaie électronique (mobile money)"
+source = "Spécification §8.2 (ligne « Relevé mobile money », mouvements de trésorerie et frais de l'opérateur)"
+
+# --- Achats ----------------------------------------------------------------------------------
+
+[[ecriture_type]]
+code = "achat_marchandises"
+intitule = "Achat de marchandises"
+source = "Spécification §8.6 (« Achat de marchandises ») ; Guide d'application du SYSCOHADA révisé (1er mai 2017), p. PDF 20 (6011 et 4452 au débit, 401 au crédit)"
+documents = ["facture_achat"]
+type_journal = "achats"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "charge"
+troncs = ["601"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 253 (601) ; Guide, p. PDF 20 (6011 « Achats marchandises »)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tva"
+role_tva = "recuperable"
+troncs = ["4452"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 244 (4452) ; Guide, p. PDF 20 (4452 au débit) et p. PDF 36 ; Odoo l10n_sn account.tax-sn.csv:7 (taxe d'achat sur 4452)"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tiers"
+tiers = "fournisseur"
+troncs = ["401"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 240 (401) ; Guide, p. PDF 20 (remarque : 401 pour les achats de biens et services autres que les immobilisations)"
+
+[[ecriture_type]]
+code = "achat_matieres_fournitures"
+intitule = "Achat de matières et fournitures"
+source = "Spécification §8.6 (« Achat de matières et fournitures ») ; Guide, p. PDF 20 (6055 fournitures de bureau, 4452, 401)"
+documents = ["facture_achat"]
+type_journal = "achats"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "charge"
+troncs = ["602", "604", "605"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 253 (602), p. PDF 254 (604, 605) ; Guide, p. PDF 20 (6055)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tva"
+role_tva = "recuperable"
+troncs = ["4452"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 244 (4452) ; Guide, p. PDF 20 (4452 au débit) et p. PDF 36 ; Odoo l10n_sn account.tax-sn.csv:7"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tiers"
+tiers = "fournisseur"
+troncs = ["401"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 240 (401) ; Guide, p. PDF 20 (remarque sur la contrepartie 401)"
+
+[[ecriture_type]]
+code = "transport"
+intitule = "Transport"
+source = "Spécification §8.6 (« Transport ») ; Guide, p. PDF 36 (4453 « T.V.A. récupérable sur transport »)"
+documents = ["facture_achat"]
+type_journal = "achats"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "charge"
+troncs = ["61"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 255 (61 « TRANSPORTS »)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tva"
+role_tva = "recuperable"
+troncs = ["4453"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 244 (4453) ; Guide, p. PDF 36 (application 7 : 4453 récupérable sur transport). Odoo l10n_sn n'a que 4452 pour tout achat (account.tax-sn.csv:7) : la liste officielle et le Guide priment"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tiers"
+tiers = "fournisseur"
+troncs = ["401"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 240 (401) ; Guide, p. PDF 20 (remarque sur la contrepartie 401)"
+
+[[ecriture_type]]
+code = "services_exterieurs"
+intitule = "Services extérieurs"
+source = "Spécification §8.6 (« Services extérieurs »)"
+documents = ["facture_achat"]
+type_journal = "achats"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "charge"
+troncs = ["62", "63"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 255 (62 « SERVICES EXTÉRIEURS »), p. PDF 256 (63 « AUTRES SERVICES EXTÉRIEURS »)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tva"
+role_tva = "recuperable"
+troncs = ["4454"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 244 (4454 « T.V.A. récupérable sur services extérieurs et autres charges ») ; aucun exemple du Guide ; Odoo l10n_sn n'a que 4452 : liste officielle retenue"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tiers"
+tiers = "fournisseur"
+troncs = ["401"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 240 (401) ; Guide, p. PDF 20 (remarque sur la contrepartie 401)"
+
+[[ecriture_type]]
+code = "immobilisation"
+intitule = "Acquisition d'immobilisation"
+source = "Spécification §8.6 (« Immobilisation » : « D 2xxx · D 4451 / C 481x ») ; Guide, p. PDF 20 (2443 matériel, 4451, 4812) et p. PDF 202 (2411, 4812). Troncs candidats 21 à 24 : choix Sigma, la spec écrit « 2xxx » ; 25 (avances), 26 et 27 (financières), 28 et 29 (amortissements, dépréciations) ne s'acquièrent pas sur facture de fournisseur"
+documents = ["facture_achat"]
+type_journal = "achats"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "immobilisation"
+troncs = ["21", "22", "23", "24"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 226 (21), 227 (22), 228 (23), 229 (24) ; Guide, p. PDF 20 (2443) et p. PDF 202 (2411)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tva"
+role_tva = "recuperable"
+troncs = ["4451"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 244 (4451) ; Guide, p. PDF 20 (4451 au débit) et p. PDF 36"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tiers"
+tiers = "fournisseur"
+troncs = ["481", "404"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 246 (481), p. PDF 240 (404) ; Guide, p. PDF 20 (remarque : 481 ou 404 pour les achats d'immobilisations) et p. PDF 202 (4812)"
+
+# --- Ventes ----------------------------------------------------------------------------------
+
+[[ecriture_type]]
+code = "vente_marchandises"
+intitule = "Vente de marchandises"
+source = "Spécification §8.6 (« Vente de marchandises ») ; Guide, p. PDF 22 (application 2 : 4111, 7011, 4431)"
+documents = ["facture_vente"]
+type_journal = "ventes"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tiers"
+tiers = "client"
+troncs = ["411"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 241 (411) ; Guide, p. PDF 22 (4111 au débit)"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "produit"
+troncs = ["701"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 262 (701) ; Guide, p. PDF 22 (7011 « Ventes marchandises »)"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tva"
+role_tva = "facturee"
+troncs = ["4431"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 243 (4431) ; Guide, p. PDF 22 (4431 au crédit) et p. PDF 36 ; Odoo l10n_sn account.tax-sn.csv:3 (taxe de vente sur 4431)"
+
+[[ecriture_type]]
+code = "prestation_services"
+intitule = "Prestation de services"
+source = "Spécification §8.6 (« Prestations de services » : « C 4431 ») ; liste officielle p. PDF 243 et Guide p. PDF 36 (4432 sur prestations de services). ÉCART À VALIDER (spec §26) : 4432 et 4431 sont tous deux candidats, 4432 en premier"
+documents = ["facture_vente"]
+type_journal = "ventes"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tiers"
+tiers = "client"
+troncs = ["411"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 241 (411) ; Guide, p. PDF 22 (4111 au débit)"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "produit"
+troncs = ["706"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 263 (706 « SERVICES VENDUS »)"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tva"
+role_tva = "facturee"
+troncs = ["4432", "4431"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 243 (4432, 4431) ; Guide, p. PDF 36 (4432 facturée sur prestations de services) ; spécification §8.6 (4431) ; Odoo l10n_sn account.tax-sn.csv:3 (4431 pour toute vente)"
+
+# --- Retenue à la source ------------------------------------------------------------------------
+
+[[ecriture_type]]
+code = "retenue_a_la_source"
+intitule = "Retenue à la source opérée"
+source = "Spécification §8.6 (« Retenue à la source opérée » : ligne au crédit de 447x, compte selon le type de retenue) ; Guide, p. PDF 40 (447 « impôts retenus à la source ») et p. PDF 42 (447 au crédit). Types, taux et comptes des retenues : lot L5, spec §26 point 3 : aucun sous-compte n'est choisi ici"
+documents = ["facture_achat"]
+complete = false
+a_confirmer_par = "fiscaliste"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "retenue"
+troncs = ["447"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 244 (447, 4471 à 4478) ; Guide, p. PDF 40 et p. PDF 42 (447 au crédit)"
+
+# --- Trésorerie --------------------------------------------------------------------------------
+
+[[ecriture_type]]
+code = "reglement_fournisseur"
+intitule = "Règlement d'un fournisseur"
+source = "Spécification §8.6 (« Règlement fournisseur » : D 401x / C 521x, ou 571, ou compte de monnaie électronique) ; Guide, p. PDF 49 (règlement d'un effet par une écriture 402 / 52..)"
+documents = ["releve_bancaire", "releve_mobile_money"]
+type_journal = "tresorerie"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tiers"
+tiers = "fournisseur"
+troncs = ["401"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 240 (401) ; tiers fournisseur : fiche du compte 40, p. PDF 380"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tresorerie"
+types_tresorerie = ["banque", "caisse", "portefeuille"]
+source = "Marques `type_tresorerie` de comptes.toml : banque 521 (fiche p. PDF 416), caisse 571 (fiche p. PDF 428), portefeuille 552 (fiche p. PDF 423) ; Odoo l10n_syscohada template_syscohada.py:21-22 (préfixes 521 et 571)"
+
+[[ecriture_type]]
+code = "encaissement_client"
+intitule = "Encaissement d'un client"
+source = "Spécification §8.6 (« Encaissement client » : D 521x / C 411x)"
+documents = ["releve_bancaire"]
+type_journal = "tresorerie"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tresorerie"
+types_tresorerie = ["banque"]
+source = "Marque `type_tresorerie` de comptes.toml : banque 521 (fiche p. PDF 416) ; Odoo l10n_syscohada template_syscohada.py:21"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tiers"
+tiers = "client"
+troncs = ["411"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 241 (411) ; tiers client : fiche du compte 41, p. PDF 384"
+
+[[ecriture_type]]
+code = "frais_bancaires"
+intitule = "Frais bancaires"
+source = "Spécification §8.6 (« Frais bancaires » : D 631x / C 521x) ; Guide, p. PDF 43 (les commissions bancaires liées à un service relèvent du compte 631)"
+documents = ["releve_bancaire"]
+type_journal = "tresorerie"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "charge"
+troncs = ["631"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 256 (631 « FRAIS BANCAIRES ») ; Guide, p. PDF 43"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tresorerie"
+types_tresorerie = ["banque"]
+source = "Marque `type_tresorerie` de comptes.toml : banque 521 (fiche p. PDF 416)"
+
+[[ecriture_type]]
+code = "frais_operateur_monnaie_electronique"
+intitule = "Frais d'opérateur de monnaie électronique (mobile money)"
+source = "Spécification §8.6 (« Frais d'opérateur mobile money » : D 6317 / C 552x) ; Guide, p. PDF 52 (6317 « Frais sur instruments, monnaie électronique », section 4 b). Le Guide crédite la banque ou la caisse pour les frais de chargement : cas non repris, hors tableau §8.6"
+documents = ["releve_mobile_money"]
+type_journal = "tresorerie"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "charge"
+troncs = ["6317"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 256 (6317) ; Guide, p. PDF 52"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tresorerie"
+types_tresorerie = ["portefeuille"]
+source = "Marque `type_tresorerie` de comptes.toml : portefeuille 552 (fiche p. PDF 423)"
+
+[[ecriture_type]]
+code = "virement_interne_sortie"
+intitule = "Virement interne, première étape (sortie du compte source)"
+source = "Spécification §8.6 (« Virement interne (banque, mobile money, caisse) : via 585 Virements de fonds ») ; fiche du compte 58, p. PDF 430 ; Odoo l10n_syscohada template_syscohada.py:23 (compte de transfert 585). Deux étapes, comme le compte de transfert d'Odoo : sortie puis entrée"
+documents = ["releve_bancaire", "releve_mobile_money"]
+type_journal = "tresorerie"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "virement_interne"
+source = "Marque `virement_interne` de comptes.toml : 585 (fiche du compte 58, p. PDF 430 ; liste officielle p. PDF 252)"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tresorerie"
+types_tresorerie = ["banque", "caisse", "portefeuille"]
+source = "Marques `type_tresorerie` de comptes.toml : banque, caisse, portefeuille (fiches p. PDF 416, 428, 423)"
+
+[[ecriture_type]]
+code = "virement_interne_entree"
+intitule = "Virement interne, seconde étape (entrée dans le compte de destination)"
+source = "Spécification §8.6 (« Virement interne : via 585 Virements de fonds ») ; fiche du compte 58, p. PDF 430 ; Odoo l10n_syscohada template_syscohada.py:23"
+documents = ["releve_bancaire", "releve_mobile_money"]
+type_journal = "tresorerie"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tresorerie"
+types_tresorerie = ["banque", "caisse", "portefeuille"]
+source = "Marques `type_tresorerie` de comptes.toml : banque, caisse, portefeuille (fiches p. PDF 416, 428, 423)"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "virement_interne"
+source = "Marque `virement_interne` de comptes.toml : 585 (fiche du compte 58, p. PDF 430 ; liste officielle p. PDF 252)"
+
+# --- Prélèvement sur paiement reçu (mécanisme du socle fiscal ; thèse comptable ouverte) --------
+
+# Spec §8.6 : « Montant brut au crédit du client ou du produit ; prélèvement au débit d'un compte
+# paramétré (à valider, §26) ». Le compte du prélèvement est le rôle `charge_prelevement` désigné
+# par le dossier (`roles-comptes.toml`, ADR 0034 point 10 : aucune suggestion tant que le
+# fiscaliste n'a pas tranché). La ligne de trésorerie (net reçu) est le complément arithmétique qui
+# équilibre l'écriture : choix Sigma, à valider avec le reste (spec §26 point 2). Aucun moteur de
+# référence n'a ce prélèvement (Tryton, Odoo : aucune taxe de ce type).
+
+[[ecriture_type]]
+code = "prelevement_paiement_recu_client"
+intitule = "Paiement reçu net d'un prélèvement à la source, brut au crédit du client"
+source = "Spécification §8.6 (« Prélèvement de 0,5 % sur paiement marchand reçu ») et §26 point 2 ; ADR 0034 point 10 ; choix Sigma pour la ligne de trésorerie (net reçu), qui équilibre l'écriture"
+documents = ["releve_mobile_money"]
+type_journal = "tresorerie"
+complete = true
+a_confirmer_par = "fiscaliste"
+prelevement = "PRELEVEMENT_PAIEMENT_RECU"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tiers"
+tiers = "client"
+troncs = ["411"]
+source = "Spécification §8.6 (montant brut au crédit du client) ; AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 241 (411)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "role_dossier"
+role_compte = "charge_prelevement"
+source = "Spécification §8.6 (prélèvement au débit d'un compte paramétré) ; roles-comptes.toml, rôle `charge_prelevement` (JO n° 7853 du 02/10/2025, loi n° 2025-17, art. 220 ter, p. PDF 15)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tresorerie"
+types_tresorerie = ["portefeuille", "banque"]
+source = "Choix Sigma (complément d'équilibre : net reçu) ; marques `type_tresorerie` de comptes.toml : portefeuille 552 (fiche p. PDF 423), banque 521 (fiche p. PDF 416)"
+
+[[ecriture_type]]
+code = "prelevement_paiement_recu_produit"
+intitule = "Paiement reçu net d'un prélèvement à la source, brut au crédit du produit"
+source = "Spécification §8.6 (« Prélèvement de 0,5 % sur paiement marchand reçu ») et §26 point 2 ; ADR 0034 point 10 ; choix Sigma pour la ligne de trésorerie (net reçu), qui équilibre l'écriture"
+documents = ["releve_mobile_money"]
+type_journal = "tresorerie"
+complete = true
+a_confirmer_par = "fiscaliste"
+prelevement = "PRELEVEMENT_PAIEMENT_RECU"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "produit"
+troncs = ["701", "706"]
+source = "Spécification §8.6 (montant brut au crédit du produit) ; AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 262 (701), p. PDF 263 (706)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "role_dossier"
+role_compte = "charge_prelevement"
+source = "Spécification §8.6 (prélèvement au débit d'un compte paramétré) ; roles-comptes.toml, rôle `charge_prelevement` (JO n° 7853 du 02/10/2025, loi n° 2025-17, art. 220 ter, p. PDF 15)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tresorerie"
+types_tresorerie = ["portefeuille", "banque"]
+source = "Choix Sigma (complément d'équilibre : net reçu) ; marques `type_tresorerie` de comptes.toml : portefeuille 552 (fiche p. PDF 423), banque 521 (fiche p. PDF 416)"
