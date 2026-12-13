@@ -37,7 +37,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use commun::pieces::StockageMemoire;
 use commun::serveur::{
-    AuthentificationTest, EN_TETE_UTILISATEUR, HorlogeTest, ORIGINE, appeler, lire,
+    AuthentificationTest, EN_TETE_ANCIENNETE, EN_TETE_UTILISATEUR, HorlogeTest, ORIGINE, appeler,
+    lire,
 };
 use commun::{CabinetTest, code_sql, creer_cabinet, env};
 use integrite::Empreinte;
@@ -1499,8 +1500,9 @@ async fn liberer_par_la_route(
     piece: &str,
     utilisateur: Uuid,
     corps: &str,
+    anciennete: Option<i64>,
 ) -> commun::serveur::Reponse {
-    let requete = Request::post(format!(
+    let mut requete = Request::post(format!(
         "/api/cabinets/{}/dossiers/{}/pieces/{piece}/liberation",
         m.cabinet.cabinet, m.cabinet.dossier
     ))
@@ -1508,10 +1510,11 @@ async fn liberer_par_la_route(
     .header("sec-fetch-site", "same-origin")
     .header("x-sigma-csrf", "1")
     .header("content-type", "application/json")
-    .header(EN_TETE_UTILISATEUR, utilisateur.to_string())
-    .body(Body::from(corps.to_owned()))
-    .unwrap();
-    appeler(routeur, requete).await
+    .header(EN_TETE_UTILISATEUR, utilisateur.to_string());
+    if let Some(secondes) = anciennete {
+        requete = requete.header(EN_TETE_ANCIENNETE, secondes.to_string());
+    }
+    appeler(routeur, requete.body(Body::from(corps.to_owned())).unwrap()).await
 }
 
 #[tokio::test]
@@ -1540,23 +1543,26 @@ async fn la_liberation_est_un_acte_d_administrateur_motive_et_journalise() {
         &id,
         m.cabinet.collaborateur.uuid(),
         r#"{"motif":"Faux positif"}"#,
+        None,
     )
     .await;
     assert_eq!(r.statut, StatusCode::FORBIDDEN, "{}", r.texte());
     assert_eq!(m.etat(piece).await.0, EtatTraitement::Quarantaine);
     // Motif absent, vide ou champ inconnu : 400, rien ne change.
     for corps in [r"{}", r#"{"motif":"  "}"#, r#"{"motif":"x","autre":1}"#] {
-        let r = liberer_par_la_route(&routeur, &m, &id, admin, corps).await;
+        let r = liberer_par_la_route(&routeur, &m, &id, admin, corps, None).await;
         assert_eq!(r.statut, StatusCode::BAD_REQUEST, "{corps} : {}", r.texte());
     }
     assert_eq!(m.etat(piece).await.0, EtatTraitement::Quarantaine);
-    // L'administrateur libère : manuelle / liberee, même tentative, la pièce est servie.
+    // L'administrateur ré-authentifié (il y a deux minutes) libère : manuelle / liberee, même
+    // tentative, la pièce est servie.
     let r = liberer_par_la_route(
         &routeur,
         &m,
         &id,
         admin,
         r#"{"motif":"Faux positif confirmé"}"#,
+        Some(120),
     )
     .await;
     assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
@@ -1573,7 +1579,7 @@ async fn la_liberation_est_un_acte_d_administrateur_motive_et_journalise() {
         StatusCode::OK
     );
     // Une seconde libération : plus en quarantaine, 409 sans effet.
-    let r = liberer_par_la_route(&routeur, &m, &id, admin, r#"{"motif":"Encore"}"#).await;
+    let r = liberer_par_la_route(&routeur, &m, &id, admin, r#"{"motif":"Encore"}"#, None).await;
     assert_eq!(r.statut, StatusCode::CONFLICT);
     assert_eq!(r.texte(), r#"{"erreur":"piece_hors_quarantaine"}"#);
     // Jamais remise dans le pipeline : le superviseur n'a rien à reprendre.
@@ -1590,6 +1596,8 @@ async fn la_liberation_est_un_acte_d_administrateur_motive_et_journalise() {
         "{entree}"
     );
     assert!(!entree.contains("facture"), "{entree}");
+    // La décision d'audit consigne la ré-authentification (session fraîche).
+    assert!(entree.contains("reauthentification=oui"), "{entree}");
     assert_eq!(
         audit
             .iter()
@@ -1609,6 +1617,61 @@ async fn la_liberation_est_un_acte_d_administrateur_motive_et_journalise() {
     )
     .await;
     assert_eq!(liste.json()["pieces"][0]["traitement"]["code"], "liberee");
+}
+
+#[tokio::test]
+async fn la_liberation_exige_une_reauthentification_recente() {
+    let Some(bac) = bac_reel().await else { return };
+    let (m, id, routeur) = deposer_par_la_route(true, &pdf_une_page()).await;
+    let piece: Uuid = id.parse().unwrap();
+    let (av, _) = antivirus(Ok(Verdict::Infecte));
+    let sup = m.superviseur(bac, av, 3).await;
+    assert_eq!(sup.passer().await.unwrap().quarantaines, 1);
+    let contenu = format!(
+        "/api/cabinets/{}/dossiers/{}/pieces/{id}/contenu",
+        m.cabinet.cabinet, m.cabinet.dossier
+    );
+    let admin = m.cabinet.administrateur.uuid();
+    // Ré-authentification (spec §21, ADR 0012) : l'administrateur dont la dernière vérification
+    // date de plus de cinq minutes (ou est datée du futur) est refusé, sans aucun effet : la
+    // pièce reste en quarantaine et n'est pas servie, aucune entrée d'audit n'est écrite.
+    let avant = m.audit().await.len();
+    let etat_avant = m.etat(piece).await;
+    for age in [300, 301, 600, 3600, -60] {
+        let r = liberer_par_la_route(
+            &routeur,
+            &m,
+            &id,
+            admin,
+            r#"{"motif":"Faux positif confirmé"}"#,
+            Some(age),
+        )
+        .await;
+        assert_eq!(r.statut, StatusCode::FORBIDDEN, "âge {age} : {}", r.texte());
+    }
+    assert_eq!(m.etat(piece).await, etat_avant);
+    assert_eq!(etat_avant.0, EtatTraitement::Quarantaine);
+    assert_eq!(m.audit().await.len(), avant);
+    assert_eq!(
+        lire(&routeur, &contenu, Some(m.cabinet.administrateur))
+            .await
+            .statut,
+        StatusCode::CONFLICT
+    );
+    // Vérifiée il y a quatre minutes : encore fraîche, la libération passe.
+    let r = liberer_par_la_route(
+        &routeur,
+        &m,
+        &id,
+        admin,
+        r#"{"motif":"Faux positif confirmé"}"#,
+        Some(299),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Manuelle);
+    let audit = m.audit().await;
+    assert_eq!(audit.len(), avant + 1);
 }
 
 #[tokio::test]
@@ -1641,6 +1704,7 @@ async fn une_piece_ecartee_ne_se_libere_pas() {
         &id,
         m.cabinet.administrateur.uuid(),
         r#"{"motif":"Faux positif"}"#,
+        None,
     )
     .await;
     assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());

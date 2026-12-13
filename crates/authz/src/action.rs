@@ -120,8 +120,8 @@ actions! {
     /// Déposer des pièces (§20).
     DeposerPiece => Dossier,
     /// Libérer une pièce de la quarantaine (L4, PR 4c ; ADR 0035 §L) : acte humain, motif
-    /// obligatoire, administrateur du cabinet seul. **Absent de la table §20 de la spécification** :
-    /// choix à confirmer par le mainteneur (la spécification n'est pas modifiée par cette PR).
+    /// obligatoire, administrateur du cabinet seul, **ré-authentification** exigée (spécification
+    /// §20 et §21, décision du mainteneur du 2026-12-13 ; plan L4-14d).
     LibererQuarantaine => Dossier,
     /// Créer un brouillon (§20 « Saisir dans le brouillard »).
     SaisirBrouillard => Dossier,

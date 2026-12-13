@@ -154,7 +154,7 @@ pub(crate) async fn executer(
             ecarter(tx, &dossier, requete).await
         }
         Cas::Liberer => {
-            exiger_administrateur(tx).await?;
+            exiger_administrateur_frais(tx, garde).await?;
             liberer(tx, &dossier, requete).await
         }
     }
@@ -193,17 +193,21 @@ async fn exiger_deposant(tx: &mut TransactionTenant) -> Result<(), ErreurApi> {
 }
 
 /// Défense en profondeur de la libération : appartenance **active**, lue en base, d'**administrateur**
-/// du cabinet. Sinon 403 (le dossier est visible).
-async fn exiger_administrateur(tx: &mut TransactionTenant) -> Result<(), ErreurApi> {
+/// du cabinet (sinon 403, le dossier est visible), **et** session fraîche (ré-authentification,
+/// spec §21, ADR 0012 : même contrôle que le déverrouillage d'une période ; l'invariant Cedar
+/// `invariant-reauthentification` refuse déjà en amont). Sans session fraîche : 403, sans effet.
+async fn exiger_administrateur_frais(
+    tx: &mut TransactionTenant,
+    garde: &Garde,
+) -> Result<(), ErreurApi> {
     let appartenance = lire_appartenance(tx)
         .await?
         .filter(|a| a.actif)
         .ok_or(ErreurApi::Introuvable)?;
-    if authz::Role::Administrateur.nom() == appartenance.role {
-        Ok(())
-    } else {
-        Err(ErreurApi::Interdit)
+    if authz::Role::Administrateur.nom() != appartenance.role || !garde.session_fraiche() {
+        return Err(ErreurApi::Interdit);
     }
+    Ok(())
 }
 
 fn service<'a>(requete: &Requete<'a>) -> Result<&'a Pieces, ErreurApi> {

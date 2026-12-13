@@ -85,7 +85,9 @@ forbid (
     Sigma::Action::"AnonymiserTiers",
     // L4 (ADR 0037 point 6) : inviter ou affecter un client est un changement de droits.
     Sigma::Action::"InviterClient",
-    Sigma::Action::"AffecterClient"
+    Sigma::Action::"AffecterClient",
+    // L4 (ADR 0035 §L, plan L4-14d ; spec §21) : libération d'une pièce de la quarantaine.
+    Sigma::Action::"LibererQuarantaine"
   ],
   resource
 )

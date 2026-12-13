@@ -254,6 +254,8 @@ const SENSIBLES: &[Action] = &[
     // Lot L4 (ADR 0037 point 6) : inviter ou affecter un client change des droits.
     Action::InviterClient,
     Action::AffecterClient,
+    // Lot L4 (ADR 0035 §L, plan L4-14d).
+    Action::LibererQuarantaine,
 ];
 
 // ---------------------------------------------------------------------------
