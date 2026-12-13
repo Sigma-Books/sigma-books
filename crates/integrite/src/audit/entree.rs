@@ -1,7 +1,11 @@
-//! Entrée canonique du journal d'audit, format **audit v1** (ADR 0014).
+//! Entrée canonique du journal d'audit, formats **audit v1** (ADR 0014) et **audit v2**
+//! (ADR 0037 point 3, acteur IA).
 //!
-//! Le format est décrit dans `docs/integrite/audit-v1.md`. Il est **figé** : toute modification
-//! produit une version 2 (vecteurs de test dans `tests/vecteurs/audit-v1/`). Il suit les règles
+//! Les formats sont décrits dans `docs/integrite/audit-v1.md` et `docs/integrite/audit-v2.md`. Ils
+//! sont **figés** : toute modification produit une version nouvelle (vecteurs de test dans
+//! `tests/vecteurs/audit-v1/` et `audit-v2/`). La version est fonction de l'acteur : une entrée
+//! d'un acteur IA est au format v2, toute autre reste au format v1, que le texte soit écrit ou
+//! relu (un seul texte par entrée, F7.3). Ils suivent les règles
 //! communes de `format-v1.md` §1 : texte UTF-8, une donnée par ligne (`cle=valeur`, fin de ligne
 //! `\n`, la dernière comprise), ordre des clés fixe, textes sans caractère de contrôle repris
 //! tels quels. La lecture est **stricte** : un texte n'est accepté que s'il est exactement la
@@ -13,8 +17,10 @@ use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 
 use crate::chaine::Empreinte;
 
-/// Première ligne d'une entrée. La version entre dans le contenu haché.
+/// Première ligne d'une entrée au format v1. La version entre dans le contenu haché.
 pub const ENTETE: &str = "audit v1";
+/// Première ligne d'une entrée au format v2 (acteur IA).
+pub const ENTETE_V2: &str = "audit v2";
 /// Dernière ligne d'une entrée.
 pub const FIN: &str = "fin";
 /// Longueur maximale, en octets UTF-8, d'un texte (motif, valeur, avant, après, nom d'acteur) :
@@ -325,6 +331,47 @@ impl DecisionCedar {
     }
 }
 
+/// Décision de Cedar qui a autorisé l'action d'un agent IA : politiques déterminantes et version
+/// du jeu de politiques, **sans ré-authentification** (l'agent n'a ni session ni facteur). Type
+/// distinct de [`DecisionCedar`] : une décision d'agent ne peut pas porter une ré-authentification
+/// que le format v2 ne dit pas (un seul texte par entrée, F7.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionAgent {
+    politiques: Vec<Symbole>,
+    version: Empreinte,
+}
+
+impl DecisionAgent {
+    /// Politiques déterminantes (`@id`, une au moins, triées à la construction) et version du
+    /// jeu de politiques.
+    ///
+    /// # Errors
+    /// [`ErreurAudit::SansPolitique`], [`ErreurAudit::Doublon`].
+    pub fn new(politiques: Vec<Symbole>, version: Empreinte) -> Result<Self, ErreurAudit> {
+        let DecisionCedar {
+            politiques,
+            version,
+            ..
+        } = DecisionCedar::new(politiques, version, false)?;
+        Ok(Self {
+            politiques,
+            version,
+        })
+    }
+
+    /// Politiques déterminantes, dans l'ordre des octets.
+    #[must_use]
+    pub fn politiques(&self) -> &[Symbole] {
+        &self.politiques
+    }
+
+    /// Version du jeu de politiques.
+    #[must_use]
+    pub fn version(&self) -> &Empreinte {
+        &self.version
+    }
+}
+
 /// Qui agit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Acteur {
@@ -341,6 +388,37 @@ pub enum Acteur {
         /// La décision de Cedar.
         decision: DecisionCedar,
     },
+    /// L'agent IA (ADR 0037) : l'utilisateur technique `ia`, pour une tâche de la file. Format
+    /// **audit v2**. Pas de rôle, de session ni de ré-authentification : une décision de Cedar
+    /// (deux actions) et la tâche qu'il traite.
+    Ia {
+        /// L'utilisateur technique de l'IA.
+        id: Uuid,
+        /// La tâche de la file que l'agent traite.
+        tache: Uuid,
+        /// La décision de Cedar (sans ré-authentification : [`DecisionAgent`]).
+        decision: DecisionAgent,
+    },
+}
+
+/// Version du format d'une entrée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VersionAudit {
+    /// `audit v1` : acteur utilisateur ou système.
+    V1,
+    /// `audit v2` : acteur IA.
+    V2,
+}
+
+impl VersionAudit {
+    /// Première ligne d'une entrée de cette version.
+    #[must_use]
+    pub const fn entete(self) -> &'static str {
+        match self {
+            Self::V1 => ENTETE,
+            Self::V2 => ENTETE_V2,
+        }
+    }
 }
 
 /// Ressource visée : `genre:uuid` (`dossier:…`, `cabinet:…`).
@@ -574,6 +652,15 @@ impl EntreeAudit {
         &self.evenement
     }
 
+    /// Version du format de cette entrée : v2 pour un acteur IA, v1 sinon.
+    #[must_use]
+    pub fn version(&self) -> VersionAudit {
+        match self.evenement.acteur {
+            Acteur::Ia { .. } => VersionAudit::V2,
+            Acteur::Systeme | Acteur::Utilisateur { .. } => VersionAudit::V1,
+        }
+    }
+
     /// Sérialisation canonique : les octets hachés.
     #[must_use]
     pub fn serialiser(&self) -> String {
@@ -599,22 +686,35 @@ impl EntreeAudit {
                 cle("role", role);
                 cle("session", session);
             }
+            Acteur::Ia { id, tache, .. } => {
+                cle("acteur", id);
+                cle("tache", tache);
+            }
         }
         cle("action", &e.action);
         cle("ressource", &e.ressource);
-        if let Acteur::Utilisateur { decision, .. } = &e.acteur {
-            for politique in &decision.politiques {
-                cle("politique", politique);
+        match &e.acteur {
+            Acteur::Systeme => {}
+            Acteur::Utilisateur { decision, .. } => {
+                for politique in &decision.politiques {
+                    cle("politique", politique);
+                }
+                cle("politiques", &decision.version);
+                cle(
+                    "reauthentification",
+                    &if decision.reauthentification {
+                        "oui"
+                    } else {
+                        "non"
+                    },
+                );
             }
-            cle("politiques", &decision.version);
-            cle(
-                "reauthentification",
-                &if decision.reauthentification {
-                    "oui"
-                } else {
-                    "non"
-                },
-            );
+            Acteur::Ia { decision, .. } => {
+                for politique in &decision.politiques {
+                    cle("politique", politique);
+                }
+                cle("politiques", &decision.version);
+            }
         }
         if let Some(motif) = &e.motif {
             cle("motif", motif);
@@ -632,7 +732,7 @@ impl EntreeAudit {
                 cle("apres", apres);
             }
         }
-        format!("{ENTETE}\n{s}{FIN}\n")
+        format!("{}\n{s}{FIN}\n", self.version().entete())
     }
 
     /// Lit une entrée et vérifie que le texte est exactement sa forme canonique.
@@ -723,6 +823,13 @@ fn lire_rang(texte: &str) -> Option<u64> {
     if canonique { texte.parse().ok() } else { None }
 }
 
+/// Acteur lu, avant sa décision de Cedar.
+enum Qui {
+    Systeme,
+    Utilisateur(Uuid, Symbole, Uuid),
+    Ia(Uuid, Uuid),
+}
+
 /// Lecture séquentielle des lignes d'une entrée.
 struct Lecteur<'a> {
     lignes: std::iter::Peekable<std::iter::Enumerate<std::str::Split<'a, char>>>,
@@ -791,8 +898,9 @@ impl<'a> Lecteur<'a> {
     }
 
     fn entree(mut self) -> Result<EntreeAudit, ErreurAudit> {
-        match self.suivante() {
-            Some((_, ENTETE)) => {}
+        let version = match self.suivante() {
+            Some((_, ENTETE)) => VersionAudit::V1,
+            Some((_, ENTETE_V2)) => VersionAudit::V2,
             Some((ligne, _)) => {
                 return Err(ErreurAudit::Attendu {
                     ligne,
@@ -805,7 +913,7 @@ impl<'a> Lecteur<'a> {
                     attendu: ENTETE,
                 });
             }
-        }
+        };
         let uuid = |v: &str| Uuid::parse(v).ok();
         let symbole = |v: &str| Symbole::parse(v).ok();
 
@@ -829,31 +937,26 @@ impl<'a> Lecteur<'a> {
             ligne: ligne_instant,
             cle: "instant",
         })?;
-        let acteur = self.valeur("acteur", |v| {
-            if v == SYSTEME {
-                Some(None)
-            } else {
-                Uuid::parse(v).ok().map(Some)
-            }
-        })?;
-        let utilisateur = match acteur {
-            Some(id) => Some((
-                id,
-                self.valeur("role", symbole)?,
-                self.valeur("session", uuid)?,
-            )),
-            None => None,
-        };
+        let qui = self.qui(version)?;
         let action = self.valeur("action", symbole)?;
         let ressource = self.valeur("ressource", |v| Ressource::parse(v).ok())?;
-        let acteur = match utilisateur {
-            None => Acteur::Systeme,
-            Some((id, role, session)) => Acteur::Utilisateur {
+        let acteur = match qui {
+            Qui::Systeme => Acteur::Systeme,
+            Qui::Utilisateur(id, role, session) => Acteur::Utilisateur {
                 id,
                 role,
                 session,
-                decision: self.decision()?,
+                decision: self.decision(true)?,
             },
+            Qui::Ia(id, tache) => {
+                let d = self.decision(false)?;
+                Acteur::Ia {
+                    id,
+                    tache,
+                    decision: DecisionAgent::new(d.politiques, d.version)
+                        .map_err(|_| ErreurAudit::NonCanonique)?,
+                }
+            }
         };
         let evenement = self.details(Evenement::new(acteur, action, ressource))?;
         match self.suivante() {
@@ -890,8 +993,36 @@ impl<'a> Lecteur<'a> {
         })
     }
 
-    /// Décision de Cedar d'un acteur utilisateur.
-    fn decision(&mut self) -> Result<DecisionCedar, ErreurAudit> {
+    /// Acteur de l'entrée, selon sa version. Le format v2 est celui de l'acteur IA, et de lui
+    /// seul : un acteur « systeme » ou utilisateur sous le marqueur v2 n'est pas une entrée (un
+    /// seul texte par entrée, F7.3), ni un acteur IA sous le marqueur v1.
+    fn qui(&mut self, version: VersionAudit) -> Result<Qui, ErreurAudit> {
+        let uuid = |v: &str| Uuid::parse(v).ok();
+        let symbole = |v: &str| Symbole::parse(v).ok();
+        let (ligne_acteur, acteur) = self.cle("acteur")?;
+        let acteur_invalide = ErreurAudit::ValeurInvalide {
+            ligne: ligne_acteur,
+            cle: "acteur",
+        };
+        Ok(match (version, acteur) {
+            (VersionAudit::V1, SYSTEME) => Qui::Systeme,
+            (_, SYSTEME) => return Err(acteur_invalide),
+            (version, id) => {
+                let id = Uuid::parse(id).map_err(|_| acteur_invalide)?;
+                match version {
+                    VersionAudit::V1 => Qui::Utilisateur(
+                        id,
+                        self.valeur("role", symbole)?,
+                        self.valeur("session", uuid)?,
+                    ),
+                    VersionAudit::V2 => Qui::Ia(id, self.valeur("tache", uuid)?),
+                }
+            }
+        })
+    }
+
+    /// Décision de Cedar d'un acteur utilisateur, ou d'un agent IA (sans `reauthentification=`).
+    fn decision(&mut self, avec_reauthentification: bool) -> Result<DecisionCedar, ErreurAudit> {
         let symbole = |v: &str| Symbole::parse(v).ok();
         let rang_politiques = self.rang_courant();
         let mut politiques = Vec::new();
@@ -899,11 +1030,15 @@ impl<'a> Lecteur<'a> {
             politiques.push(p);
         }
         let version = self.valeur("politiques", |v| Empreinte::parse(v).ok())?;
-        let reauthentification = self.valeur("reauthentification", |v| match v {
-            "oui" => Some(true),
-            "non" => Some(false),
-            _ => None,
-        })?;
+        let reauthentification = if avec_reauthentification {
+            self.valeur("reauthentification", |v| match v {
+                "oui" => Some(true),
+                "non" => Some(false),
+                _ => None,
+            })?
+        } else {
+            false
+        };
         DecisionCedar::new(politiques, version, reauthentification).map_err(|e| match e {
             ErreurAudit::SansPolitique => ErreurAudit::Attendu {
                 ligne: rang_politiques,
@@ -978,6 +1113,70 @@ mod tests {
 
     fn txt(s: &str) -> Texte {
         Texte::parse(s).unwrap()
+    }
+
+    fn exemple_ia() -> EntreeAudit {
+        let decision = DecisionAgent::new(
+            vec![sym("b-deuxieme"), sym("a-premiere")],
+            Empreinte::calculer(b"politiques"),
+        )
+        .unwrap();
+        let acteur = Acteur::Ia {
+            id: uuid(0x1a),
+            tache: uuid(0x7a),
+            decision,
+        };
+        let evenement = Evenement::new(
+            acteur,
+            sym("ProposerAuBrouillard"),
+            Ressource {
+                genre: sym("brouillon"),
+                id: uuid(0x22),
+            },
+        )
+        .avec_donnee(sym("confiance"), txt("faible"))
+        .unwrap();
+        EntreeAudit::nouvelle(
+            Portee::Dossier {
+                cabinet: uuid(1),
+                dossier: uuid(2),
+            },
+            7,
+            time::macros::datetime!(2026-12-14 9:15:30.25 UTC),
+            evenement,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn l_entree_de_l_ia_est_au_format_v2_et_se_relit_a_l_identique() {
+        let entree = exemple_ia();
+        assert_eq!(entree.version(), VersionAudit::V2);
+        let texte = entree.serialiser();
+        assert!(texte.starts_with("audit v2\n"), "{texte}");
+        // Politiques triées ; ni rôle, ni session, ni ré-authentification ; la tâche suit l'acteur.
+        assert!(texte.contains(&format!(
+            "acteur={}\ntache={}\naction=ProposerAuBrouillard\n",
+            uuid(0x1a),
+            uuid(0x7a)
+        )));
+        assert!(texte.contains("politique=a-premiere\npolitique=b-deuxieme\npolitiques="));
+        for absent in ["role=", "session=", "reauthentification="] {
+            assert!(!texte.contains(absent), "{absent}");
+        }
+        assert_eq!(EntreeAudit::lire(&texte).unwrap(), entree);
+        // Une entrée d'utilisateur ou système reste au format v1.
+        assert_eq!(exemple().version(), VersionAudit::V1);
+        assert!(exemple().serialiser().starts_with("audit v1\n"));
+    }
+
+    #[test]
+    fn la_version_est_fonction_de_l_acteur() {
+        let texte = exemple_ia().serialiser();
+        // Acteur IA sous le marqueur v1, utilisateur sous le marqueur v2 : refusés.
+        assert!(EntreeAudit::lire(&texte.replacen("audit v2", "audit v1", 1)).is_err());
+        let v1 = exemple().serialiser();
+        assert!(EntreeAudit::lire(&v1.replacen("audit v1", "audit v2", 1)).is_err());
     }
 
     fn exemple() -> EntreeAudit {
@@ -1229,8 +1428,23 @@ mod tests {
                     DecisionCedar::new(p.into_iter().collect(), Empreinte::depuis_octets(v), r)
                         .unwrap()
                 });
+            let decision_agent = (
+                proptest::collection::btree_set(symbole(), 1..4),
+                any::<[u8; 32]>(),
+            )
+                .prop_map(|(p, v)| {
+                    DecisionAgent::new(p.into_iter().collect(), Empreinte::depuis_octets(v))
+                        .unwrap()
+                });
             prop_oneof![
                 Just(Acteur::Systeme),
+                (uuid_(), uuid_(), decision_agent).prop_map(|(id, tache, decision)| {
+                    Acteur::Ia {
+                        id,
+                        tache,
+                        decision,
+                    }
+                }),
                 (uuid_(), symbole(), uuid_(), decision).prop_map(
                     |(id, role, session, decision)| {
                         Acteur::Utilisateur {

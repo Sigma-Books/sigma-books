@@ -232,3 +232,47 @@ fn export_d_audit_reconnu_et_verifie() {
     ]);
     assert_eq!(code, 2);
 }
+
+/// Export d'audit v2 (entrées d'un acteur IA, ADR 0037) : lu comme le v1, par le même binaire.
+#[test]
+fn export_d_audit_v2_reconnu_et_verifie() {
+    let vecteur = fichier("tests/vecteurs/audit-v2/export-dossier-mixte.txt");
+    let tete = "88bf01f139c9811ea8f7e34217527f854af4fe54a9a0780420df7a9ee6aa0dff";
+    let (code, sortie, _) = lancer(&[
+        "--tete",
+        tete,
+        "--cabinet",
+        "0193e0c2-7d1a-4c4e-9f00-1a2b3c4d5e6f",
+        "--dossier",
+        "0193e0c3-1111-4a2b-8c3d-000000000001",
+        &vecteur,
+    ]);
+    assert_eq!(code, 0, "{sortie}");
+    assert!(sortie.contains("chaîne d'audit intègre"), "{sortie}");
+    let original = std::fs::read_to_string(&vecteur).unwrap();
+    // Entrée de l'IA altérée, en-tête incohérent, version d'export inconnue : code 1, avec un
+    // message qui dit pourquoi (jamais une vérification à moitié).
+    for (nom, contenu, message) in [
+        (
+            "audit-v2-altere.txt",
+            original.replacen("valeur=moyen", "valeur=eleve", 1),
+            "altér",
+        ),
+        (
+            "audit-v2-entete-v1.txt",
+            original.replacen("export-audit v2", "export-audit v1", 1),
+            "en-tête",
+        ),
+        (
+            "audit-v3-inconnu.txt",
+            original.replacen("export-audit v2", "export-audit v3", 1),
+            "mettez à jour",
+        ),
+    ] {
+        let chemin = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(nom);
+        std::fs::write(&chemin, contenu).unwrap();
+        let (code, sortie, _) = lancer(&[chemin.to_str().unwrap()]);
+        assert_eq!(code, 1, "{nom} : {sortie}");
+        assert!(sortie.contains(message), "{nom} : {sortie}");
+    }
+}

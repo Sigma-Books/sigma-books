@@ -93,6 +93,18 @@ pub enum ErreurExport {
     /// Export d'audit : annexe mal formée (acteurs non triés ou en double, nom invalide).
     #[error("annexe des acteurs mal formée")]
     AnnexeInvalide,
+    /// Export d'audit d'une version que cet outil ne connaît pas (`audit-v2.md` §6).
+    #[error(
+        "version d'export d'audit inconnue : cet outil lit les versions 1 et 2 ; \
+         mettez à jour sigma-verifier"
+    )]
+    VersionExportAuditInconnue,
+    /// Export d'audit dont l'en-tête ne correspond pas aux entrées : v2 si et seulement si une
+    /// entrée est au format v2 (un seul texte par export).
+    #[error(
+        "en-tête d'export d'audit incohérent avec les entrées (v2 si et seulement si une entrée est au format audit v2)"
+    )]
+    EnteteAuditIncoherent,
 }
 
 /// Version du format d'export.

@@ -1,4 +1,5 @@
-//! Journal d'audit côté serveur (ADR 0014, ADR 0016 ; `docs/integrite/audit-v1.md`).
+//! Journal d'audit côté serveur (ADR 0014, ADR 0016, ADR 0037 ; `docs/integrite/audit-v1.md` et
+//! `audit-v2.md`).
 //!
 //! - **Écriture** : un cas d'usage rend des [`Trace`] ; le pipeline les complète de ce qu'il a
 //!   établi (acteur, rôle, session, action, politiques déterminantes, version du jeu de
@@ -18,13 +19,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+use authz::{ActionIa, Decision, Verdict};
 use axum::Json;
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use integrite::Empreinte;
 use integrite::audit::{
-    Acteur, Champ, DecisionCedar, EcrivainExportAudit, EntreeAudit, Evenement, Ressource, Symbole,
-    Texte, Uuid as UuidAudit, Verificateur, genese,
+    Acteur, Champ, DecisionAgent, DecisionCedar, EcrivainExportAudit, EntreeAudit, Evenement,
+    Ressource, Symbole, Texte, Uuid as UuidAudit, Verificateur, genese,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -156,6 +158,44 @@ fn evenement_systeme(action: &str, trace: &Trace) -> Result<Evenement, ErreurApi
     )
 }
 
+/// Événement d'une trace pour une action de l'**agent IA** (`audit-v2.md`) : l'acteur est
+/// l'utilisateur technique `ia` pour la tâche `tache`, la décision de Cedar est celle de
+/// l'action (deux seulement : ADR 0037 point 1), sans rôle, session ni ré-authentification.
+fn evenement_ia(
+    agent: IdUtilisateur,
+    tache: uuid::Uuid,
+    action: ActionIa,
+    verdict: &Verdict,
+    trace: &Trace,
+) -> Result<Evenement, ErreurApi> {
+    if verdict.decision != Decision::Autorise {
+        return Err(ErreurApi::Interne(CategorieErreur::Audit));
+    }
+    let politiques = verdict
+        .politiques
+        .iter()
+        .map(|p| Symbole::parse(p))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalide)?;
+    let decision = DecisionAgent::new(politiques, version_politiques()).map_err(invalide)?;
+    let acteur = Acteur::Ia {
+        id: uuid_audit(agent.uuid()),
+        tache: uuid_audit(tache),
+        decision,
+    };
+    completer(
+        Evenement::new(
+            acteur,
+            Symbole::parse(action.nom()).map_err(invalide)?,
+            Ressource {
+                genre: Symbole::parse(trace.genre).map_err(invalide)?,
+                id: uuid_audit(trace.ressource),
+            },
+        ),
+        trace,
+    )
+}
+
 /// Motif, données et champs de la trace.
 fn completer(mut e: Evenement, trace: &Trace) -> Result<Evenement, ErreurApi> {
     if let Some(motif) = &trace.motif {
@@ -228,6 +268,37 @@ pub async fn inscrire_traces_systeme(
             return Err(ErreurApi::Interne(CategorieErreur::Audit));
         };
         let evenement = evenement_systeme(action, &trace)?;
+        inscrire(tx, trace.portee, instant, evenement).await?;
+    }
+    Ok(())
+}
+
+/// Inscrit, dans la transaction de travail de l'**agent IA** (pool `sigma_ia`, ADR 0037), les
+/// traces d'une de ses actions à l'audit du dossier : acteur IA (format `audit v2`), décision de
+/// Cedar `verdict` (refusée : rien n'est écrit). Le contexte de la transaction est celui d'un
+/// seul dossier ; une trace du cabinet est refusée (le rôle n'a aucun droit sur l'audit du
+/// cabinet).
+///
+/// Aucun pipeline n'appelle encore cette fonction (PR 7 et suivantes) : le vérificateur qui lit
+/// l'audit v2 est publié avant toute écriture de l'IA.
+///
+/// # Errors
+/// Trace incohérente, décision refusée ou inscription impossible : l'appelant abandonne la
+/// transaction.
+pub async fn inscrire_traces_ia(
+    tx: &mut TransactionTenant,
+    agent: IdUtilisateur,
+    tache: uuid::Uuid,
+    action: ActionIa,
+    verdict: &Verdict,
+    instant: OffsetDateTime,
+    traces: Vec<Trace>,
+) -> Result<(), ErreurApi> {
+    for trace in traces {
+        let PorteeAudit::Dossier(_) = trace.portee else {
+            return Err(ErreurApi::Interne(CategorieErreur::Audit));
+        };
+        let evenement = evenement_ia(agent, tache, action, verdict, &trace)?;
         inscrire(tx, trace.portee, instant, evenement).await?;
     }
     Ok(())
@@ -356,6 +427,8 @@ struct VueEntree {
     acteur: Option<String>,
     acteur_nom: Option<String>,
     role: Option<String>,
+    /// Tâche de la file traitée par l'agent IA (entrées au format `audit v2` seulement).
+    tache: Option<String>,
     action: Option<String>,
     ressource: Option<String>,
     reauthentification: Option<bool>,
@@ -374,6 +447,7 @@ impl VueEntree {
             acteur: None,
             acteur_nom: None,
             role: None,
+            tache: None,
             action: None,
             ressource: None,
             reauthentification: None,
@@ -385,15 +459,24 @@ impl VueEntree {
 
     fn depuis(entree: &EntreeAudit, empreinte: String, noms: &BTreeMap<UuidAudit, Texte>) -> Self {
         let e = entree.evenement();
-        let (acteur, acteur_nom, role, reauthentification) = match e.acteur() {
-            Acteur::Systeme => (integrite::audit::SYSTEME.to_owned(), None, None, None),
+        let (acteur, acteur_nom, role, tache, reauthentification) = match e.acteur() {
+            Acteur::Systeme => (integrite::audit::SYSTEME.to_owned(), None, None, None, None),
             Acteur::Utilisateur {
                 id, role, decision, ..
             } => (
                 id.to_string(),
                 noms.get(id).map(ToString::to_string),
                 Some(role.to_string()),
+                None,
                 Some(decision.reauthentification()),
+            ),
+            // L'agent IA n'a ni rôle ni session ni ré-authentification : sa tâche, à la place.
+            Acteur::Ia { id, tache, .. } => (
+                id.to_string(),
+                noms.get(id).map(ToString::to_string),
+                None,
+                Some(tache.to_string()),
+                None,
             ),
         };
         Self {
@@ -404,6 +487,7 @@ impl VueEntree {
             acteur: Some(acteur),
             acteur_nom,
             role,
+            tache,
             action: Some(e.action().to_string()),
             ressource: Some(e.ressource().to_string()),
             reauthentification,
@@ -466,7 +550,7 @@ pub async fn consulter(
     let acteurs: BTreeSet<UuidAudit> = lues
         .iter()
         .filter_map(|(_, _, e)| match e.as_ref()?.evenement().acteur() {
-            Acteur::Utilisateur { id, .. } => Some(*id),
+            Acteur::Utilisateur { id, .. } | Acteur::Ia { id, .. } => Some(*id),
             Acteur::Systeme => None,
         })
         .collect();
