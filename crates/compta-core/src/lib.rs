@@ -8,6 +8,9 @@
 pub mod alertes;
 pub mod centralisateur;
 pub mod compte;
+pub mod confiance;
+pub mod controles_piece;
+pub mod doublon;
 pub mod echeance;
 pub mod ecriture;
 pub mod editions;
@@ -20,6 +23,7 @@ pub mod livre;
 pub mod montant;
 pub mod numerotation;
 pub mod plan;
+pub mod proposition;
 pub mod rapprochement;
 pub mod texte;
 pub mod validation;
@@ -30,6 +34,19 @@ pub use centralisateur::{
     RubriqueCentralisateur, TotalMois,
 };
 pub use compte::{ErreurNumeroCompte, NumeroCompte};
+pub use confiance::{
+    AlerteModele, ComparaisonCoordonnees, Confiance, ControleMontant, Coordonnee, EntreesConfiance,
+    Niveau, OrigineImputation, ParametresMontant, QualiteImage, QualiteLecture, Raison,
+    alerte_immobilisation, calculer_confiance, comparer_coordonnees, controler_montant,
+    imputation_identique,
+};
+pub use controles_piece::{
+    CodeControle, Gravite, Issue, MontantsLus, ParametresControles, PieceLue, RapportControles,
+    RegleIdentifiantFiscal, ResultatControle, Tolerance, controler_facture, controler_releve,
+};
+pub use doublon::{
+    CleLogique, EmetteurLu, ForceDoublon, doublon_logique, normaliser_nom, normaliser_numero,
+};
 pub use ecriture::{
     EcritureBrouillon, EcritureEquilibree, ErreurEcriture, IdTiers, Justification, Ligne,
     MontantDevise, ReferencePiece, Refus, Sens, VersionParametres,
@@ -66,5 +83,9 @@ pub use livre::{
 pub use montant::{Cours, Devise, DeviseTenue, ErreurMontant, Montant};
 pub use numerotation::{Compteur, ErreurNumerotation, NumeroEcriture};
 pub use plan::{Compte, CompteReference, ErreurPlan, GenreCompte, PlanComptes, SensNormal, Usage};
+pub use proposition::{
+    CompteTaxe, EntreeProposition, ErreurProposition, LigneImputee, NatureDocument,
+    PropositionEcriture, TotauxRecalcules, construire,
+};
 pub use texte::{ErreurTexte, TexteCourt};
 pub use validation::{Validation, contre_passer, valider};
