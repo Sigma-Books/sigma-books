@@ -9,7 +9,7 @@
 //! d'instance, absent en L4 ; menaces F5.6, F5.7). Aucun fournisseur, aucun modèle, aucune URL,
 //! aucun prix n'est codé en dur : tout est ici.
 //!
-//! Format : `crates/api/ia-politique.example.toml`. Aucune clé d'API dans ce fichier : elle vient
+//! Format : `crates/api/ia-politique.toml.example`. Aucune clé d'API dans ce fichier : elle vient
 //! d'une variable d'environnement (`SIGMA_IA_CLE_<NOM>`, secrets d'exécution, F5.4).
 
 use std::collections::BTreeMap;

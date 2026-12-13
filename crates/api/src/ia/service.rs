@@ -164,11 +164,123 @@ impl ServiceIa<FournisseurHttp> {
     }
 }
 
-/// Parties de la décision de contrôle gardées pour l'essai.
+/// Ce qui décrit un appel, possédé (le garde de réservation peut survivre à l'appelant).
+#[derive(Debug, Clone)]
+struct DescriptionPossedee {
+    piece: Uuid,
+    tentative: i32,
+    etape: &'static str,
+    fournisseur: String,
+    modele: String,
+    mois: time::Date,
+    devise: String,
+}
+
+impl DescriptionPossedee {
+    fn vue(&self) -> DescriptionAppel<'_> {
+        DescriptionAppel {
+            piece: self.piece,
+            tentative: self.tentative,
+            etape: self.etape,
+            fournisseur: &self.fournisseur,
+            modele: &self.modele,
+            mois: self.mois,
+            devise: &self.devise,
+        }
+    }
+}
+
+/// Réservation posée : identifiant, coût réservé, description.
+#[derive(Debug, Clone)]
 struct Reserve {
     id: Uuid,
     cout: Decimal,
-    appel_mois: time::Date,
+    description: DescriptionPossedee,
+}
+
+/// Écrit le résultat qui solde `reserve` (une transaction) et corrige le cumul du cabinet.
+async fn solder_en_base(
+    pool: &PgPool,
+    contexte: ContexteTenant,
+    horloge: &dyn Horloge,
+    reserve: &Reserve,
+    resultat: &ResultatAppel<'_>,
+) -> Result<(), RefusIa> {
+    let mut tx = ouvrir_transaction(pool, contexte).await?;
+    match appel_ia::solder(
+        &mut tx,
+        &reserve.description.vue(),
+        reserve.id,
+        reserve.cout,
+        resultat,
+        horloge.maintenant(),
+    )
+    .await
+    {
+        Ok(()) => {
+            tx.confirmer().await?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = tx.annuler().await;
+            Err(e.into())
+        }
+    }
+}
+
+/// Garde d'une réservation : **toute réservation est soldée**, quel que soit le chemin. Si le
+/// futur de l'appelant est abandonné (annulation, arrêt) ou si l'écriture du résultat échoue, le
+/// `Drop` solde la réservation en tâche détachée, au **coût réservé** (le fournisseur a pu
+/// facturer) avec l'issue `annule`. Un second solde de la même réservation est refusé par la base
+/// (`UNIQUE`) : sans effet.
+struct Garde {
+    pool: PgPool,
+    contexte: ContexteTenant,
+    horloge: Arc<dyn Horloge>,
+    reserve: Reserve,
+    armee: bool,
+}
+
+impl Garde {
+    async fn solder(&mut self, resultat: &ResultatAppel<'_>) -> Result<(), RefusIa> {
+        solder_en_base(
+            &self.pool,
+            self.contexte,
+            self.horloge.as_ref(),
+            &self.reserve,
+            resultat,
+        )
+        .await?;
+        self.armee = false;
+        Ok(())
+    }
+}
+
+impl Drop for Garde {
+    fn drop(&mut self) {
+        if !self.armee {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (pool, contexte, horloge, reserve) = (
+            self.pool.clone(),
+            self.contexte,
+            Arc::clone(&self.horloge),
+            self.reserve.clone(),
+        );
+        handle.spawn(async move {
+            let resultat = ResultatAppel {
+                jetons_entrants: 0,
+                jetons_sortants: 0,
+                duree_ms: 0,
+                issue: "annule",
+                cout: reserve.cout,
+            };
+            let _ = solder_en_base(&pool, contexte, horloge.as_ref(), &reserve, &resultat).await;
+        });
+    }
 }
 
 fn restriction(p: Option<&ParametreIaDossier>) -> Result<ParametreDossier, RefusIa> {
@@ -276,91 +388,36 @@ impl<F: FournisseurModele> ServiceIa<F> {
         demande: &DemandeAppel<'_>,
         voie: &Voie<F>,
     ) -> Result<ReponseBrute, RefusIa> {
-        let etape = demande.requete.etape();
-        let description = |mois| DescriptionAppel {
-            piece: demande.piece,
-            tentative: demande.tentative,
-            etape: etape.code(),
-            fournisseur: demande.fournisseur.as_str(),
-            modele: voie.modele.as_str(),
-            mois,
-            devise: &self.config.devise,
-        };
-
         // 1. Contrôle et réservation.
-        let reserve = self
-            .controler_et_reserver(demande, voie, &description)
-            .await?;
+        let reserve = self.controler_et_reserver(demande, voie).await?;
+        let mut garde = Garde {
+            pool: self.pool.clone(),
+            contexte: demande.contexte,
+            horloge: Arc::clone(&self.horloge),
+            reserve,
+            armee: true,
+        };
 
         // 2. Appel, hors de toute transaction.
         let reponse = voie.fournisseur.appeler(demande.requete).await;
 
-        // 3. Résultat.
-        let (resultat, sortie) = match &reponse {
-            Ok(r) => {
-                let reel = voie
-                    .tarif
-                    .cout_reel(r.jetons_entrants(), r.jetons_sortants())
-                    .ok_or(RefusIa::Interne("coût incalculable"))?;
-                (
-                    ResultatAppel {
-                        jetons_entrants: i32::try_from(r.jetons_entrants()).unwrap_or(i32::MAX),
-                        jetons_sortants: i32::try_from(r.jetons_sortants()).unwrap_or(i32::MAX),
-                        duree_ms: i32::try_from(r.duree().as_millis()).unwrap_or(i32::MAX),
-                        issue: "ok",
-                        cout: reel,
-                    },
-                    None,
-                )
-            }
-            Err(e) => (
-                ResultatAppel {
-                    jetons_entrants: 0,
-                    jetons_sortants: 0,
-                    duree_ms: 0,
-                    issue: e.code(),
-                    // Une requête qui a pu être traitée sans réponse reçue (délai, réponse trop
-                    // grande) garde le coût réservé : le plafond ne se sous-estime pas. Les autres
-                    // échecs n'ont rien consommé (choix Sigma ; ni Tryton ni Odoo ne comptent).
-                    cout: if matches!(
-                        e,
-                        ErreurFournisseur::Delai | ErreurFournisseur::ReponseTropGrande
-                    ) {
-                        reserve.cout
-                    } else {
-                        Decimal::ZERO
-                    },
-                },
-                Some(*e),
-            ),
-        };
-        self.solder(
-            demande,
-            &description(reserve.appel_mois),
-            &reserve,
-            &resultat,
-        )
-        .await?;
+        // 3. Résultat : la réservation est soldée dans tous les cas.
+        let (resultat, sortie) = resultat_de(&reponse, voie, demande, garde.reserve.cout);
+        garde.solder(&resultat).await?;
         match sortie {
+            Some(refus) => Err(refus),
             None => reponse.map_err(RefusIa::Fournisseur),
-            Some(e) => Err(RefusIa::Fournisseur(e)),
         }
     }
 
-    async fn controler_et_reserver<'a>(
+    async fn controler_et_reserver(
         &self,
         demande: &DemandeAppel<'_>,
         voie: &Voie<F>,
-        description: &impl Fn(time::Date) -> DescriptionAppel<'a>,
-    ) -> Result<Reserve, RefusIa>
-    where
-        Self: 'a,
-    {
+    ) -> Result<Reserve, RefusIa> {
         let maintenant = self.horloge.maintenant();
         let mut tx = ouvrir_transaction(&self.pool, demande.contexte).await?;
-        let resultat = self
-            .controles(&mut tx, demande, voie, description, maintenant)
-            .await;
+        let resultat = self.controles(&mut tx, demande, voie, maintenant).await;
         match resultat {
             Ok(reserve) => {
                 tx.confirmer().await?;
@@ -374,12 +431,11 @@ impl<F: FournisseurModele> ServiceIa<F> {
         }
     }
 
-    async fn controles<'a>(
+    async fn controles(
         &self,
         tx: &mut crate::base::TransactionTenant,
         demande: &DemandeAppel<'_>,
         voie: &Voie<F>,
-        description: &impl Fn(time::Date) -> DescriptionAppel<'a>,
         maintenant: time::OffsetDateTime,
     ) -> Result<Reserve, RefusIa> {
         let ctx = contexte_ia(tx, maintenant, &self.config.fuseau)
@@ -428,9 +484,18 @@ impl<F: FournisseurModele> ServiceIa<F> {
             },
         )
         .map_err(RefusIa::Plafond)?;
+        let description = DescriptionPossedee {
+            piece: demande.piece,
+            tentative: demande.tentative,
+            etape: etape.code(),
+            fournisseur: demande.fournisseur.as_str().to_owned(),
+            modele: voie.modele.as_str().to_owned(),
+            mois: ctx.mois,
+            devise: self.config.devise.clone(),
+        };
         let id = appel_ia::reserver(
             tx,
-            &description(ctx.mois),
+            &description.vue(),
             cout,
             conso.piece_deja_comptee,
             maintenant,
@@ -439,37 +504,75 @@ impl<F: FournisseurModele> ServiceIa<F> {
         Ok(Reserve {
             id,
             cout,
-            appel_mois: ctx.mois,
+            description,
         })
     }
+}
 
-    async fn solder(
-        &self,
-        demande: &DemandeAppel<'_>,
-        description: &DescriptionAppel<'_>,
-        reserve: &Reserve,
-        resultat: &ResultatAppel<'_>,
-    ) -> Result<(), RefusIa> {
-        let mut tx = ouvrir_transaction(&self.pool, demande.contexte).await?;
-        match appel_ia::solder(
-            &mut tx,
-            description,
-            reserve.id,
-            reserve.cout,
-            resultat,
-            self.horloge.maintenant(),
-        )
-        .await
-        {
-            Ok(()) => {
-                tx.confirmer().await?;
-                Ok(())
-            }
-            Err(e) => {
-                // La réservation reste comptée : le plafond ne se relâche jamais tout seul.
-                let _ = tx.annuler().await;
-                Err(e.into())
+/// Résultat à écrire pour la réponse reçue (ou l'échec), et le refus à rendre à l'appelant s'il y
+/// en a un.
+///
+/// - **Échec du fournisseur** : le coût **réservé** (estimation maximale) est retenu pour toute
+///   erreur survenue à partir de l'envoi (le client ne sait pas toujours si la requête est partie
+///   ni si elle a été facturée : un plafond ne se sous-estime pas). Seule `destination_refusee`
+///   (hôte, adresse ou redirection refusés, aucun contenu traité) coûte zéro.
+/// - **Réponse reçue** : les jetons annoncés par le fournisseur sont **bornés** : sortants au plus
+///   `jetons_sortie_max` de la requête, coût réel au plus le coût réservé (majorant des entrants
+///   et des sortants). Hors borne, ou coût incalculable (débordement) : le coût réservé est retenu,
+///   l'issue est `usage_hors_borne` et la réponse est **refusée** (erreur explicite) : un
+///   fournisseur ne peut ni vider le plafond d'un cabinet au-delà de la réservation, ni faire
+///   déborder `numeric(20,8)`.
+fn resultat_de<F>(
+    reponse: &Result<ReponseBrute, ErreurFournisseur>,
+    voie: &Voie<F>,
+    demande: &DemandeAppel<'_>,
+    cout_reserve: Decimal,
+) -> (ResultatAppel<'static>, Option<RefusIa>) {
+    let entier = |n: u128| i32::try_from(n).unwrap_or(i32::MAX);
+    match reponse {
+        Ok(r) => {
+            let duree_ms = entier(r.duree().as_millis());
+            let reel = voie
+                .tarif
+                .cout_reel(r.jetons_entrants(), r.jetons_sortants())
+                .filter(|c| *c <= cout_reserve);
+            let borne = r.jetons_sortants() <= demande.requete.bornes().jetons_sortie_max;
+            match reel {
+                Some(cout) if borne => (
+                    ResultatAppel {
+                        jetons_entrants: entier(r.jetons_entrants().into()),
+                        jetons_sortants: entier(r.jetons_sortants().into()),
+                        duree_ms,
+                        issue: "ok",
+                        cout,
+                    },
+                    None,
+                ),
+                _ => (
+                    ResultatAppel {
+                        jetons_entrants: entier(r.jetons_entrants().into()),
+                        jetons_sortants: entier(r.jetons_sortants().into()),
+                        duree_ms,
+                        issue: "usage_hors_borne",
+                        cout: cout_reserve,
+                    },
+                    Some(RefusIa::Interne("usage_hors_borne")),
+                ),
             }
         }
+        Err(e) => (
+            ResultatAppel {
+                jetons_entrants: 0,
+                jetons_sortants: 0,
+                duree_ms: 0,
+                issue: e.code(),
+                cout: if matches!(e, ErreurFournisseur::DestinationRefusee) {
+                    Decimal::ZERO
+                } else {
+                    cout_reserve
+                },
+            },
+            None,
+        ),
     }
 }

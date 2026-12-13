@@ -181,7 +181,9 @@ pub async fn consommation(
     )
     .fetch_one(tx.connexion())
     .await?;
-    // Coût d'un appel : son résultat, ou sa réservation tant qu'aucun résultat ne la solde.
+    // Coût d'un appel : son résultat, ou sa réservation tant qu'aucun résultat ne la solde. Seules
+    // les lignes du mois (index `appel_ia_mois`) et celles de la pièce (index `appel_ia_piece`) sont
+    // lues : le verrou du cabinet ne couvre jamais un parcours de tout l'historique.
     let d = sqlx::query!(
         r#"SELECT
               COALESCE(SUM(a.cout) FILTER (WHERE a.mois = $3
@@ -198,7 +200,9 @@ pub async fn consommation(
               COUNT(*) FILTER (WHERE a.piece_id = $4 AND a.genre = 'reservation')
                   AS "appels_piece!",
               COALESCE(BOOL_OR(a.piece_id = $4 AND a.mois = $3), false) AS "piece_comptee!"
-           FROM appel_ia a WHERE a.cabinet_id = $1 AND a.dossier_id = $2"#,
+           FROM appel_ia a
+           WHERE a.cabinet_id = $1 AND a.dossier_id = $2
+             AND (a.mois = $3 OR a.piece_id = $4)"#,
         cabinet.uuid(),
         dossier.uuid(),
         mois,

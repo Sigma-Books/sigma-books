@@ -11,6 +11,7 @@
 mod commun;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use api::ia::declarations::Declarations;
 use api::ia::service::{DemandeAppel, RefusIa, ServiceIa, Voie};
 use api::serveur::session::{Horloge, HorlogeSysteme};
 use commun::{ROLE_IA, code_sql, creer_cabinet, env, pool_sous_role};
-use fiscal::RegistreProtection;
+use fiscal::{ProtectionDonnees, RegistreProtection};
 use ia::{
     BornesRequete, Delimiteur, ErreurFournisseur, Etape, FournisseurFictif, FournisseurModele,
     Frontiere, ImagePng, MotifRefus, NomLogique, Plafond, Plafonds, PlafondsMois, PlafondsPiece,
@@ -31,17 +32,97 @@ use rust_decimal::Decimal;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const FICHIER: &str = r#"
+/// Variantes d'un banc : pays du dossier, engagement de rétention, région étrangère autorisée et
+/// attestée, registre des données de protection.
+#[derive(Clone, Copy)]
+struct Options {
+    pays: &'static str,
+    aucune_retention: bool,
+    etranger_autorise: bool,
+    attestee: bool,
+    registre: Registre,
+}
+
+#[derive(Clone, Copy)]
+enum Registre {
+    /// Données embarquées (paquet SN : stockage des factures sur le territoire).
+    Officiel,
+    /// Pays factice ZZ, mêmes exigences que SN (valeurs inventées).
+    ZzFactice,
+    /// Aucune donnée pour le pays : aucune exigence de territoire.
+    Vide,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            pays: "SN",
+            aucune_retention: true,
+            etranger_autorise: false,
+            attestee: false,
+            registre: Registre::Officiel,
+        }
+    }
+}
+
+const ZZ_PROTECTION: &str = r#"
+pays = "ZZ"
+version = "2026.1"
+date_effet = "2000-01-01"
+source = "document factice"
+
+[[document]]
+id = "loi-zz"
+titre = "Loi factice de ZZ"
+pages_min = 1
+pages_max = 10
+
+[autorite]
+texte = "Autorité factice de ZZ."
+reference = "art. 1"
+page = 1
+
+[loi]
+texte = "Loi factice sur les données de ZZ."
+reference = "intitulé"
+page = 1
+
+[formalites_transfert]
+texte = "Formalités factices : déclaration préalable."
+reference = "art. 7"
+page = 3
+
+[stockage_factures]
+territoire_obligatoire = true
+reference = "art. 9"
+page = 4
+"#;
+
+fn registre(r: Registre) -> RegistreProtection {
+    match r {
+        Registre::Officiel => RegistreProtection::officiel().unwrap(),
+        Registre::ZzFactice => RegistreProtection::depuis_versions(vec![
+            ProtectionDonnees::depuis_texte(ZZ_PROTECTION).unwrap(),
+        ])
+        .unwrap(),
+        Registre::Vide => RegistreProtection::depuis_versions(Vec::new()).unwrap(),
+    }
+}
+
+fn fichier(o: &Options) -> String {
+    let toutes = r#"["classification", "extraction", "imputation"]"#;
+    let mut t = format!(
+        r#"
 [[fournisseur]]
 nom = "modele_ouvert"
 protocole = "chat_completions"
 modele = "modele_ouvert_v1"
 modele_distant = "identifiant"
 authentification = "porteur"
-etapes = ["classification", "extraction", "imputation"]
+etapes = {toutes}
 classes = ["images_piece", "champs_extraits", "contexte_imputation"]
 [fournisseur.engagements]
-aucune_retention = true
+aucune_retention = {}
 aucun_entrainement = true
 reference_contrat = "contrat-essai"
 [fournisseur.tarif]
@@ -50,7 +131,7 @@ sortie_par_million = "6.00"
 jetons_par_page_max = 1600
 [[fournisseur.region]]
 nom = "interne"
-pays = "SN"
+pays = "{}"
 mode = "instance"
 hote = "modele.interne.example"
 chemin = "/v1/chat"
@@ -61,11 +142,29 @@ mode = "tiers"
 hote = "api.fournisseur.example"
 chemin = "/v1/chat"
 [[autorisation]]
-pays_dossier = "SN"
+pays_dossier = "{}"
 fournisseur = "modele_ouvert"
 region = "interne"
-etapes = ["classification", "extraction", "imputation"]
-"#;
+etapes = {toutes}
+"#,
+        o.aucune_retention, o.pays, o.pays
+    );
+    if o.etranger_autorise {
+        write!(t,
+            "[[autorisation]]\npays_dossier = \"{}\"\nfournisseur = \"modele_ouvert\"\nregion = \"etranger\"\netapes = {toutes}\n",
+            o.pays
+        )
+        .unwrap();
+    }
+    if o.attestee {
+        write!(t,
+            "[[attestation]]\npays_dossier = \"{}\"\nfournisseur = \"modele_ouvert\"\nregion = \"etranger\"\nreference = \"recepisse-essai\"\ndate = \"2026-01-15\"\ndeclarant = \"Exploitant d'essai\"\n",
+            o.pays
+        )
+        .unwrap();
+    }
+    t
+}
 
 fn nom(t: &str) -> NomLogique {
     NomLogique::new(t).unwrap()
@@ -89,8 +188,8 @@ fn plafonds_larges() -> Plafonds {
     }
 }
 
-fn config(plafonds: Option<Plafonds>) -> Arc<ConfigurationIa> {
-    let d = Declarations::depuis_texte(FICHIER).unwrap();
+fn config(plafonds: Option<Plafonds>, o: &Options) -> Arc<ConfigurationIa> {
+    let d = Declarations::depuis_texte(&fichier(o)).unwrap();
     let mut politique = d.politique;
     politique.activee = true;
     Arc::new(ConfigurationIa {
@@ -150,8 +249,33 @@ fn reponse(entrants: u32, sortants: u32) -> Programme {
 }
 
 async fn banc(plafonds: Option<Plafonds>, fictif: FournisseurFictif, actif: bool) -> Banc {
+    banc_avec(plafonds, fictif, actif, Options::default()).await
+}
+
+async fn banc_avec(
+    plafonds: Option<Plafonds>,
+    fictif: FournisseurFictif,
+    actif: bool,
+    options: Options,
+) -> Banc {
     let env = env().await;
     let cabinet = creer_cabinet(&env.admin, "Cabinet fournisseur IA").await;
+    // Le pays d'un dossier ne change plus dès qu'une pièce existe : avant le dépôt.
+    // (le déclencheur exige le dossier en contexte pour changer le pays)
+    let mut tx = env.admin.begin().await.unwrap();
+    sqlx::query("SELECT set_config('sigma.dossier', $1, true)")
+        .bind(cabinet.dossier.uuid().to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE dossier SET pays = $3 WHERE cabinet_id = $1 AND id = $2")
+        .bind(cabinet.cabinet.uuid())
+        .bind(cabinet.dossier.uuid())
+        .bind(options.pays)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     let piece = commun::pieces::doter(
         &env.admin,
         cabinet.cabinet,
@@ -164,7 +288,7 @@ async fn banc(plafonds: Option<Plafonds>, fictif: FournisseurFictif, actif: bool
     if actif {
         activer(&env.application, contexte, true).await;
     }
-    let config = config(plafonds);
+    let config = config(plafonds, &options);
     let fictif = Arc::new(fictif);
     let mut voies = BTreeMap::new();
     for region in ["interne", "etranger"] {
@@ -181,7 +305,7 @@ async fn banc(plafonds: Option<Plafonds>, fictif: FournisseurFictif, actif: bool
     let service = ServiceIa::new(
         config,
         pool_sous_role(ROLE_IA).await,
-        Arc::new(RegistreProtection::officiel().unwrap()),
+        Arc::new(registre(options.registre)),
         Arc::new(HorlogeSysteme) as Arc<dyn Horloge>,
         voies,
     );
@@ -505,11 +629,13 @@ async fn seule_une_erreur_de_transport_est_rejouee_de_facon_bornee() {
         4,
         "chaque essai a sa réservation et son résultat"
     );
-    assert!(
-        lignes
-            .iter()
-            .any(|l| l.1.as_deref() == Some("transport") && l.2 == "0.00000000")
-    );
+    // L'essai en échec garde le coût RÉSERVÉ (le fournisseur a pu facturer), pas zéro.
+    let echec = lignes
+        .iter()
+        .find(|l| l.1.as_deref() == Some("transport"))
+        .expect("résultat en échec");
+    assert_ne!(echec.2, "0.00000000");
+    assert_eq!(echec.2, lignes[0].2, "même coût que sa réservation");
     // Tentatives épuisées : deux essais au plus (réglage), puis l'échec est rendu.
     let b = banc(
         Some(plafonds_larges()),
@@ -523,7 +649,8 @@ async fn seule_une_erreur_de_transport_est_rejouee_de_facon_bornee() {
     let r = b.appeler("interne", b.piece).await.unwrap_err();
     assert_eq!(r, RefusIa::Fournisseur(ErreurFournisseur::Transport));
     assert_eq!(b.fictif.nombre_appels(), 2);
-    // Un refus du fournisseur n'est jamais rejoué ; son coût est nul.
+    // Un refus du fournisseur n'est jamais rejoué ; il garde le coût réservé (réponse reçue, donc
+    // peut-être facturée).
     let b = banc(
         Some(plafonds_larges()),
         FournisseurFictif::new()
@@ -536,7 +663,7 @@ async fn seule_une_erreur_de_transport_est_rejouee_de_facon_bornee() {
     assert_eq!(r, RefusIa::Fournisseur(ErreurFournisseur::Refus));
     assert_eq!(b.fictif.nombre_appels(), 1);
     assert_eq!(r.code_manuel(), "indisponible");
-    assert_eq!(b.cumul_cabinet().await.0, Decimal::ZERO);
+    assert!(b.cumul_cabinet().await.0 > Decimal::ZERO);
 }
 
 #[tokio::test]
@@ -788,4 +915,238 @@ async fn sigma_ia_ne_corrige_du_cumul_que_cout_et_pieces() {
         assert_eq!(r.is_ok(), ok, "{sql}");
         let _ = t.annuler().await;
     }
+}
+
+#[tokio::test]
+async fn une_destination_refusee_ne_coute_rien() {
+    // Hôte, adresse ou redirection refusés : aucun contenu traité, coût nul (la réservation est
+    // quand même soldée).
+    let b = banc(
+        Some(plafonds_larges()),
+        FournisseurFictif::new().avec(Programme::Erreur(ErreurFournisseur::DestinationRefusee)),
+        true,
+    )
+    .await;
+    let r = b.appeler("interne", b.piece).await.unwrap_err();
+    assert_eq!(
+        r,
+        RefusIa::Fournisseur(ErreurFournisseur::DestinationRefusee)
+    );
+    assert_eq!(b.fictif.nombre_appels(), 1, "jamais rejouée");
+    let lignes = b.lignes().await;
+    assert_eq!(lignes.len(), 2);
+    assert_eq!(lignes[1].1.as_deref(), Some("destination_refusee"));
+    assert_eq!(lignes[1].2, "0.00000000");
+    assert_eq!(b.cumul_cabinet().await.0, Decimal::ZERO);
+}
+
+#[tokio::test]
+async fn un_usage_annonce_hors_borne_est_plafonne_au_cout_reserve_et_refuse() {
+    // Plus de jetons sortants que la borne de la requête (2 000), puis un nombre absurde de jetons
+    // entrants : coût retenu = coût réservé, issue explicite, réponse refusée, aucun débordement.
+    for (entrants, sortants) in [(10, 2_001), (4_000_000_000, 10), (u32::MAX, u32::MAX)] {
+        let b = banc(
+            Some(plafonds_larges()),
+            FournisseurFictif::new().avec(reponse(entrants, sortants)),
+            true,
+        )
+        .await;
+        let r = b.appeler("interne", b.piece).await.unwrap_err();
+        assert_eq!(
+            r,
+            RefusIa::Interne("usage_hors_borne"),
+            "{entrants} {sortants}"
+        );
+        assert_eq!(b.fictif.nombre_appels(), 1, "jamais rejouée");
+        let lignes = b.lignes().await;
+        assert_eq!(lignes.len(), 2, "réservation soldée");
+        assert_eq!(lignes[1].1.as_deref(), Some("usage_hors_borne"));
+        assert_eq!(lignes[1].2, lignes[0].2, "plafonné au coût réservé");
+        let (cumul, _) = b.cumul_cabinet().await;
+        assert_eq!(cumul, lignes[0].2.parse::<Decimal>().unwrap());
+        // Le cabinet n'est pas bloqué : un appel normal passe ensuite.
+    }
+    let b = banc(
+        Some(plafonds_larges()),
+        FournisseurFictif::new()
+            .avec(reponse(10, 2_001))
+            .avec(reponse(10, 10)),
+        true,
+    )
+    .await;
+    assert!(b.appeler("interne", b.piece).await.is_err());
+    b.appeler("interne", b.piece).await.unwrap();
+}
+
+/// Fournisseur qui ne répond jamais (l'appelant est abandonné pendant l'appel).
+struct Muet;
+
+impl FournisseurModele for Muet {
+    fn appeler(
+        &self,
+        _requete: &RequeteModele,
+    ) -> impl std::future::Future<Output = Result<ReponseBrute, ErreurFournisseur>> + Send {
+        std::future::pending()
+    }
+}
+
+#[tokio::test]
+async fn une_reservation_est_soldee_meme_si_l_appelant_est_abandonne() {
+    let b = banc(Some(plafonds_larges()), FournisseurFictif::new(), true).await;
+    let config = config(Some(plafonds_larges()), &Options::default());
+    let f = &config.fournisseurs[&nom("modele_ouvert")];
+    let mut voies = BTreeMap::new();
+    voies.insert(
+        (nom("modele_ouvert"), nom("interne")),
+        Voie {
+            fournisseur: Muet,
+            modele: f.technique.modele.clone(),
+            tarif: f.technique.tarif,
+        },
+    );
+    let service = ServiceIa::new(
+        config,
+        pool_sous_role(ROLE_IA).await,
+        Arc::new(registre(Registre::Officiel)),
+        Arc::new(HorlogeSysteme) as Arc<dyn Horloge>,
+        voies,
+    );
+    let r = requete();
+    let (f, region) = (nom("modele_ouvert"), nom("interne"));
+    let demande = DemandeAppel {
+        contexte: b.contexte,
+        piece: b.piece,
+        tentative: 1,
+        fournisseur: &f,
+        region: &region,
+        requete: &r,
+    };
+    let attente = tokio::time::timeout(Duration::from_millis(300), service.appeler(&demande)).await;
+    assert!(
+        attente.is_err(),
+        "l'appel est abandonné par le délai de l'appelant"
+    );
+    // Le solde se fait en tâche détachée : on attend la ligne de résultat.
+    let mut lignes = Vec::new();
+    for _ in 0..50 {
+        lignes = b.lignes().await;
+        if lignes.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(lignes.len(), 2, "la réservation a été soldée");
+    assert_eq!(lignes[1].1.as_deref(), Some("annule"));
+    assert_eq!(lignes[1].2, lignes[0].2, "coût réservé conservé");
+    assert_eq!(
+        b.cumul_cabinet().await.0,
+        lignes[0].2.parse::<Decimal>().unwrap()
+    );
+}
+
+// --- Hors territoire : attestation, rétention, pays factice -------------------------------------
+
+async fn appel_etranger(
+    options: Options,
+    fictif: FournisseurFictif,
+) -> (Banc, Result<ReponseBrute, RefusIa>) {
+    let b = banc_avec(Some(plafonds_larges()), fictif, true, options).await;
+    let r = b.appeler("etranger", b.piece).await;
+    (b, r)
+}
+
+#[tokio::test]
+async fn hors_territoire_exige_attestation_et_absence_de_retention_quand_le_pays_impose_le_territoire()
+ {
+    // Pays du dossier : SN (données embarquées, stockage des factures sur le territoire) puis ZZ
+    // (pays factice, mêmes exigences).
+    for (pays, registre) in [("SN", Registre::Officiel), ("ZZ", Registre::ZzFactice)] {
+        let base = Options {
+            pays,
+            registre,
+            etranger_autorise: true,
+            ..Options::default()
+        };
+        // Sans attestation : formalités absentes.
+        let (b, r) = appel_etranger(base, FournisseurFictif::new().avec(reponse(10, 10))).await;
+        assert_eq!(
+            r.unwrap_err(),
+            RefusIa::Politique(MotifRefus::FormalitesAbsentes),
+            "{pays}"
+        );
+        assert_eq!(b.fictif.nombre_appels(), 0);
+        // Attestée mais le fournisseur ne s'engage pas à ne rien retenir : refusé.
+        let (b, r) = appel_etranger(
+            Options {
+                attestee: true,
+                aucune_retention: false,
+                ..base
+            },
+            FournisseurFictif::new().avec(reponse(10, 10)),
+        )
+        .await;
+        let e = r.unwrap_err();
+        assert_eq!(
+            e,
+            RefusIa::Politique(MotifRefus::RetentionDeclaree),
+            "{pays}"
+        );
+        assert_eq!(e.code(), "retention_declaree");
+        assert_eq!(b.fictif.nombre_appels(), 0);
+        assert_eq!(b.lignes().await.len(), 0);
+        // Attestée et « aucune rétention » : autorisé, l'appel part.
+        let (b, r) = appel_etranger(
+            Options {
+                attestee: true,
+                ..base
+            },
+            FournisseurFictif::new().avec(reponse(10, 10)),
+        )
+        .await;
+        r.unwrap();
+        assert_eq!(b.fictif.nombre_appels(), 1, "{pays}");
+        // Attestation donnée mais région non autorisée pour le pays : refusée.
+        let (b, r) = appel_etranger(
+            Options {
+                attestee: true,
+                etranger_autorise: false,
+                ..base
+            },
+            FournisseurFictif::new().avec(reponse(10, 10)),
+        )
+        .await;
+        assert_eq!(
+            r.unwrap_err(),
+            RefusIa::Politique(MotifRefus::LocalisationRefusee)
+        );
+        assert_eq!(b.fictif.nombre_appels(), 0);
+    }
+}
+
+#[tokio::test]
+async fn sans_donnee_de_protection_pour_le_pays_la_retention_n_est_pas_exigee() {
+    // Pays ZZ sans aucune donnée : pas d'exigence de territoire, donc la rétention déclarée ne
+    // bloque pas (l'attestation, elle, reste exigée hors territoire).
+    let base = Options {
+        pays: "ZZ",
+        registre: Registre::Vide,
+        etranger_autorise: true,
+        aucune_retention: false,
+        ..Options::default()
+    };
+    let (_, r) = appel_etranger(base, FournisseurFictif::new().avec(reponse(10, 10))).await;
+    assert_eq!(
+        r.unwrap_err(),
+        RefusIa::Politique(MotifRefus::FormalitesAbsentes)
+    );
+    let (b, r) = appel_etranger(
+        Options {
+            attestee: true,
+            ..base
+        },
+        FournisseurFictif::new().avec(reponse(10, 10)),
+    )
+    .await;
+    r.unwrap();
+    assert_eq!(b.fictif.nombre_appels(), 1);
 }

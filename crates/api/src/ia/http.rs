@@ -35,7 +35,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use zeroize::Zeroizing;
 
-use super::adresses::est_publique;
+use super::adresses::{est_lien_local, est_publique};
 
 /// Tampon maximal de lecture de la connexion HTTP/1 (minimum admis par `hyper` : 8 Kio).
 const TAMPON_MAX: usize = 64 * 1024;
@@ -115,7 +115,9 @@ impl Terminaison {
             });
         // Un nom « localhost » n'est admis que pour une région en mode instance.
         let local = hote == "localhost" || hote.ends_with(".localhost");
-        if !hote_ok || !chemin_ok || port == 0 || (local && !autorise_prive) {
+        // Une adresse de lien local (métadonnées des hébergeurs) n'est admise dans aucun mode.
+        let lien_local = hote.parse::<IpAddr>().is_ok_and(est_lien_local);
+        if !hote_ok || !chemin_ok || port == 0 || (local && !autorise_prive) || lien_local {
             return Err(ErreurTerminaison);
         }
         Ok(Self {
@@ -304,6 +306,10 @@ async fn resoudre(cible: &Terminaison) -> Result<SocketAddr, ErreurFournisseur> 
     };
     if adresses.is_empty() {
         return Err(ErreurFournisseur::Transport);
+    }
+    // Lien local (métadonnées cloud) : refusé dans TOUS les modes, même pour un hôte « instance ».
+    if adresses.iter().any(|a| est_lien_local(a.ip())) {
+        return Err(ErreurFournisseur::DestinationRefusee);
     }
     if !cible.autorise_prive && adresses.iter().any(|a| !est_publique(a.ip())) {
         return Err(ErreurFournisseur::DestinationRefusee);
@@ -584,13 +590,7 @@ mod tests {
             "le serveur n'aurait dû recevoir aucune connexion"
         );
         // Les autres adresses internes aussi, sur un hôte littéral.
-        for hote in [
-            "10.0.0.1",
-            "169.254.169.254",
-            "192.168.0.1",
-            "::1",
-            "100.64.0.1",
-        ] {
+        for hote in ["10.0.0.1", "192.168.0.1", "::1", "100.64.0.1"] {
             let t = Terminaison::new(hote, 9, "/x", false).unwrap();
             assert_eq!(
                 client
@@ -666,6 +666,10 @@ mod tests {
             ("hote.example", 443, "/x y"),
         ] {
             assert!(Terminaison::new(h, p, c, false).is_err(), "{h} {p} {c}");
+        }
+        // Le lien local (métadonnées des hébergeurs) est refusé aussi en mode instance.
+        for h in ["169.254.169.254", "fe80::1", "::ffff:169.254.169.254"] {
+            assert!(Terminaison::new(h, 80, "/x", true).is_err(), "{h}");
         }
         let t = Terminaison::new("::1", 8443, "/x", true).unwrap();
         assert_eq!(t.en_tete_hote(), "[::1]:8443");

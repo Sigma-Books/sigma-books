@@ -4,7 +4,9 @@
 //! lien local, partagée, réservée, de diffusion, de documentation ou multidiffusion est refusée,
 //! ainsi que celles qui **embarquent** une adresse IPv4 (IPv4 mappée, NAT64, 6to4). Seul un hôte
 //! listé explicitement pour une région en mode `instance` (modèle auto-hébergé, souvent sur un
-//! réseau interne) échappe à ce refus : voir [`crate::ia::http::Terminaison`].
+//! réseau interne) échappe à ce refus, **sauf les adresses de lien local** (`169.254.0.0/16`, `fe80::/10` :
+//! services de métadonnées des hébergeurs), refusées dans tous les modes : voir
+//! [`crate::ia::http::Terminaison`] et [`est_lien_local`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -51,6 +53,31 @@ fn v6_publique(ip: Ipv6Addr) -> bool {
         || (s[0] & 0xffc0 == 0xfec0))
 }
 
+fn v4_integree(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = ip.to_ipv4() {
+        return Some(v4);
+    }
+    let s = ip.segments();
+    let o = ip.octets();
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6].iter().all(|x| *x == 0) {
+        return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    (s[0] == 0x2002).then(|| Ipv4Addr::new(o[2], o[3], o[4], o[5]))
+}
+
+/// Vrai si l'adresse est de **lien local** (`169.254.0.0/16`, `fe80::/10`, y compris IPv4 embarquée) :
+/// c'est l'adresse des **services de métadonnées** des hébergeurs (169.254.169.254) et des voisins
+/// du segment. **Refusée dans tous les modes**, y compris pour un hôte déclaré en mode `instance`.
+#[must_use]
+pub fn est_lien_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_unicast_link_local() || v4_integree(v6).is_some_and(|v4| v4.is_link_local())
+        }
+    }
+}
+
 /// Vrai si l'adresse est publique (admise sans condition).
 #[must_use]
 pub fn est_publique(ip: IpAddr) -> bool {
@@ -66,6 +93,31 @@ mod tests {
 
     fn ip(t: &str) -> IpAddr {
         t.parse().unwrap()
+    }
+
+    #[test]
+    fn le_lien_local_est_reconnu_y_compris_embarque() {
+        for t in [
+            "169.254.169.254",
+            "169.254.0.1",
+            "fe80::1",
+            "febf::1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "2002:a9fe:a9fe::1",
+        ] {
+            assert!(est_lien_local(ip(t)), "{t}");
+        }
+        for t in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "8.8.8.8",
+            "::1",
+            "fc00::1",
+            "2606:4700::1",
+        ] {
+            assert!(!est_lien_local(ip(t)), "{t}");
+        }
     }
 
     #[test]
