@@ -671,3 +671,126 @@ async fn le_pool_de_l_ia_est_sigma_ia_et_refuse_tout_autre_role() {
         .is_err()
     );
 }
+
+/// Sous le rôle **applicatif** (RLS appliquée, pas le super-utilisateur), le déclencheur
+/// `utilisateur_non_technique` voit la ligne de l'utilisateur technique et refuse : appartenance,
+/// session, facteur de secours (ADR 0037 point 4, menaces F1.10, F1.30).
+#[tokio::test]
+async fn sous_le_role_applicatif_les_refus_des_utilisateurs_techniques_tiennent() {
+    let env = env().await;
+    let m = monde(&env).await;
+    let essais = [
+        (
+            "appartenance",
+            "INSERT INTO appartenance (cabinet_id, utilisateur_id, role, id) \
+             VALUES ($1, $2, 'collaborateur', gen_random_uuid())",
+        ),
+        (
+            "session",
+            "INSERT INTO session (id, utilisateur_id, jeton_hache, nature, methode, cree_le, \
+                                  derniere_activite, derniere_verification) \
+             VALUES (gen_random_uuid(), $2, decode(repeat('ab', 32), 'hex'), 'complete', \
+                     'passkey', now(), now(), now())",
+        ),
+        (
+            "facteur_secours",
+            "INSERT INTO facteur_secours (utilisateur_id) SELECT $2 WHERE $1::uuid IS NOT NULL",
+        ),
+    ];
+    for (quoi, sql) in essais {
+        let mut tx = tx_tenant(&env.application, m.cabinet, m.dossier).await;
+        sqlx::query("SELECT set_config('sigma.utilisateur', $1, true)")
+            .bind(m.ia.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let e = sqlx::query(sql)
+            .bind(m.cabinet)
+            .bind(m.ia)
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        // `23514` : refus du déclencheur (qui a vu la ligne technique sous RLS) ; `42501` serait
+        // un refus de droit ou de ligne, qui ne prouverait pas le déclencheur.
+        assert_eq!(code_sql(&e).as_deref(), Some(CONTRAINTE), "{quoi} : {e}");
+        assert!(
+            e.to_string().contains("utilisateur technique"),
+            "{quoi} : {e}"
+        );
+    }
+}
+
+/// `sigma_ia` n'ajoute des lignes, des pièces et des contributeurs qu'à un brouillon d'origine
+/// `ia` : un brouillon humain existant reste intact (« le cabinet seul corrige », ADR 0037).
+#[tokio::test]
+async fn l_ia_n_ajoute_rien_a_un_brouillon_humain() {
+    let env = env().await;
+    let m = monde(&env).await;
+    let humain = Uuid::new_v4();
+    {
+        let mut tx = tx_tenant(&env.application, m.cabinet, m.dossier).await;
+        inserer_brouillon(&mut tx, &m, humain, "manuelle", m.humain, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let pool_ia = pool_sous_role(ROLE_IA).await;
+    let propre = Uuid::new_v4();
+    let mut tx = tx_tenant(&pool_ia, m.cabinet, m.dossier).await;
+    inserer_brouillon(&mut tx, &m, propre, "ia", m.ia, Some("faible"))
+        .await
+        .unwrap();
+    // Sur son propre brouillon : accepté.
+    sqlx::query(
+        "INSERT INTO brouillon_ligne (cabinet_id, dossier_id, brouillon_id, position, \
+                                      compte_numero, sens, montant) \
+         VALUES ($1, $2, $3, 1, $4, 'debit', 10)",
+    )
+    .bind(m.cabinet)
+    .bind(m.dossier)
+    .bind(propre)
+    .bind(&m.compte)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    // Sur le brouillon humain : refusé pour chacune des trois tables.
+    let essais = [
+        (
+            "brouillon_ligne",
+            "INSERT INTO brouillon_ligne (cabinet_id, dossier_id, brouillon_id, position, \
+                                          compte_numero, sens, montant) \
+             VALUES ($1, $2, $3, 9, $4, 'debit', 10)",
+        ),
+        (
+            "brouillon_contributeur",
+            "INSERT INTO brouillon_contributeur (cabinet_id, dossier_id, brouillon_id, \
+                                                 utilisateur_id) \
+             VALUES ($1, $2, $3, $4)",
+        ),
+        (
+            "brouillon_piece",
+            "INSERT INTO brouillon_piece (cabinet_id, dossier_id, brouillon_id, piece_id) \
+             VALUES ($1, $2, $3, gen_random_uuid())",
+        ),
+    ];
+    for (quoi, sql) in essais {
+        let mut tx = tx_tenant(&pool_ia, m.cabinet, m.dossier).await;
+        let requete = sqlx::query(sql)
+            .bind(m.cabinet)
+            .bind(m.dossier)
+            .bind(humain);
+        // 4e paramètre : le compte (ligne), l'utilisateur technique (contributeur), aucun (pièce).
+        let requete = match quoi {
+            "brouillon_ligne" => requete.bind(&m.compte),
+            "brouillon_contributeur" => requete.bind(m.ia),
+            _ => requete,
+        };
+        let e = requete.execute(&mut *tx).await.unwrap_err();
+        assert_eq!(code_sql(&e).as_deref(), Some(CONTRAINTE), "{quoi} : {e}");
+        assert!(
+            e.to_string().contains("brouillon d'origine ia"),
+            "{quoi} : {e}"
+        );
+    }
+}

@@ -235,12 +235,6 @@ async fn sans_contexte_aucune_ligne() {
         ("appartenance", "SELECT count(*) FROM appartenance"),
         ("dossier", "SELECT count(*) FROM dossier"),
         ("acces_dossier", "SELECT count(*) FROM acces_dossier"),
-        // Les deux utilisateurs techniques (ADR 0037) sont visibles sans contexte, par la
-        // politique `utilisateur_technique_lecture` : seules les personnes sont comptées ici.
-        (
-            "utilisateur",
-            "SELECT count(*) FROM utilisateur WHERE technique IS NULL",
-        ),
     ] {
         let n: i64 = sqlx::query_scalar(requete)
             .fetch_one(&mut *tx)
@@ -252,6 +246,25 @@ async fn sans_contexte_aucune_ligne() {
             .await
             .unwrap();
         assert_eq!(n, 0, "{table} hors transaction");
+    }
+    // `utilisateur` : sans contexte, **seuls** les deux utilisateurs techniques (ADR 0037) sont
+    // visibles, par la politique `utilisateur_technique_lecture` ; aucune personne.
+    for technique in [false, true] {
+        let requete = if technique {
+            "SELECT count(*) FROM utilisateur WHERE technique IS NOT NULL"
+        } else {
+            "SELECT count(*) FROM utilisateur"
+        };
+        let n: i64 = sqlx::query_scalar(requete)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(n, 2, "utilisateur (techniques seuls) : {requete}");
+        let n: i64 = sqlx::query_scalar(requete)
+            .fetch_one(&env.application)
+            .await
+            .unwrap();
+        assert_eq!(n, 2, "utilisateur hors transaction : {requete}");
     }
     // Un contexte vide (chaîne vide) ne vaut pas mieux qu'un contexte absent.
     sqlx::query("SELECT set_config('sigma.cabinet', '', true)")
