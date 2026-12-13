@@ -6,6 +6,7 @@
 //! Aucune E/S, aucune horloge : la durée d'une réponse fictive est nulle.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::future::Future;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -15,7 +16,7 @@ use crate::fournisseur::FournisseurModele;
 use crate::requete::{ReponseBrute, RequeteModele};
 
 /// Ce que le fictif fera à l'appel suivant.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Programme {
     /// Répond ces octets.
     Reponse {
@@ -28,6 +29,25 @@ pub enum Programme {
     },
     /// Échoue.
     Erreur(ErreurFournisseur),
+}
+
+impl fmt::Debug for Programme {
+    /// Sans le contenu de la réponse programmée (menace F2.11) : tailles et codes seulement.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reponse {
+                octets,
+                jetons_entrants,
+                jetons_sortants,
+            } => f
+                .debug_struct("Reponse")
+                .field("octets", &octets.len())
+                .field("jetons_entrants", jetons_entrants)
+                .field("jetons_sortants", jetons_sortants)
+                .finish(),
+            Self::Erreur(e) => f.debug_tuple("Erreur").field(e).finish(),
+        }
+    }
 }
 
 impl Programme {

@@ -140,7 +140,7 @@ fn est_bidirectionnel(c: char) -> bool {
 /// Texte court conforme : longueur, aucun caractère de contrôle, aucun caractère
 /// bidirectionnel (ADR 0038 point 2).
 fn controler_texte(texte: &str, max: usize) -> Result<(), ErreurSortie> {
-    if texte.chars().take(max + 1).count() > max {
+    if texte.chars().take(max.saturating_add(1)).count() > max {
         return Err(ErreurSortie::TexteNonConforme(MotifTexte::Longueur));
     }
     for c in texte.chars() {

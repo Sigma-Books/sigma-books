@@ -417,3 +417,33 @@ fn lecture_de_cassette_bornee_et_stricte() {
         VERSION_CASSETTE
     );
 }
+
+#[test]
+fn debug_des_fournisseurs_et_cassettes_sans_contenu() {
+    let secret = "SECRET-REPONSE-1234";
+    let prog = Programme::texte(secret);
+    assert!(!format!("{prog:?}").contains(secret));
+    let fictif = FournisseurFictif::new().avec(Programme::texte(secret));
+    assert!(!format!("{fictif:?}").contains(secret));
+    let enr = Enregistreur::new(FournisseurFictif::new().avec(Programme::texte(secret)));
+    block_on(enr.appeler(&requete(1))).unwrap();
+    let cassette = enr.cassette();
+    assert!(!format!("{cassette:?} {:?} {enr:?}", cassette.entrees[0]).contains(secret));
+    assert!(!format!("{:?}", Rejoueur::new(cassette)).contains(secret));
+}
+
+#[test]
+fn longueurs_maximales_sans_debordement() {
+    let d = delimiteur();
+    assert!(d.enrober(NatureChamp::Emetteur, "abc", usize::MAX).is_ok());
+    assert_eq!(
+        d.enrober(NatureChamp::Emetteur, "abc", 2),
+        Err(ErreurDelimitation::TexteTropLong)
+    );
+    let c = contexte_imputation();
+    let p = ia::ParametresContexte {
+        exemples_max: usize::MAX,
+        texte_max: usize::MAX,
+    };
+    assert!(c.rendre(&p, &d).is_ok());
+}

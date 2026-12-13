@@ -128,7 +128,7 @@ impl Delimiteur {
         texte: &str,
         longueur_max: usize,
     ) -> Result<String, ErreurDelimitation> {
-        if texte.chars().take(longueur_max + 1).count() > longueur_max {
+        if texte.chars().take(longueur_max.saturating_add(1)).count() > longueur_max {
             return Err(ErreurDelimitation::TexteTropLong);
         }
         if texte

@@ -68,7 +68,7 @@ pub enum Temperature {
 /// Bornes de la requête (réglages d'instance lus par `api` ; aucune valeur par défaut).
 /// Le **délai** est obligatoire (Tryton appelle son fournisseur sans délai,
 /// `document_incoming_ocr_typless/document.py:145` : contre-exemple ; Bigcapital borne le sien,
-/// `packages/server/src/common/config/ai.ts:20-35`).
+/// `packages/server/src/common/config/ai.ts:33-35`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BornesRequete {
     /// Jetons de sortie maximaux.

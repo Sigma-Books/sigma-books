@@ -12,6 +12,7 @@
 //! est celui de la PR 15, ce crate ne peut pas le garantir.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -27,7 +28,7 @@ use crate::schema::Etape;
 pub const VERSION_CASSETTE: u32 = 1;
 
 /// Une réponse enregistrée.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntreeCassette {
     /// Étape de la requête.
@@ -44,13 +45,46 @@ pub struct EntreeCassette {
 
 /// Cassette : réponses enregistrées, dans l'ordre. Plusieurs entrées de même empreinte sont les
 /// exécutions successives d'une même requête (ADR 0043 : trois exécutions).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cassette {
     /// Version du format.
     pub version: u32,
     /// Entrées.
     pub entrees: Vec<EntreeCassette>,
+}
+
+// `Debug` sans contenu : une cassette porte des réponses du modèle (menace F2.11).
+impl fmt::Debug for EntreeCassette {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EntreeCassette")
+            .field("etape", &self.etape)
+            .field("octets_reponse", &self.reponse.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Cassette {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cassette")
+            .field("version", &self.version)
+            .field("entrees", &self.entrees.len())
+            .finish()
+    }
+}
+
+impl<F> fmt::Debug for Enregistreur<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Enregistreur(..)")
+    }
+}
+
+impl fmt::Debug for Rejoueur {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rejoueur")
+            .field("entrees", &self.cassette.entrees.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Cassette {
@@ -95,7 +129,6 @@ impl Cassette {
 }
 
 /// Enveloppe un fournisseur et **enregistre** chacune de ses réponses réussies.
-#[derive(Debug)]
 pub struct Enregistreur<F> {
     interieur: F,
     cassette: Mutex<Cassette>,
@@ -144,7 +177,6 @@ impl<F: FournisseurModele> FournisseurModele for Enregistreur<F> {
 
 /// Rejoue une cassette. Pour une même empreinte, sert les entrées dans l'ordre et recommence
 /// au début quand elles sont épuisées.
-#[derive(Debug)]
 pub struct Rejoueur {
     cassette: Cassette,
     servies: Mutex<BTreeMap<String, usize>>,
