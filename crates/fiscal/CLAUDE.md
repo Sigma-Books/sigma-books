@@ -15,3 +15,4 @@
 - Les points de §26 de la spec ne sont pas codés tant qu'ils ne sont pas validés : prévoir le paramètre, pas la valeur.
 - Une écriture mémorise la version utilisée (identifiant `sn-2025.1`, ou `sn-2025.1+d2` pour une version de dossier) : ne jamais modifier une version publiée.
 - Les paquets de **test** (pays factice `ZZ`) vivent dans `tests/fixtures/`, jamais dans `data/`.
+- Les écritures types de `syscohada` (L4-18) citent des codes de prélèvement **génériques** du socle : `tests/ecritures_types.rs` vérifie qu'ils existent et que chaque version de pays (SN, ZZ) n'active que les types dont elle publie le prélèvement. Ajouter un code de prélèvement au socle ne change aucun type ; en citer un nouveau dans un type exige de l'ajouter au socle d'abord.

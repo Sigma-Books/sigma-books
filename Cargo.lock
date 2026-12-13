@@ -1341,6 +1341,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "sha2",
+ "syscohada",
  "thiserror 2.0.21",
  "time",
  "toml",
