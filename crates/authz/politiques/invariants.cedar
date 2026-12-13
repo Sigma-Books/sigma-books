@@ -82,7 +82,10 @@ forbid (
     // L3 (ADR 0031, plan C6) : fusion, rupture de fusion, anonymisation d'un tiers.
     Sigma::Action::"FusionnerTiers",
     Sigma::Action::"RompreFusionTiers",
-    Sigma::Action::"AnonymiserTiers"
+    Sigma::Action::"AnonymiserTiers",
+    // L4 (ADR 0037 point 6) : inviter ou affecter un client est un changement de droits.
+    Sigma::Action::"InviterClient",
+    Sigma::Action::"AffecterClient"
   ],
   resource
 )

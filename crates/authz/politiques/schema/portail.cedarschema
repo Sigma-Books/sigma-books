@@ -1,0 +1,17 @@
+// Schéma Cedar de Sigma Books, domaine « portail » (lot L4, ADR 0037 point 6, ADR 0042) : actions
+// du client sur ses dossiers. Politiques : `roles/portail.cedar`. `DeposerPiece` et
+// `RepondreDemande` sont déclarées dans `dossier.cedarschema`.
+//
+// Fragment du schéma (`crates/authz/politiques/schema/`) : les fragments forment un seul schéma,
+// composé au chargement (`authz::SCHEMA`) ; un type peut citer ceux d'un autre fragment.
+
+namespace Sigma {
+  // Déposer un fichier de relevé ou de données depuis le portail (traité en bac à sable, sans
+  // effet comptable direct ; spec §20 amendée).
+  action DeposerFichierDonnees appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  // Lire ses pièces envoyées et leur suivi (acceptée, refusée, motif ; spec §20 amendée).
+  action ConsulterSesPieces appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  // Consulter les indicateurs du portail (option activée par le cabinet : le cas d'usage la
+  // contrôle ; spec §20 amendée). La route ne lit que l'instantané `indicateur_portail`.
+  action ConsulterIndicateursPortail appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+}

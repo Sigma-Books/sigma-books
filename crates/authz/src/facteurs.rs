@@ -136,6 +136,16 @@ pub struct ContexteFacteur {
     pub session: Session,
 }
 
+/// Noms de toutes les actions du domaine, `SeConnecter` comprise (test d'invariant de l'acteur IA).
+#[cfg(test)]
+pub(crate) fn noms_actions() -> Vec<&'static str> {
+    ActionFacteur::TOUTES
+        .iter()
+        .map(|a| a.nom())
+        .chain([ACTION_CONNEXION])
+        .collect()
+}
+
 /// Actions du domaine, vérifiées contre le schéma au chargement.
 #[derive(Debug, Clone)]
 pub(crate) struct ActionsFacteurs {

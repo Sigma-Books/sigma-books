@@ -44,6 +44,9 @@ pub static MIGRATEUR: Migrator = sqlx::migrate!("./migrations");
 /// Rôle de lecture d'audit (approvisionnement, ADR 0014).
 pub const ROLE_LECTURE_AUDIT: &str = "sigma_lecture_audit";
 
+/// Rôle du pipeline IA (approvisionnement, ADR 0037).
+pub const ROLE_IA: &str = "sigma_ia";
+
 /// Rôle de migration, propriétaire des tables (approvisionnement, ADR 0011).
 pub const ROLE_MIGRATION: &str = "sigma_migration";
 
@@ -164,6 +167,7 @@ pub async fn pool_sous_role(role: &'static str) -> PgPool {
                 sqlx::query(match role {
                     ROLE_LECTURE_AUDIT => "SET ROLE sigma_lecture_audit",
                     ROLE_MIGRATION => "SET ROLE sigma_migration",
+                    ROLE_IA => "SET ROLE sigma_ia",
                     _ => "SELECT 1 / 0",
                 })
                 .execute(connexion)

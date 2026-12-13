@@ -21,6 +21,10 @@
 //!   validation (Q5.2) passent par le [`Contexte`] ; les politiques vérifient
 //!   qu'elle appartient bien au principal et au dossier de la ressource.
 //!
+//! - L'**acteur IA** (L4, ADR 0037) est un principal à part, [`IdAgentIa`] : il n'a que deux
+//!   actions ([`ActionIa`]), sur le dossier de la tâche et dans le cabinet de la tâche, par
+//!   [`Autorisation::verdict_agent_ia`]. Le chargement refuse un schéma qui l'admettrait ailleurs.
+//!
 //! # Refus en cas de doute
 //! Toute anomalie aboutit à [`Decision::Refuse`] : entités non conformes au
 //! schéma ou en double, ressource du mauvais type pour l'action, erreur
@@ -71,6 +75,7 @@
 mod action;
 mod entites;
 mod facteurs;
+mod ia;
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -83,13 +88,14 @@ use cedar_policy::{
 pub use action::{Action, ActionUtilisateur, TypeRessource, TypeRessourceUtilisateur};
 pub use entites::{
     AccesDossier, Appartenance, Cabinet, Contexte, DUREE_FRAICHEUR, Dossier, EcritureBrouillon,
-    EcritureValidee, Entite, Entites, ErreurIdentifiant, IdAccesDossier, IdAppartenance, IdCabinet,
-    IdDossier, IdEcriture, IdSession, IdUtilisateur, Ressource, RessourceUtilisateur, Role,
-    Session,
+    EcritureValidee, Entite, Entites, ErreurIdentifiant, IdAccesDossier, IdAgentIa, IdAppartenance,
+    IdCabinet, IdDossier, IdEcriture, IdSession, IdUtilisateur, Ressource, RessourceUtilisateur,
+    Role, Session,
 };
 pub use facteurs::{
     ACTION_CONNEXION, ActionFacteur, ContexteFacteur, MethodeDeSession, NatureDeSession,
 };
+pub use ia::ActionIa;
 
 /// Espace de noms Cedar des entités et des actions.
 const ESPACE: &str = "Sigma";
@@ -97,7 +103,7 @@ const ESPACE: &str = "Sigma";
 /// Fragments du schéma Cedar, par domaine, embarqués : (nom, contenu). Ils sont composés en un
 /// seul schéma au chargement (`Schema::from_schema_fragments`) ; un fragment peut citer les
 /// types d'un autre.
-pub const SCHEMA: [(&str, &str); 8] = [
+pub const SCHEMA: [(&str, &str); 10] = [
     (
         "schema/cabinet.cedarschema",
         include_str!("../politiques/schema/cabinet.cedarschema"),
@@ -131,11 +137,20 @@ pub const SCHEMA: [(&str, &str); 8] = [
         "schema/tresorerie.cedarschema",
         include_str!("../politiques/schema/tresorerie.cedarschema"),
     ),
+    // Lot L4 : l'acteur IA et le portail.
+    (
+        "schema/ia.cedarschema",
+        include_str!("../politiques/schema/ia.cedarschema"),
+    ),
+    (
+        "schema/portail.cedarschema",
+        include_str!("../politiques/schema/portail.cedarschema"),
+    ),
 ];
 
 /// Fichiers de politiques, embarqués : (nom, contenu). Les invariants restent d'un seul
 /// tenant ; les autorisations des rôles sont découpées par domaine.
-pub const POLITIQUES: [(&str, &str); 9] = [
+pub const POLITIQUES: [(&str, &str); 12] = [
     (
         "invariants.cedar",
         include_str!("../politiques/invariants.cedar"),
@@ -172,6 +187,19 @@ pub const POLITIQUES: [(&str, &str); 9] = [
     (
         "roles/tresorerie.cedar",
         include_str!("../politiques/roles/tresorerie.cedar"),
+    ),
+    // Lot L4 : l'acteur IA (interdictions comprises), les rôles du cabinet sur l'IA et le portail.
+    (
+        "agent_ia.cedar",
+        include_str!("../politiques/agent_ia.cedar"),
+    ),
+    (
+        "roles/ia.cedar",
+        include_str!("../politiques/roles/ia.cedar"),
+    ),
+    (
+        "roles/portail.cedar",
+        include_str!("../politiques/roles/portail.cedar"),
     ),
 ];
 
@@ -309,6 +337,8 @@ pub struct Autorisation {
     actions_utilisateur: HashMap<ActionUtilisateur, EntityUid>,
     /// Actions du domaine « facteurs » (connexion, secours : `facteurs.rs`).
     facteurs: facteurs::ActionsFacteurs,
+    /// Actions de l'acteur IA (L4, `ia.rs`).
+    ia: ia::ActionsIa,
 }
 
 impl Autorisation {
@@ -392,6 +422,7 @@ impl Autorisation {
         let types = Types::analyser()?;
         let (actions, actions_utilisateur) = Self::verifier_actions(&schema, &types)?;
         let facteurs = facteurs::ActionsFacteurs::verifier(&schema, &types)?;
+        let ia = ia::ActionsIa::verifier(&schema, &types)?;
         Ok(Self {
             schema,
             politiques,
@@ -400,6 +431,7 @@ impl Autorisation {
             actions,
             actions_utilisateur,
             facteurs,
+            ia,
         })
     }
 
@@ -420,8 +452,10 @@ impl Autorisation {
         let type_action = EntityTypeName::from_str(&format!("{ESPACE}::Action"))
             .map_err(|e| ErreurChargement::Actions(e.to_string()))?;
         let declarees: HashSet<&EntityUid> = schema.actions().collect();
-        let dans_le_code =
-            Action::TOUTES.len() + ActionUtilisateur::TOUTES.len() + facteurs::NOMBRE_ACTIONS;
+        let dans_le_code = Action::TOUTES.len()
+            + ActionUtilisateur::TOUTES.len()
+            + facteurs::NOMBRE_ACTIONS
+            + ia::NOMBRE_ACTIONS;
         if declarees.len() != dans_le_code {
             return Err(ErreurChargement::Actions(format!(
                 "{} actions au schéma, {dans_le_code} dans le code",

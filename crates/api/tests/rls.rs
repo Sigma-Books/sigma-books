@@ -235,7 +235,6 @@ async fn sans_contexte_aucune_ligne() {
         ("appartenance", "SELECT count(*) FROM appartenance"),
         ("dossier", "SELECT count(*) FROM dossier"),
         ("acces_dossier", "SELECT count(*) FROM acces_dossier"),
-        ("utilisateur", "SELECT count(*) FROM utilisateur"),
     ] {
         let n: i64 = sqlx::query_scalar(requete)
             .fetch_one(&mut *tx)
@@ -247,6 +246,25 @@ async fn sans_contexte_aucune_ligne() {
             .await
             .unwrap();
         assert_eq!(n, 0, "{table} hors transaction");
+    }
+    // `utilisateur` : sans contexte, **seuls** les deux utilisateurs techniques (ADR 0037) sont
+    // visibles, par la politique `utilisateur_technique_lecture` ; aucune personne.
+    for technique in [false, true] {
+        let requete = if technique {
+            "SELECT count(*) FROM utilisateur WHERE technique IS NOT NULL"
+        } else {
+            "SELECT count(*) FROM utilisateur"
+        };
+        let n: i64 = sqlx::query_scalar(requete)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(n, 2, "utilisateur (techniques seuls) : {requete}");
+        let n: i64 = sqlx::query_scalar(requete)
+            .fetch_one(&env.application)
+            .await
+            .unwrap();
+        assert_eq!(n, 2, "utilisateur hors transaction : {requete}");
     }
     // Un contexte vide (chaîne vide) ne vaut pas mieux qu'un contexte absent.
     sqlx::query("SELECT set_config('sigma.cabinet', '', true)")
@@ -370,10 +388,13 @@ async fn utilisateur_visible_seulement_depuis_son_cabinet_ou_par_lui_meme() {
 
     // Contexte du cabinet A : ses deux membres, aucun de B.
     let mut tx = transaction_de(&env.application, &a).await;
-    let mut visibles: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM utilisateur ORDER BY id")
-        .fetch_all(tx.connexion())
-        .await
-        .unwrap();
+    // Les utilisateurs techniques (ADR 0037) sont visibles de tout contexte : ils sont écartés ici
+    // et vérifiés à part (`acteur_ia.rs`).
+    let mut visibles: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM utilisateur WHERE technique IS NULL ORDER BY id")
+            .fetch_all(tx.connexion())
+            .await
+            .unwrap();
     let mut attendus = vec![a.administrateur.uuid(), a.collaborateur.uuid()];
     attendus.sort();
     visibles.sort();

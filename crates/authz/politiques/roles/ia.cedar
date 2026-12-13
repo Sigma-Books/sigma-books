@@ -1,0 +1,51 @@
+// Autorisations (`permit`) des rôles du cabinet sur l'IA et ses propositions (lot L4, ADR 0037
+// point 6, plan C14). La spec §20 est muette sur ces lignes : rôles proposés par l'ADR, rattachés
+// à la ligne du §20 la plus proche, à faire amender par le mainteneur.
+//
+// Même règle que les autres fichiers de `roles/` : seul le rôle est regardé ; cloisonnement,
+// affectation et ré-authentification sont des interdictions transverses (`invariants.cedar`).
+
+// Interrupteur du dossier, coût, adresse de dépôt, invitation et affectation d'un client :
+// administrateur seul. Inviter et affecter un client changent des droits (ré-authentification,
+// invariants.cedar).
+@id("adr0037-administrer-ia-et-portail")
+permit (
+  principal,
+  action in [
+    Sigma::Action::"ParametrerIaDossier",
+    Sigma::Action::"ConsulterCoutIa",
+    Sigma::Action::"GererAdresseDepot",
+    Sigma::Action::"InviterClient",
+    Sigma::Action::"AffecterClient"
+  ],
+  resource
+)
+when { principal.role == Sigma::Role::"administrateur" };
+
+// Retraiter une pièce, confirmer ou refuser un doublon, rejeter une proposition, créer une
+// demande au client : comme « Saisir, corriger dans le brouillard ».
+@id("adr0037-traiter-propositions")
+permit (
+  principal,
+  action in [
+    Sigma::Action::"RetraiterPiece",
+    Sigma::Action::"DecideDoublon",
+    Sigma::Action::"RejeterProposition",
+    Sigma::Action::"CreerDemandeClient"
+  ],
+  resource
+)
+when {
+  [
+    Sigma::Role::"administrateur",
+    Sigma::Role::"valideur",
+    Sigma::Role::"collaborateur"
+  ].contains(principal.role)
+};
+
+// §20 « Activer une règle apprise » : administrateur, valideur.
+@id("s20-activer-regle-apprise")
+permit (principal, action == Sigma::Action::"ActiverRegleApprise", resource)
+when {
+  [Sigma::Role::"administrateur", Sigma::Role::"valideur"].contains(principal.role)
+};
