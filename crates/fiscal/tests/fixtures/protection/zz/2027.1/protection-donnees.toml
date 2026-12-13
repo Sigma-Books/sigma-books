@@ -1,0 +1,16 @@
+# Pays factice ZZ, version suivante : le stockage sur le territoire n'est plus exigé.
+pays = "ZZ"
+version = "2027.1"
+date_effet = "2027-01-01"
+source = "document factice"
+
+[[document]]
+id = "loi-zz"
+titre = "Loi factice de ZZ"
+pages_min = 1
+pages_max = 10
+
+[stockage_factures]
+territoire_obligatoire = false
+reference = "art. 9 bis"
+page = 4

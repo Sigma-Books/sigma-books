@@ -11,6 +11,10 @@
 //! - le [`Registre`] associe un pays à ses versions et choisit celle qui s'applique à une date,
 //!   avec les versions propres à un dossier ([`VersionsDuDossier`]).
 //!
+//! - les **données de protection des données personnelles** d'un pays (`data/protection/`,
+//!   [`RegistreProtection`]) forment une série **indépendante** : autorité, loi, formalités de
+//!   transfert, règle de stockage des factures (ADR 0036 point 3).
+//!
 //! `compta-core` ne connaît aucune de ces valeurs.
 
 #![forbid(unsafe_code)]
@@ -18,12 +22,17 @@
 mod date;
 mod erreur;
 mod officiel;
+mod protection;
 mod registre;
 mod socle;
 mod types;
 mod version;
 
 pub use erreur::ErreurFiscale;
+pub use protection::{
+    DonneeTexte, ProtectionDonnees, RegistreProtection, RetentionTraitement, SourceLegale,
+    StockageFactures,
+};
 pub use registre::{Registre, VersionsDuDossier};
 pub use socle::{PrelevementSocle, RegimeSocle, Socle};
 pub use types::{
