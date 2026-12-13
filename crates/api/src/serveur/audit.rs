@@ -25,8 +25,8 @@ use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use integrite::Empreinte;
 use integrite::audit::{
-    Acteur, Champ, DecisionCedar, EcrivainExportAudit, EntreeAudit, Evenement, Ressource, Symbole,
-    Texte, Uuid as UuidAudit, Verificateur, genese,
+    Acteur, Champ, DecisionAgent, DecisionCedar, EcrivainExportAudit, EntreeAudit, Evenement,
+    Ressource, Symbole, Texte, Uuid as UuidAudit, Verificateur, genese,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -177,7 +177,7 @@ fn evenement_ia(
         .map(|p| Symbole::parse(p))
         .collect::<Result<Vec<_>, _>>()
         .map_err(invalide)?;
-    let decision = DecisionCedar::pour_agent(politiques, version_politiques()).map_err(invalide)?;
+    let decision = DecisionAgent::new(politiques, version_politiques()).map_err(invalide)?;
     let acteur = Acteur::Ia {
         id: uuid_audit(agent.uuid()),
         tache: uuid_audit(tache),

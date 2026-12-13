@@ -312,15 +312,6 @@ impl DecisionCedar {
         })
     }
 
-    /// Décision de Cedar d'un agent IA : mêmes politiques et même version, mais **aucune
-    /// ré-authentification** (l'agent n'a ni session ni facteur ; `audit-v2.md`).
-    ///
-    /// # Errors
-    /// [`ErreurAudit::SansPolitique`], [`ErreurAudit::Doublon`].
-    pub fn pour_agent(politiques: Vec<Symbole>, version: Empreinte) -> Result<Self, ErreurAudit> {
-        Self::new(politiques, version, false)
-    }
-
     /// Politiques déterminantes, dans l'ordre des octets.
     #[must_use]
     pub fn politiques(&self) -> &[Symbole] {
@@ -337,6 +328,47 @@ impl DecisionCedar {
     #[must_use]
     pub fn reauthentification(&self) -> bool {
         self.reauthentification
+    }
+}
+
+/// Décision de Cedar qui a autorisé l'action d'un agent IA : politiques déterminantes et version
+/// du jeu de politiques, **sans ré-authentification** (l'agent n'a ni session ni facteur). Type
+/// distinct de [`DecisionCedar`] : une décision d'agent ne peut pas porter une ré-authentification
+/// que le format v2 ne dit pas (un seul texte par entrée, F7.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionAgent {
+    politiques: Vec<Symbole>,
+    version: Empreinte,
+}
+
+impl DecisionAgent {
+    /// Politiques déterminantes (`@id`, une au moins, triées à la construction) et version du
+    /// jeu de politiques.
+    ///
+    /// # Errors
+    /// [`ErreurAudit::SansPolitique`], [`ErreurAudit::Doublon`].
+    pub fn new(politiques: Vec<Symbole>, version: Empreinte) -> Result<Self, ErreurAudit> {
+        let DecisionCedar {
+            politiques,
+            version,
+            ..
+        } = DecisionCedar::new(politiques, version, false)?;
+        Ok(Self {
+            politiques,
+            version,
+        })
+    }
+
+    /// Politiques déterminantes, dans l'ordre des octets.
+    #[must_use]
+    pub fn politiques(&self) -> &[Symbole] {
+        &self.politiques
+    }
+
+    /// Version du jeu de politiques.
+    #[must_use]
+    pub fn version(&self) -> &Empreinte {
+        &self.version
     }
 }
 
@@ -364,8 +396,8 @@ pub enum Acteur {
         id: Uuid,
         /// La tâche de la file que l'agent traite.
         tache: Uuid,
-        /// La décision de Cedar (sa ré-authentification est toujours fausse).
-        decision: DecisionCedar,
+        /// La décision de Cedar (sans ré-authentification : [`DecisionAgent`]).
+        decision: DecisionAgent,
     },
 }
 
@@ -916,11 +948,15 @@ impl<'a> Lecteur<'a> {
                 session,
                 decision: self.decision(true)?,
             },
-            Qui::Ia(id, tache) => Acteur::Ia {
-                id,
-                tache,
-                decision: self.decision(false)?,
-            },
+            Qui::Ia(id, tache) => {
+                let d = self.decision(false)?;
+                Acteur::Ia {
+                    id,
+                    tache,
+                    decision: DecisionAgent::new(d.politiques, d.version)
+                        .map_err(|_| ErreurAudit::NonCanonique)?,
+                }
+            }
         };
         let evenement = self.details(Evenement::new(acteur, action, ressource))?;
         match self.suivante() {
@@ -1080,7 +1116,7 @@ mod tests {
     }
 
     fn exemple_ia() -> EntreeAudit {
-        let decision = DecisionCedar::pour_agent(
+        let decision = DecisionAgent::new(
             vec![sym("b-deuxieme"), sym("a-premiere")],
             Empreinte::calculer(b"politiques"),
         )
@@ -1392,8 +1428,23 @@ mod tests {
                     DecisionCedar::new(p.into_iter().collect(), Empreinte::depuis_octets(v), r)
                         .unwrap()
                 });
+            let decision_agent = (
+                proptest::collection::btree_set(symbole(), 1..4),
+                any::<[u8; 32]>(),
+            )
+                .prop_map(|(p, v)| {
+                    DecisionAgent::new(p.into_iter().collect(), Empreinte::depuis_octets(v))
+                        .unwrap()
+                });
             prop_oneof![
                 Just(Acteur::Systeme),
+                (uuid_(), uuid_(), decision_agent).prop_map(|(id, tache, decision)| {
+                    Acteur::Ia {
+                        id,
+                        tache,
+                        decision,
+                    }
+                }),
                 (uuid_(), symbole(), uuid_(), decision).prop_map(
                     |(id, role, session, decision)| {
                         Acteur::Utilisateur {

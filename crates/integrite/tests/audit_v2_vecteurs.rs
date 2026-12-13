@@ -63,7 +63,6 @@ fn l_entree_de_l_ia_est_relue_et_chainee_a_l_identique() {
     };
     assert_eq!(id.to_string(), IA);
     assert_eq!(tache.to_string(), TACHE);
-    assert!(!decision.reauthentification());
     assert_eq!(decision.politiques().len(), 1);
     // Chaînée à l'empreinte de la précédente (une entrée v1) : le chaînage ne change pas.
     let mut chaine = ChaineAudit::reprendre(portee(), Empreinte::parse(EMPREINTE_2).unwrap(), 2);
@@ -330,4 +329,126 @@ fn l_ecrivain_refuse_une_entree_v2_d_une_autre_portee_et_garde_v1_sans_ia() {
     assert_eq!(*lue.portee(), autre);
     assert!(e.entree(&entree, &Empreinte::calculer(b"")).is_err());
     assert_eq!(e.version(), VersionAudit::V1);
+}
+
+/// Les cinq entrées de l'export mixte, chacune avec sa ligne `empreinte=` (blocs de texte).
+fn blocs() -> (String, Vec<String>, String) {
+    let debut = EXPORT_MIXTE.find("\naudit v").unwrap() + 1;
+    let fin = EXPORT_MIXTE.find("\ntete=").unwrap() + 1;
+    let mut blocs = Vec::new();
+    let mut reste = &EXPORT_MIXTE[debut..fin];
+    while !reste.is_empty() {
+        let f = reste.find("\nempreinte=").unwrap() + 1;
+        let f = f + reste[f..].find('\n').unwrap() + 1;
+        blocs.push(reste[..f].to_owned());
+        reste = &reste[f..];
+    }
+    (
+        EXPORT_MIXTE[..debut].to_owned(),
+        blocs,
+        EXPORT_MIXTE[fin..].to_owned(),
+    )
+}
+
+fn anomalies(export: &str) -> Vec<AnomalieAudit> {
+    verifier_export_audit(export.as_bytes(), &AttentesAudit::default())
+        .unwrap()
+        .chaine
+        .anomalies
+}
+
+/// Troncature, suppression, réordonnancement et tête sur la chaîne mixte, autour des entrées v2
+/// (positions 3 et 4) : chaque manipulation est détectée.
+#[test]
+fn troncature_suppression_reordonnancement_et_tete_sont_detectes() {
+    let (entete, blocs, queue) = blocs();
+    assert_eq!(blocs.len(), 5);
+    let recomposer = |ordre: &[usize]| {
+        let corps: String = ordre.iter().map(|i| blocs[*i].as_str()).collect();
+        format!("{entete}{corps}{queue}")
+    };
+    // L'ordre d'origine est intègre.
+    assert_eq!(anomalies(&recomposer(&[0, 1, 2, 3, 4])), []);
+
+    // Troncature : les dernières entrées manquent, tête et nombre déclarés restent ceux de cinq.
+    let a = anomalies(&recomposer(&[0, 1, 2]));
+    assert!(a.contains(&AnomalieAudit::TeteDifferente), "{a:?}");
+    assert!(
+        a.contains(&AnomalieAudit::NombreDifferent { declare: 5, lu: 3 }),
+        "{a:?}"
+    );
+    // Troncature d'une entrée v2 en queue, avec nombre ajusté : la tête dit encore la vérité.
+    let a = anomalies(&recomposer(&[0, 1, 2, 3]).replacen("nombre=5", "nombre=4", 1));
+    assert!(a.contains(&AnomalieAudit::TeteDifferente), "{a:?}");
+
+    // Suppression d'une entrée v2 au milieu : rang décalé et empreinte rompue.
+    let a = anomalies(&recomposer(&[0, 1, 3, 4]));
+    assert!(
+        a.iter().any(|x| matches!(
+            x,
+            AnomalieAudit::RangDifferent {
+                position: 3,
+                trouve: 4
+            }
+        )),
+        "{a:?}"
+    );
+    assert!(
+        a.iter()
+            .any(|x| matches!(x, AnomalieAudit::EmpreinteAlteree { position: 3 })),
+        "{a:?}"
+    );
+
+    // Réordonnancement de deux entrées v2 (avec leurs empreintes) : rangs et empreintes rompus.
+    let a = anomalies(&recomposer(&[0, 1, 3, 2, 4]));
+    assert!(
+        a.iter()
+            .any(|x| matches!(x, AnomalieAudit::RangDifferent { position: 3, .. })),
+        "{a:?}"
+    );
+    assert!(
+        a.iter()
+            .any(|x| matches!(x, AnomalieAudit::EmpreinteAlteree { .. })),
+        "{a:?}"
+    );
+
+    // Tête modifiée dans l'export, ou ancrage externe différent.
+    let tete_modifiee =
+        EXPORT_MIXTE.replacen(&format!("tete={TETE}"), &format!("tete={EMPREINTE_2}"), 1);
+    assert!(anomalies(&tete_modifiee).contains(&AnomalieAudit::TeteDifferente));
+    let r = verifier_export_audit(
+        EXPORT_MIXTE.as_bytes(),
+        &AttentesAudit {
+            tete: Some(Empreinte::parse(EMPREINTE_2).unwrap()),
+            ..AttentesAudit::default()
+        },
+    )
+    .unwrap();
+    assert!(r.ancrage_different && !r.est_integre());
+}
+
+/// Un vérificateur **déjà publié** (antérieur à l'audit v2) ne reconnaît pas l'en-tête
+/// `export-audit v2` : il passe le fichier à l'analyseur d'export d'intégrité, qui le déclare
+/// illisible dès la ligne 1 ; son code de retour est 1 (anomalie), jamais un « intègre ». Ce test
+/// reproduit sa détection (préfixe exact de l'ancien en-tête, puis `verifier`) et fige le
+/// message ; le binaire publié ne se corrige pas (`docs/integrite/audit-v2.md` §6).
+#[test]
+fn un_ancien_verificateur_echoue_explicitement_sur_un_export_v2() {
+    const ANCIEN_ENTETE: &str = "sigma-books export-audit v1\n";
+    assert!(
+        !EXPORT_MIXTE.starts_with(ANCIEN_ENTETE),
+        "l'ancien outil ne le reconnaît pas"
+    );
+    let rapport = integrite::verifier(
+        std::io::BufReader::new(EXPORT_MIXTE.as_bytes()),
+        &integrite::Options::default(),
+    )
+    .unwrap();
+    assert!(!rapport.est_integre());
+    let texte = rapport.to_string();
+    assert!(
+        texte.contains("RÉSULTAT : ANOMALIES (1)")
+            && texte.contains("export illisible, ligne 1 : « sigma-books export v5 » attendu"),
+        "message de l'ancien outil : {texte}"
+    );
 }

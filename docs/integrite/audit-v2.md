@@ -18,7 +18,7 @@ Ceux de `audit-v1.md` §1 : UTF-8 sans BOM, une donnée par ligne `cle=valeur`, 
 | `portee=`, `cabinet=`, `dossier=`, `rang=`, `instant=` | comme en v1 | `audit-v1.md` §2 |
 | `acteur=` | toujours | UUID de l'**utilisateur technique** `ia` (ADR 0037 point 4), jamais `systeme` |
 | `tache=` | toujours | UUID de la tâche de la file que l'agent traite |
-| `action=` | toujours | symbole : l'une des deux actions de l'agent (`LireContexteImputation`, `ProposerAuBrouillard`) |
+| `action=` | toujours | symbole. Le format n'impose **pas** que ce soit l'une des deux actions de l'agent (`LireContexteImputation`, `ProposerAuBrouillard`) : `integrite` est pur et ne connaît pas Cedar. C'est `api` qui n'écrit que ces deux-là, sur décision de Cedar ; un vérificateur n'en juge pas |
 | `ressource=` | toujours | `genre:uuid` |
 | `politique=` | une ou plusieurs | symbole : `@id` d'une politique déterminante, dans l'ordre croissant des octets, sans doublon |
 | `politiques=` | toujours | empreinte : version du jeu de politiques (`audit-v1.md` §6) |
@@ -67,4 +67,5 @@ Même forme que `audit-v1.md` §5, avec ces différences :
 ### Compatibilité des vérificateurs
 - `sigma-verifier` lit **v1 et v2** : il reconnaît un export d'audit au préfixe `sigma-books export-audit v`, lit l'en-tête, puis chaque entrée par son marqueur. Une version d'export qu'il ne connaît pas est refusée avec un message qui l'indique et demande de mettre à jour l'outil.
 - Un vérificateur **antérieur à l'audit v2** ne reconnaît pas l'en-tête `export-audit v2` : il échoue **explicitement** (export illisible, code de retour 1) au lieu de vérifier à moitié. Il ne dit pas pourquoi : l'auditeur met à jour `sigma-verifier` avant de lire l'audit d'un dossier traité par l'IA (guide de l'auditeur).
+- Message exact d'un vérificateur **déjà publié** (antérieur à l'audit v2) devant un export v2 : il traite le fichier comme un export d'intégrité et répond, sur la sortie standard, `RÉSULTAT : ANOMALIES (1)` puis `export illisible, ligne 1 : « sigma-books export v5 » attendu` (rapport « vérification d'intégrité (export illisible) »), code de retour **1**. Ce binaire ne se corrige pas : seul le nouvel outil dit « mettez à jour sigma-verifier ». Un test documenté (`crates/integrite/tests/audit_v2_vecteurs.rs`, `un_ancien_verificateur_echoue_explicitement_sur_un_export_v2`) fige ce comportement, en reproduisant la détection de l'ancien binaire.
 - Le vérificateur v1+v2 est livré **avant** toute entrée v2 : aucun pipeline n'écrit d'entrée IA tant qu'il n'est pas publié (ADR 0037 point 3).

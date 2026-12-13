@@ -1,5 +1,5 @@
 //! Export d'audit d'une portée (ADR 0014, « Rôles et lecture » ; `docs/integrite/audit-v1.md`
-//! §5 et `audit-v2.md` §4) : les entrées dans l'ordre de la chaîne, chacune suivie de son empreinte, puis la tête,
+//! §5 et `audit-v2.md` §6) : les entrées dans l'ordre de la chaîne, chacune suivie de son empreinte, puis la tête,
 //! le nombre d'entrées et une **annexe non chaînée** qui associe chaque UUID d'acteur à son nom
 //! au moment de l'export.
 //!
@@ -34,6 +34,13 @@ pub const FIN_ANNEXE: &str = "fin-annexe";
 /// L'en-tête dépend du contenu (v1 tant qu'aucune entrée n'est au format v2, v2 dès qu'il y en a
 /// une) : le corps de l'export est donc tenu en mémoire jusqu'à [`Self::terminer`], qui écrit
 /// alors l'en-tête, le corps, la tête, le nombre et l'annexe.
+///
+/// **Changement de comportement** (PR 5b) : auparavant l'en-tête et chaque entrée étaient écrits
+/// dans la sortie au fil de l'eau ; désormais **rien n'est écrit avant `terminer`**. L'écrivain
+/// retient donc tout le corps : au plus la taille de l'export (4 Mio par entrée, nombre d'entrées
+/// non borné par l'écrivain), en plus de la sortie finale. L'appelant (`api`) construisait déjà
+/// l'export dans un `Vec<u8>` (limite L2 acceptée) : la mémoire de pointe est donc doublée, pas
+/// davantage. Une sortie en flux (L9) devra borner l'export ou connaître la version d'avance.
 pub struct EcrivainExportAudit<W: Write> {
     sortie: W,
     portee: Portee,

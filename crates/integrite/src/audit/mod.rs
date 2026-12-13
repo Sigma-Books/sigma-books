@@ -15,9 +15,9 @@ mod export;
 
 pub use chaine::{AnomalieAudit, ChaineAudit, ErreurAjout, RapportAudit, Verificateur, genese};
 pub use entree::{
-    Acteur, Champ, DecisionCedar, ENTETE, ENTETE_V2, ENTREE_MAX, EntreeAudit, ErreurAudit,
-    Evenement, FIN, Portee, Ressource, SYMBOLE_MAX, SYSTEME, Symbole, TEXTE_MAX, Texte, Uuid,
-    VersionAudit, formater_instant,
+    Acteur, Champ, DecisionAgent, DecisionCedar, ENTETE, ENTETE_V2, ENTREE_MAX, EntreeAudit,
+    ErreurAudit, Evenement, FIN, Portee, Ressource, SYMBOLE_MAX, SYSTEME, Symbole, TEXTE_MAX,
+    Texte, Uuid, VersionAudit, formater_instant,
 };
 pub use export::{
     ANNEXE, AttentesAudit, ENTETE_EXPORT_AUDIT, ENTETE_EXPORT_AUDIT_V2, EcrivainExportAudit,
