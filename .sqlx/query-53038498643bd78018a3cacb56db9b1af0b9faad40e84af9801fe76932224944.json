@@ -1,0 +1,77 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT ia_active, fournisseurs, regions, etapes, classes FROM parametre_ia_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ia_active",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "ia_active"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "fournisseurs",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "fournisseurs"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "regions",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "regions"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "etapes",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "etapes"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "classes",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "classes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "53038498643bd78018a3cacb56db9b1af0b9faad40e84af9801fe76932224944"
+}

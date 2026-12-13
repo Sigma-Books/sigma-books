@@ -452,12 +452,12 @@ fn periode(
     Ok((debut, fin))
 }
 
-fn pays_valide(texte: &str) -> bool {
+pub(crate) fn pays_valide(texte: &str) -> bool {
     texte.len() == 2 && texte.bytes().all(|b| b.is_ascii_uppercase())
 }
 
 /// `AAAA.N` : quatre chiffres, un point, un entier sans zéro de tête superflu (au plus 4 chiffres).
-fn version_valide(texte: &str) -> bool {
+pub(crate) fn version_valide(texte: &str) -> bool {
     let Some((annee, rang)) = texte.split_once('.') else {
         return false;
     };

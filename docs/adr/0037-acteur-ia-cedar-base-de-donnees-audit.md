@@ -78,3 +78,6 @@ La spec §20, amendée (#316), couvre les droits du client (pièces, suivi, indi
 - **L'IA sous le rôle applicatif** avec seule la discipline du code : un seul niveau ; une erreur écrirait dans l'écriture validée.
 - **Droit d'écrire les données dérivées par le rôle applicatif sur ordre du pipeline** : possible (C18, lecture stricte), mais le pipeline ne serait plus confiné par la base ; retenue seulement si le mainteneur refuse la lecture de C18.
 - **Donner à l'utilisateur technique le rôle d'un humain** (Odoo, Tryton) : un compte détourné aurait des droits.
+
+## Amendement de la PR 7 (2026-12-13) : droits de `sigma_ia` sur le coût
+`0612` ajoute à `sigma_ia` : lecture de `parametre_ia_dossier` ; lecture et insertion sur `appel_ia` et `consommation_ia_cabinet` ; **mise à jour des seules colonnes `cout` et `pieces`** de `consommation_ia_cabinet`. Cette dernière est un écart assumé au « ajout seul » : la transaction d'une tâche n'a que le dossier en contexte, et le plafond mensuel du cabinet exige un compteur verrouillé (ADR 0039). Limite : un acteur IA compromis pourrait réécrire le compteur de son cabinet ; la ligne d'`appel_ia`, elle, reste en ajout seul et le compteur se recalcule (`SUM` des appels). `sigma_ia` ne peut ni modifier `parametre_ia_dossier` (c'est l'humain qui active l'IA), ni supprimer quoi que ce soit.

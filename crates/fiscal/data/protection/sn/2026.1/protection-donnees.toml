@@ -1,0 +1,54 @@
+# Données de protection des données personnelles du Sénégal, version 2026.1 (ADR 0036 point 3).
+# Cette version est IMMUABLE une fois publiée : une correction ou une loi nouvelle est une NOUVELLE
+# version (répertoire voisin), jamais une retouche (empreintes figées dans `../../EMPREINTES`).
+#
+# RÉSERVE : textes lus par extraits (copie de la loi publiée sur vie-publique.sn, PDF de 26 pages ;
+# CGI consolidé DGID de janvier 2025). Le texte officiel du Journal officiel reste à confirmer et un
+# AVIS JURIDIQUE est requis avant toute première pièce réelle (menaces Q18, R30). Chaque `texte`
+# résume un FAIT, jamais le texte de loi. Aucune durée de rétention des données de traitement n'a
+# été trouvée dans les textes lus : la donnée est ABSENTE (`retention_traitement`), pas supposée.
+# Aucune loi d'un autre État de l'OHADA n'a été lue.
+
+pays = "SN"
+version = "2026.1"
+# Hypothèse de travail, non lue dans un texte : première série de ces données, à compter de la
+# version consolidée du CGI lue (janvier 2025). La date d'entrée en vigueur de la loi de 2008 n'a
+# pas été relevée.
+date_effet = "2025-01-01"
+source = "Loi n° 2008-12 du 25 janvier 2008 portant sur la protection des données à caractère personnel (copie vie-publique.sn) ; CGI du Sénégal consolidé, DGID, janvier 2025, art. 640"
+
+[[document]]
+id = "loi-sn-2008-12"
+titre = "Loi n° 2008-12 du 25 janvier 2008 portant sur la protection des données à caractère personnel (copie vie-publique.sn, 26 pages)"
+pages_min = 1
+pages_max = 26
+
+[[document]]
+id = "cgi-sn-2025-01"
+titre = "Code général des impôts du Sénégal, version consolidée DGID, janvier 2025"
+pages_min = 1
+pages_max = 340
+
+[autorite]
+texte = "Commission de Protection des Données à Caractère Personnel, dite « Commission des Données Personnelles » (CDP) : autorité administrative indépendante chargée de veiller à la conformité des traitements."
+document = "loi-sn-2008-12"
+reference = "art. 5"
+page = 5
+
+[loi]
+texte = "Loi n° 2008-12 du 25 janvier 2008 portant sur la protection des données à caractère personnel."
+document = "loi-sn-2008-12"
+reference = "intitulé"
+page = 1
+
+[formalites_transfert]
+texte = "Transfert vers un pays tiers : permis si ce pays assure un niveau de protection suffisant, avec information préalable de la CDP (art. 49) ; autrement, seulement ponctuel et non massif avec consentement exprès ou dans les cas listés (art. 50), ou avec l'autorisation de la CDP sur demande motivée, pour un transfert ou un ensemble de transferts, si le responsable offre des garanties suffisantes (art. 51). Un service massif ne relève donc pas de la dérogation de l'art. 50."
+document = "loi-sn-2008-12"
+reference = "art. 49 à 51"
+page = 18
+
+[stockage_factures]
+territoire_obligatoire = true
+document = "cgi-sn-2025-01"
+reference = "art. 640 (factures émises et reçues stockées sur le territoire sénégalais ; décision d'application introuvable)"
+page = 311

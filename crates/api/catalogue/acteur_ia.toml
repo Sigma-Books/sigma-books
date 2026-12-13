@@ -199,18 +199,24 @@ applicatif (`0003`)."""
 
 [[droit_ia]]
 nom = "appel_ia"
-a_venir = "PR 7"
 select = true
 insert = true
 justification = """
-Jetons, durée, issue, coût d'un appel au modèle (ADR 0039) : aucun contenu. Créée par la PR 7 du lot, qui pose ses GRANT."""
+Réservation puis résultat d'un appel au modèle : jetons, durée, issue, coût (ADR 0039 point 4), aucun contenu. INSERT seul (ajout seul : le résultat est une seconde ligne, jamais une mise à jour) ; SELECT pour le cumul du dossier et le nombre d'appels d'une pièce (migrations `0611` et `0612`, PR 7)."""
+
+[[droit_ia]]
+nom = "consommation_ia_cabinet"
+select = true
+insert = true
+update_colonnes = ["cout", "pieces"]
+justification = """
+Cumul du mois d'un cabinet (coût et pièces distinctes), état dérivé verrouillé `FOR UPDATE` avant le contrôle du plafond (droit UPDATE exigé), seules colonnes de somme modifiables, jamais DELETE (migration `0612`, PR 7). Table de cabinet : une transaction de travail n'a que le dossier de sa tâche en contexte, et ne peut pas lire les appels des autres dossiers. Amende l'ADR 0037 point 2 (liste des droits de `sigma_ia`) ; limite connue : un acteur IA compromis pourrait réécrire le cumul de SON cabinet (le plafond est une protection contre l'emballement, non un contrôle d'accès)."""
 
 [[droit_ia]]
 nom = "parametre_ia_dossier"
-a_venir = "PR 7"
 select = true
 justification = """
-Interrupteur et paramètres de l'IA du dossier : lecture seule (l'administrateur du cabinet les modifie). Créée par la PR 7 du lot, qui pose ses GRANT."""
+Interrupteur et restriction de politique de l'IA du dossier : lecture seule (l'administrateur du cabinet les modifie). Migration `0612` (PR 7)."""
 
 [[droit_ia]]
 nom = "extraction"

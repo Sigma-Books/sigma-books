@@ -78,6 +78,13 @@ hmac = { version = "0.13.0", default-features = false }
 # `native-tls` (OpenSSL), ni `webpki-roots` (licence CDLA), ni `aws-lc-rs`, ni transport sans TLS
 # (aucune fonctionnalité `pool`, `file-transport`, `sendmail-transport`).
 lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "rustls-native-certs"] }
+# Fournisseur de modèle sortant (L4 PR 7, ADR 0036 point 4) : TLS vérifié (rustls, fournisseur
+# `ring`, magasin de certificats du système) sous le client `hyper` ; mêmes versions et mêmes
+# fonctionnalités que celles que tire déjà `lettre` (aucune crate de plus au graphe, ni `aws-lc-rs`,
+# ni `webpki-roots`). Licences MIT ou Apache-2.0 (ISC pour `ring`, déjà admise).
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = { version = "0.8.5", default-features = false }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 rusty-s3 = { version = "0.12.0", default-features = false, features = ["rustcrypto"] }
 url = { version = "2.5.8", default-features = false, features = ["std"] }
 # Passkeys (ADR 0006, ADR 0012, ADR 0018 ; L2 PR 8c) : vérification WebAuthn par `webauthn-rs`

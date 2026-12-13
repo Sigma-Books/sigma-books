@@ -1,0 +1,36 @@
+# Pays factice ZZ : toutes les valeurs sont INVENTÉES pour les tests (jamais dans `data/`).
+pays = "ZZ"
+version = "2026.1"
+date_effet = "2026-01-01"
+source = "document factice"
+
+[[document]]
+id = "loi-zz"
+titre = "Loi factice de ZZ"
+pages_min = 1
+pages_max = 10
+
+[autorite]
+texte = "Autorité factice de ZZ."
+reference = "art. 1"
+page = 1
+
+[loi]
+texte = "Loi factice sur les données de ZZ."
+reference = "intitulé"
+page = 1
+
+[formalites_transfert]
+texte = "Formalités factices : déclaration préalable."
+reference = "art. 7"
+page = 3
+
+[stockage_factures]
+territoire_obligatoire = true
+reference = "art. 9"
+page = 4
+
+[retention_traitement]
+jours = 30
+reference = "art. 12"
+page = 5

@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT cout::text AS \"cout!\", pieces FROM consommation_ia_cabinet\n           WHERE cabinet_id = $1 AND mois = $2 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cout!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "pieces",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "consommation_ia_cabinet",
+            "name": "pieces"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Date"
+      ]
+    },
+    "nullable": [
+      null,
+      false
+    ]
+  },
+  "hash": "c8f7594be0c03b26c9ee906b00e43718221bff94a0408457180f21c33c239447"
+}

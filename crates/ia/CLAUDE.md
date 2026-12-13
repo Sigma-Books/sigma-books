@@ -23,3 +23,7 @@
 - **Prompts** : `prompts/*.txt`, versionnés, publics, sans valeur de pays (`tests/prompts.rs` balaie `prompts/` et `src/`). Modifier une consigne change l'empreinte (cassettes périmées) et relance les évaluations.
 - **Fuzzing** : `fuzz/` (cible `sortie`), voir `fuzz/README.md`.
 - Ne contient **aucun fournisseur réel** : le client HTTP, les secrets, les plafonds et la politique de localisation sont dans `api` (PR 7).
+
+## PR 7 : politique et plafonds (purs) dans ce crate, fournisseur HTTP dans `api`
+- `politique.rs` : évaluation **pure** de la localisation (refus par défaut ; régions, triplets par pays, attestation hors territoire, rétention) ; `plafonds.rs` : plafonds obligatoires et coût estimé (`Decimal`, jamais un flottant). Aucune valeur de pays : tests avec ZZ, ZY, ZX.
+- Le client HTTP, les secrets, la lecture du fichier de déclarations et les tables sont dans `api::ia` et `api::base::appel_ia` (ADR 0036, amendement de la PR 7).

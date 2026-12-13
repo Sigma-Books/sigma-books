@@ -17,6 +17,9 @@
 //! - [`fictif`] et [`enregistreur`] : réponses programmées (tests de sorties hostiles) et
 //!   cassettes rejouées (CI).
 //!
+//! - [`politique`] et [`plafonds`] : politique de localisation (refus par défaut, ADR 0036) et
+//!   plafonds de coût (obligatoires, ADR 0039), fonctions pures évaluées avant chaque appel.
+//!
 //! Aucun fournisseur réel ni client HTTP ici : ils sont dans `api` (L4 PR 7).
 
 #![forbid(unsafe_code)]
@@ -28,6 +31,8 @@ pub mod erreur;
 pub mod fictif;
 pub mod fournisseur;
 pub mod limites;
+pub mod plafonds;
+pub mod politique;
 pub mod prompts;
 pub mod requete;
 pub mod schema;
@@ -44,6 +49,15 @@ pub use erreur::{
 pub use fictif::{FournisseurFictif, Programme};
 pub use fournisseur::FournisseurModele;
 pub use limites::LimitesSortie;
+pub use plafonds::{
+    AppelEnvisage, Consommation, Plafond, Plafonds, PlafondsMois, PlafondsPiece, RefusPlafond,
+    Tarif,
+};
+pub use politique::{
+    Attestation, AutorisationPays, ClasseDonnees, CodePays, Decision, DemandeTraitement,
+    Engagements, ErreurPolitique, ExigencesPays, FournisseurDeclare, ModeHebergement, MotifRefus,
+    NomLogique, ParametreDossier, PolitiqueInstance, Region, RestrictionDossier, evaluer,
+};
 pub use requete::{
     BornesRequete, Candidat, ContexteImputation, ExempleHistorique, ImagePng, LigneContexte,
     ParametresContexte, ReponseBrute, RequeteModele,

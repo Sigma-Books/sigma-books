@@ -65,3 +65,9 @@ Journaux techniques : identifiants de pièce et de tâche, étape, état, code, 
 - **Plafonds avec valeurs par défaut** : un chiffre inventé ; B3 impose la mesure.
 - **Somme pondérée pour le score** (spec §8.7 « fort bonus », « bonus ») : opaque ; règles ordonnées et **raisons** à la place (C4).
 - **Reprendre la confiance du modèle** ou lui laisser **supprimer** une alerte : une injection pourrait la fabriquer (IA5).
+
+## Amendement de la PR 7 (2026-12-13) : réalisation du coût
+- **Réservation avant l'appel, résultat après** (`appel_ia`, ajout seul, un déclencheur vérifie que le résultat solde une réservation de la même pièce, étape, tentative, fournisseur et modèle). Le cumul d'un dossier est la somme des résultats et des réservations non soldées.
+- **Cumul du cabinet** : table `consommation_ia_cabinet` (mois civil dans le fuseau de l'instance, `SIGMA_IA_FUSEAU`), ligne verrouillée `FOR UPDATE` seulement pendant le contrôle et la réservation, jamais pendant l'appel. Deux contrôles d'un même cabinet se suivent ; la ligne est créée à la demande.
+- **Une réservation n'expire jamais** : plus strict que « les plus récentes que le bail » du texte ci-dessus ; un appel dont le résultat n'a pas pu s'écrire garde donc son coût réservé dans les plafonds jusqu'à la reprise par un humain (à instruire en PR 9).
+- **Coût estimé** : majorant `jetons_par_page_max` × pages + octets de texte (un jeton vaut au moins un octet) + jetons de sortie bornés, au tarif déclaré, arrondi vers le haut à huit décimales ; **aucune valeur par défaut** (tarif, plafonds, devise, fuseau, délais, tailles : variables ou fichier de l'exploitant).

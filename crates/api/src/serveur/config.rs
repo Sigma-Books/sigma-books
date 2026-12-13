@@ -16,6 +16,7 @@
 //! | facteurs | [`super::facteurs::configurer`] | `SIGMA_FICHIER_CLE_INSTANCE` ; passkeys : `SIGMA_ORIGINE` (hôte nommé) |
 //! | pièces | [`crate::pieces::config`] | `SIGMA_PIECES_*` |
 //! | rapprochement | [`super::routes::rapprochement::configurer`] | `SIGMA_RAPPROCHEMENT_*` |
+//! | fournisseur IA | [`crate::ia::config::configurer`] | `SIGMA_IA_*` |
 //! | alertes de L3 | [`crate::alertes::configurer`] | `SIGMA_ALERTES_*` |
 //! | lettrage automatique par événements | [`crate::serveur::routes::lettrage::evenements::configurer`] | `SIGMA_LETTRAGE_EVENEMENTS_*` |
 //!
@@ -75,6 +76,13 @@ impl<'a> Environnement<'a> {
     pub fn facultative(&self, nom: &'static str) -> Option<String> {
         (self.lire)(nom).filter(|v| !v.trim().is_empty())
     }
+
+    /// Variable facultative dont le **nom se calcule** (une clé d'API par fournisseur déclaré :
+    /// `SIGMA_IA_CLE_<NOM>`, L4 PR 7).
+    #[must_use]
+    pub fn facultative_nommee(&self, nom: &str) -> Option<String> {
+        (self.lire)(nom).filter(|v| !v.trim().is_empty())
+    }
 }
 
 /// Configuration du binaire : la composition des configurations des modules. `Debug` ne montre
@@ -111,6 +119,10 @@ pub struct Configuration {
     /// Analyse des pièces par le bac à sable ([`crate::superviseur::config`]) ; `None` : pipeline
     /// désactivé, dépôt de L2 inchangé.
     pub analyse: Option<crate::superviseur::config::ConfigurationAnalyse>,
+    // Voie L4, fournisseur sortant (PR 7).
+    /// Fournisseur de modèle, politique de localisation et plafonds ([`crate::ia::config`]) ;
+    /// `None` : IA désactivée au niveau de l'instance (défaut), aucun appel sortant.
+    pub ia: Option<crate::ia::config::ConfigurationIa>,
 }
 
 impl Configuration {
@@ -159,6 +171,8 @@ impl Configuration {
                 .map_err(|_| ErreurConfiguration::Invalide("SIGMA_PIECES_TAILLE_MAX"))?,
             &pieces.s3,
         )?;
+        // Voie L4, fournisseur sortant (PR 7) : désactivé par défaut, aucun plafond ni délai par défaut.
+        let ia = crate::ia::config::configurer(&env)?;
         let mut lettrage_evenements =
             crate::serveur::routes::lettrage::evenements::configurer(&env)?;
         lettrage_evenements.calcul = reglages.lettrage;
@@ -172,6 +186,7 @@ impl Configuration {
             alertes,
             lettrage_evenements,
             analyse,
+            ia,
         })
     }
 }

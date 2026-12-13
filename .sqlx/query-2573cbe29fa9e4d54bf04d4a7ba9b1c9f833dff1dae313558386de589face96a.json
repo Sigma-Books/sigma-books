@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO appel_ia (cabinet_id, dossier_id, id, piece_id, tentative, etape, genre, fournisseur, modele, mois, cout, devise, cree_le) VALUES ($1, $2, $3, $4, $5, $6, 'reservation', $7, $8, $9, $10::text::numeric, $11, $12)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Text",
+        "Text",
+        "Text",
+        "Date",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2573cbe29fa9e4d54bf04d4a7ba9b1c9f833dff1dae313558386de589face96a"
+}

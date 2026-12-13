@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE consommation_ia_cabinet SET cout = cout + $3::text::numeric WHERE cabinet_id = $1 AND mois = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Date",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "10f9692b376acdd0747b7a1b3a60431e23a3b61a8b5b3b2396e52f964ef10ee2"
+}

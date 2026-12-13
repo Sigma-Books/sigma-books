@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT pays AS \"pays!\",\n                  (($3::timestamptz AT TIME ZONE fuseau))::date AS \"jour!\",\n                  (date_trunc('month', $3::timestamptz AT TIME ZONE $4::text))::date AS \"mois!\"\n           FROM dossier WHERE cabinet_id = $1 AND id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pays!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dossier",
+            "name": "pays"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "jour!",
+        "type_info": "Date",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "mois!",
+        "type_info": "Date",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "a422a2a8e35158671ad22ff7bce01b076f84827d9b5e3db44df9d02a250144f3"
+}

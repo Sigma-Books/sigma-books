@@ -33,6 +33,8 @@ fiscal = { path = "../fiscal" }
 # Relevés CSV (L3-22, ADR 0034 §4 et §6) : profil, reconnaissance du type texte, analyse (aperçu).
 # Crate du dépôt, analyseur pur ; aucune dépendance externe de plus.
 formats = { path = "../formats" }
+# Politique de localisation, plafonds, trait du fournisseur (L4 PR 7) : crate pure du dépôt.
+ia = { path = "../ia" }
 # Protocole du bac à sable (messages, tubes, limites, codes d'erreur ; L4 PR 4, ADR 0035) : le
 # superviseur lance le worker et valide son message. **Sans** la fonctionnalité `moteur` : ni
 # rastériseur, ni décodeur d'image, ni confinement dans le binaire `api` (le code qui lit un
@@ -52,10 +54,14 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["client"] }
 hyper-util.workspace = true
 rusty-s3.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+tokio-rustls.workspace = true
 # Totaux de l'aperçu d'un relevé, conditions de règlement et résiduels de l'échéancier, en décimal
 # exact (déjà dépendance de `compta-core` et de `formats`, aucune nouvelle crate au graphe).
 rust_decimal.workspace = true
 serde.workspace = true
+toml.workspace = true
 # État des passkeys et des cérémonies WebAuthn, stocké en JSON (`webauthn-rs` le sérialise ainsi).
 serde_json.workspace = true
 sha1.workspace = true
@@ -88,4 +94,3 @@ cms.workspace = true
 x509-cert.workspace = true
 spki = "0.8"
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "test-util"] }
-toml.workspace = true
