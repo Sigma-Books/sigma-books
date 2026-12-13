@@ -467,6 +467,7 @@ format `docs/integrite/piece-interne-v1.md`.
 | `GET …/pieces?apres=&limite=` | `ConsulterEditions` | Pièces non écartées, plus récentes d'abord, 100 au plus |
 | `GET …/pieces/{piece}/contenu` | `ConsulterEditions` | Pièce jointe (RFC 6266), `nosniff`, CSP `sandbox; default-src 'none'` ; empreinte recalculée, écart : 500, alerte `alerte=piece_alteree|piece_absente` et entrée d'audit |
 | `POST …/pieces/{piece}/ecart` | `DeposerPiece` | `{"motif"}` : hors des listes, définitif, journalisé |
+| `POST …/pieces/{piece}/liberation` | `LibererQuarantaine` | `{"motif"}` : sort une pièce de la quarantaine (`manuelle`, code `liberee`) ; administrateur seul, journalisé ; `409 piece_hors_quarantaine` sinon (PR 4c) |
 
 Consultation : action Cedar `ConsulterEditions` (les quatre rôles du cabinet, §20), retenue
 faute d'une ligne « consulter les pièces » au §20 ; aucune action dédiée en L2.

@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT ON (piece_id) piece_id, rang, tentative, etat, code FROM traitement_piece WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = ANY($3) ORDER BY piece_id, rang DESC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "piece_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "traitement_piece",
+            "name": "piece_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "rang",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "traitement_piece",
+            "name": "rang"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "tentative",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "traitement_piece",
+            "name": "tentative"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "etat",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "traitement_piece",
+            "name": "etat"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "traitement_piece",
+            "name": "code"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "b1b3f1a64229efceb55151140492180f8cd83b2cc50e0f5f37f28266dbf9747c"
+}

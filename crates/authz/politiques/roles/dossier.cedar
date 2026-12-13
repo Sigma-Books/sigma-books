@@ -68,6 +68,14 @@ when {
   ].contains(principal.role)
 };
 
+// Libérer une pièce de la quarantaine (L4, PR 4c ; ADR 0035 §L) : administrateur du cabinet seul.
+// Aucune ligne de la table §20 ne le prévoit : choix à confirmer par le mainteneur. Le fichier a
+// été jugé infecté ou indéterminé par l'antivirus ; la libération est un acte humain motivé et
+// journalisé, jamais un retour automatique dans le pipeline.
+@id("l4-liberer-quarantaine")
+permit (principal, action == Sigma::Action::"LibererQuarantaine", resource)
+when { principal.role == Sigma::Role::"administrateur" };
+
 // §20 « Liquider la TVA, verrouiller une période » (verrouillage) :
 // administrateur, valideur.
 @id("s20-verrouiller-periode")

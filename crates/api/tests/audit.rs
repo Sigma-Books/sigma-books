@@ -1220,6 +1220,31 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             .await;
             assert!(validation.statut.is_success(), "{}", validation.texte());
             appeler_route(&routeur, route, &chemin, Some(c.administrateur)).await
+        } else if route.cas_usage == CasUsage::Pieces(api::serveur::routes::pieces::Cas::Liberer) {
+            // Libération (PR 4c) : la pièce doit être en quarantaine (reçue puis mise en
+            // quarantaine par le superviseur, ici en ajout direct sous le rôle d'administration).
+            for (rang, etat) in [(1, "recue"), (2, "quarantaine")] {
+                sqlx::query(
+                    "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, \
+                     tentative, etat, cree_le) VALUES ($1, $2, $3, $4, 1, $5, now())",
+                )
+                .bind(c.cabinet.uuid())
+                .bind(c.dossier.uuid())
+                .bind(piece)
+                .bind(rang)
+                .bind(etat)
+                .execute(&env.admin)
+                .await
+                .unwrap();
+            }
+            commun::serveur::envoyer(
+                &routeur,
+                &chemin,
+                Some(c.administrateur),
+                r#"{"motif":"Faux positif de l'antivirus"}"#,
+                None,
+            )
+            .await
         } else if route.cas_usage
             == CasUsage::Organisation(api::serveur::routes::organisation::Cas::ModifierContexte)
         {

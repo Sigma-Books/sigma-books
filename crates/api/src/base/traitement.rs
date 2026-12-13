@@ -75,9 +75,10 @@ impl EtatTraitement {
         Self::TOUS.into_iter().find(|e| e.nom() == nom)
     }
 
-    /// Transitions admises de `self` vers `vers` (ADR 0039 point 2) ; **identiques** à celles du
-    /// déclencheur `traitement_piece_transition` de `0607`. `manuelle -> recue` (retraitement)
-    /// ouvre une nouvelle tentative : voir [`ajouter_etat`].
+    /// Transitions **ordinaires** admises de `self` vers `vers` (ADR 0039 point 2) ; ce sont celles
+    /// du déclencheur `traitement_piece_transition` de `0607`, hors la **libération** (`quarantaine
+    /// -> manuelle` avec le code [`CODE_LIBEREE`], ajoutée par `0690`) : voir [`ajouter_etat`] et
+    /// [`liberer_quarantaine`]. `manuelle -> recue` (retraitement) ouvre une nouvelle tentative.
     #[must_use]
     pub const fn peut_aller_a(self, vers: Self) -> bool {
         matches!(
@@ -96,6 +97,10 @@ impl EtatTraitement {
     }
 }
 
+/// Code de la seule sortie de la quarantaine : `quarantaine -> manuelle` par un acte humain
+/// autorisé (migration `0690`, ADR 0035 §L). Réservé à cette transition.
+pub const CODE_LIBEREE: &str = "liberee";
+
 /// Code stable d'un traitement manuel (ADR 0039 point 3, liste fermée ; la PR 4 en émet deux de
 /// plus, `stockage` et `empreinte`, consignés par l'amendement de l'ADR 0035).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +114,8 @@ pub enum CodeManuel {
     Stockage,
     /// L'objet relu ne correspond plus à l'empreinte de la pièce (F3.1).
     Empreinte,
+    /// Libérée de la quarantaine par un acte humain (PR 4c) : jamais émis par le superviseur.
+    Liberee,
 }
 
 impl CodeManuel {
@@ -120,6 +127,7 @@ impl CodeManuel {
             Self::Antivirus => "antivirus",
             Self::Stockage => "stockage",
             Self::Empreinte => "empreinte",
+            Self::Liberee => CODE_LIBEREE,
         }
     }
 }
@@ -224,6 +232,18 @@ pub async fn ajouter_etat(
                 "la première ligne de traitement est recue",
             ));
         }
+        Some(c) if c.etat == EtatTraitement::Quarantaine => {
+            // Seule sortie : la libération, avec son code réservé, dans la même tentative.
+            if etat != EtatTraitement::Manuelle || code != Some(CODE_LIBEREE) {
+                return Err(ErreurBase::Donnee("transition de traitement non admise"));
+            }
+            (c.rang + 1, c.tentative)
+        }
+        Some(_) if code == Some(CODE_LIBEREE) => {
+            return Err(ErreurBase::Donnee(
+                "le code liberee est réservé à la libération",
+            ));
+        }
         Some(c) if c.etat.peut_aller_a(etat) => {
             let tentative = if etat == EtatTraitement::Recue {
                 c.tentative + 1
@@ -234,6 +254,13 @@ pub async fn ajouter_etat(
         }
         Some(_) => return Err(ErreurBase::Donnee("transition de traitement non admise")),
     };
+    if code == Some(CODE_LIBEREE)
+        && courant.as_ref().map(|c| c.etat) != Some(EtatTraitement::Quarantaine)
+    {
+        return Err(ErreurBase::Donnee(
+            "le code liberee est réservé à la libération",
+        ));
+    }
     if etat == EtatTraitement::Manuelle && code.is_none() {
         return Err(ErreurBase::Donnee("traitement manuel sans code"));
     }
@@ -501,6 +528,84 @@ pub async fn lire_analyse(
             })
         })
         .transpose()
+}
+
+/// Issue d'une libération de la quarantaine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IssueLiberation {
+    /// La pièce est passée de `quarantaine` à `manuelle` (code `liberee`).
+    Liberee(EtatCourant),
+    /// Pièce absente du dossier, ou pas (ou plus) en quarantaine.
+    NonEnQuarantaine,
+}
+
+/// Libère une pièce de la quarantaine : transition `quarantaine -> manuelle` (code `liberee`), sous
+/// le verrou de la pièce (deux libérations concurrentes : la seconde voit `manuelle` et reçoit
+/// [`IssueLiberation::NonEnQuarantaine`]). Ne touche ni l'analyse, ni le verdict, ni la pièce.
+/// L'autorisation (action `LibererQuarantaine`) et l'audit sont ceux de l'appelant.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn liberer_quarantaine(
+    tx: &mut TransactionTenant,
+    piece: Uuid,
+    instant: OffsetDateTime,
+) -> Result<IssueLiberation, ErreurBase> {
+    if !verrouiller_piece(tx, piece).await? {
+        return Ok(IssueLiberation::NonEnQuarantaine);
+    }
+    match etat_courant(tx, piece).await? {
+        Some(c) if c.etat == EtatTraitement::Quarantaine => {
+            let nouveau = ajouter_etat(
+                tx,
+                piece,
+                EtatTraitement::Manuelle,
+                Some(CODE_LIBEREE),
+                instant,
+            )
+            .await?;
+            Ok(IssueLiberation::Liberee(nouveau))
+        }
+        _ => Ok(IssueLiberation::NonEnQuarantaine),
+    }
+}
+
+/// États courants des pièces `ids` du dossier du contexte (une requête) ; une pièce sans ligne de
+/// traitement (pipeline désactivé au dépôt) est absente du résultat.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, état stocké inconnu, ou erreur de PostgreSQL.
+pub async fn etats_courants(
+    tx: &mut TransactionTenant,
+    ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, EtatCourant>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let lignes = sqlx::query!(
+        "SELECT DISTINCT ON (piece_id) piece_id, rang, tentative, etat, code \
+         FROM traitement_piece \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = ANY($3) \
+         ORDER BY piece_id, rang DESC",
+        cabinet.uuid(),
+        dossier.uuid(),
+        ids,
+    )
+    .fetch_all(tx.connexion())
+    .await?;
+    lignes
+        .into_iter()
+        .map(|l| {
+            Ok((
+                l.piece_id,
+                EtatCourant {
+                    rang: l.rang,
+                    tentative: l.tentative,
+                    etat: EtatTraitement::depuis_nom(&l.etat)
+                        .ok_or(ErreurBase::Donnee("état de traitement inconnu"))?,
+                    code: l.code,
+                },
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]

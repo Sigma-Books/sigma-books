@@ -33,6 +33,7 @@ namespace Sigma {
   action CreerVersionParametresFiscaux appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // §20 « Déposer des pièces ».
   action DeposerPiece appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  action LibererQuarantaine appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // §20 « Saisir, corriger dans le brouillard » (création d'un brouillon).
   action SaisirBrouillard appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // §20 « Validation par lot ». Chaque écriture du lot est aussi soumise à

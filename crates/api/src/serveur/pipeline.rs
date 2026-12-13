@@ -1020,8 +1020,8 @@ mod tests {
             .collect();
         // 38 en L2 et à la PR 6 de L3, plus celles de L3 (trésorerie, tiers, relevés, échéancier,
         // lettrage, fusion et anonymisation des tiers, import des relevés, prélèvements, pointage,
-        // figement d'un état de rapprochement).
-        assert_eq!(mutations.len(), 69);
+        // figement d'un état de rapprochement, libération de la quarantaine d'une pièce).
+        assert_eq!(mutations.len(), 70);
         for route in mutations {
             assert_eq!(
                 exiger_traces(route, &[]),
