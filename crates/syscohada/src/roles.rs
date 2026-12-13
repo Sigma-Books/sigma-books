@@ -298,7 +298,7 @@ impl Referentiel {
 
     /// Vrai si le numéro est collectif : lui-même ou l'un de ses ascendants officiels est
     /// déclaré collectif (même héritage que le plan du dossier).
-    fn est_collectif(&self, numero: &NumeroCompte) -> bool {
+    pub(crate) fn est_collectif(&self, numero: &NumeroCompte) -> bool {
         std::iter::successors(Some(numero.clone()), NumeroCompte::parent).any(|n| {
             self.compte(&n)
                 .is_some_and(crate::CompteOfficiel::est_collectif)

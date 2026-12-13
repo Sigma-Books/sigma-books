@@ -22,6 +22,10 @@
 //! chaque type de compte de trésorerie ([`Referentiel::compte_par_defaut_tresorerie`]) ; les
 //! rôles de comptes désignés par le dossier (compte d'attente des relevés, prélèvement et taxe
 //! sur les transferts) sont lus de `data/roles-comptes.toml` ([`Referentiel::roles_de_comptes`]).
+//!
+//! L'imputation de l'IA (L4-18) s'appuie sur `data/ecritures-types.toml`
+//! ([`Referentiel::ecritures_types`] : écritures types et troncs candidats, spec §8.6) et sur
+//! `data/parametres-ia.toml` ([`Referentiel::parametres_ia`] : défauts sourcés).
 
 #![forbid(unsafe_code)]
 
@@ -33,13 +37,17 @@ use compta_core::{
 };
 use serde::Deserialize;
 
+mod ecritures_types;
 mod journaux;
+mod parametres_ia;
 mod pays;
 mod roles;
 mod tresorerie;
 mod tva;
 
+pub use ecritures_types::{CategorieLigne, DocumentIa, EcritureType, EcrituresTypes, LigneType};
 pub use journaux::CompteDeJournal;
+pub use parametres_ia::{ParametreIa, ParametresIa};
 pub use pays::{
     ErreurPack, Fuseau, InfoDevise, LANGUE_LONGUEUR_MAX, PackPays, Pays, TypeIdentifiant,
     langue_valide,
@@ -190,6 +198,12 @@ pub enum ErreurReferentiel {
     /// Rôles de comptes invalides (`data/roles-comptes.toml`).
     #[error("rôles de comptes : {0}")]
     RolesComptes(String),
+    /// Écritures types invalides (`data/ecritures-types.toml`).
+    #[error("écritures types : {0}")]
+    EcrituresTypes(String),
+    /// Paramètres de l'IA invalides (`data/parametres-ia.toml`).
+    #[error("paramètres de l'IA : {0}")]
+    ParametresIa(String),
     /// Page hors de la plage de la liste officielle.
     #[error("page {page} hors de la source ({PAGE_MIN} à {PAGE_MAX}) pour {numero}")]
     Page {
@@ -791,5 +805,7 @@ impl Referentiel {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_ecritures_types;
 #[cfg(test)]
 mod tests_tiers_tresorerie;

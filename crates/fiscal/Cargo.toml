@@ -26,4 +26,8 @@ toml.workspace = true
 # l'arbre (`integrite`), aucune nouvelle dépendance.
 sha2.workspace = true
 proptest.workspace = true
+# Test de cohérence des écritures types de `syscohada` avec les prélèvements du socle et des
+# paquets de pays (L4-18) : crate du dépôt, aucune dépendance externe nouvelle ; `syscohada` ne
+# dépend pas de `fiscal` (pas de cycle).
+syscohada = { path = "../syscohada" }
 time = { workspace = true, features = ["macros"] }

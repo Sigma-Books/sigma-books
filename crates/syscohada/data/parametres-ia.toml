@@ -1,0 +1,69 @@
+# Paramètres par défaut de l'IA d'imputation (L4-18 ; spec §8.4, §8.8 ; plan L4 C5, C9, C10 ;
+# ADR 0038 point 1).
+#
+# Socle commun, sans pays : ce sont des défauts du **produit**, pas des valeurs fiscales ou
+# légales d'un État. Chacun est surchargeable par le dossier (table `parametre_ia_dossier`,
+# L4 PR 9) ; un paquet de pays pourra en fournir un jour par une version datée de `crates/fiscal`
+# (ADR 0030), jamais en code. Aucune valeur n'est inventée : un paramètre que les sources ne
+# chiffrent pas n'a PAS de `valeur`, dit pourquoi (`motif_absence`), et la fonction qu'il règle
+# reste inactive tant que le dossier ne l'a pas posé.
+#
+# Champs : code (minuscules, chiffres, `_`), intitule, unite, valeur (entier positif, facultatif),
+# motif_absence (obligatoire sans valeur, interdit avec), source (document, section, page ou
+# décision), origine (`spec`, `plan` ou `choix_sigma`).
+
+[[parametre]]
+code = "corrections_avant_regle"
+intitule = "Corrections identiques avant qu'une règle apprise soit proposée"
+unite = "corrections"
+valeur = 3
+origine = "spec"
+source = "Spécification §8.8 (« Après 3 corrections identiques (paramètre dédié) ») ; plan L4, A'7 et C5 (« identique » = même clé et mêmes comptes, journal et ventilation de TVA)"
+
+[[parametre]]
+code = "seuil_suspension_regle"
+intitule = "Part d'applications corrigées au-delà de laquelle une règle est suspendue"
+unite = "pourcent"
+valeur = 20
+origine = "spec"
+source = "Spécification §8.8 (« corrigée dans plus de 20 % des applications ») ; plan L4, A'7"
+
+[[parametre]]
+code = "fenetre_suspension_regle"
+intitule = "Fenêtre glissante de mesure de la suspension d'une règle"
+unite = "jours"
+valeur = 30
+origine = "spec"
+source = "Spécification §8.8 (« sur les 30 derniers jours ») ; plan L4, A'7"
+
+[[parametre]]
+code = "echantillon_minimal_suspension"
+intitule = "Applications minimales d'une règle avant toute suspension"
+unite = "applications"
+valeur = 5
+origine = "choix_sigma"
+source = "Plan L4, C5 (la spec §8.8 ne fixe pas d'échantillon : une correction sur une application ferait 100 %) ; choix Sigma, aucun moteur ne fait d'apprentissage (plan L4, tableau des règles apprises)"
+
+[[parametre]]
+code = "tolerance_arithmetique"
+intitule = "Tolérance de cohérence interne d'un document lu (somme des lignes, HT plus TVA égale TTC)"
+unite = "unite_entiere_de_la_devise_de_tenue"
+valeur = 1
+origine = "plan"
+source = "Spécification §8.4 (« tolérance 1 unité de la devise de tenue ») ; plan L4, C9 (lecture littérale : une unité entière ; à confirmer ; ne porte pas sur le montant de l'écriture, toujours recalculé)"
+
+[[parametre]]
+code = "seuil_immobilisation_probable"
+intitule = "Montant à partir duquel un bien durable déclenche l'alerte immobilisation_probable"
+unite = "montant_en_devise_de_tenue"
+motif_absence = "la spec §8.5 écrit « montant >= seuil » sans seuil et aucune source ne le chiffre (plan L4, C10) : alerte inactive tant que le dossier ne le pose pas"
+origine = "plan"
+source = "Spécification §8.5 (alerte immobilisation_probable) ; plan L4, C10"
+
+[[parametre]]
+code = "exemples_historique_maximum"
+intitule = "Nombre maximal d'exemples d'historique du même tiers transmis au modèle"
+unite = "exemples"
+motif_absence = "l'ADR 0038 point 1 en fait un paramètre du dossier (« au plus n ») sans le chiffrer : le plan de la PR 9 le pose avec sa mesure, aucun chiffre n'est inventé ici"
+origine = "plan"
+source = "ADR 0038, décision point 1 (contexte d'imputation) ; plan L4, ligne « Contexte envoyé »"
