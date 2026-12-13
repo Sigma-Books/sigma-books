@@ -974,7 +974,15 @@ async fn la_rls_de_la_connexion_ne_voit_que_le_compte_du_courriel() {
         .await
         .unwrap();
     for (sql, attendu) in [
-        ("SELECT count(*) FROM utilisateur", 1),
+        // Les utilisateurs techniques (ADR 0037) sont visibles de tout contexte, pas les personnes.
+        (
+            "SELECT count(*) FROM utilisateur WHERE technique IS NULL",
+            1,
+        ),
+        (
+            "SELECT count(*) FROM utilisateur WHERE technique IS NOT NULL",
+            2,
+        ),
         ("SELECT count(*) FROM facteur_secours", 1),
         ("SELECT count(*) FROM code_recuperation", 10),
         ("SELECT count(*) FROM evenement_authentification", 0),

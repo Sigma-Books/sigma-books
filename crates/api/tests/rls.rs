@@ -235,7 +235,12 @@ async fn sans_contexte_aucune_ligne() {
         ("appartenance", "SELECT count(*) FROM appartenance"),
         ("dossier", "SELECT count(*) FROM dossier"),
         ("acces_dossier", "SELECT count(*) FROM acces_dossier"),
-        ("utilisateur", "SELECT count(*) FROM utilisateur"),
+        // Les deux utilisateurs techniques (ADR 0037) sont visibles sans contexte, par la
+        // politique `utilisateur_technique_lecture` : seules les personnes sont comptées ici.
+        (
+            "utilisateur",
+            "SELECT count(*) FROM utilisateur WHERE technique IS NULL",
+        ),
     ] {
         let n: i64 = sqlx::query_scalar(requete)
             .fetch_one(&mut *tx)
@@ -370,10 +375,13 @@ async fn utilisateur_visible_seulement_depuis_son_cabinet_ou_par_lui_meme() {
 
     // Contexte du cabinet A : ses deux membres, aucun de B.
     let mut tx = transaction_de(&env.application, &a).await;
-    let mut visibles: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM utilisateur ORDER BY id")
-        .fetch_all(tx.connexion())
-        .await
-        .unwrap();
+    // Les utilisateurs techniques (ADR 0037) sont visibles de tout contexte : ils sont écartés ici
+    // et vérifiés à part (`acteur_ia.rs`).
+    let mut visibles: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM utilisateur WHERE technique IS NULL ORDER BY id")
+            .fetch_all(tx.connexion())
+            .await
+            .unwrap();
     let mut attendus = vec![a.administrateur.uuid(), a.collaborateur.uuid()];
     attendus.sort();
     visibles.sort();

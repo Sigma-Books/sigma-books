@@ -26,7 +26,10 @@ fn etiquette_valide(e: &str) -> bool {
 }
 
 /// Normalise (minuscules, sans espaces autour) et valide une adresse. `None` si elle sort de la
-/// liste blanche : partie locale de `[a-z0-9._+-]` (ni `%`, ni `!`, ni `/` : routes de source et jokers) sans point en tête, en queue ni doublé ;
+/// liste blanche, ou si son domaine est le domaine réservé `technique.invalid` (sous-domaine de
+/// `.invalid`, RFC 2606 : adresses des utilisateurs techniques, `<code>@technique.invalid`,
+/// ADR 0037 point 4 ; jamais une personne ni un destinataire ; même forme que la contrainte de
+/// la base, `0600`) : partie locale de `[a-z0-9._+-]` (ni `%`, ni `!`, ni `/` : routes de source et jokers) sans point en tête, en queue ni doublé ;
 /// domaine d'au moins deux étiquettes `[a-z0-9-]`, dont la dernière n'est pas numérique.
 #[must_use]
 pub fn adresse(saisie: &str) -> Option<String> {
@@ -47,7 +50,8 @@ pub fn adresse(saisie: &str) -> Option<String> {
         && !etiquettes
             .last()
             .is_some_and(|t| t.chars().all(|c| c.is_ascii_digit()));
-    (local_ok && domaine_ok).then_some(a)
+    let reserve = domaine == "technique.invalid";
+    (local_ok && domaine_ok && !reserve).then_some(a)
 }
 
 /// Nom d'affichage : 1 à [`NOM_MAX`] caractères après rognage, sans caractère de contrôle (ni
@@ -107,9 +111,17 @@ mod tests {
             "a@cabïnet.sn",
             "a@[127.0.0.1]",
             "a@cabinet.sn\0",
+            // Domaine réservé (RFC 2606) : adresses des utilisateurs techniques (ADR 0037).
+            "ia@technique.invalid",
+            "IA@Technique.Invalid",
         ] {
             assert_eq!(adresse(mauvaise), None, "{mauvaise:?}");
         }
+        // Les autres adresses en `.invalid` restent valides (adresses d'exemple des essais).
+        assert_eq!(
+            adresse("a@exemple.invalid").as_deref(),
+            Some("a@exemple.invalid")
+        );
         assert_eq!(adresse(&format!("{}@cabinet.sn", "a".repeat(65))), None);
         assert_eq!(adresse(&format!("a@{}.sn", "b".repeat(250))), None);
     }
