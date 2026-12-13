@@ -69,9 +69,10 @@ when {
 };
 
 // Libérer une pièce de la quarantaine (L4, PR 4c ; ADR 0035 §L) : administrateur du cabinet seul.
-// Aucune ligne de la table §20 ne le prévoit : choix à confirmer par le mainteneur. Le fichier a
-// été jugé infecté ou indéterminé par l'antivirus ; la libération est un acte humain motivé et
-// journalisé, jamais un retour automatique dans le pipeline.
+// Ligne de la table §20 (décision du mainteneur du 2026-12-13) ; ré-authentification exigée par
+// l'invariant `invariant-reauthentification` (invariants.cedar, spec §21). Le fichier a été jugé
+// infecté ou indéterminé par l'antivirus ; la libération est un acte humain motivé et journalisé,
+// jamais un retour automatique dans le pipeline.
 @id("l4-liberer-quarantaine")
 permit (principal, action == Sigma::Action::"LibererQuarantaine", resource)
 when { principal.role == Sigma::Role::"administrateur" };

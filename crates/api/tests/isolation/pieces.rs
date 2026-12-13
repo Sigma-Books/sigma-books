@@ -6,9 +6,10 @@
 //! inexistante. Isolation détaillée, doublons et altérations : `tests/pieces.rs`.
 
 use api::serveur::routes::{Methode, Route};
+use axum::Router;
 use axum::http::StatusCode;
 
-use super::{Attendu, CasModule, Monde, Resultat, attendu, attendu_croise};
+use super::{Attendu, CasModule, Monde, Resultat, attendu, attendu_croise, envoyer};
 
 pub(super) const CAS: CasModule = CasModule {
     attentes,
@@ -92,4 +93,114 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
         ],
         _ => return None,
     })
+}
+
+/// Libération de la quarantaine et ré-authentification (PR 4d), avec la décision Cedar réelle
+/// **et** forcée à « autorisé » : l'ordre est autorisation (rôle), fraîcheur de la session, puis
+/// validation du corps. La pièce de A mise en quarantaine n'est jamais touchée par un refus, et
+/// aucune entrée d'audit n'est écrite.
+pub(super) async fn liberation_exige_la_reauthentification(
+    admin: &sqlx::PgPool,
+    routeur: &Router,
+    m: &Monde,
+    cedar_force: bool,
+) {
+    let a = &m.a;
+    let piece = super::SOUS_RESSOURCES
+        .lock()
+        .unwrap()
+        .get(&(a.dossier.uuid(), "piece"))
+        .copied()
+        .unwrap();
+    for (rang, etat) in [(1, "recue"), (2, "quarantaine")] {
+        sqlx::query(
+            "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, \
+             etat, cree_le) VALUES ($1, $2, $3, $4, 1, $5, now())",
+        )
+        .bind(a.cabinet.uuid())
+        .bind(a.dossier.uuid())
+        .bind(piece)
+        .bind(rang)
+        .bind(etat)
+        .execute(admin)
+        .await
+        .unwrap();
+    }
+    let chemin = format!(
+        "/api/cabinets/{}/dossiers/{}/pieces/{piece}/liberation",
+        a.cabinet, a.dossier
+    );
+    let valide = r#"{"motif":"Faux positif"}"#;
+    let long = format!(r#"{{"motif":"{}"}}"#, "x".repeat(1001));
+    let etats = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT etat FROM traitement_piece WHERE cabinet_id = $1 AND dossier_id = $2 \
+             AND piece_id = $3 ORDER BY rang",
+        )
+        .bind(a.cabinet.uuid())
+        .bind(a.dossier.uuid())
+        .bind(piece)
+        .fetch_all(admin)
+        .await
+        .unwrap()
+    };
+    let audits = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
+        )
+        .bind(a.cabinet.uuid())
+        .bind(a.dossier.uuid())
+        .fetch_one(admin)
+        .await
+        .unwrap()
+    };
+    let avant = audits().await;
+    let (ancienne, hors_delai) = (Some(3600), Some(301));
+    // (a) L'administrateur à session périmée, corps valide ou non : 403, jamais 400 ni 409.
+    for anciennete in [ancienne, hors_delai, Some(-60)] {
+        for corps in [valide, r#"{"motif":""}"#, "{}", long.as_str()] {
+            let r = envoyer(routeur, &chemin, Some(a.administrateur), corps, anciennete).await;
+            assert_eq!(
+                r.statut,
+                StatusCode::FORBIDDEN,
+                "admin périmé {anciennete:?} {cedar_force} : {}",
+                r.texte()
+            );
+        }
+    }
+    // (b) Un non-administrateur à session périmée : même refus 403 que sans ré-authentification
+    // (le rôle d'abord ; aucune fuite sur l'état de la pièce).
+    for u in [m.valideur, a.collaborateur, m.auditeur] {
+        let sans = envoyer(routeur, &chemin, Some(u), valide, None).await;
+        let perime = envoyer(routeur, &chemin, Some(u), valide, ancienne).await;
+        assert_eq!(sans.statut, StatusCode::FORBIDDEN, "{}", sans.texte());
+        assert_eq!(perime.statut, sans.statut);
+        assert_eq!(perime.texte(), sans.texte());
+    }
+    // (c) L'ordre : session fraîche et corps invalide donne 400 (la validation vient après la
+    // fraîcheur), et rien n'a bougé.
+    for corps in [r#"{"motif":""}"#, "{}", long.as_str()] {
+        let r = envoyer(routeur, &chemin, Some(a.administrateur), corps, None).await;
+        assert_eq!(r.statut, StatusCode::BAD_REQUEST, "{}", r.texte());
+    }
+    assert_eq!(etats().await, ["recue", "quarantaine"]);
+    assert_eq!(audits().await, avant);
+    // Un autre cabinet reste aveugle : la pièce de A sous B est absente (404 indiscernable).
+    let r = envoyer(
+        routeur,
+        &format!(
+            "/api/cabinets/{}/dossiers/{}/pieces/{piece}/liberation",
+            m.b.cabinet, m.b.dossier
+        ),
+        Some(m.b.administrateur),
+        valide,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    // Enfin, session fraîche : la libération a lieu (et une seule entrée d'audit).
+    let r = envoyer(routeur, &chemin, Some(a.administrateur), valide, Some(299)).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(etats().await, ["recue", "quarantaine", "manuelle"]);
+    assert_eq!(audits().await, avant + 1);
 }
