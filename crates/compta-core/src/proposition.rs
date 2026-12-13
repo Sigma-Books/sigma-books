@@ -35,6 +35,10 @@
 //!   absolue 9) ; il doit être un compte de mouvement actif du plan. Sans lui, un écart non nul
 //!   refuse la proposition ([`ErreurProposition::CompteEcartManquant`], comme `AccountMissing`
 //!   de Tryton) ;
+//! - le compte d'écart est refusé s'il est **collectif** (la ligne d'écart n'a pas de tiers) ou
+//!   s'il **se confond** avec le compte du tiers ou un compte de TVA de la proposition (**choix
+//!   Sigma**, aucun des deux moteurs ne le contrôle : un écart noyé dans ces comptes fausserait
+//!   le solde du tiers ou la déclaration de TVA) ;
 //! - **écart borné par construction** : les montants en devise étrangère s'équilibrent exactement
 //!   (le tiers est la somme des lignes) ; chaque contre-valeur n'est arrondie qu'à ± la moitié de
 //!   l'unité de la devise de tenue ; l'écart est donc au plus `n × unité / 2` pour `n` lignes
@@ -170,6 +174,12 @@ pub enum ErreurProposition {
     /// Les arrondis par ligne laissent un écart de change et aucun compte d'écart n'est donné.
     #[error("écart de change de {0} et aucun compte d'écart paramétré")]
     CompteEcartManquant(Decimal),
+    /// Le compte d'écart est un compte collectif : la ligne d'écart n'a pas de tiers.
+    #[error("le compte d'écart {0} est un compte collectif")]
+    CompteEcartCollectif(NumeroCompte),
+    /// Le compte d'écart est le compte du tiers ou un compte de TVA de la proposition.
+    #[error("le compte d'écart {0} est aussi le compte du tiers ou d'une TVA de la proposition")]
+    CompteEcartConfondu(NumeroCompte),
     /// Écart supérieur à la borne `n × unité / 2` : ne peut pas se produire (défense).
     #[error("écart de change {ecart} hors de la borne {borne}")]
     EcartHorsBorne {
@@ -227,6 +237,12 @@ impl PropositionEcriture {
     #[must_use]
     pub fn totaux(&self) -> TotauxRecalcules {
         self.totaux
+    }
+
+    /// Écriture en devise étrangère : au moins une ligne conserve son montant d'origine.
+    #[must_use]
+    pub fn en_devise_etrangere(&self) -> bool {
+        self.ecriture.lignes().iter().any(|l| l.devise().is_some())
     }
 
     /// Ligne d'écart de change, s'il y en a une : **alerte obligatoire** pour l'utilisateur et le
@@ -353,7 +369,12 @@ fn ligne_d_ecart(
         .compte_ecart_change
         .clone()
         .ok_or(ErreurProposition::CompteEcartManquant(montant))?;
-    plan.compte_de_mouvement_actif(&compte)?;
+    if plan.compte_de_mouvement_actif(&compte)?.est_collectif() {
+        return Err(ErreurProposition::CompteEcartCollectif(compte));
+    }
+    if compte == entree.compte_tiers || entree.taxes.iter().any(|t| t.compte == compte) {
+        return Err(ErreurProposition::CompteEcartConfondu(compte));
+    }
     // Trop de débit : la ligne d'écart est au crédit, et inversement.
     let sens = if difference.is_sign_positive() {
         Sens::Credit
@@ -470,18 +491,18 @@ pub fn construire(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::etiquette::{CodeRegime, NatureEtiquette, ProfilRegime, ReferentielFiscal, SensTva};
     use crate::plan::{CompteReference, SensNormal};
     use proptest::prelude::*;
     use time::macros::date;
 
-    fn dec(texte: &str) -> Decimal {
+    pub(crate) fn dec(texte: &str) -> Decimal {
         texte.parse().unwrap()
     }
 
-    fn n(texte: &str) -> NumeroCompte {
+    pub(crate) fn n(texte: &str) -> NumeroCompte {
         NumeroCompte::parse(texte).unwrap()
     }
 
@@ -490,7 +511,7 @@ mod tests {
     }
 
     /// Plan fictif : numéros arbitraires de test (aucune donnée de pays).
-    fn plan() -> PlanComptes {
+    pub(crate) fn plan() -> PlanComptes {
         let compte = |numero: &str, collectif: bool| {
             CompteReference::nouveau(
                 n(numero),
@@ -545,7 +566,7 @@ mod tests {
         .unwrap()
     }
 
-    fn entree(lignes: Vec<LigneImputee>) -> EntreeProposition {
+    pub(crate) fn entree(lignes: Vec<LigneImputee>) -> EntreeProposition {
         EntreeProposition {
             nature: NatureDocument::Achat,
             journal: CodeJournal::parse("AC").unwrap(),
@@ -575,7 +596,7 @@ mod tests {
         }
     }
 
-    fn imputee(compte: &str, base: &str, t: Option<&str>) -> LigneImputee {
+    pub(crate) fn imputee(compte: &str, base: &str, t: Option<&str>) -> LigneImputee {
         LigneImputee {
             compte: n(compte),
             base: dec(base),
@@ -728,7 +749,7 @@ mod tests {
 
     /// Cours 0,5 vers une tenue sans décimale : chaque ligne de 3 vaut 1,5 soit 2, les deux
     /// lignes font 4 ; le tiers (6 × 0,5 = 3) fait 3.
-    fn entree_avec_ecart() -> EntreeProposition {
+    pub(crate) fn entree_avec_ecart() -> EntreeProposition {
         let usd = DeviseTenue::nouvelle(Devise::parse("YYY").unwrap(), 2).unwrap();
         let mut en = entree(vec![imputee("601", "3", None), imputee("602", "3", None)]);
         en.devise_document = usd;
@@ -750,6 +771,57 @@ mod tests {
         assert_eq!(derniere.compte(), &n("656"));
         assert!(derniere.devise().is_none());
         assert_eq!(p.ecriture().total(), dec("4"));
+    }
+
+    /// Trois propositions pour les tests du score : en devise de tenue, en devise étrangère
+    /// sans écart (cours 1), en devise étrangère avec ligne d'écart.
+    pub(crate) fn propositions_de_test() -> [PropositionEcriture; 3] {
+        let plan = plan();
+        let tenue_seule = construire(&plan, &entree(vec![imputee("601", "1000", None)])).unwrap();
+        let mut sans_ecart = entree(vec![imputee("601", "1000", None)]);
+        sans_ecart.devise_document =
+            DeviseTenue::nouvelle(Devise::parse("YYY").unwrap(), 2).unwrap();
+        sans_ecart.cours = Some(Cours::nouveau(dec("1")).unwrap());
+        let sans_ecart = construire(&plan, &sans_ecart).unwrap();
+        let avec_ecart = construire(&plan, &entree_avec_ecart()).unwrap();
+        [tenue_seule, sans_ecart, avec_ecart]
+    }
+
+    #[test]
+    fn proposition_indique_devise_etrangere_et_ecart() {
+        let [tenue_seule, sans_ecart, avec_ecart] = propositions_de_test();
+        assert!(!tenue_seule.en_devise_etrangere() && tenue_seule.ecart_de_change().is_none());
+        assert!(sans_ecart.en_devise_etrangere() && sans_ecart.ecart_de_change().is_none());
+        assert!(avec_ecart.en_devise_etrangere() && avec_ecart.ecart_de_change().is_some());
+    }
+
+    #[test]
+    fn compte_d_ecart_collectif_ou_confondu_refuse() {
+        let mut en = entree_avec_ecart();
+        en.compte_ecart_change = Some(n("401"));
+        // 401 est aussi le compte du tiers (et un compte collectif) : le collectif est testé d'abord.
+        assert_eq!(
+            construire(&plan(), &en),
+            Err(ErreurProposition::CompteEcartCollectif(n("401")))
+        );
+        // Compte du tiers non collectif : refusé comme confondu.
+        let mut en = entree_avec_ecart();
+        en.compte_tiers = n("604");
+        en.tiers = None;
+        en.compte_ecart_change = Some(n("604"));
+        assert_eq!(
+            construire(&plan(), &en),
+            Err(ErreurProposition::CompteEcartConfondu(n("604")))
+        );
+        // Compte de TVA.
+        let mut en = entree_avec_ecart();
+        en.compte_ecart_change = Some(n("4452"));
+        assert_eq!(
+            construire(&plan(), &en),
+            Err(ErreurProposition::CompteEcartConfondu(n("4452")))
+        );
+        // Un compte distinct, de mouvement, non collectif : accepté.
+        assert!(construire(&plan(), &entree_avec_ecart()).is_ok());
     }
 
     #[test]

@@ -134,7 +134,12 @@ impl CleLogique {
     /// Construit la clé. `nature` : achat ou vente, **même type exigé** (Tryton `:2237`, Odoo
     /// `:2187`) : une facture d'achat et une facture de vente ne sont jamais des doublons. Sans
     /// identifiant légal, le nom sert. Le montant est le **TTC**, arrondi à l'échelle de la devise
-    /// du document (`echelle`). Les avoirs ne sont pas encore distingués (hors périmètre de la PR).
+    /// du document (`echelle`).
+    ///
+    /// **Avoirs : hors périmètre.** La clé ne distingue pas facture et avoir (Tryton `:2237` et
+    /// Odoo `:2187` ont un type distinct pour l'avoir) ; le constructeur de proposition refuse
+    /// d'ailleurs toute base négative. **Aucune PR du plan L4 ne traite les avoirs** (aucune
+    /// mention dans `docs/lots/L4.md`) : à planifier, signalé dans la description de la PR.
     ///
     /// Retourne `None` si le numéro est vide après normalisation : **sans numéro lisible, pas de
     /// doublon logique** (Tryton `:2229` ; ADR 0040), seulement la couche 3 de l'ADR.

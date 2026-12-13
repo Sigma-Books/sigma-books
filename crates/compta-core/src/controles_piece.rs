@@ -113,18 +113,25 @@ impl CodeControle {
 /// requis qui n'a pas été exécuté ne vaut pas « passé » : le score échoue fermé.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NaturePieceLue {
-    /// Facture ou reçu : arithmétique et devise.
+    /// Facture ou reçu : arithmétique, devise et TTC recalculé.
     Facture,
     /// Relevé : devise et solde.
     Releve,
 }
 
 impl NaturePieceLue {
-    /// Contrôles bloquants de la spec §8.4 qui s'appliquent à cette nature de pièce.
+    /// Contrôles qui doivent avoir été exécutés pour cette nature de pièce : les contrôles
+    /// bloquants de la spec §8.4 qui s'y appliquent et, pour une facture, le TTC recalculé
+    /// (**choix Sigma** : sans lui, un TTC divergent pourrait rester « élevé » si l'appelant
+    /// oubliait la comparaison).
     #[must_use]
     pub const fn controles_requis(self) -> &'static [CodeControle] {
         match self {
-            Self::Facture => &[CodeControle::Arithmetique, CodeControle::Devise],
+            Self::Facture => &[
+                CodeControle::Arithmetique,
+                CodeControle::Devise,
+                CodeControle::TtcRecalcule,
+            ],
             Self::Releve => &[CodeControle::Devise, CodeControle::Releve],
         }
     }
@@ -380,7 +387,8 @@ pub fn controler_devise(
 /// tolérance est un paramètre du dossier). Elle signale à l'utilisateur que l'écriture proposée
 /// ne reprend pas exactement le total de la pièce (par exemple TVA lue différente de la TVA
 /// recalculée) ; elle ne bloque pas : le montant de l'écriture est toujours le recalculé.
-/// L'appelant ajoute le résultat au rapport après [`crate::proposition::construire`].
+/// L'appelant ajoute le résultat au rapport après [`crate::proposition::construire`] ; il est
+/// **requis** pour une facture ([`NaturePieceLue::controles_requis`]) : son absence donne « faible ».
 #[must_use]
 pub fn controler_ttc_recalcule(
     ttc_recalcule: Decimal,
@@ -633,7 +641,11 @@ mod tests {
     fn controles_requis_et_executes() {
         assert_eq!(
             NaturePieceLue::Facture.controles_requis(),
-            &[CodeControle::Arithmetique, CodeControle::Devise]
+            &[
+                CodeControle::Arithmetique,
+                CodeControle::Devise,
+                CodeControle::TtcRecalcule
+            ]
         );
         assert!(
             NaturePieceLue::Releve

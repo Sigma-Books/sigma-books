@@ -43,6 +43,7 @@ use rust_decimal::Decimal;
 use crate::compte::NumeroCompte;
 use crate::controles_piece::{NaturePieceLue, RapportControles};
 use crate::ecriture::Sens;
+use crate::proposition::PropositionEcriture;
 
 /// Niveau de confiance (ordre : faible < moyen < élevé).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -337,9 +338,10 @@ pub struct EntreesConfiance<'a> {
     /// Nature de la pièce : fixe les contrôles **requis** ; un contrôle requis non exécuté
     /// donne « faible » (échec fermé, spec §8.7).
     pub piece: NaturePieceLue,
-    /// L'écriture proposée porte une ligne d'écart de change (devise étrangère, arrondis par
-    /// ligne) : alerte obligatoire, jamais « élevé ».
-    pub ecart_de_change: bool,
+    /// L'écriture proposée. Le score en **dérive** deux faits qu'il ne peut donc pas oublier :
+    /// la **devise étrangère** (jamais « élevé ») et la **ligne d'écart de change** (alerte
+    /// obligatoire, jamais « élevé »).
+    pub proposition: &'a PropositionEcriture,
     /// Qualité de lecture annoncée par le modèle (ne peut qu'abaisser).
     pub lecture: QualiteLecture,
     /// Un champ a été jugé illisible par la validation de sortie.
@@ -352,8 +354,6 @@ pub struct EntreesConfiance<'a> {
     pub imputation: OrigineImputation,
     /// Le tiers est connu du dossier.
     pub tiers_connu: bool,
-    /// La devise du document diffère de la devise de tenue.
-    pub devise_etrangere: bool,
     /// Contrôle d'anomalie de montant.
     pub montant: ControleMontant,
     /// Comparaison des coordonnées bancaires.
@@ -547,10 +547,10 @@ pub fn calculer_confiance(e: &EntreesConfiance<'_>) -> Confiance {
             manques.push(Raison::CoordonneesInconnues);
         }
     }
-    if e.devise_etrangere {
+    if e.proposition.en_devise_etrangere() {
         manques.push(Raison::DeviseEtrangere);
     }
-    if e.ecart_de_change {
+    if e.proposition.ecart_de_change().is_some() {
         manques.push(Raison::EcartDeChange);
     }
     if e.immobilisation {
@@ -602,21 +602,28 @@ mod tests {
         rapport(&[
             (CodeControle::Arithmetique, Issue::Reussi),
             (CodeControle::Devise, Issue::Reussi),
+            (CodeControle::TtcRecalcule, Issue::Reussi),
         ])
+    }
+
+    /// Propositions de test, construites une fois : tenue, devise étrangère, devise avec écart.
+    fn propositions() -> &'static [PropositionEcriture; 3] {
+        static PROPOSITIONS: std::sync::OnceLock<[PropositionEcriture; 3]> =
+            std::sync::OnceLock::new();
+        PROPOSITIONS.get_or_init(crate::proposition::tests::propositions_de_test)
     }
 
     fn base(controles: &RapportControles) -> EntreesConfiance<'_> {
         EntreesConfiance {
             controles,
             piece: NaturePieceLue::Facture,
-            ecart_de_change: false,
+            proposition: &propositions()[0],
             lecture: QualiteLecture::Lisible,
             champ_illisible: false,
             qualite_image: QualiteImage::Suffisante,
             comptes_au_plan: true,
             imputation: OrigineImputation::RegleValidee,
             tiers_connu: true,
-            devise_etrangere: false,
             montant: ControleMontant::DansLaNorme,
             coordonnees: ComparaisonCoordonnees::Connues,
             immobilisation: false,
@@ -655,6 +662,7 @@ mod tests {
         let r = rapport(&[
             (CodeControle::Arithmetique, Issue::Echec),
             (CodeControle::Devise, Issue::Reussi),
+            (CodeControle::TtcRecalcule, Issue::Reussi),
         ]);
         let c = calculer_confiance(&base(&r));
         assert_eq!(c.niveau(), Niveau::Faible);
@@ -734,7 +742,7 @@ mod tests {
             &[Raison::ImmobilisationProbable]
         );
         e.immobilisation = false;
-        e.devise_etrangere = true;
+        e.proposition = &propositions()[1];
         e.tiers_connu = false;
         e.qualite_image = QualiteImage::Intermediaire;
         let c = calculer_confiance(&e);
@@ -962,13 +970,40 @@ mod tests {
     }
 
     #[test]
+    fn facture_sans_controle_du_ttc_donne_faible() {
+        // Choix Sigma : le TTC recalculé est requis pour une facture ; l'oublier échoue fermé.
+        let r = rapport(&[
+            (CodeControle::Arithmetique, Issue::Reussi),
+            (CodeControle::Devise, Issue::Reussi),
+        ]);
+        let c = calculer_confiance(&base(&r));
+        assert_eq!(c.niveau(), Niveau::Faible);
+        assert_eq!(c.raisons(), &[Raison::ControlesNonExecutes]);
+        // Un relevé n'a pas de TTC.
+        let releve = rapport(&[
+            (CodeControle::Devise, Issue::Reussi),
+            (CodeControle::Releve, Issue::Reussi),
+        ]);
+        let mut e = base(&releve);
+        e.piece = NaturePieceLue::Releve;
+        assert_eq!(calculer_confiance(&e).niveau(), Niveau::Eleve);
+    }
+
+    #[test]
     fn ecart_de_change_est_une_alerte() {
         let r = complet();
         let mut e = base(&r);
-        e.ecart_de_change = true;
+        // L'alerte est dérivée de la proposition : elle ne peut pas être oubliée.
+        e.proposition = &propositions()[2];
         let c = calculer_confiance(&e);
         assert_eq!(c.niveau(), Niveau::Moyen);
-        assert_eq!(c.raisons(), &[Raison::EcartDeChange]);
+        assert_eq!(
+            c.raisons(),
+            &[Raison::DeviseEtrangere, Raison::EcartDeChange]
+        );
+        // Devise étrangère sans écart : seule la devise abaisse.
+        e.proposition = &propositions()[1];
+        assert_eq!(calculer_confiance(&e).raisons(), &[Raison::DeviseEtrangere]);
     }
 
     #[test]
@@ -1032,7 +1067,11 @@ mod tests {
             } else {
                 NaturePieceLue::Facture
             },
-            ecart_de_change: d[11] == 0,
+            proposition: &propositions()[if d[11] == 0 {
+                2
+            } else {
+                usize::from(d[6] == 0)
+            }],
             lecture: [
                 QualiteLecture::Lisible,
                 QualiteLecture::Illisible,
@@ -1056,7 +1095,6 @@ mod tests {
                 _ => OrigineImputation::Modele,
             },
             tiers_connu: d[5] != 0,
-            devise_etrangere: d[6] == 0,
             montant: [
                 ControleMontant::Insuffisant,
                 ControleMontant::DansLaNorme,
@@ -1103,7 +1141,7 @@ mod tests {
                 for requis in e.piece.controles_requis() {
                     prop_assert!(r.a_ete_execute(*requis));
                 }
-                prop_assert!(!e.ecart_de_change);
+                prop_assert!(e.proposition.ecart_de_change().is_none());
                 prop_assert!(e.comptes_au_plan && e.tiers_connu && alertes.is_empty());
                 prop_assert_eq!(e.lecture, QualiteLecture::Lisible);
                 prop_assert_eq!(e.qualite_image, QualiteImage::Suffisante);
@@ -1112,7 +1150,7 @@ mod tests {
                     e.coordonnees,
                     ComparaisonCoordonnees::AucuneSurLeDocument | ComparaisonCoordonnees::Connues
                 ));
-                prop_assert!(!e.champ_illisible && !e.devise_etrangere && !e.immobilisation);
+                prop_assert!(!e.champ_illisible && !e.proposition.en_devise_etrangere() && !e.immobilisation);
                 let confirmee = matches!(
                     e.imputation,
                     OrigineImputation::RegleValidee
