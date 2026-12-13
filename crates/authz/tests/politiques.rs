@@ -71,7 +71,7 @@ const MATRICE_L2: &[(Action, [bool; 5])] = &[
     ),
     // « Déposer des pièces » (client : « ses dossiers », portail L4, `roles/portail.cedar`)
     (Action::DeposerPiece, [OUI, OUI, OUI, NON, OUI]),
-    // Libération de la quarantaine (L4, PR 4c) : administrateur seul, hors table §20
+    // Libération de la quarantaine (L4, PR 4c ; spec §20 : administrateur seul, ré-authentification §21)
     (Action::LibererQuarantaine, [OUI, NON, NON, NON, NON]),
     // « Saisir, corriger dans le brouillard »
     (Action::SaisirBrouillard, [OUI, OUI, OUI, NON, NON]),

@@ -106,7 +106,8 @@ pub const ROUTES: &[Route] = &[
         portee: Portee::Dossier,
         cas_usage: CasUsage::Pieces(Cas::Ecarter),
     },
-    // Libération de la quarantaine (PR 4c, ADR 0035 §L) : administrateur du cabinet seul.
+    // Libération de la quarantaine (PR 4c/4d, ADR 0035 §L ; spec §20 et §21) : administrateur du
+    // cabinet seul, en session fraîche (ré-authentification, invariant Cedar et cas d'usage).
     Route {
         methode: Methode::Post,
         chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/liberation",

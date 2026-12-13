@@ -1122,3 +1122,23 @@ async fn les_journaux_d_un_scenario_complet_restent_en_liste_blanche() {
     verifier_liste_blanche(&hors_route, &interdits);
     verifier_liste_blanche(&evenements, &interdits[3..]);
 }
+
+#[tokio::test]
+async fn la_liberation_de_quarantaine_exige_une_session_fraiche_avec_cedar_reel_et_force() {
+    let env = env().await;
+    for cedar_force in [false, true] {
+        let m = monde(&env.admin).await;
+        let routeur = if cedar_force {
+            routeur(&Application::new(
+                env.application.clone(),
+                env.lecture_audit.clone(),
+                Arc::new(ToujoursAutorise),
+                Arc::new(AuthentificationTest::default()),
+                reglages(),
+            ))
+        } else {
+            routeur(&application_base(&env, reglages()))
+        };
+        pieces::liberation_exige_la_reauthentification(&env.admin, &routeur, &m, cedar_force).await;
+    }
+}
