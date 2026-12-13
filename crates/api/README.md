@@ -91,7 +91,7 @@ Sous-plages de la voie L4 (réservées par la PR 2 du lot, après vérification 
 
 | Sous-plage | Contenu |
 |---|---|
-| `0600`–`0604` | Acteur IA (PR 5) : `0600` utilisateurs techniques (colonne `technique`, les deux lignes de l'instance, politique de lecture), `0601` refus d'appartenance, de facteur et de session pour un utilisateur technique, `0602` colonnes `origine`, `confiance`, `confiance_raisons`, `alertes` du brouillon et déclencheur d'origine, `0603` droits de `sigma_ia` (le rôle lui-même est créé par l'approvisionnement) ; `0604` libre. Les droits de `sigma_ia` sur le traitement des pièces (`0607` à `0609`, numéros supérieurs) sont dans `0690` |
+| `0600`–`0604` | Acteur IA (PR 5) : `0600` utilisateurs techniques (colonne `technique`, les deux lignes de l'instance, politique de lecture), `0601` refus d'appartenance, de facteur et de session pour un utilisateur technique, `0602` colonnes `origine`, `confiance`, `confiance_raisons`, `alertes` du brouillon et déclencheur d'origine, `0603` droits de `sigma_ia` (le rôle lui-même est créé par l'approvisionnement) ; `0604` libre. Les droits de `sigma_ia` sur le traitement des pièces (`0607` à `0609`, numéros supérieurs) sont dans `0691` (`0690` : libération de la quarantaine, PR 4c) |
 | `0605`–`0609` | Traitement des pièces : source de la pièce (`0605`), nature `analyse` de `tache` (`0606`), `traitement_piece` (`0607`), `analyse_piece` (`0608`) : PR 4a ; dérivés et tâche de purge (`0609`) : PR 4b |
 | `0610`–`0619` | Fournisseur : politique de localisation, attestations, `appel_ia`, plafonds, interrupteurs du dossier (PR 7) |
 | `0620`–`0629` | Extraction et propositions : `extraction`, `proposition_ia` (PR 8 : `0620`–`0624` ; PR 9 : `0625`–`0629`) |
@@ -100,7 +100,7 @@ Sous-plages de la voie L4 (réservées par la PR 2 du lot, après vérification 
 | `0650`–`0659` | Relevés extraits, avis de virement, `proposition_rapprochement` (PR 12a : `0650`–`0654` ; PR 12b : `0655`–`0659`) |
 | `0660`–`0679` | Portail : accès client aux dossiers, `demande_client`, `reponse_client`, clés d'idempotence, indicateurs (PR 13a : `0660`–`0669` ; PR 13b : `0670`–`0679`) |
 | `0680`–`0689` | Dépôt par courriel : `adresse_depot`, `courriel_recu` (PR 14) |
-| `0690`–`0699` | Alertes de L4 (nouveaux sujets de `tache`), correctifs (`0690` : droits de `sigma_ia` sur `traitement_piece`, `analyse_piece`, `derive_piece`, PR 5) |
+| `0690`–`0699` | Alertes de L4 (nouveaux sujets de `tache`), correctifs (`0690` : libération de la quarantaine, PR 4c ; `0691` : droits de `sigma_ia` sur `traitement_piece`, `analyse_piece`, `derive_piece`, PR 5) |
 
 Une migration fusionnée n'est **jamais modifiée** : colonne ajoutée, droit élargi ou contrainte nouvelle = **nouvelle** migration (comme `0451` pour `0400`), dans la sous-plage de la voie. Les tables dont dépend la voie (`tiers` en `0200`, `brouillon_ligne` en `0202`, `ecriture_validee` en `0203`, pièces en `0300`) appartiennent à des plages **inférieures déjà fusionnées** : aucune exception de numérotation n'est nécessaire.
 

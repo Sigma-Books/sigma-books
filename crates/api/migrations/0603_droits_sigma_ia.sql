@@ -11,7 +11,7 @@
 --
 -- Les tables du traitement des pièces (`traitement_piece`, `analyse_piece` : `0607`, `0608` ;
 -- `derive_piece` : `0609`) portent des numéros supérieurs à cette migration, qui ne peut donc pas
--- les nommer sur une base neuve : leurs droits sont dans `0690_droits_sigma_ia_traitement.sql`.
+-- les nommer sur une base neuve : leurs droits sont dans `0691_droits_sigma_ia_traitement.sql`.
 --
 -- Les politiques RLS existantes sont `FOR ALL` sans clause `TO` : elles s'appliquent déjà à
 -- `sigma_ia` (cabinet ET dossier du contexte, `USING` et `WITH CHECK`) ; c'est le `GRANT` qui borne
@@ -23,7 +23,7 @@ GRANT USAGE ON SCHEMA public TO sigma_ia;
 -- spec §8.5), plan des comptes, tiers et coordonnées bancaires (contrôle d'anomalie), journaux,
 -- paramètres du dossier (`dossier` : pays, devise de tenue, lue aussi par le déclencheur de
 -- devise des lignes de brouillon ; `parametres_fiscaux_dossier`), pièces (métadonnées) et pages
--- dérivées (`0690`), puis lecture seule de l'appariement (spec §9.4) : relevés, échéances, lettrage,
+-- dérivées (`0691`), puis lecture seule de l'appariement (spec §9.4) : relevés, échéances, lettrage,
 -- pointage.
 GRANT SELECT ON
     ecriture_validee, ecriture_validee_ligne, ecriture_validee_piece,
