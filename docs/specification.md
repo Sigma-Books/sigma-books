@@ -206,7 +206,7 @@ Nom, identifiant fiscal et registre de commerce (types et libellés fournis par 
 
 ### 5.4 Paramètres fiscaux (par pays, versionnés)
 - TVA : taux normal 18 % ; taux réduits et opérations exonérées **à sourcer dans le CGI** avant mise en production.
-- Comptes TVA : 4431 (collectée), 4451/4452/4453/4454 (récupérable selon la nature), 4441 (TVA due), 4449 (crédit à reporter).
+- Comptes TVA : 4431 (collectée sur ventes), 4432 (collectée sur prestations de services), 4451/4452/4453/4454 (récupérable selon la nature), 4441 (TVA due), 4449 (crédit à reporter).
 - Retenues à la source : types, taux et comptes 447x — **à sourcer dans le CGI**.
 - Référence fiscale Sénégal : Code général des impôts (loi n° 2012-31) **consolidé par la DGID à janvier 2025** (intègre la LFI 2025), **modifié par la loi n° 2025-17 du 27 septembre 2025** (JO n° 7853 du 02/10/2025). Les lois de finances ultérieures sont intégrées à chaque nouvelle version des paramètres.
 - Mesures de la loi n° 2025-17 qui touchent directement la tenue des dossiers :
@@ -270,7 +270,7 @@ Nom, identifiant fiscal et registre de commerce (types et libellés fournis par 
 
 ### 6.6 Écritures en devises
 - Ligne : montant devise, devise, cours, contre-valeur en devise de tenue (arrondie à l'échelle de la devise de tenue : au franc pour le XOF ; ADR 0027).
-- Différence de règlement : écart de change en 676 (perte) / 776 (gain) — retenu d'après Odoo seul, **à confirmer par l'expert-comptable** (§26, point 6).
+- Différence de règlement d'une créance ou d'une dette commerciale : écart de change en 656 (perte) / 756 (gain), comme le Guide d'application (p. PDF 200-202, exemples de règlement client et de règlement fournisseur d'immobilisations). Les comptes 676 / 776 restent pour les écarts de change financiers (disponibilités en devises, Guide p. PDF 203). Tranché sur instruction du mainteneur du 2026-12-14 ; **reste à confirmer par l'expert-comptable** (§26, point 6).
 - Clôture : écarts de conversion (478 actif / 479 passif) et provision pour perte de change — **à valider** (§26).
 
 ---
@@ -372,7 +372,7 @@ Alertes possibles : `immobilisation_probable` (montant ≥ seuil et bien durable
 | Services extérieurs | D 62x/63x · D 4454 / C 401x |
 | Immobilisation | D 2xxx · D 4451 / C 481x |
 | Vente de marchandises | D 411x / C 701x · C 4431 |
-| Prestations de services | D 411x / C 706x · C 4431 |
+| Prestations de services | D 411x / C 706x · C 4432 |
 | Retenue à la source opérée | Ligne au crédit de 447x (compte selon le type de retenue) |
 | Règlement fournisseur | D 401x / C 521x (ou 571, ou compte mobile money) |
 | Encaissement client | D 521x / C 411x |
@@ -468,7 +468,7 @@ Balance auxiliaire, grand livre auxiliaire, **balance âgée** (non échu, 0–3
 ## 11. TVA
 
 ### 11.1 Calcul par période
-- TVA collectée = mouvements créditeurs nets de 4431 sur la période.
+- TVA collectée = mouvements créditeurs nets de 4431 et 4432 sur la période (comptes 443 de la liste officielle, ADR 0026).
 - TVA récupérable = mouvements débiteurs nets de 4451 + 4452 + 4453 + 4454 (+ comptes de régularisation paramétrés).
 - TVA due ou crédit = différence, en tenant compte du crédit reporté de la période précédente (4449).
 - Détail par taux et par écriture, avec lien vers les pièces.
@@ -476,7 +476,7 @@ Balance auxiliaire, grand livre auxiliaire, **balance âgée** (non échu, 0–3
 ### 11.2 Liquidation
 L'assistant génère l'écriture de liquidation (brouillard, journal OD) :
 ```
-D 4431   TVA collectée
+D 4431/4432   TVA collectée
    C 4451/4452/4453/4454   TVA récupérable
    C 4441   TVA due              (ou D 4449 crédit de TVA à reporter)
 ```
@@ -902,7 +902,7 @@ Ces points touchent à l'exactitude comptable et fiscale. Ils doivent être conf
 | 3 | Taux réduits et exonérations de TVA ; types, taux et comptes des retenues à la source (CGI Sénégal) | L5 |
 | 4 | Comptes de paie par rubrique ; compte de dette des notes de frais | L5 |
 | 5 | Coefficients et règles de pro rata du dégressif (CGI Sénégal) | L6 |
-| 6 | Comptes d'écarts de change et de conversion ; provision pour perte de change. Écarts de change au règlement 676 (perte) / 776 (gain) : **tranché d'après Odoo seul** (`l10n_syscohada/models/template_syscohada.py:25-26`) ; Tryton `account_syscohada` ne désigne que le plan : pas de consensus ; **à confirmer par l'expert-comptable**. **Reste ouvert** : écarts de conversion 478 / 479 et provision pour perte de change | L6 |
+| 6 | Comptes d'écarts de change et de conversion ; provision pour perte de change. Écarts de change au règlement d'une créance ou d'une dette commerciale : **656 (perte) / 756 (gain)**, tranché le 2026-12-14 d'après le Guide d'application (p. PDF 200-202), qui prime car il est explicite ; Odoo met 776 / 676 par défaut mais son plan contient aussi 656 / 756 (`l10n_syscohada/models/template_syscohada.py:25-26`, `account.account-syscohada.csv:841,986`) ; Tryton `account_syscohada` ne désigne que le plan ; 676 / 776 pour les écarts financiers ; **à confirmer par l'expert-comptable**. **Reste ouvert** : écarts de conversion 478 / 479 et provision pour perte de change | L6 |
 | 7 | Compte de reprise du résultat à l'ouverture (130, 131/139) | L6 |
 | 8 | Référence d'article et champ d'application de la réserve légale (AUSCGIE) | L6 |
 | 9 | ~~Durée minimale et maximale d'un premier exercice~~ **Tranché** par le texte (AUDCIF art. 7, JO OHADA du 15/02/2017, p. 15) : voir §4.2 | L1 |
