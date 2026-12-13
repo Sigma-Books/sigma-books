@@ -21,8 +21,9 @@ use aide_bac::{
     DerivesMemoire, bac_reel, bac_script, binaire_worker, drapeau_bascule, limites, pdf_une_page,
 };
 use api::base::traitement::{
-    CodeManuel, EtatTraitement, VerdictAntivirus, ajouter_etat, etat_courant, lire_analyse,
-    lister_derives, planifier_analyse, planifier_purge, recevoir_piece,
+    CodeManuel, EtatTraitement, IssueLiberation, VerdictAntivirus, ajouter_etat, etat_courant,
+    liberer_quarantaine, lire_analyse, lister_derives, planifier_analyse, planifier_purge,
+    recevoir_piece,
 };
 use api::base::{ContexteTenant, ouvrir_transaction};
 use api::pieces::stockage::Futur;
@@ -853,6 +854,7 @@ async fn les_transitions_suivent_l_adr_0039_en_rust_comme_en_base() {
         (CodeManuel::Antivirus, "antivirus"),
         (CodeManuel::Stockage, "stockage"),
         (CodeManuel::Empreinte, "empreinte"),
+        (CodeManuel::Liberee, "liberee"),
     ] {
         assert_eq!(code.nom(), nom);
     }
@@ -1488,6 +1490,222 @@ async fn une_piece_en_quarantaine_n_est_jamais_servie_une_piece_analysee_l_est()
             );
         }
     }
+}
+
+/// Poste un motif sur la route de libération.
+async fn liberer_par_la_route(
+    routeur: &axum::Router,
+    m: &Monde,
+    piece: &str,
+    utilisateur: Uuid,
+    corps: &str,
+) -> commun::serveur::Reponse {
+    let requete = Request::post(format!(
+        "/api/cabinets/{}/dossiers/{}/pieces/{piece}/liberation",
+        m.cabinet.cabinet, m.cabinet.dossier
+    ))
+    .header("origin", ORIGINE)
+    .header("sec-fetch-site", "same-origin")
+    .header("x-sigma-csrf", "1")
+    .header("content-type", "application/json")
+    .header(EN_TETE_UTILISATEUR, utilisateur.to_string())
+    .body(Body::from(corps.to_owned()))
+    .unwrap();
+    appeler(routeur, requete).await
+}
+
+#[tokio::test]
+async fn la_liberation_est_un_acte_d_administrateur_motive_et_journalise() {
+    let Some(bac) = bac_reel().await else { return };
+    let (m, id, routeur) = deposer_par_la_route(true, &pdf_une_page()).await;
+    let piece: Uuid = id.parse().unwrap();
+    let (av, _) = antivirus(Ok(Verdict::Infecte));
+    let sup = m.superviseur(bac, av, 3).await;
+    assert_eq!(sup.passer().await.unwrap().quarantaines, 1);
+    let contenu = format!(
+        "/api/cabinets/{}/dossiers/{}/pieces/{id}/contenu",
+        m.cabinet.cabinet, m.cabinet.dossier
+    );
+    assert_eq!(
+        lire(&routeur, &contenu, Some(m.cabinet.collaborateur))
+            .await
+            .statut,
+        StatusCode::CONFLICT
+    );
+    let admin = m.cabinet.administrateur.uuid();
+    // Le collaborateur, déposant, ne libère pas (Cedar : administrateur seul).
+    let r = liberer_par_la_route(
+        &routeur,
+        &m,
+        &id,
+        m.cabinet.collaborateur.uuid(),
+        r#"{"motif":"Faux positif"}"#,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::FORBIDDEN, "{}", r.texte());
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Quarantaine);
+    // Motif absent, vide ou champ inconnu : 400, rien ne change.
+    for corps in [r"{}", r#"{"motif":"  "}"#, r#"{"motif":"x","autre":1}"#] {
+        let r = liberer_par_la_route(&routeur, &m, &id, admin, corps).await;
+        assert_eq!(r.statut, StatusCode::BAD_REQUEST, "{corps} : {}", r.texte());
+    }
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Quarantaine);
+    // L'administrateur libère : manuelle / liberee, même tentative, la pièce est servie.
+    let r = liberer_par_la_route(
+        &routeur,
+        &m,
+        &id,
+        admin,
+        r#"{"motif":"Faux positif confirmé"}"#,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["traitement"]["etat"], "manuelle");
+    assert_eq!(r.json()["traitement"]["code"], "liberee");
+    assert_eq!(
+        m.etat(piece).await,
+        (EtatTraitement::Manuelle, Some("liberee".to_owned()), 1)
+    );
+    assert_eq!(
+        lire(&routeur, &contenu, Some(m.cabinet.collaborateur))
+            .await
+            .statut,
+        StatusCode::OK
+    );
+    // Une seconde libération : plus en quarantaine, 409 sans effet.
+    let r = liberer_par_la_route(&routeur, &m, &id, admin, r#"{"motif":"Encore"}"#).await;
+    assert_eq!(r.statut, StatusCode::CONFLICT);
+    assert_eq!(r.texte(), r#"{"erreur":"piece_hors_quarantaine"}"#);
+    // Jamais remise dans le pipeline : le superviseur n'a rien à reprendre.
+    assert_eq!(sup.passer().await.unwrap().prises, 0);
+    // Audit chaîné : action, motif, états avant et après ; ni nom de fichier ni contenu.
+    let audit = m.audit().await;
+    let entree = audit
+        .iter()
+        .find(|c| c.contains("LibererQuarantaine"))
+        .expect("entrée d'audit");
+    assert!(entree.contains("Faux positif confirmé"), "{entree}");
+    assert!(
+        entree.contains("quarantaine") && entree.contains("liberee"),
+        "{entree}"
+    );
+    assert!(!entree.contains("facture"), "{entree}");
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|c| c.contains("LibererQuarantaine"))
+            .count(),
+        1,
+        "le refus et les erreurs n'écrivent rien"
+    );
+    // La liste expose l'état de traitement (codes seulement).
+    let liste = lire(
+        &routeur,
+        &format!(
+            "/api/cabinets/{}/dossiers/{}/pieces",
+            m.cabinet.cabinet, m.cabinet.dossier
+        ),
+        Some(m.cabinet.administrateur),
+    )
+    .await;
+    assert_eq!(liste.json()["pieces"][0]["traitement"]["code"], "liberee");
+}
+
+#[tokio::test]
+async fn une_piece_ecartee_ne_se_libere_pas() {
+    let Some(bac) = bac_reel().await else { return };
+    let (m, id, routeur) = deposer_par_la_route(true, &pdf_une_page()).await;
+    let piece: Uuid = id.parse().unwrap();
+    let (av, _) = antivirus(Ok(Verdict::Infecte));
+    let sup = m.superviseur(bac, av, 3).await;
+    assert_eq!(sup.passer().await.unwrap().quarantaines, 1);
+    // L'écart de L2 fonctionne sur une pièce en quarantaine ; la libération la voit absente.
+    let ecart = Request::post(format!(
+        "/api/cabinets/{}/dossiers/{}/pieces/{id}/ecart",
+        m.cabinet.cabinet, m.cabinet.dossier
+    ))
+    .header("origin", ORIGINE)
+    .header("sec-fetch-site", "same-origin")
+    .header("x-sigma-csrf", "1")
+    .header("content-type", "application/json")
+    .header(
+        EN_TETE_UTILISATEUR,
+        m.cabinet.administrateur.uuid().to_string(),
+    )
+    .body(Body::from(r#"{"motif":"Fichier infecté"}"#))
+    .unwrap();
+    assert_eq!(appeler(&routeur, ecart).await.statut, StatusCode::OK);
+    let r = liberer_par_la_route(
+        &routeur,
+        &m,
+        &id,
+        m.cabinet.administrateur.uuid(),
+        r#"{"motif":"Faux positif"}"#,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Quarantaine);
+}
+
+#[tokio::test]
+async fn la_liberation_ne_sort_de_la_quarantaine_que_par_le_code_liberee_en_base_aussi() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    let piece = m.recevoir(&pdf_une_page()).await;
+    // Hors quarantaine : ni la fonction, ni le code réservé, ni le SQL direct.
+    let maintenant = time::OffsetDateTime::now_utc();
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    assert_eq!(
+        liberer_quarantaine(&mut tx, piece, maintenant)
+            .await
+            .unwrap(),
+        IssueLiberation::NonEnQuarantaine
+    );
+    assert!(
+        ajouter_etat(
+            &mut tx,
+            piece,
+            EtatTraitement::Manuelle,
+            Some("liberee"),
+            maintenant
+        )
+        .await
+        .is_err()
+    );
+    tx.annuler().await.unwrap();
+    assert!(
+        inserer_brut(&m, piece, 2, "manuelle", Some("liberee"))
+            .await
+            .is_err()
+    );
+    // En quarantaine : SQL direct, seul `manuelle` + `liberee` sort, dans la même tentative.
+    let (av, _) = antivirus(Ok(Verdict::Indetermine));
+    let sup = m.superviseur(bac, av, 3).await;
+    assert_eq!(sup.passer().await.unwrap().quarantaines, 1);
+    for (etat, code) in [
+        ("manuelle", Some("autre")),
+        ("manuelle", None),
+        ("analysee", None),
+        ("recue", None),
+        ("quarantaine", Some("liberee")),
+    ] {
+        assert!(
+            inserer_brut(&m, piece, 3, etat, code).await.is_err(),
+            "{etat} {code:?}"
+        );
+    }
+    inserer_brut(&m, piece, 3, "manuelle", Some("liberee"))
+        .await
+        .unwrap();
+    assert_eq!(
+        m.etat(piece).await,
+        (EtatTraitement::Manuelle, Some("liberee".to_owned()), 1)
+    );
+    // Un retraitement humain (`manuelle -> recue`) ouvre une nouvelle tentative, jamais plus.
+    let mut tx = ouvrir_transaction(&m.pool, m.contexte()).await.unwrap();
+    assert!(recevoir_piece(&mut tx, piece, maintenant).await.unwrap());
+    tx.confirmer().await.unwrap();
+    assert_eq!(m.etat(piece).await, (EtatTraitement::Recue, None, 2));
 }
 
 /// Choix Sigma, justifié dans l'ADR 0035 §K : seules les pièces **en quarantaine** (verdict

@@ -534,7 +534,9 @@ pub fn corps_de(route: &Route) -> &'static str {
         CasUsage::Pieces(pieces::Cas::CreerInterne) => {
             r#"{"date":"2026-11-19","motif":"Régularisation de test"}"#
         }
-        CasUsage::Pieces(pieces::Cas::Ecarter) => r#"{"motif":"Dépôt erroné"}"#,
+        CasUsage::Pieces(pieces::Cas::Ecarter | pieces::Cas::Liberer) => {
+            r#"{"motif":"Dépôt erroné"}"#
+        }
         // Voie administration (PR 9a).
         CasUsage::Administration(cas) => super::administration::corps(cas),
         // Voie comptabilité (PR 11, 13, 14).

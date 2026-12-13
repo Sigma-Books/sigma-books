@@ -73,6 +73,23 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             // Déjà écartée : absente.
             attendu(m.valideur, a.cabinet, a.dossier, absent()),
         ],
+        // Libération de la quarantaine (PR 4c) : administrateur seul ; les pièces du monde ne sont
+        // pas en quarantaine, et celle du dossier est écartée par le cas `ecart` qui précède (404).
+        // Libération réelle : `tests/superviseur.rs` et `tests/audit.rs`.
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/liberation" => vec![
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(m.valideur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu_croise(
+                a.administrateur,
+                a.cabinet,
+                a.dossier,
+                a.autre_dossier,
+                absent(),
+            ),
+            attendu(a.administrateur, a.cabinet, a.dossier, absent()),
+        ],
         _ => return None,
     })
 }

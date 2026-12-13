@@ -171,6 +171,8 @@ pub enum MotifConflit {
     /// Pièce en quarantaine (verdict de l'antivirus `infecte` ou `indetermine`, ADR 0035 point 5) :
     /// son contenu n'est jamais servi.
     PieceEnQuarantaine,
+    /// Libération demandée pour une pièce qui n'est pas (ou plus) en quarantaine.
+    PieceHorsQuarantaine,
     /// Le drapeau « à revoir » ne se lève pas par celui qui l'a posé.
     RevueParLePoseur,
     /// Trop de pièces liées au brouillon.
@@ -322,7 +324,7 @@ pub enum MotifConflit {
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 78] = [
+    pub const TOUS: [Self; 79] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -340,6 +342,7 @@ impl MotifConflit {
         Self::PrincipaleExistante,
         Self::PieceLiee,
         Self::PieceEnQuarantaine,
+        Self::PieceHorsQuarantaine,
         Self::RevueParLePoseur,
         Self::TropDePieces,
         Self::LotSansEcritureAValider,
@@ -424,6 +427,7 @@ impl MotifConflit {
             Self::PrincipaleExistante => "piece_principale_existante",
             Self::PieceLiee => "piece_liee",
             Self::PieceEnQuarantaine => "piece_en_quarantaine",
+            Self::PieceHorsQuarantaine => "piece_hors_quarantaine",
             Self::RevueParLePoseur => "revue_par_le_poseur",
             Self::TropDePieces => "trop_de_pieces",
             Self::LotSansEcritureAValider => "lot_sans_ecriture_a_valider",

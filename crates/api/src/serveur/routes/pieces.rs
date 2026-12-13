@@ -1,6 +1,6 @@
 //! Routes des pièces justificatives (PR 12 de `docs/lots/L2.md` ; ADR 0015) : dépôt d'une pièce
 //! externe, création d'une pièce interne, liste paginée, téléchargement, écart d'un dépôt
-//! erroné. Stockage, signature et forme canonique : [`crate::pieces`].
+//! erroné, libération d'une pièce de la quarantaine (PR 4c). Stockage, signature et forme canonique : [`crate::pieces`].
 //!
 //! Défense en profondeur (ADR 0011) : même si Cedar se trompait, chaque cas d'usage relit le
 //! dossier **visible** (affectation, sauf administrateur) et, pour une mutation, exige un rôle
@@ -24,7 +24,10 @@ use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, R
 use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
-use crate::base::traitement::{EtatTraitement, etat_courant, recevoir_piece};
+use crate::base::traitement::{
+    EtatCourant, EtatTraitement, IssueLiberation, etat_courant, etats_courants,
+    liberer_quarantaine, recevoir_piece,
+};
 use crate::parametres_fiscaux::{ParametresDuDossier, lire_propres};
 use crate::pieces::base::{
     IssueEcart, NouvellePiece, Piece, ecarter_piece, inserer_piece, lire_piece, lister_pieces,
@@ -50,6 +53,8 @@ pub enum Cas {
     Telecharger,
     /// Écart d'une pièce déposée par erreur, avec un motif.
     Ecarter,
+    /// Libération d'une pièce de la quarantaine par un acte humain motivé (administrateur).
+    Liberer,
 }
 
 /// Tranche du module. Champ de journal propre : `alerte` (liste fermée : `piece_alteree`,
@@ -101,6 +106,14 @@ pub const ROUTES: &[Route] = &[
         portee: Portee::Dossier,
         cas_usage: CasUsage::Pieces(Cas::Ecarter),
     },
+    // Libération de la quarantaine (PR 4c, ADR 0035 §L) : administrateur du cabinet seul.
+    Route {
+        methode: Methode::Post,
+        chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/liberation",
+        action: ActionRoute::Cabinet(Action::LibererQuarantaine),
+        portee: Portee::Dossier,
+        cas_usage: CasUsage::Pieces(Cas::Liberer),
+    },
 ];
 
 /// Limites propres d'une route du module (taille du corps, délai) : le dépôt reçoit une pièce
@@ -140,6 +153,10 @@ pub(crate) async fn executer(
             exiger_deposant(tx).await?;
             ecarter(tx, &dossier, requete).await
         }
+        Cas::Liberer => {
+            exiger_administrateur(tx).await?;
+            liberer(tx, &dossier, requete).await
+        }
     }
 }
 
@@ -169,6 +186,20 @@ async fn exiger_deposant(tx: &mut TransactionTenant) -> Result<(), ErreurApi> {
         authz::Role::Collaborateur,
     ];
     if autorises.iter().any(|r| r.nom() == appartenance.role) {
+        Ok(())
+    } else {
+        Err(ErreurApi::Interdit)
+    }
+}
+
+/// Défense en profondeur de la libération : appartenance **active**, lue en base, d'**administrateur**
+/// du cabinet. Sinon 403 (le dossier est visible).
+async fn exiger_administrateur(tx: &mut TransactionTenant) -> Result<(), ErreurApi> {
+    let appartenance = lire_appartenance(tx)
+        .await?
+        .filter(|a| a.actif)
+        .ok_or(ErreurApi::Introuvable)?;
+    if authz::Role::Administrateur.nom() == appartenance.role {
         Ok(())
     } else {
         Err(ErreurApi::Interdit)
@@ -271,6 +302,28 @@ struct VuePiece {
     deposee_le: String,
     retenue_jusqu_au: String,
     ecartee: bool,
+    /// État de traitement (analyse des pièces, L4) ; absent si la pièce n'a jamais été reçue par
+    /// le traitement (pipeline désactivé au dépôt : traitement manuel comme en L2) ou si la vue
+    /// ne le calcule pas (dépôt, écart, doublons).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    traitement: Option<VueTraitement>,
+}
+
+/// État courant du traitement d'une pièce : code d'état et, s'il y en a un, code stable (jamais un
+/// texte libre ni un contenu).
+#[derive(Debug, Serialize)]
+struct VueTraitement {
+    etat: &'static str,
+    code: Option<String>,
+}
+
+impl VueTraitement {
+    fn new(courant: &EtatCourant) -> Self {
+        Self {
+            etat: courant.etat.nom(),
+            code: courant.code.clone(),
+        }
+    }
 }
 
 impl VuePiece {
@@ -286,7 +339,13 @@ impl VuePiece {
             deposee_le: interne::instant(piece.deposee_le),
             retenue_jusqu_au: interne::instant(piece.retenue_jusqu_au),
             ecartee: piece.ecart.is_some(),
+            traitement: None,
         }
+    }
+
+    fn avec_traitement(mut self, courant: Option<&EtatCourant>) -> Self {
+        self.traitement = courant.map(VueTraitement::new);
+        self
     }
 }
 
@@ -681,8 +740,13 @@ async fn lister(
     let suivant = (page.len() == limite as usize)
         .then(|| page.last().map(|p| p.id.to_string()))
         .flatten();
+    let ids: Vec<Uuid> = page.iter().map(|p| p.id).collect();
+    let etats = etats_courants(tx, &ids).await?;
     let vue = VuePage {
-        pieces: page.iter().map(|p| VuePiece::new(dossier, p)).collect(),
+        pieces: page
+            .iter()
+            .map(|p| VuePiece::new(dossier, p).avec_traitement(etats.get(&p.id)))
+            .collect(),
         suivant,
     };
     Ok(Resultat {
@@ -843,6 +907,52 @@ async fn ecarter(
         .push(("ecartee", Some("non".to_owned()), Some("oui".to_owned())));
     Ok(Resultat {
         reponse: Json(VuePiece::new(dossier, &piece)).into_response(),
+        traces: vec![trace],
+    })
+}
+
+/// Libération d'une pièce de la quarantaine : un humain autorisé, un motif obligatoire, une
+/// transition `quarantaine -> manuelle` (code `liberee`) et une entrée d'audit chaînée (acteur,
+/// motif, états avant et après : aucun nom de fichier ni contenu). La pièce n'entre jamais dans le
+/// pipeline d'IA : elle est servie comme une pièce en traitement manuel.
+async fn liberer(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    parametres(requete.parametres, &[])?;
+    let Json(CorpsEcart { motif: texte }) =
+        Json::<CorpsEcart>::from_bytes(requete.corps).map_err(|_| ErreurApi::RequeteInvalide)?;
+    let motif = motif(&texte)?;
+    let id = id_chemin(requete.chemin, "piece")?;
+    let piece = lire_piece(tx, id).await?.ok_or(ErreurApi::Introuvable)?;
+    // Une pièce écartée est hors des listes : absente ici comme pour l'écart.
+    if piece.ecart.is_some() {
+        return Err(ErreurApi::Introuvable);
+    }
+    let courant = match liberer_quarantaine(tx, id, maintenant()).await? {
+        IssueLiberation::Liberee(courant) => courant,
+        IssueLiberation::NonEnQuarantaine => {
+            return Err(ErreurApi::Conflit {
+                motif: MotifConflit::PieceHorsQuarantaine,
+                nombre: None,
+            });
+        }
+    };
+    let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "piece", id);
+    trace.motif = Some(motif);
+    trace.champs.push((
+        "traitement",
+        Some(EtatTraitement::Quarantaine.nom().to_owned()),
+        Some(format!(
+            "{}:{}",
+            courant.etat.nom(),
+            crate::base::traitement::CODE_LIBEREE
+        )),
+    ));
+    Ok(Resultat {
+        reponse: Json(VuePiece::new(dossier, &piece).avec_traitement(Some(&courant)))
+            .into_response(),
         traces: vec![trace],
     })
 }
