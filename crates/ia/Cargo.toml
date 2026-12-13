@@ -10,3 +10,20 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+# Crate PUR (règle absolue 3, ADR 0036 point 1) : ni base, ni client réseau, ni exécuteur,
+# ni horloge, ni aléa. Liste fermée vérifiée par `tests/isolement.rs` ; chaque entrée est
+# déjà dans le workspace (aucune nouvelle crate dans l'arbre, `cargo deny` inchangé).
+# `serde`, `serde_json` : lecture stricte de la sortie du modèle ; `rust_decimal` : montants
+# exacts (jamais de flottant) ; `time` : dates ISO ; `sha2` : empreinte stable d'une requête
+# (clé des cassettes, ADR 0043 point 3) ; `thiserror` : erreurs typées.
+[dependencies]
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

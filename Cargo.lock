@@ -1901,6 +1901,15 @@ dependencies = [
 [[package]]
 name = "ia"
 version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "time",
+]
 
 [[package]]
 name = "iana-time-zone"

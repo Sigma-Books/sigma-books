@@ -1,0 +1,25 @@
+# Cible de fuzzing de `ia` (cargo-fuzz, chaîne nightly). Hors du workspace :
+# `cargo +nightly fuzz run sortie` depuis `crates/ia/`. Voir `fuzz/README.md`.
+[package]
+name = "ia-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+ia = { path = ".." }
+libfuzzer-sys = "0.4.13"
+
+[[bin]]
+name = "sortie"
+path = "fuzz_targets/sortie.rs"
+test = false
+doc = false
+bench = false
+
+# Paquet autonome : n'appartient pas au workspace racine.
+[workspace]
