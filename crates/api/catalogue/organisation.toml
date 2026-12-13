@@ -16,7 +16,20 @@ Identité (ADR 0011 et 0012) : un utilisateur peut appartenir à plusieurs cabin
 son compte existe donc hors de tout cabinet. Courriel et nom seulement, aucune donnée comptable. \
 Sous RLS : visibles, l'utilisateur du contexte et les membres du cabinet du contexte ; à la \
 connexion, sans autre contexte, la seule ligne du courriel saisi (`sigma.courriel_connexion`, \
-politique `utilisateur_connexion`, migration 0100) ; sans contexte, aucune ligne."""
+politique `utilisateur_connexion`, migration 0100) ; sans contexte, aucune ligne. Exception : la \
+politique `utilisateur_technique_lecture` (migration 0600, L4) rend visibles les seuls utilisateurs \
+techniques de l'instance (colonne `technique`), sans contexte."""
+
+[[instance.politiques_sans_contexte]]
+nom = "utilisateur_technique_lecture"
+using = "(technique IS NOT NULL)"
+justification = """
+ADR 0037 point 4 : l'utilisateur technique de l'IA (et celui du dépôt par courriel) n'a aucune \
+appartenance, donc la lecture par appartenance de `utilisateur_lecture` ne le montre jamais ; il \
+doit pourtant se joindre et s'afficher (`cree_par`, audit) et se retrouver au démarrage, sans \
+contexte de cabinet. Ses lignes sont constantes (libellé et adresse réservée `<code>@technique.invalid`) \
+et sans donnée de personne ; la contrainte `utilisateur_technique_constant` (0600) le garantit. \
+Forme exacte exigée par le test, politique `FOR SELECT` seulement."""
 
 # Tables de dossier admises sans dossier en contexte : une action du cabinet y voit tous les
 # dossiers du cabinet ; avec un dossier en contexte, ce dossier seulement. Toute autre table qui

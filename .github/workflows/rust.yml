@@ -130,6 +130,18 @@ jobs:
             echo "::add-mask::$mdp"
             echo "SIGMA_MDP_${nom}=$mdp" >> "$GITHUB_ENV"
           done
+      # L4 PR 5, AJOUT SEUL (autorisation globale du mainteneur : modification de `.github/workflows/`
+      # en ajout seul, jamais un contrôle affaibli). Mot de passe du rôle `sigma_ia` (pipeline IA,
+      # ADR 0037), facultatif à l'approvisionnement : donné ici, le rôle peut se connecter et le test
+      # `acteur_ia` ouvre un vrai pool sous ce rôle (`SIGMA_TEST_IA_URL`, masqué comme le mot de passe).
+      - name: Tirer le mot de passe du rôle sigma_ia (masqué dans les journaux)
+        run: |
+          mdp="$(openssl rand -hex 24)"
+          echo "::add-mask::$mdp"
+          echo "SIGMA_MDP_IA=$mdp" >> "$GITHUB_ENV"
+          url="postgres://sigma_ia:${mdp}@localhost:5432/sigma_books"
+          echo "::add-mask::$url"
+          echo "SIGMA_TEST_IA_URL=$url" >> "$GITHUB_ENV"
       # psql 16 de l'image ubuntu-24.04 (\getenv exige psql 15 ou plus). Super-utilisateur par les
       # variables libpq, sans mot de passe (trust) ; aucun mot de passe en argument de commande.
       - name: Approvisionner PostgreSQL et appliquer les migrations

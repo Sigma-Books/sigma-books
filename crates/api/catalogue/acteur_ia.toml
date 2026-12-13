@@ -1,0 +1,280 @@
+# Catalogue « acteur IA » (ADR 0037 ; L4 PR 5) : droits du rôle PostgreSQL `sigma_ia` et exceptions
+# du test de catalogue (ADR 0011 ; crates/api/tests/catalogue.rs). Chaque entrée est justifiée ; toute
+# modification passe par la revue de l'équipe core.
+#
+# `[[droit_ia]]` : liste **exacte** des droits de `sigma_ia` sur les tables et vues de `public`. Le
+# test lit les droits réels et échoue sur tout droit non listé (donc tout DELETE, tout UPDATE hors
+# colonnes listées, tout droit sur `ecriture_validee*`, `lettrage*`, `pointage*`, `echeance_*`,
+# `tiers`, `compte`, `journal` au-delà de la lecture) comme sur un droit listé et absent. Règle
+# absolue 6, lecture confirmée par le mainteneur (2026-12-08, C18) : l'IA lit de quoi proposer et
+# n'écrit que des propositions et des données dérivées, sans effet comptable avant l'acte humain.
+#
+# `a_venir = "PR n"` : table que la PR indiquée du lot L4 crée ; tant qu'elle n'existe pas, elle
+# n'est pas exigée ; dès qu'elle existe, ses droits sont comparés comme les autres. Chacune de ces
+# PR pose ses `GRANT` à `sigma_ia` dans sa propre migration. Une table accessible à l'IA qui ne
+# figure pas dans l'ADR 0037 point 2 exige un amendement de l'ADR.
+#
+# Audit : l'IA écrit l'entrée de sa propre action dans la transaction de l'action (ADR 0014) :
+# INSERT sur `audit_dossier`, SELECT et INSERT sur `audit_tete_dossier` et UPDATE de ses seules
+# colonnes de tête (`SELECT … FOR UPDATE` exige un droit UPDATE). Portée dossier seulement.
+
+[[droit_ia]]
+nom = "ecriture_validee"
+select = true
+justification = """
+Historique validé du tiers et comparaison avec les propositions (spec §8.5, §8.8) : lecture seule, aucune écriture."""
+
+[[droit_ia]]
+nom = "ecriture_validee_ligne"
+select = true
+justification = """
+Lignes des écritures validées (historique d'imputation d'un tiers) : lecture seule."""
+
+[[droit_ia]]
+nom = "ecriture_validee_piece"
+select = true
+justification = """
+Liens des écritures validées aux pièces (détection d'une pièce déjà comptabilisée) : lecture seule."""
+
+[[droit_ia]]
+nom = "compte"
+select = true
+justification = """
+Plan des comptes du dossier : l'IA ne propose que des comptes qui existent (elle signale `compte_a_creer`, jamais elle n'en crée)."""
+
+[[droit_ia]]
+nom = "journal"
+select = true
+justification = """
+Journaux du dossier : choix du journal d'une proposition ; lecture seule."""
+
+[[droit_ia]]
+nom = "tiers"
+select = true
+justification = """
+Tiers du dossier : reconnaissance du fournisseur ou du client (elle signale `tiers_nouveau`, jamais elle n'en crée)."""
+
+[[droit_ia]]
+nom = "tiers_compte_bancaire"
+select = true
+justification = """
+Coordonnées bancaires des tiers : contrôle d'anomalie déterministe (coordonnée lue sur le document différente de celles du tiers, ADR 0039)."""
+
+[[droit_ia]]
+nom = "dossier"
+select = true
+justification = """
+Paramètres du dossier (pays, devise de tenue) ; lue aussi par le déclencheur de devise des lignes de brouillon (`ligne_devise_autre_que_tenue`, droits de l'appelant)."""
+
+[[droit_ia]]
+nom = "parametres_fiscaux_dossier"
+select = true
+justification = """
+Versions de paramètres fiscaux propres au dossier (ADR 0030) : étiquette fiscale de la proposition ; lecture seule."""
+
+[[droit_ia]]
+nom = "piece"
+select = true
+justification = """
+Métadonnées des pièces du dossier (type, taille, empreinte, source) ; lecture seule."""
+
+[[droit_ia]]
+nom = "derive_piece"
+select = true
+justification = """
+Pages rasterisées d'une pièce (ADR 0035 point 6) : ce que le pipeline soumet à l'extraction ; lecture seule. Ajoutée à la liste de l'ADR 0037 par cette PR (amendement)."""
+
+[[droit_ia]]
+nom = "ligne_releve"
+select = true
+justification = """
+Lignes de relevé importées par un humain : appariement proposé (spec §9.4) ; lecture seule, l'IA n'en crée pas."""
+
+[[droit_ia]]
+nom = "echeance_ligne"
+select = true
+justification = """
+Échéances ouvertes : appariement d'un avis de virement (spec §9.4) ; lecture seule."""
+
+[[droit_ia]]
+nom = "lettrage"
+select = true
+justification = """
+Lettrages existants : appariement proposé ; lecture seule (propositions seulement, jamais de lettrage par l'IA)."""
+
+[[droit_ia]]
+nom = "lettrage_lien"
+select = true
+justification = """
+Liens de lettrage : lecture seule."""
+
+[[droit_ia]]
+nom = "lettrage_rupture"
+select = true
+justification = """
+Ruptures de lettrage : lecture seule."""
+
+[[droit_ia]]
+nom = "pointage"
+select = true
+justification = """
+Pointages existants : appariement proposé ; lecture seule (propositions seulement)."""
+
+[[droit_ia]]
+nom = "pointage_releve"
+select = true
+justification = """
+Liens de pointage côté relevé : lecture seule."""
+
+[[droit_ia]]
+nom = "pointage_ecriture"
+select = true
+justification = """
+Liens de pointage côté écriture : lecture seule."""
+
+[[droit_ia]]
+nom = "pointage_rupture"
+select = true
+justification = """
+Ruptures de pointage : lecture seule."""
+
+[[droit_ia]]
+nom = "brouillon"
+select = true
+insert = true
+justification = """
+Écriture proposée : seule donnée de l'IA susceptible de devenir comptable, et seulement par validation humaine (ADR 0021). INSERT seul ; un brouillon existant ne se modifie ni ne se supprime par l'IA (le cabinet seul corrige) ; SELECT pour l'idempotence et la reprise. Le déclencheur `brouillon_origine_ia` impose `origine = 'ia'` à ce rôle, et à lui seul."""
+
+[[droit_ia]]
+nom = "brouillon_ligne"
+select = true
+insert = true
+justification = """
+Lignes de l'écriture proposée : INSERT seul, SELECT pour la reprise."""
+
+[[droit_ia]]
+nom = "brouillon_piece"
+select = true
+insert = true
+justification = """
+Lien d'un brouillon proposé à sa pièce : INSERT seul, SELECT pour la reprise."""
+
+[[droit_ia]]
+nom = "brouillon_contributeur"
+select = true
+insert = true
+justification = """
+Contributeur du brouillon : l'IA y inscrit son utilisateur technique, sans quoi la séparation des tâches (ADR 0028) ne la verrait pas. INSERT seul."""
+
+[[droit_ia]]
+nom = "traitement_piece"
+select = true
+insert = true
+justification = """
+États successifs du traitement d'une pièce (ADR 0039 point 3) : INSERT seul, SELECT parce que le déclencheur de transition et la reprise la relisent."""
+
+[[droit_ia]]
+nom = "analyse_piece"
+select = true
+insert = true
+justification = """
+Verdicts d'analyse d'une pièce (ADR 0035) : INSERT seul, SELECT pour la reprise ; aucun contenu, aucun nom de fichier."""
+
+[[droit_ia]]
+nom = "audit_dossier"
+insert = true
+justification = """
+Entrée d'audit de l'action de l'IA (ADR 0014 : écrite dans la transaction de l'action) : INSERT seul, \
+comme le rôle applicatif ; jamais SELECT, UPDATE ni DELETE."""
+
+[[droit_ia]]
+nom = "audit_tete_dossier"
+select = true
+insert = true
+update_colonnes = ["rang", "empreinte"]
+justification = """
+Tête de la chaîne d'audit du dossier, verrouillée `FOR UPDATE` à chaque action (droit UPDATE exigé) : \
+SELECT, INSERT (première entrée du dossier) et UPDATE des seules colonnes de tête, comme le rôle \
+applicatif (`0003`)."""
+
+[[droit_ia]]
+nom = "appel_ia"
+a_venir = "PR 7"
+select = true
+insert = true
+justification = """
+Jetons, durée, issue, coût d'un appel au modèle (ADR 0039) : aucun contenu. Créée par la PR 7 du lot, qui pose ses GRANT."""
+
+[[droit_ia]]
+nom = "parametre_ia_dossier"
+a_venir = "PR 7"
+select = true
+justification = """
+Interrupteur et paramètres de l'IA du dossier : lecture seule (l'administrateur du cabinet les modifie). Créée par la PR 7 du lot, qui pose ses GRANT."""
+
+[[droit_ia]]
+nom = "extraction"
+a_venir = "PR 8"
+select = true
+insert = true
+justification = """
+Champs structurés lus sur une pièce, validés par schéma : donnée dérivée. Créée par la PR 8 du lot, qui pose ses GRANT."""
+
+[[droit_ia]]
+nom = "proposition_ia"
+a_venir = "PR 8"
+select = true
+insert = true
+justification = """
+Lien extraction vers brouillon proposé, niveau et raisons de confiance : donnée dérivée. Créée par la PR 8 du lot, qui pose ses GRANT."""
+
+[[droit_ia]]
+nom = "doublon_piece"
+a_venir = "PR 10"
+select = true
+insert = true
+justification = """
+Paire de pièces proposée comme doublon : décision humaine. Créée par la PR 10 du lot, qui pose ses GRANT."""
+
+[[droit_ia]]
+nom = "regle_imputation"
+a_venir = "PR 11"
+select = true
+insert = true
+justification = """
+Règle proposée (état `proposee` seulement) : l'activation est humaine. Créée par la PR 11 du lot, qui pose ses GRANT."""
+
+[[droit_ia]]
+nom = "correction"
+a_venir = "PR 11"
+select = true
+insert = true
+justification = """
+Différence observée entre une proposition et l'écriture validée : codes et numéros de comptes. Créée par la PR 11 du lot, qui pose ses GRANT."""
+
+[[droit_ia]]
+nom = "releve_extrait"
+a_venir = "PR 12"
+select = true
+insert = true
+justification = """
+Lignes lues par IA d'un relevé, en attente de revue : ne deviennent `ligne_releve` que par l'import humain. Créée par la PR 12 du lot, qui pose ses GRANT."""
+
+[[droit_ia]]
+nom = "avis_virement"
+a_venir = "PR 12"
+select = true
+insert = true
+justification = """
+Données d'un avis de virement lu par IA. Créée par la PR 12 du lot, qui pose ses GRANT."""
+
+[[droit_ia]]
+nom = "proposition_rapprochement"
+a_venir = "PR 12"
+select = true
+insert = true
+justification = """
+Appariement §9.4 proposé : l'application passe par les routes de L3, par un humain. Créée par la PR 12 du lot, qui pose ses GRANT."""
+
+# Politique de lecture des utilisateurs techniques (ADR 0037 point 4, `0600`). `utilisateur` est
+# déclarée dans `organisation.toml` ; l'exception de politique est portée par son entrée.

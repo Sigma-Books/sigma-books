@@ -14,6 +14,8 @@
 #   SIGMA_MDP_MIGRATION, SIGMA_MDP_APPLICATION, SIGMA_MDP_LECTURE_AUDIT
 #                            mots de passe des trois rôles (caractères sûrs dans une URL),
 #                            lus par psql (\getenv) et par sqlx-cli (DATABASE_URL)
+#   SIGMA_MDP_IA             facultatif : mot de passe du rôle `sigma_ia` (pipeline IA, ADR 0037) ;
+#                            absent, le rôle est créé sans connexion possible (NOLOGIN)
 # Outils : psql 15 ou plus, sqlx (sqlx-cli, version épinglée dans rust.yml).
 set -euo pipefail
 
@@ -24,6 +26,7 @@ set -euo pipefail
 : "${SIGMA_MDP_APPLICATION:?mot de passe du rôle sigma_application absent}"
 : "${SIGMA_MDP_LECTURE_AUDIT:?mot de passe du rôle sigma_lecture_audit absent}"
 export SIGMA_MDP_MIGRATION SIGMA_MDP_APPLICATION SIGMA_MDP_LECTURE_AUDIT
+[ -z "${SIGMA_MDP_IA+x}" ] || export SIGMA_MDP_IA
 base="${SIGMA_PG_BASE:-sigma_books}"
 racine="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 

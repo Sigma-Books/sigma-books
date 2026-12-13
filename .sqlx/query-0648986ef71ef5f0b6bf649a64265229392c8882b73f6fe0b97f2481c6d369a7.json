@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n            (current_user::text = 'sigma_ia') AS \"est_ia!\",\n            EXISTS (\n                SELECT 1\n                FROM pg_catalog.pg_roles m\n                WHERE m.rolname = 'sigma_application' AND pg_has_role(current_user, m.oid, 'MEMBER')\n            ) AS \"membre_application!\",\n            EXISTS (\n                SELECT 1\n                FROM pg_catalog.pg_class c\n                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n                CROSS JOIN (VALUES ('DELETE'), ('TRUNCATE')) AS d (droit)\n                WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')\n                  AND has_table_privilege(current_user, c.oid, d.droit)\n            ) AS \"supprime!\",\n            EXISTS (\n                SELECT 1\n                FROM pg_catalog.pg_class c\n                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n                CROSS JOIN (VALUES ('INSERT'), ('UPDATE')) AS d (droit)\n                WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')\n                  AND c.relname LIKE ANY ($1::text[])\n                  AND (has_table_privilege(current_user, c.oid, d.droit)\n                       OR has_any_column_privilege(current_user, c.oid, d.droit))\n            ) AS \"ecrit_le_comptable!\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "est_ia!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "membre_application!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "supprime!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "ecrit_le_comptable!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "0648986ef71ef5f0b6bf649a64265229392c8882b73f6fe0b97f2481c6d369a7"
+}

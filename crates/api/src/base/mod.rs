@@ -36,6 +36,7 @@
 //! lu par le rôle de lecture d'audit, sur un pool distinct ([`ouvrir_pool_lecture_audit`]),
 //! toujours sous RLS et contexte (ADR 0014).
 
+pub mod acteur_ia;
 pub mod administration;
 pub mod alertes;
 pub mod audit;
