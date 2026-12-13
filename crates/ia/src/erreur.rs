@@ -216,6 +216,10 @@ pub enum ErreurFournisseur {
     /// Fournisseur indisponible ou limitant son débit.
     #[error("fournisseur indisponible")]
     Indisponible,
+    /// Destination refusée avant tout envoi : hôte hors de la liste, adresse privée ou locale non
+    /// admise, redirection (ADR 0036 point 4, menace F5.7). Jamais rejouée.
+    #[error("destination refusée")]
+    DestinationRefusee,
     /// Réponse plus grande que la borne de la requête.
     #[error("réponse trop grande")]
     ReponseTropGrande,
@@ -244,6 +248,7 @@ impl ErreurFournisseur {
             Self::Transport => "transport",
             Self::Delai => "delai",
             Self::Indisponible => "indisponible",
+            Self::DestinationRefusee => "destination_refusee",
             Self::ReponseTropGrande => "reponse_trop_grande",
             Self::Refus => "refus",
             Self::ReponseNonTextuelle => "reponse_non_textuelle",
