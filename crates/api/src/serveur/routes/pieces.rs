@@ -926,6 +926,10 @@ async fn liberer(
     let motif = motif(&texte)?;
     let id = id_chemin(requete.chemin, "piece")?;
     let piece = lire_piece(tx, id).await?.ok_or(ErreurApi::Introuvable)?;
+    // Une pièce écartée est hors des listes : absente ici comme pour l'écart.
+    if piece.ecart.is_some() {
+        return Err(ErreurApi::Introuvable);
+    }
     let courant = match liberer_quarantaine(tx, id, maintenant()).await? {
         IssueLiberation::Liberee(courant) => courant,
         IssueLiberation::NonEnQuarantaine => {

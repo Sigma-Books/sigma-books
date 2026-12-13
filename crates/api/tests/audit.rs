@@ -1223,6 +1223,10 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
         } else if route.cas_usage == CasUsage::Pieces(api::serveur::routes::pieces::Cas::Liberer) {
             // Libération (PR 4c) : la pièce doit être en quarantaine (reçue puis mise en
             // quarantaine par le superviseur, ici en ajout direct sous le rôle d'administration).
+            // Pièce neuve : la dernière pièce créée a pu être écartée par la route précédente.
+            let a_liberer =
+                commun::pieces::doter(&env.admin, c.cabinet, c.dossier, c.administrateur).await;
+            let chemin = chemin.replace(&piece.to_string(), &a_liberer.to_string());
             for (rang, etat) in [(1, "recue"), (2, "quarantaine")] {
                 sqlx::query(
                     "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, \
@@ -1230,7 +1234,7 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 )
                 .bind(c.cabinet.uuid())
                 .bind(c.dossier.uuid())
-                .bind(piece)
+                .bind(a_liberer)
                 .bind(rang)
                 .bind(etat)
                 .execute(&env.admin)

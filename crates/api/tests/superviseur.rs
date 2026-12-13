@@ -1612,6 +1612,42 @@ async fn la_liberation_est_un_acte_d_administrateur_motive_et_journalise() {
 }
 
 #[tokio::test]
+async fn une_piece_ecartee_ne_se_libere_pas() {
+    let Some(bac) = bac_reel().await else { return };
+    let (m, id, routeur) = deposer_par_la_route(true, &pdf_une_page()).await;
+    let piece: Uuid = id.parse().unwrap();
+    let (av, _) = antivirus(Ok(Verdict::Infecte));
+    let sup = m.superviseur(bac, av, 3).await;
+    assert_eq!(sup.passer().await.unwrap().quarantaines, 1);
+    // L'écart de L2 fonctionne sur une pièce en quarantaine ; la libération la voit absente.
+    let ecart = Request::post(format!(
+        "/api/cabinets/{}/dossiers/{}/pieces/{id}/ecart",
+        m.cabinet.cabinet, m.cabinet.dossier
+    ))
+    .header("origin", ORIGINE)
+    .header("sec-fetch-site", "same-origin")
+    .header("x-sigma-csrf", "1")
+    .header("content-type", "application/json")
+    .header(
+        EN_TETE_UTILISATEUR,
+        m.cabinet.administrateur.uuid().to_string(),
+    )
+    .body(Body::from(r#"{"motif":"Fichier infecté"}"#))
+    .unwrap();
+    assert_eq!(appeler(&routeur, ecart).await.statut, StatusCode::OK);
+    let r = liberer_par_la_route(
+        &routeur,
+        &m,
+        &id,
+        m.cabinet.administrateur.uuid(),
+        r#"{"motif":"Faux positif"}"#,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Quarantaine);
+}
+
+#[tokio::test]
 async fn la_liberation_ne_sort_de_la_quarantaine_que_par_le_code_liberee_en_base_aussi() {
     let Some(bac) = bac_reel().await else { return };
     let m = monde().await;
