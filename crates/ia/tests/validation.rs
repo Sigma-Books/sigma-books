@@ -658,3 +658,107 @@ fn un_tableau_n_est_jamais_lu_comme_un_objet() {
     v["lignes"] = json!({"designation": "x"});
     assert_eq!(essai(&v), Err(ErreurSortie::HorsSchema));
 }
+
+#[test]
+fn un_objet_n_est_jamais_lu_comme_une_valeur_d_un_vocabulaire_ferme() {
+    // `serde_json` lirait `{"recu": null}` comme `"recu"` : seule la forme chaîne est admise.
+    let l = limites();
+    assert_eq!(
+        valider_classification(
+            br#"{"version":1,"type_document":{"recu":null},"qualite":"lisible"}"#,
+            &l
+        ),
+        Err(ErreurSortie::HorsSchema)
+    );
+    assert_eq!(
+        valider_classification(
+            br#"{"version":1,"type_document":"recu","qualite":{"lisible":null}}"#,
+            &l
+        ),
+        Err(ErreurSortie::HorsSchema)
+    );
+    let mut v = imputation();
+    v["alertes"] = json!([{"tiers_nouveau": null}]);
+    assert_eq!(imputer(&v), Err(ErreurSortie::HorsSchema));
+    let mut v = json!({"version": 1, "type_document": "releve_bancaire",
+        "mouvements": [{"sens": {"debit": null}}]});
+    assert_eq!(
+        extraire(&v, TypeDocument::ReleveBancaire),
+        Err(ErreurSortie::HorsSchema)
+    );
+    v["mouvements"][0]["sens"] = json!("debit");
+    assert!(extraire(&v, TypeDocument::ReleveBancaire).is_ok());
+    let mut v = facture();
+    v["type_document"] = json!({"facture_achat": null});
+    assert_eq!(
+        extraire(&v, TypeDocument::FactureAchat),
+        Err(ErreurSortie::HorsSchema)
+    );
+    // Un objet sous une clé qui n'est pas une partie, un objet dans une liste de textes.
+    let mut v = facture();
+    v["numero"] = json!({"a": 1});
+    assert_eq!(
+        extraire(&v, TypeDocument::FactureAchat),
+        Err(ErreurSortie::HorsSchema)
+    );
+    let mut v = facture();
+    v["coordonnees_bancaires"] = json!([{"iban": "x"}]);
+    assert_eq!(
+        extraire(&v, TypeDocument::FactureAchat),
+        Err(ErreurSortie::HorsSchema)
+    );
+}
+
+/// Les listes blanches de forme (`validation.rs`) suivent `schema.rs` : chaque champ `Vec` ou
+/// `Option<Partie>` d'un schéma y figure, et rien d'autre.
+#[test]
+fn les_cles_de_forme_suivent_les_schemas() {
+    use ia::validation::{CLES_LISTES_OBJETS, CLES_LISTES_SCALAIRES, CLES_OBJETS};
+    use std::collections::BTreeSet;
+
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/schema.rs"),
+    )
+    .unwrap();
+    let (mut listes_objets, mut listes_scalaires, mut objets) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for ligne in source.lines().map(str::trim) {
+        let Some(reste) = ligne.strip_prefix("pub ") else {
+            continue;
+        };
+        let Some((nom, type_champ)) = reste.split_once(": ") else {
+            continue;
+        };
+        let type_champ = type_champ.trim_end_matches(',');
+        if let Some(element) = type_champ
+            .strip_prefix("Vec<")
+            .and_then(|t| t.strip_suffix('>'))
+        {
+            if matches!(element, "TexteCourt" | "AlerteModele") {
+                listes_scalaires.insert(nom.to_owned());
+            } else {
+                listes_objets.insert(nom.to_owned());
+            }
+        } else if type_champ == "Option<Partie>" {
+            objets.insert(nom.to_owned());
+        }
+    }
+    let attendu = |cles: &[&str]| {
+        cles.iter()
+            .map(|c| (*c).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        listes_objets,
+        attendu(CLES_LISTES_OBJETS),
+        "listes d'objets"
+    );
+    assert_eq!(
+        listes_scalaires,
+        attendu(CLES_LISTES_SCALAIRES),
+        "listes de textes"
+    );
+    assert_eq!(objets, attendu(CLES_OBJETS), "objets");
+    // Le balayage a bien lu les schémas.
+    assert!(listes_objets.len() >= 4 && listes_scalaires.len() == 2 && objets.len() == 5);
+}

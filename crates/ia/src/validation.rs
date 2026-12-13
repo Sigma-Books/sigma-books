@@ -110,35 +110,44 @@ fn contient_champ_confiance(valeur: &Value) -> bool {
     }
 }
 
-/// Clés dont la valeur est une **liste** dans les schémas de sortie. Toute autre clé reçoit un
-/// objet, un texte ou `null`, jamais un tableau.
-const CLES_LISTES: &[&str] = &[
-    "lignes",
-    "tva",
-    "retenues",
-    "coordonnees_bancaires",
-    "mouvements",
-    "alertes",
+/// Clés dont la valeur est une **liste d'objets** dans les schémas de sortie.
+pub const CLES_LISTES_OBJETS: &[&str] = &["lignes", "tva", "retenues", "mouvements"];
+/// Clés dont la valeur est une **liste de textes** (ou de valeurs d'un vocabulaire fermé).
+pub const CLES_LISTES_SCALAIRES: &[&str] = &["coordonnees_bancaires", "alertes"];
+/// Clés dont la valeur est **un objet** (une partie). Aucune autre clé n'en reçoit.
+pub const CLES_OBJETS: &[&str] = &[
+    "emetteur",
+    "destinataire",
+    "commercant",
+    "donneur_ordre",
+    "beneficiaire",
 ];
 
-/// Forme admise : **objets** à tous les niveaux d'objet, un tableau seulement comme valeur d'une
-/// clé de liste, jamais un tableau dans un tableau.
+/// Forme admise, **liste blanche** par nom de clé (`tests/validation.rs` vérifie qu'elle suit
+/// `schema.rs`) : la racine et les valeurs des [`CLES_OBJETS`] sont des objets ; un tableau
+/// n'apparaît que sous une clé de liste, avec des objets ([`CLES_LISTES_OBJETS`]) ou des valeurs
+/// simples ([`CLES_LISTES_SCALAIRES`]) ; tout le reste est une valeur simple ou `null`.
 ///
-/// Sans ce contrôle, la dérivation `Deserialize` de `serde` accepte aussi un **tableau** à la
-/// place d'une structure (`[1]` lu comme `{"version": 1}`, champs suivants par défaut) : une
-/// sortie qui n'est pas « un seul objet » passerait la validation. Défaut trouvé par le test de
-/// propriétés `imbrication_arbitraire` (CI de la PR 6a).
+/// Sans ce contrôle, `serde` accepte (a) un **tableau** à la place d'une structure (`[1]` lu
+/// comme `{"version": 1}`, champs suivants par défaut : défaut trouvé par le test de propriétés
+/// `imbrication_arbitraire`, CI de la PR 6a) et (b) un **objet** à la place d'une valeur d'un
+/// vocabulaire fermé (`{"recu": null}` lu comme `"recu"`) : la sortie ne doit avoir que la forme
+/// canonique.
 fn forme_admise(valeur: &Value) -> bool {
-    match valeur {
-        Value::Object(objet) => objet.iter().all(|(cle, v)| match v {
-            Value::Array(elements) => {
-                CLES_LISTES.contains(&cle.as_str()) && elements.iter().all(forme_admise)
-            }
-            autre => forme_admise(autre),
-        }),
+    let Value::Object(objet) = valeur else {
+        return false;
+    };
+    objet.iter().all(|(cle, v)| match v {
+        Value::Array(elements) if CLES_LISTES_OBJETS.contains(&cle.as_str()) => {
+            elements.iter().all(forme_admise)
+        }
+        Value::Array(elements) if CLES_LISTES_SCALAIRES.contains(&cle.as_str()) => {
+            elements.iter().all(|e| !e.is_array() && !e.is_object())
+        }
         Value::Array(_) => false,
+        Value::Object(_) => CLES_OBJETS.contains(&cle.as_str()) && forme_admise(v),
         _ => true,
-    }
+    })
 }
 
 /// Lecture stricte d'**un seul objet**. L'erreur de `serde_json` peut citer la valeur fautive :
@@ -151,7 +160,7 @@ fn lire<T: DeserializeOwned>(octets: &[u8]) -> Result<T, ErreurSortie> {
     if contient_champ_confiance(&valeur) {
         return Err(ErreurSortie::ChampConfiance);
     }
-    if !valeur.is_object() || !forme_admise(&valeur) {
+    if !forme_admise(&valeur) {
         return Err(ErreurSortie::HorsSchema);
     }
     serde_json::from_slice::<T>(octets).map_err(|e| match e.classify() {
