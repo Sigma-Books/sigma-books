@@ -77,6 +77,8 @@ pub enum CodeControle {
     Devise,
     /// Solde initial + mouvements = solde final.
     Releve,
+    /// TTC recalculé par le moteur = TTC lu (choix Sigma, voir [`controler_ttc_recalcule`]).
+    TtcRecalcule,
 }
 
 impl CodeControle {
@@ -90,6 +92,7 @@ impl CodeControle {
             Self::IdentifiantFiscal => "identifiant_fiscal",
             Self::Devise => "devise",
             Self::Releve => "releve",
+            Self::TtcRecalcule => "ttc_recalcule",
         }
     }
 
@@ -98,7 +101,31 @@ impl CodeControle {
     pub const fn gravite(self) -> Gravite {
         match self {
             Self::Arithmetique | Self::Devise | Self::Releve => Gravite::Bloquant,
-            Self::TauxTva | Self::Date | Self::IdentifiantFiscal => Gravite::Alerte,
+            Self::TauxTva | Self::Date | Self::IdentifiantFiscal | Self::TtcRecalcule => {
+                Gravite::Alerte
+            }
+        }
+    }
+}
+
+/// Nature de la pièce lue : décide des contrôles **requis** pour qu'un score de confiance soit
+/// calculable (spec §8.7 : « contrôles bloquants tous passés », sinon « faible »). Un contrôle
+/// requis qui n'a pas été exécuté ne vaut pas « passé » : le score échoue fermé.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NaturePieceLue {
+    /// Facture ou reçu : arithmétique et devise.
+    Facture,
+    /// Relevé : devise et solde.
+    Releve,
+}
+
+impl NaturePieceLue {
+    /// Contrôles bloquants de la spec §8.4 qui s'appliquent à cette nature de pièce.
+    #[must_use]
+    pub const fn controles_requis(self) -> &'static [CodeControle] {
+        match self {
+            Self::Facture => &[CodeControle::Arithmetique, CodeControle::Devise],
+            Self::Releve => &[CodeControle::Devise, CodeControle::Releve],
         }
     }
 }
@@ -191,6 +218,15 @@ impl RapportControles {
     #[must_use]
     pub fn a_une_alerte(&self) -> bool {
         self.0.iter().any(ResultatControle::est_alerte_en_echec)
+    }
+
+    /// Le contrôle a été exécuté (un résultat, réussi ou en échec, existe ; « non applicable »
+    /// ne compte pas).
+    #[must_use]
+    pub fn a_ete_execute(&self, controle: CodeControle) -> bool {
+        self.0
+            .iter()
+            .any(|r| r.controle == controle && r.issue != Issue::NonApplicable)
     }
 
     /// La proposition d'écriture est permise (aucun bloquant en échec).
@@ -334,6 +370,26 @@ pub fn controler_devise(
     ResultatControle::nouveau(
         CodeControle::Devise,
         devise == tenue.devise() || cours.is_some(),
+    )
+}
+
+/// TTC **recalculé** par le moteur contre TTC **lu** sur la pièce, à la tolérance près (alerte).
+///
+/// **Choix Sigma** : la spec §8.4 ne prévoit pas cette comparaison ; elle s'appuie sur le
+/// principe 8 de la spec §2 (« les montants sont recalculés par le moteur ») et sur L4 C9 (la
+/// tolérance est un paramètre du dossier). Elle signale à l'utilisateur que l'écriture proposée
+/// ne reprend pas exactement le total de la pièce (par exemple TVA lue différente de la TVA
+/// recalculée) ; elle ne bloque pas : le montant de l'écriture est toujours le recalculé.
+/// L'appelant ajoute le résultat au rapport après [`crate::proposition::construire`].
+#[must_use]
+pub fn controler_ttc_recalcule(
+    ttc_recalcule: Decimal,
+    ttc_lu: Decimal,
+    tolerance: Tolerance,
+) -> ResultatControle {
+    ResultatControle::nouveau(
+        CodeControle::TtcRecalcule,
+        tolerance.admet(ttc_recalcule, ttc_lu),
     )
 }
 
@@ -557,6 +613,42 @@ mod tests {
         let rapport = controler_facture(&mauvais, &params);
         assert!(rapport.a_une_alerte());
         assert!(rapport.permet_la_proposition());
+    }
+
+    #[test]
+    fn ttc_recalcule_contre_ttc_lu() {
+        let r = controler_ttc_recalcule(dec("1770"), dec("1770"), Tolerance::NULLE);
+        assert_eq!(r.issue, Issue::Reussi);
+        let r = controler_ttc_recalcule(dec("1770"), dec("1771"), Tolerance::NULLE);
+        assert!(r.est_alerte_en_echec());
+        assert!(!r.est_bloquant_en_echec());
+        let souple = Tolerance::nouvelle(dec("1")).unwrap();
+        assert_eq!(
+            controler_ttc_recalcule(dec("1770"), dec("1771"), souple).issue,
+            Issue::Reussi
+        );
+    }
+
+    #[test]
+    fn controles_requis_et_executes() {
+        assert_eq!(
+            NaturePieceLue::Facture.controles_requis(),
+            &[CodeControle::Arithmetique, CodeControle::Devise]
+        );
+        assert!(
+            NaturePieceLue::Releve
+                .controles_requis()
+                .contains(&CodeControle::Releve)
+        );
+        let mut r = RapportControles::vide();
+        assert!(!r.a_ete_execute(CodeControle::Devise));
+        r.ajouter(ResultatControle {
+            controle: CodeControle::IdentifiantFiscal,
+            issue: Issue::NonApplicable,
+        });
+        assert!(!r.a_ete_execute(CodeControle::IdentifiantFiscal));
+        r.ajouter(controler_releve(dec("0"), &[], dec("1")));
+        assert!(r.a_ete_execute(CodeControle::Releve));
     }
 
     #[test]

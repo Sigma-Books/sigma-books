@@ -24,6 +24,7 @@ use time::Date;
 
 use crate::ecriture::IdTiers;
 use crate::montant::{Devise, DeviseTenue};
+use crate::proposition::NatureDocument;
 
 /// Force d'un doublon logique.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -105,9 +106,22 @@ enum Emetteur {
     Nom(String),
 }
 
+/// Émetteur lu sur la pièce, avec le tiers du dossier auquel il a été rapproché s'il y en a un.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmetteurLu<'a> {
+    /// Tiers connu du dossier (rapprochement fait **avant** la recherche, précédent OCA).
+    pub tiers: Option<IdTiers>,
+    /// Identifiant légal lu, à fournir **seulement si le paquet du pays en définit le type**
+    /// (ADR 0027, 0031).
+    pub identifiant_legal: Option<&'a str>,
+    /// Nom lu.
+    pub nom: &'a str,
+}
+
 /// Clé de comparaison d'une facture, dans **un** dossier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleLogique {
+    nature: NatureDocument,
     tiers: Option<IdTiers>,
     emetteur: Emetteur,
     numero: String,
@@ -117,17 +131,17 @@ pub struct CleLogique {
 }
 
 impl CleLogique {
-    /// Construit la clé. `identifiant_legal` n'est fourni que si le paquet du pays en définit le
-    /// type (ADR 0027, 0031) ; sinon `None` et le nom sert. Le montant est le **TTC**, arrondi à
-    /// l'échelle de la devise du document (`echelle`).
+    /// Construit la clé. `nature` : achat ou vente, **même type exigé** (Tryton `:2237`, Odoo
+    /// `:2187`) : une facture d'achat et une facture de vente ne sont jamais des doublons. Sans
+    /// identifiant légal, le nom sert. Le montant est le **TTC**, arrondi à l'échelle de la devise
+    /// du document (`echelle`). Les avoirs ne sont pas encore distingués (hors périmètre de la PR).
     ///
     /// Retourne `None` si le numéro est vide après normalisation : **sans numéro lisible, pas de
     /// doublon logique** (Tryton `:2229` ; ADR 0040), seulement la couche 3 de l'ADR.
     #[must_use]
     pub fn nouvelle(
-        tiers: Option<IdTiers>,
-        identifiant_legal: Option<&str>,
-        nom_emetteur: &str,
+        nature: NatureDocument,
+        emetteur: EmetteurLu<'_>,
         numero: &str,
         montant_ttc: Decimal,
         echelle: &DeviseTenue,
@@ -137,14 +151,15 @@ impl CleLogique {
         if numero.is_empty() {
             return None;
         }
-        let legal = identifiant_legal.map(normaliser_numero);
-        let emetteur = match legal {
+        let legal = emetteur.identifiant_legal.map(normaliser_numero);
+        let emetteur_normalise = match legal {
             Some(id) if !id.is_empty() => Emetteur::Legal(id),
-            _ => Emetteur::Nom(normaliser_nom(nom_emetteur)),
+            _ => Emetteur::Nom(normaliser_nom(emetteur.nom)),
         };
         Some(Self {
-            tiers,
-            emetteur,
+            nature,
+            tiers: emetteur.tiers,
+            emetteur: emetteur_normalise,
             numero,
             montant: echelle.arrondir(montant_ttc),
             devise: echelle.devise(),
@@ -162,7 +177,7 @@ impl CleLogique {
 /// (paramètre du dossier ; aucune valeur par défaut) ; une date absente d'un côté ne limite rien
 /// (Tryton `:2242`).
 ///
-/// - devise, numéro et montant identiques exigés ;
+/// - nature (achat ou vente), devise, numéro et montant identiques exigés ;
 /// - deux tiers connus **différents** : pas de doublon (Tryton `:2238`, Odoo `:2190`) ;
 /// - même tiers connu, ou même émetteur normalisé : [`ForceDoublon::Probable`] ;
 /// - sinon : [`ForceDoublon::Possible`] (tiers inconnu d'au moins un côté, Odoo `:2190-2191`).
@@ -174,7 +189,11 @@ pub fn doublon_logique(
     b: &CleLogique,
     fenetre_jours: Option<u32>,
 ) -> Option<ForceDoublon> {
-    if a.devise != b.devise || a.numero != b.numero || a.montant != b.montant {
+    if a.nature != b.nature
+        || a.devise != b.devise
+        || a.numero != b.numero
+        || a.montant != b.montant
+    {
         return None;
     }
     if let (Some(limite), Some(da), Some(db)) = (fenetre_jours, a.date, b.date)
@@ -215,7 +234,18 @@ mod tests {
         montant: &str,
         d: Option<Date>,
     ) -> Option<CleLogique> {
-        CleLogique::nouvelle(t, None, nom, numero, dec(montant), &echelle(), d)
+        CleLogique::nouvelle(
+            NatureDocument::Achat,
+            EmetteurLu {
+                tiers: t,
+                identifiant_legal: None,
+                nom,
+            },
+            numero,
+            dec(montant),
+            &echelle(),
+            d,
+        )
     }
 
     #[test]
@@ -268,10 +298,24 @@ mod tests {
     #[test]
     fn identifiant_legal_prime_sur_le_nom() {
         let echelle = echelle();
-        let a = CleLogique::nouvelle(None, Some("123 456"), "A", "N1", dec("10"), &echelle, None)
-            .unwrap();
-        let b = CleLogique::nouvelle(None, Some("123456"), "B", "N1", dec("10"), &echelle, None)
-            .unwrap();
+        let legal = |id, nom| {
+            let emetteur = EmetteurLu {
+                tiers: None,
+                identifiant_legal: Some(id),
+                nom,
+            };
+            CleLogique::nouvelle(
+                NatureDocument::Achat,
+                emetteur,
+                "N1",
+                dec("10"),
+                &echelle,
+                None,
+            )
+            .unwrap()
+        };
+        let a = legal("123 456", "A");
+        let b = legal("123456", "B");
         assert_eq!(doublon_logique(&a, &b, None), Some(ForceDoublon::Probable));
     }
 
@@ -295,10 +339,14 @@ mod tests {
             None
         );
         let autre_devise = DeviseTenue::nouvelle(Devise::parse("YYY").unwrap(), 0).unwrap();
+        let emetteur = EmetteurLu {
+            tiers: Some(tiers("T1")),
+            identifiant_legal: None,
+            nom: "D",
+        };
         let b = CleLogique::nouvelle(
-            Some(tiers("T1")),
-            None,
-            "D",
+            NatureDocument::Achat,
+            emetteur,
             "FA-1",
             dec("1000"),
             &autre_devise,
@@ -306,6 +354,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(doublon_logique(&a, &b, None), None);
+    }
+
+    #[test]
+    fn achat_et_vente_ne_sont_jamais_des_doublons() {
+        let emetteur = || EmetteurLu {
+            tiers: Some(tiers("T1")),
+            identifiant_legal: None,
+            nom: "D",
+        };
+        let echelle = echelle();
+        let nouvelle = |nature| {
+            CleLogique::nouvelle(nature, emetteur(), "FA-1", dec("1000"), &echelle, None).unwrap()
+        };
+        let achat = nouvelle(NatureDocument::Achat);
+        let vente = nouvelle(NatureDocument::Vente);
+        assert_eq!(doublon_logique(&achat, &vente, None), None);
+        assert_eq!(doublon_logique(&vente, &achat, None), None);
+        assert!(doublon_logique(&vente, &vente, None).is_some());
     }
 
     #[test]
@@ -347,11 +413,29 @@ mod tests {
             "[a-bA-B0-2 /-]{0,5}",
             0i64..3,
             prop::option::of(0i64..200),
+            any::<bool>(),
         )
-            .prop_filter_map("numéro vide", |(t, nom, num, montant, jours)| {
+            .prop_filter_map("numéro vide", |(t, nom, num, montant, jours, achat)| {
                 let t = t.map(|i| IdTiers::parse(&format!("T{i}")).unwrap());
                 let d = jours.map(|j| date!(2026 - 01 - 01) + time::Duration::days(j));
-                CleLogique::nouvelle(t, None, &nom, &num, Decimal::from(montant), &echelle(), d)
+                let nature = if achat {
+                    NatureDocument::Achat
+                } else {
+                    NatureDocument::Vente
+                };
+                let emetteur = EmetteurLu {
+                    tiers: t,
+                    identifiant_legal: None,
+                    nom: &nom,
+                };
+                CleLogique::nouvelle(
+                    nature,
+                    emetteur,
+                    &num,
+                    Decimal::from(montant),
+                    &echelle(),
+                    d,
+                )
             })
     }
 

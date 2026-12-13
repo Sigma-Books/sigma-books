@@ -23,9 +23,32 @@
 //! l'écriture est équilibrée par construction, le total du tiers étant la somme des lignes.
 //!
 //! Devise étrangère : chaque ligne est convertie au cours donné (`Ligne::en_devise`, arrondi par
-//! ligne, spec §6.6). Si les arrondis par ligne rendent l'écriture déséquilibrée en devise de
-//! tenue, [`construire`] **refuse** ([`ErreurProposition::Ecriture`]) : la pièce passe en
-//! traitement manuel, le moteur ne fabrique pas de ligne d'écart.
+//! ligne, spec §6.6). Les arrondis par ligne peuvent laisser un écart en devise de tenue ; le
+//! constructeur le porte alors sur **une ligne d'écart de change explicite**, comme les deux
+//! moteurs : Tryton `modules/account_invoice/invoice.py:1289-1317` (`_get_exchange_move_line`),
+//! appelée en `:1355-1357` quand la devise de la facture diffère de celle de la société et qu'il
+//! reste un écart ; Odoo `addons/account/models/account_move.py:3226-3262` (« Automatic
+//! Balancing Line » sur `_get_automatic_balancing_account`, `:3218`, `:3261`). Garanties :
+//! - le **compte d'écart est un paramètre** ([`EntreeProposition::compte_ecart_change`]) : aucune
+//!   donnée de `crates/syscohada` ne désigne de compte d'écart d'arrondi ou de change (les rôles
+//!   de `roles-comptes.toml` n'en contiennent pas), donc **aucun numéro n'est codé ici** (règle
+//!   absolue 9) ; il doit être un compte de mouvement actif du plan. Sans lui, un écart non nul
+//!   refuse la proposition ([`ErreurProposition::CompteEcartManquant`], comme `AccountMissing`
+//!   de Tryton) ;
+//! - **écart borné par construction** : les montants en devise étrangère s'équilibrent exactement
+//!   (le tiers est la somme des lignes) ; chaque contre-valeur n'est arrondie qu'à ± la moitié de
+//!   l'unité de la devise de tenue ; l'écart est donc au plus `n × unité / 2` pour `n` lignes
+//!   (contrôlé ici, [`ErreurProposition::EcartHorsBorne`] sinon) ;
+//! - **aucun centime perdu ni créé** : la ligne d'écart reprend exactement la différence des
+//!   lignes arrondies, l'écriture reste une [`EcritureEquilibree`] exacte, et l'écart est rendu
+//!   par [`PropositionEcriture::ecart_de_change`] pour que l'appelant le signale : le score de
+//!   confiance ne peut alors pas être « élevé » (`EntreesConfiance::ecart_de_change`) ;
+//! - un document en devise de tenue n'a jamais d'écart (calcul exact).
+//!
+//! **Choix Sigma** : un seul compte d'écart pour les deux sens (Odoo) plutôt que deux comptes
+//! (Tryton `currency_exchange_debit_account` / `_credit_account`), et seulement en devise
+//! étrangère (Odoo équilibre aussi en devise de société quand des taxes sont en jeu ; ici le
+//! calcul exact l'exclut).
 
 use std::collections::BTreeMap;
 
@@ -111,6 +134,9 @@ pub struct EntreeProposition {
     pub lignes: Vec<LigneImputee>,
     /// Comptes de TVA par taux (au moins ceux des taux présents dans les lignes).
     pub taxes: Vec<CompteTaxe>,
+    /// Compte recevant l'écart d'arrondi de change (devise étrangère seulement), d'après les
+    /// données du dossier ou du paquet de pays. Aucun défaut.
+    pub compte_ecart_change: Option<NumeroCompte>,
     /// Pièce justificative (empreinte).
     pub piece: Option<ReferencePiece>,
     /// Version des paramètres fiscaux utilisée.
@@ -141,6 +167,17 @@ pub enum ErreurProposition {
     /// Devise étrangère sans cours.
     #[error("cours requis pour la devise {0}")]
     CoursRequis(Devise),
+    /// Les arrondis par ligne laissent un écart de change et aucun compte d'écart n'est donné.
+    #[error("écart de change de {0} et aucun compte d'écart paramétré")]
+    CompteEcartManquant(Decimal),
+    /// Écart supérieur à la borne `n × unité / 2` : ne peut pas se produire (défense).
+    #[error("écart de change {ecart} hors de la borne {borne}")]
+    EcartHorsBorne {
+        /// Écart constaté.
+        ecart: Decimal,
+        /// Borne théorique.
+        borne: Decimal,
+    },
     /// Calcul de montant.
     #[error("montant : {0}")]
     Montant(#[from] ErreurMontant),
@@ -160,11 +197,23 @@ pub struct TotauxRecalcules {
     pub ttc: Decimal,
 }
 
+/// Ligne d'écart de change ajoutée pour équilibrer une écriture en devise étrangère.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EcartDeChange {
+    /// Compte d'écart (paramètre de l'appelant).
+    pub compte: NumeroCompte,
+    /// Sens de la ligne d'écart.
+    pub sens: Sens,
+    /// Montant (strictement positif) en devise de tenue.
+    pub montant: Decimal,
+}
+
 /// Écriture proposée : toujours équilibrée, par le type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropositionEcriture {
     ecriture: EcritureEquilibree,
     totaux: TotauxRecalcules,
+    ecart: Option<EcartDeChange>,
 }
 
 impl PropositionEcriture {
@@ -178,6 +227,13 @@ impl PropositionEcriture {
     #[must_use]
     pub fn totaux(&self) -> TotauxRecalcules {
         self.totaux
+    }
+
+    /// Ligne d'écart de change, s'il y en a une : **alerte obligatoire** pour l'utilisateur et le
+    /// score de confiance (jamais « élevé »).
+    #[must_use]
+    pub fn ecart_de_change(&self) -> Option<&EcartDeChange> {
+        self.ecart.as_ref()
     }
 
     /// Cède l'écriture.
@@ -259,11 +315,72 @@ fn recalculer<'a>(
     })
 }
 
+/// Ligne d'écart de change : différence des lignes arrondies en devise de tenue, portée sur le
+/// compte d'écart paramétré. `None` si les lignes s'équilibrent déjà.
+fn ligne_d_ecart(
+    plan: &PlanComptes,
+    entree: &EntreeProposition,
+    lignes: &[Ligne],
+) -> Result<Option<(Ligne, EcartDeChange)>, ErreurProposition> {
+    let (mut debit, mut credit) = (Decimal::ZERO, Decimal::ZERO);
+    for l in lignes {
+        debit = debit
+            .checked_add(l.debit())
+            .ok_or(ErreurMontant::Depassement)?;
+        credit = credit
+            .checked_add(l.credit())
+            .ok_or(ErreurMontant::Depassement)?;
+    }
+    let difference = debit
+        .checked_sub(credit)
+        .ok_or(ErreurMontant::Depassement)?;
+    if difference.is_zero() {
+        return Ok(None);
+    }
+    let montant = difference.abs();
+    // Borne : chaque contre-valeur est arrondie à ± une demi-unité de la devise de tenue.
+    let demi_unite = Decimal::new(5, u32::from(entree.tenue.decimales()) + 1);
+    let borne = demi_unite
+        .checked_mul(Decimal::from(lignes.len()))
+        .ok_or(ErreurMontant::Depassement)?;
+    if montant > borne {
+        return Err(ErreurProposition::EcartHorsBorne {
+            ecart: montant,
+            borne,
+        });
+    }
+    let compte = entree
+        .compte_ecart_change
+        .clone()
+        .ok_or(ErreurProposition::CompteEcartManquant(montant))?;
+    plan.compte_de_mouvement_actif(&compte)?;
+    // Trop de débit : la ligne d'écart est au crédit, et inversement.
+    let sens = if difference.is_sign_positive() {
+        Sens::Credit
+    } else {
+        Sens::Debit
+    };
+    let ligne = Ligne::en_devise_tenue(
+        compte.clone(),
+        sens,
+        Montant::nouveau(montant, entree.tenue.devise()),
+        &entree.tenue,
+    )?;
+    Ok(Some((
+        ligne,
+        EcartDeChange {
+            compte,
+            sens,
+            montant,
+        },
+    )))
+}
+
 /// Construit l'écriture proposée.
 ///
 /// # Errors
 /// [`ErreurProposition`] : compte hors plan, tiers manquant sur un compte collectif, base non
-/// positive, taux sans compte de TVA, cours manquant, déséquilibre d'arrondi en devise étrangère.
+/// positive, taux sans compte de TVA, cours manquant, écart de change sans compte d'écart.
 pub fn construire(
     plan: &PlanComptes,
     entree: &EntreeProposition,
@@ -305,27 +422,36 @@ pub fn construire(
         }
     };
 
-    let mut brouillon =
-        EcritureBrouillon::nouvelle(entree.journal.clone(), entree.date, entree.libelle.clone());
+    let mut lignes: Vec<Ligne> = Vec::with_capacity(entree.lignes.len() + taxes.len() + 2);
     for (imputee, base) in entree.lignes.iter().zip(&bases) {
         let mut l = ligne(&imputee.compte, sens_lignes, *base)?;
         if let Some(etiquette) = &imputee.etiquette_base {
             l = l.avec_etiquette(etiquette.clone());
         }
-        brouillon.ajouter_ligne(l);
+        lignes.push(l);
     }
     for (reglage_taxe, montant) in taxes {
         let mut l = ligne(&reglage_taxe.compte, sens_lignes, montant)?;
         if let Some(etiquette) = &reglage_taxe.etiquette {
             l = l.avec_etiquette(etiquette.clone());
         }
-        brouillon.ajouter_ligne(l);
+        lignes.push(l);
     }
     let mut ligne_tiers = ligne(&entree.compte_tiers, sens_lignes.inverse(), ttc)?;
     if let Some(tiers) = entree.tiers.clone() {
         ligne_tiers = ligne_tiers.avec_tiers(tiers);
     }
-    brouillon.ajouter_ligne(ligne_tiers);
+    lignes.push(ligne_tiers);
+
+    let ecart = ligne_d_ecart(plan, entree, &lignes)?;
+    let mut brouillon =
+        EcritureBrouillon::nouvelle(entree.journal.clone(), entree.date, entree.libelle.clone());
+    for l in lignes {
+        brouillon.ajouter_ligne(l);
+    }
+    if let Some((ligne_ecart, _)) = &ecart {
+        brouillon.ajouter_ligne(ligne_ecart.clone());
+    }
     if let Some(piece) = entree.piece.clone() {
         brouillon.justifier(Justification::pieces([piece])?);
     }
@@ -335,7 +461,12 @@ pub fn construire(
     let ecriture = brouillon
         .valider_equilibre()
         .map_err(|refus| refus.decomposer().1)?;
-    Ok(PropositionEcriture { ecriture, totaux })
+    let ecart = ecart.map(|(_, ecart)| ecart);
+    Ok(PropositionEcriture {
+        ecriture,
+        totaux,
+        ecart,
+    })
 }
 
 #[cfg(test)]
@@ -378,6 +509,8 @@ mod tests {
             compte("60", false),
             compte("601", false),
             compte("602", false),
+            compte("65", false),
+            compte("656", false),
             compte("604", false),
         ];
         racine.sort_by_key(|c| c.numero().as_str().len());
@@ -436,6 +569,7 @@ mod tests {
                     etiquette: None,
                 },
             ],
+            compte_ecart_change: Some(n("656")),
             piece: Some(ReferencePiece::parse(&"a".repeat(64)).unwrap()),
             version_parametres: None,
         }
@@ -592,24 +726,67 @@ mod tests {
         assert!(tiers.devise().is_some());
     }
 
-    #[test]
-    fn desequilibre_d_arrondi_en_devise_refuse() {
-        // Cours 0,5 vers une tenue sans décimale : chaque ligne de 3 vaut 1,5 soit 2, les deux
-        // lignes font 4 ; le tiers (6 × 0,5 = 3) fait 3 : écriture déséquilibrée, refusée.
+    /// Cours 0,5 vers une tenue sans décimale : chaque ligne de 3 vaut 1,5 soit 2, les deux
+    /// lignes font 4 ; le tiers (6 × 0,5 = 3) fait 3.
+    fn entree_avec_ecart() -> EntreeProposition {
         let usd = DeviseTenue::nouvelle(Devise::parse("YYY").unwrap(), 2).unwrap();
         let mut en = entree(vec![imputee("601", "3", None), imputee("602", "3", None)]);
         en.devise_document = usd;
         en.cours = Some(Cours::nouveau(dec("0.5")).unwrap());
-        let r = construire(&plan(), &en);
-        assert!(
-            matches!(
-                r,
-                Err(ErreurProposition::Ecriture(
-                    ErreurEcriture::DesequilibreTenue { .. }
-                ))
-            ),
-            "{r:?}"
+        en
+    }
+
+    #[test]
+    fn ecart_d_arrondi_en_devise_porte_par_une_ligne_d_ecart() {
+        let p = construire(&plan(), &entree_avec_ecart()).unwrap();
+        let ecart = p.ecart_de_change().unwrap();
+        assert_eq!(ecart.compte, n("656"));
+        assert_eq!(ecart.montant, dec("1"));
+        // Trop de débit (4 contre 3) : la ligne d'écart est au crédit.
+        assert_eq!(ecart.sens, Sens::Credit);
+        let lignes = p.ecriture().lignes();
+        assert_eq!(lignes.len(), 4);
+        let derniere = lignes.last().unwrap();
+        assert_eq!(derniere.compte(), &n("656"));
+        assert!(derniere.devise().is_none());
+        assert_eq!(p.ecriture().total(), dec("4"));
+    }
+
+    #[test]
+    fn ecart_de_change_sens_inverse() {
+        // Vente : les lignes sont au crédit (4) et le tiers au débit (3) : l'écart est au débit.
+        let mut en = entree_avec_ecart();
+        en.nature = NatureDocument::Vente;
+        let p = construire(&plan(), &en).unwrap();
+        let ecart = p.ecart_de_change().unwrap();
+        assert_eq!(ecart.sens, Sens::Debit);
+        assert_eq!(ecart.montant, dec("1"));
+    }
+
+    #[test]
+    fn ecart_de_change_sans_compte_d_ecart_refuse() {
+        let mut en = entree_avec_ecart();
+        en.compte_ecart_change = None;
+        assert_eq!(
+            construire(&plan(), &en),
+            Err(ErreurProposition::CompteEcartManquant(dec("1")))
         );
+        // Un compte d'écart hors plan est refusé aussi.
+        en.compte_ecart_change = Some(n("659"));
+        assert!(matches!(
+            construire(&plan(), &en),
+            Err(ErreurProposition::Compte(_))
+        ));
+    }
+
+    #[test]
+    fn pas_d_ecart_en_devise_de_tenue_ni_sans_arrondi() {
+        let p = construire(&plan(), &entree(vec![imputee("601", "1000", Some("18"))])).unwrap();
+        assert!(p.ecart_de_change().is_none());
+        // Compte d'écart absent mais inutile : aucune erreur.
+        let mut en = entree(vec![imputee("601", "1000", Some("18"))]);
+        en.compte_ecart_change = None;
+        assert!(construire(&plan(), &en).is_ok());
     }
 
     #[test]
@@ -647,6 +824,63 @@ mod tests {
             prop_assert_eq!(p.totaux().ttc, p.totaux().ht + p.totaux().tva);
             for l in e.lignes() {
                 prop_assert!(plan.compte_de_mouvement_actif(l.compte()).is_ok());
+            }
+        }
+
+        /// Devise étrangère (cours 655,957) : l'écriture est toujours équilibrée (par le type) ;
+        /// l'écart est borné par `n × unité / 2` par construction ; la ligne d'écart reprend
+        /// exactement la différence des autres lignes (aucun centime perdu ni créé) ; le tiers
+        /// vaut la contre-valeur arrondie du TTC en devise.
+        #[test]
+        fn devise_etrangere_toujours_equilibree_et_ecart_borne(
+            bases in proptest::collection::vec((0usize..3, 1i64..100_000_000, 0usize..3), 1..4),
+            decimales_tenue in 0u8..3,
+            nature_achat in any::<bool>(),
+        ) {
+            let comptes = ["601", "602", "604"];
+            let taux_possibles = [Some("18"), Some("10"), None];
+            let lignes: Vec<LigneImputee> = bases
+                .iter()
+                .map(|(c, b, t)| LigneImputee {
+                    compte: n(comptes[*c]),
+                    base: Decimal::new(*b, 2),
+                    taux: taux_possibles[*t].map(taux),
+                    etiquette_base: None,
+                })
+                .collect();
+            let mut en = entree(lignes);
+            en.nature = if nature_achat { NatureDocument::Achat } else { NatureDocument::Vente };
+            en.tenue = DeviseTenue::nouvelle(Devise::parse("ZZZ").unwrap(), decimales_tenue).unwrap();
+            en.devise_document = DeviseTenue::nouvelle(Devise::parse("YYY").unwrap(), 2).unwrap();
+            en.cours = Some(Cours::nouveau(dec("655.957")).unwrap());
+            let p = construire(&plan(), &en).unwrap();
+            let e = p.ecriture();
+            let (debit, credit): (Decimal, Decimal) = e
+                .lignes()
+                .iter()
+                .fold((Decimal::ZERO, Decimal::ZERO), |(d, c), l| (d + l.debit(), c + l.credit()));
+            prop_assert_eq!(debit, credit);
+            let nb_hors_ecart = e.lignes().len() - usize::from(p.ecart_de_change().is_some());
+            let borne = Decimal::new(5, u32::from(decimales_tenue) + 1) * Decimal::from(nb_hors_ecart);
+            // Le tiers est la dernière ligne avant l'éventuelle ligne d'écart.
+            let tiers = &e.lignes()[nb_hors_ecart - 1];
+            let attendu = en
+                .tenue
+                .arrondir(p.totaux().ttc * dec("655.957"));
+            prop_assert_eq!(tiers.montant().valeur(), attendu);
+            if let Some(ecart) = p.ecart_de_change() {
+                prop_assert!(ecart.montant > Decimal::ZERO);
+                prop_assert!(ecart.montant <= borne);
+                let derniere = e.lignes().last().unwrap();
+                prop_assert_eq!(derniere.montant().valeur(), ecart.montant);
+                prop_assert_eq!(derniere.sens(), ecart.sens);
+                // Sans la ligne d'écart, la différence est exactement l'écart.
+                let (d0, c0): (Decimal, Decimal) = e.lignes()[..nb_hors_ecart]
+                    .iter()
+                    .fold((Decimal::ZERO, Decimal::ZERO), |(d, c), l| (d + l.debit(), c + l.credit()));
+                prop_assert_eq!((d0 - c0).abs(), ecart.montant);
+            } else {
+                prop_assert_eq!(e.lignes().len(), nb_hors_ecart);
             }
         }
 

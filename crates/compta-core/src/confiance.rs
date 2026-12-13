@@ -3,7 +3,8 @@
 //!
 //! Le niveau est obtenu par des **règles ordonnées**, la première qui s'applique l'emporte, et il
 //! est retourné avec ses **raisons** (codes stables), pas par une somme pondérée :
-//! 1. **faible** si une raison de faiblesse existe (contrôle bloquant en échec, compte manquant
+//! 1. **faible** si une raison de faiblesse existe (contrôle bloquant en échec **ou requis non
+//!    exécuté** : un rapport vide ou incomplet n'est pas un rapport « tout passé » ; compte manquant
 //!    au plan, classification « illisible » ou « incomplet », champ illisible, qualité d'image
 //!    sous le seuil bas, ou alerte `compte_a_creer` du modèle) ;
 //! 2. **élevé** seulement si **toutes** les conditions de l'ADR 0039 point 6 sont réunies ;
@@ -40,7 +41,7 @@ use std::fmt;
 use rust_decimal::Decimal;
 
 use crate::compte::NumeroCompte;
-use crate::controles_piece::RapportControles;
+use crate::controles_piece::{NaturePieceLue, RapportControles};
 use crate::ecriture::Sens;
 
 /// Niveau de confiance (ordre : faible < moyen < élevé).
@@ -333,6 +334,12 @@ pub fn alerte_immobilisation(seuil: Option<Decimal>, bases_lignes: &[Decimal]) -
 pub struct EntreesConfiance<'a> {
     /// Contrôles déterministes de la pièce (spec §8.4).
     pub controles: &'a RapportControles,
+    /// Nature de la pièce : fixe les contrôles **requis** ; un contrôle requis non exécuté
+    /// donne « faible » (échec fermé, spec §8.7).
+    pub piece: NaturePieceLue,
+    /// L'écriture proposée porte une ligne d'écart de change (devise étrangère, arrondis par
+    /// ligne) : alerte obligatoire, jamais « élevé ».
+    pub ecart_de_change: bool,
     /// Qualité de lecture annoncée par le modèle (ne peut qu'abaisser).
     pub lecture: QualiteLecture,
     /// Un champ a été jugé illisible par la validation de sortie.
@@ -363,6 +370,8 @@ pub enum Raison {
     // --- raisons de niveau « faible » ---
     /// Un contrôle bloquant est en échec.
     ControleBloquant,
+    /// Un contrôle requis pour cette nature de pièce n'a pas été exécuté.
+    ControlesNonExecutes,
     /// Un compte manque au plan.
     CompteHorsPlan,
     /// Le modèle signale qu'aucun compte candidat ne convient.
@@ -398,6 +407,8 @@ pub enum Raison {
     CoordonneesInconnues,
     /// Devise étrangère.
     DeviseEtrangere,
+    /// Ligne d'écart de change ajoutée pour équilibrer l'écriture.
+    EcartDeChange,
     /// Seuil d'immobilisation atteint.
     ImmobilisationProbable,
     // --- raisons de « élevé » ---
@@ -413,6 +424,7 @@ impl Raison {
     pub const fn code(self) -> &'static str {
         match self {
             Self::ControleBloquant => "controle_bloquant",
+            Self::ControlesNonExecutes => "controles_non_executes",
             Self::CompteHorsPlan => "compte_hors_plan",
             Self::CompteACreerSignale => "compte_a_creer_signale",
             Self::ClassificationIllisible => "classification_illisible",
@@ -430,6 +442,7 @@ impl Raison {
             Self::CoordonneesDifferentes => "coordonnees_differentes",
             Self::CoordonneesInconnues => "coordonnees_inconnues",
             Self::DeviseEtrangere => "devise_etrangere",
+            Self::EcartDeChange => "ecart_de_change",
             Self::ImmobilisationProbable => "immobilisation_probable",
             Self::RegleValidee => "regle_validee",
             Self::ImputationIdentiqueHistorique => "imputation_identique_historique",
@@ -465,6 +478,13 @@ pub fn calculer_confiance(e: &EntreesConfiance<'_>) -> Confiance {
     let mut faibles = Vec::new();
     if e.controles.a_un_bloquant_en_echec() {
         faibles.push(Raison::ControleBloquant);
+    }
+    if e.piece
+        .controles_requis()
+        .iter()
+        .any(|c| !e.controles.a_ete_execute(*c))
+    {
+        faibles.push(Raison::ControlesNonExecutes);
     }
     if !e.comptes_au_plan {
         faibles.push(Raison::CompteHorsPlan);
@@ -530,6 +550,9 @@ pub fn calculer_confiance(e: &EntreesConfiance<'_>) -> Confiance {
     if e.devise_etrangere {
         manques.push(Raison::DeviseEtrangere);
     }
+    if e.ecart_de_change {
+        manques.push(Raison::EcartDeChange);
+    }
     if e.immobilisation {
         manques.push(Raison::ImmobilisationProbable);
     }
@@ -550,7 +573,8 @@ pub fn calculer_confiance(e: &EntreesConfiance<'_>) -> Confiance {
 mod tests {
     use super::*;
     use crate::controles_piece::{
-        CodeControle, Issue, MontantsLus, ResultatControle, Tolerance, controler_arithmetique,
+        CodeControle, Issue, MontantsLus, NaturePieceLue, ResultatControle, Tolerance,
+        controler_arithmetique,
     };
     use proptest::prelude::*;
 
@@ -573,9 +597,19 @@ mod tests {
         r
     }
 
+    /// Rapport où les contrôles requis d'une facture ont été exécutés et ont réussi.
+    fn complet() -> RapportControles {
+        rapport(&[
+            (CodeControle::Arithmetique, Issue::Reussi),
+            (CodeControle::Devise, Issue::Reussi),
+        ])
+    }
+
     fn base(controles: &RapportControles) -> EntreesConfiance<'_> {
         EntreesConfiance {
             controles,
+            piece: NaturePieceLue::Facture,
+            ecart_de_change: false,
             lecture: QualiteLecture::Lisible,
             champ_illisible: false,
             qualite_image: QualiteImage::Suffisante,
@@ -592,7 +626,7 @@ mod tests {
 
     #[test]
     fn cas_eleve_avec_regle() {
-        let r = rapport(&[(CodeControle::Arithmetique, Issue::Reussi)]);
+        let r = complet();
         let c = calculer_confiance(&base(&r));
         assert_eq!(c.niveau(), Niveau::Eleve);
         assert_eq!(c.raisons(), &[Raison::RegleValidee]);
@@ -600,7 +634,7 @@ mod tests {
 
     #[test]
     fn cas_eleve_avec_historique_identique_seulement() {
-        let r = RapportControles::vide();
+        let r = complet();
         let mut e = base(&r);
         e.imputation = OrigineImputation::Historique {
             identique_aux_dernieres: true,
@@ -618,12 +652,15 @@ mod tests {
 
     #[test]
     fn faible_prime_sur_tout() {
-        let r = rapport(&[(CodeControle::Arithmetique, Issue::Echec)]);
+        let r = rapport(&[
+            (CodeControle::Arithmetique, Issue::Echec),
+            (CodeControle::Devise, Issue::Reussi),
+        ]);
         let c = calculer_confiance(&base(&r));
         assert_eq!(c.niveau(), Niveau::Faible);
         assert_eq!(c.raisons(), &[Raison::ControleBloquant]);
 
-        let ok = RapportControles::vide();
+        let ok = complet();
         let mut e = base(&ok);
         e.comptes_au_plan = false;
         e.lecture = QualiteLecture::Illisible;
@@ -642,7 +679,11 @@ mod tests {
 
     #[test]
     fn une_alerte_de_controle_empeche_eleve_sans_bloquer() {
-        let r = rapport(&[(CodeControle::TauxTva, Issue::Echec)]);
+        let mut r = complet();
+        r.ajouter(ResultatControle {
+            controle: CodeControle::TauxTva,
+            issue: Issue::Echec,
+        });
         let c = calculer_confiance(&base(&r));
         assert_eq!(c.niveau(), Niveau::Moyen);
         assert_eq!(c.raisons(), &[Raison::AlerteControle]);
@@ -650,13 +691,17 @@ mod tests {
 
     #[test]
     fn non_applicable_ne_compte_pas() {
-        let r = rapport(&[(CodeControle::IdentifiantFiscal, Issue::NonApplicable)]);
+        let mut r = complet();
+        r.ajouter(ResultatControle {
+            controle: CodeControle::IdentifiantFiscal,
+            issue: Issue::NonApplicable,
+        });
         assert_eq!(calculer_confiance(&base(&r)).niveau(), Niveau::Eleve);
     }
 
     #[test]
     fn alerte_du_modele_abaisse_mais_ne_releve_pas() {
-        let r = RapportControles::vide();
+        let r = complet();
         let mut e = base(&r);
         e.alertes_modele = &[AlerteModele::TiersNouveau];
         assert_eq!(calculer_confiance(&e).niveau(), Niveau::Moyen);
@@ -666,7 +711,7 @@ mod tests {
 
     #[test]
     fn jamais_eleve_sans_comparables_ni_avec_coordonnee_differente() {
-        let r = RapportControles::vide();
+        let r = complet();
         let mut e = base(&r);
         e.montant = ControleMontant::Insuffisant;
         assert_eq!(calculer_confiance(&e).niveau(), Niveau::Moyen);
@@ -681,7 +726,7 @@ mod tests {
 
     #[test]
     fn immobilisation_devise_tiers_inconnu_image_intermediaire() {
-        let r = RapportControles::vide();
+        let r = complet();
         let mut e = base(&r);
         e.immobilisation = true;
         assert_eq!(
@@ -845,6 +890,8 @@ mod tests {
     fn raisons_ont_des_codes_distincts() {
         let toutes = [
             Raison::ControleBloquant,
+            Raison::ControlesNonExecutes,
+            Raison::EcartDeChange,
             Raison::CompteHorsPlan,
             Raison::CompteACreerSignale,
             Raison::ClassificationIllisible,
@@ -879,9 +926,63 @@ mod tests {
             tva: vec![],
             total_ttc: dec("11"),
         };
-        let mut r = RapportControles::vide();
+        let mut r = complet();
         r.ajouter(controler_arithmetique(&m, Tolerance::NULLE));
         assert_eq!(calculer_confiance(&base(&r)).niveau(), Niveau::Faible);
+    }
+
+    #[test]
+    fn rapport_vide_ou_incomplet_donne_faible() {
+        // Échec fermé (spec §8.7) : « contrôles bloquants tous passés » exige qu'ils aient tourné.
+        let vide = RapportControles::vide();
+        let c = calculer_confiance(&base(&vide));
+        assert_eq!(c.niveau(), Niveau::Faible);
+        assert_eq!(c.raisons(), &[Raison::ControlesNonExecutes]);
+        let seulement_arith = rapport(&[(CodeControle::Arithmetique, Issue::Reussi)]);
+        assert_eq!(
+            calculer_confiance(&base(&seulement_arith)).niveau(),
+            Niveau::Faible
+        );
+        // « Non applicable » ne vaut pas exécuté.
+        let na = rapport(&[
+            (CodeControle::Arithmetique, Issue::NonApplicable),
+            (CodeControle::Devise, Issue::Reussi),
+        ]);
+        assert_eq!(calculer_confiance(&base(&na)).niveau(), Niveau::Faible);
+        // Un relevé exige le contrôle du solde.
+        let mut e = base(&seulement_arith);
+        e.piece = NaturePieceLue::Releve;
+        assert_eq!(calculer_confiance(&e).niveau(), Niveau::Faible);
+        let releve = rapport(&[
+            (CodeControle::Devise, Issue::Reussi),
+            (CodeControle::Releve, Issue::Reussi),
+        ]);
+        e.controles = &releve;
+        assert_eq!(calculer_confiance(&e).niveau(), Niveau::Eleve);
+    }
+
+    #[test]
+    fn ecart_de_change_est_une_alerte() {
+        let r = complet();
+        let mut e = base(&r);
+        e.ecart_de_change = true;
+        let c = calculer_confiance(&e);
+        assert_eq!(c.niveau(), Niveau::Moyen);
+        assert_eq!(c.raisons(), &[Raison::EcartDeChange]);
+    }
+
+    #[test]
+    fn ttc_different_du_ttc_lu_abaisse_a_moyen() {
+        use crate::controles_piece::controler_ttc_recalcule;
+        let mut r = complet();
+        r.ajouter(controler_ttc_recalcule(
+            dec("1770"),
+            dec("1800"),
+            Tolerance::NULLE,
+        ));
+        let c = calculer_confiance(&base(&r));
+        assert_eq!(c.niveau(), Niveau::Moyen);
+        assert_eq!(c.raisons(), &[Raison::AlerteControle]);
     }
 
     fn alertes_possibles() -> impl Strategy<Value = Vec<AlerteModele>> {
@@ -899,7 +1000,7 @@ mod tests {
         )
     }
 
-    fn entrees_quelconques() -> impl Strategy<Value = (Vec<(CodeControle, Issue)>, [u8; 12])> {
+    fn entrees_quelconques() -> impl Strategy<Value = (Vec<(CodeControle, Issue)>, [u8; 13])> {
         (
             proptest::collection::vec(
                 (
@@ -915,17 +1016,23 @@ mod tests {
                 ),
                 0..6,
             ),
-            proptest::array::uniform12(0u8..4),
+            proptest::array::uniform13(0u8..4),
         )
     }
 
     fn construire_entrees<'a>(
         controles: &'a RapportControles,
-        d: &[u8; 12],
+        d: &[u8; 13],
         alertes: &'a [AlerteModele],
     ) -> EntreesConfiance<'a> {
         EntreesConfiance {
             controles,
+            piece: if d[10] == 0 {
+                NaturePieceLue::Releve
+            } else {
+                NaturePieceLue::Facture
+            },
+            ecart_de_change: d[11] == 0,
             lecture: [
                 QualiteLecture::Lisible,
                 QualiteLecture::Illisible,
@@ -993,6 +1100,10 @@ mod tests {
             prop_assert!(!c.raisons().is_empty());
             if c.niveau() == Niveau::Eleve {
                 prop_assert!(r.permet_la_proposition() && !r.a_une_alerte());
+                for requis in e.piece.controles_requis() {
+                    prop_assert!(r.a_ete_execute(*requis));
+                }
+                prop_assert!(!e.ecart_de_change);
                 prop_assert!(e.comptes_au_plan && e.tiers_connu && alertes.is_empty());
                 prop_assert_eq!(e.lecture, QualiteLecture::Lisible);
                 prop_assert_eq!(e.qualite_image, QualiteImage::Suffisante);
@@ -1009,6 +1120,27 @@ mod tests {
                 );
                 prop_assert!(confirmee);
             }
+        }
+
+        /// Un rapport auquel il manque un contrôle requis donne toujours « faible », quels que
+        /// soient les autres faits (même tous favorables).
+        #[test]
+        fn rapport_incomplet_donne_toujours_faible(
+            (issues, d) in entrees_quelconques(),
+            alertes in alertes_possibles(),
+        ) {
+            let mut e_d = d;
+            // Faits tous favorables, sauf la nature de la pièce tirée au hasard.
+            e_d[0] = 0; e_d[1] = 1; e_d[2] = 2; e_d[3] = 1; e_d[4] = 0;
+            e_d[5] = 1; e_d[6] = 1; e_d[7] = 1; e_d[8] = 1; e_d[9] = 1; e_d[11] = 1;
+            let nature = if d[10] == 0 { NaturePieceLue::Releve } else { NaturePieceLue::Facture };
+            // Retire du rapport tous les résultats d'un contrôle requis (le premier).
+            let retire = nature.controles_requis()[0];
+            let incomplet: Vec<_> = issues.into_iter().filter(|(c, _)| *c != retire).collect();
+            let r = rapport(&incomplet);
+            let c = calculer_confiance(&construire_entrees(&r, &e_d, &alertes));
+            prop_assert_eq!(c.niveau(), Niveau::Faible);
+            prop_assert!(c.raisons().contains(&Raison::ControlesNonExecutes));
         }
 
         /// Un contrôle bloquant en échec donne toujours « faible ».

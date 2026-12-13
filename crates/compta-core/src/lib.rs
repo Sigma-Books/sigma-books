@@ -44,7 +44,9 @@ pub use controles_piece::{
     CodeControle, Gravite, Issue, MontantsLus, ParametresControles, PieceLue, RapportControles,
     RegleIdentifiantFiscal, ResultatControle, Tolerance, controler_facture, controler_releve,
 };
-pub use doublon::{CleLogique, ForceDoublon, doublon_logique, normaliser_nom, normaliser_numero};
+pub use doublon::{
+    CleLogique, EmetteurLu, ForceDoublon, doublon_logique, normaliser_nom, normaliser_numero,
+};
 pub use ecriture::{
     EcritureBrouillon, EcritureEquilibree, ErreurEcriture, IdTiers, Justification, Ligne,
     MontantDevise, ReferencePiece, Refus, Sens, VersionParametres,
