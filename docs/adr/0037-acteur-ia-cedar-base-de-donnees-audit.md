@@ -74,6 +74,13 @@ La spec §20, amendée (#316), couvre les droits du client (pièces, suivi, indi
 - **Confiance** : stockée en un niveau (`faible`, `moyen`, `eleve`) et un tableau de codes de raisons ; `alertes` aussi en codes. La base borne la forme (code stable, 20 au plus) ; la liste fermée vit dans le code (PR 9).
 - **Rôles** : `sigma_ia` est créé sans connexion possible si `SIGMA_MDP_IA` est absent ; l'IA reste inactive. `InviterClient` et `AffecterClient` rejoignent les actions à ré-authentification (changement de droits, `crates/api/CLAUDE.md`).
 
+## Amendement de la PR 5b (2026-12-14) : audit v2 et vérificateur
+- **Version = fonction de l'acteur.** Une entrée est au format v2 si et seulement si son acteur est l'agent IA ; les entrées d'un utilisateur ou du système restent au format v1, octet pour octet. Un acteur `systeme` ou utilisateur sous le marqueur `audit v2`, ou un acteur IA sous `audit v1`, est refusé : un seul texte par entrée (F7.3). La ligne `tache=` suit `acteur=` ; `role=`, `session=` et `reauthentification=` sont absents.
+- **Export** : l'en-tête est `export-audit v2` si et seulement si une entrée est au format v2 (refusé dans les deux sens sinon). L'écrivain choisit seul et tient le corps en mémoire jusqu'à la fin de l'export (l'export était déjà construit en mémoire par `api`, limite L2 acceptée). L'annexe des acteurs cite aussi l'utilisateur technique de l'IA, avec son libellé constant (`lire_noms_membres` le résout même sans appartenance).
+- **Vérificateur** : `sigma-verifier` reconnaît un export d'audit au préfixe `sigma-books export-audit v`, lit v1 et v2, et refuse une version inconnue avec un message qui demande de mettre l'outil à jour. Un vérificateur antérieur échoue sur l'en-tête v2 (export illisible, code 1).
+- **Vecteurs** : `tests/vecteurs/audit-v2/` (entrée IA, export mixte v1 et v2 de cinq entrées), produits par `generer-audit-v2.py` (Python, `hashlib`), recalcul de la genèse identique à celle du vecteur v1 ; semences de fuzzing ajoutées.
+- **Écriture** : `inscrire_traces_ia` (`api/src/serveur/audit.rs`) inscrit une action de l'IA sous `sigma_ia`, sur un dossier seulement. Aucun pipeline ne l'appelle encore ; le vérificateur est livré avant toute écriture.
+
 ## Alternatives écartées
 - **L'IA sous le rôle applicatif** avec seule la discipline du code : un seul niveau ; une erreur écrirait dans l'écriture validée.
 - **Droit d'écrire les données dérivées par le rôle applicatif sur ordre du pipeline** : possible (C18, lecture stricte), mais le pipeline ne serait plus confiné par la base ; retenue seulement si le mainteneur refuse la lecture de C18.

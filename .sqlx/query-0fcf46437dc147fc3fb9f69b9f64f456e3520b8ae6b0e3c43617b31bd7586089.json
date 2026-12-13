@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT u.id, u.nom FROM utilisateur u WHERE u.id = ANY($2) AND EXISTS ( SELECT 1 FROM appartenance a WHERE a.cabinet_id = $1 AND a.utilisateur_id = u.id) ORDER BY u.id",
+  "query": "SELECT u.id, u.nom FROM utilisateur u WHERE u.id = ANY($2) AND (u.technique IS NOT NULL OR EXISTS ( SELECT 1 FROM appartenance a WHERE a.cabinet_id = $1 AND a.utilisateur_id = u.id)) ORDER BY u.id",
   "describe": {
     "columns": [
       {
@@ -37,5 +37,5 @@
       false
     ]
   },
-  "hash": "e766c9f7739dccba6cc43f46627fca5547e468fda7b9bd34602fecc395ffc2e5"
+  "hash": "0fcf46437dc147fc3fb9f69b9f64f456e3520b8ae6b0e3c43617b31bd7586089"
 }

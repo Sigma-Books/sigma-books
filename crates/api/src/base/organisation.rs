@@ -782,7 +782,8 @@ pub async fn affecter_utilisateur_du_contexte(
 
 /// Noms des utilisateurs donnés qui sont membres du cabinet du contexte (actifs ou suspendus),
 /// pour résoudre l'acteur d'une entrée d'audit à l'affichage et dans l'annexe d'un export
-/// (ADR 0014). Un utilisateur qui n'est plus membre est absent.
+/// (ADR 0014). Un utilisateur qui n'est plus membre est absent ; un utilisateur technique (ADR 0037, libellé
+/// constant, aucune donnée de personne) est toujours résolu.
 ///
 /// # Errors
 /// Erreur de PostgreSQL.
@@ -794,8 +795,8 @@ pub async fn lire_noms_membres(
     let ids: Vec<uuid::Uuid> = utilisateurs.iter().map(|u| u.uuid()).collect();
     let lignes = sqlx::query!(
         "SELECT u.id, u.nom FROM utilisateur u \
-         WHERE u.id = ANY($2) AND EXISTS ( \
-             SELECT 1 FROM appartenance a WHERE a.cabinet_id = $1 AND a.utilisateur_id = u.id) \
+         WHERE u.id = ANY($2) AND (u.technique IS NOT NULL OR EXISTS ( \
+             SELECT 1 FROM appartenance a WHERE a.cabinet_id = $1 AND a.utilisateur_id = u.id)) \
          ORDER BY u.id",
         cabinet,
         &ids,
