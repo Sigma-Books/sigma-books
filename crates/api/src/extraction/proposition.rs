@@ -129,6 +129,23 @@ fn parametres_montant(r: &ReglagesImputation) -> ParametresMontant {
         .unwrap_or(ParametresMontant::DE_DEPART)
 }
 
+/// Issue d'une requête d'imputation refusée avant tout envoi : un code de repli manuel, ou une
+/// erreur interne.
+///
+/// - un champ du document (libellé, nom du tiers) qui fausserait la structure du bloc, ou une
+///   délimitation refusée : `contexte_invalide`, la pièce se traite à la main ;
+/// - aucune ligne : `donnees_incompletes` ;
+/// - bornes, exemples ou type : une erreur de configuration ou de programmation, **pas** un repli
+///   manuel trompeur ni un plafond de coût : l'erreur remonte, la tâche est rejouée puis abandonnée
+///   par la règle du pipeline.
+fn repli_de_requete(e: ErreurRequete) -> Result<&'static str, ErreurBase> {
+    match e {
+        ErreurRequete::ChampInvalide | ErreurRequete::Delimitation(_) => Ok("contexte_invalide"),
+        ErreurRequete::SansLigne => Ok("donnees_incompletes"),
+        _ => Err(ErreurBase::Donnee("requête d'imputation invalide")),
+    }
+}
+
 impl<F: FournisseurModele + 'static> Pipeline<F> {
     /// Étape `proposition`. Voir le module.
     pub(super) async fn proposer(
@@ -582,15 +599,12 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             Ok(r) => r,
             // Un champ du document (libellé, nom du tiers) qui fausserait la structure du bloc :
             // refusé, la pièce se traite à la main.
-            Err(ErreurRequete::ChampInvalide | ErreurRequete::Delimitation(_)) => {
-                return Ok(Err(Sortie2::Manuelle("contexte_invalide")));
+            Err(e) => {
+                return match repli_de_requete(e) {
+                    Ok(code) => Ok(Err(Sortie2::Manuelle(code))),
+                    Err(erreur) => Err(erreur),
+                };
             }
-            Err(ErreurRequete::SansLigne) => {
-                return Ok(Err(Sortie2::Manuelle("donnees_incompletes")));
-            }
-            // Bornes, exemples ou type : une erreur de configuration ou de programmation, pas un
-            // plafond de coût ; l'étape est rejouée puis abandonnée (jamais mal étiquetée).
-            Err(_) => return Err(ErreurBase::Donnee("requête d'imputation invalide")),
         };
         let tentative = prep.l.courant.tentative;
         let (octets, fournisseur, modele) = match self
@@ -732,5 +746,36 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             manuelle: false,
             audit,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn une_requete_refusee_se_replie_ou_remonte_sans_repli_trompeur() {
+        assert_eq!(
+            repli_de_requete(ErreurRequete::ChampInvalide).ok(),
+            Some("contexte_invalide")
+        );
+        assert_eq!(
+            repli_de_requete(ErreurRequete::SansLigne).ok(),
+            Some("donnees_incompletes")
+        );
+        // Une erreur interne n'est jamais rangée en traitement manuel ni en plafond de coût.
+        for e in [
+            ErreurRequete::BornesInvalides,
+            ErreurRequete::TropDExemples,
+            ErreurRequete::TypeNonSupporte,
+            ErreurRequete::NombreDePages,
+            ErreurRequete::ImageInvalide,
+        ] {
+            assert!(repli_de_requete(e).is_err(), "{e}");
+        }
+        // Chaque code de repli émis est dans la liste fermée du pipeline.
+        for code in ["contexte_invalide", "donnees_incompletes"] {
+            assert!(crate::base::traitement::CODES_MANUELS_PIPELINE.contains(&code));
+        }
     }
 }

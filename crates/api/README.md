@@ -101,7 +101,7 @@ Sous-plages de la voie L4 (réservées par la PR 2 du lot, après vérification 
 | `0650`–`0659` | Relevés extraits, avis de virement, `proposition_rapprochement` (PR 12a : `0650`–`0654` ; PR 12b : `0655`–`0659`) |
 | `0660`–`0679` | Portail : accès client aux dossiers, `demande_client`, `reponse_client`, clés d'idempotence, indicateurs (PR 13a : `0660`–`0669` ; PR 13b : `0670`–`0679`). PR 13a : `0660` compte de portail (`utilisateur.portail`, rôle `client` admis, un client n'est ni membre ni affecté par `acces_dossier`, drapeau recopié dans `session.portail`), `0661` `acces_client` (affectation du client à un dossier), `0662` `depot_portail` (registre idempotent, ajout seul) et `suivi_piece_portail` (acceptée, refusée avec motif destiné au client), `0663` bornes du rôle `sigma_portail` (déclencheurs), `0664` droits de `sigma_portail`. Durcissement de la relecture (migrations nouvelles, `0660`–`0664` étant fusionnées : jamais modifiées) : `0665` contrôle d'appartenance du compte de portail après l'insertion (compte illisible refusé), `0666` `acces_client` en action du cabinet (dossier du contexte facultatif) et retrait définitif, `0667` liens figés de `depot_portail` (client, pièce du déposant de source `portail`), `0668` suivi fidèle à l'état réel de la pièce |
 | `0680`–`0689` | Dépôt par courriel : `adresse_depot`, `courriel_recu` (PR 14) |
-| `0690`–`0699` | Alertes de L4 (nouveaux sujets de `tache`), correctifs (`0690` : libération de la quarantaine, PR 4c ; `0691` : droits de `sigma_ia` sur `traitement_piece`, `analyse_piece`, `derive_piece`, PR 5 ; `0692` : sujet `piece_en_quarantaine` de `tache`, PR 9) |
+| `0690`–`0699` | Alertes de L4 (nouveaux sujets de `tache`), correctifs (`0690` : libération de la quarantaine, PR 4c ; `0691` : droits de `sigma_ia` sur `traitement_piece`, `analyse_piece`, `derive_piece`, PR 5 ; `0692` : sujet `piece_en_quarantaine` de `tache`, PR 9 ; `0693` : `INSERT` de `parametre_ia_dossier` limité aux colonnes de `0610`, suivi de la PR 9) |
 
 Une migration fusionnée n'est **jamais modifiée** : colonne ajoutée, droit élargi ou contrainte nouvelle = **nouvelle** migration (comme `0451` pour `0400`), dans la sous-plage de la voie. Les tables dont dépend la voie (`tiers` en `0200`, `brouillon_ligne` en `0202`, `ecriture_validee` en `0203`, pièces en `0300`) appartiennent à des plages **inférieures déjà fusionnées** : aucune exception de numérotation n'est nécessaire.
 
@@ -1037,7 +1037,7 @@ Module `api::extraction` (boucle supervisée, étapes, contrôles, configuration
 pièce reste `analysee`).
 
 - **Flux** : `analysee` → tâche `classification` (planifiée par le superviseur dans la transaction de
-  l'état) → `classee` → tâche `extraction` → `extraite` → tâche `proposition` → `manuelle`.
+  l'état) → `classee` → tâche `extraction` → `extraite` → tâche `proposition` → `proposee` (brouillon) ou `manuelle`.
   Chaque étape : lecture sous `sigma_ia` (Cedar), lecture des pages hors transaction (empreinte
   recalculée), appel gardé, validation de la sortie (**non fiable**), écriture en une transaction
   (Cedar, verrou, états, audit v2), puis planification de la suite.
@@ -1047,8 +1047,11 @@ pièce reste `analysee`).
   Les pièces déjà `analysee` à l'activation du pipeline ne sont pas rattrapées (ADR 0039).
 - **Repli** : tout échec mène à `manuelle` avec un code stable (`CODES_MANUELS_PIPELINE`) ; une
   panne d'infrastructure rejoue la tâche (délai doublé) puis range la pièce.
-- **Règle 6** : aucun brouillon, aucune écriture validée ; l'étape `proposition` n'est qu'un contrôle
-  d'idempotence suivi de `imputation_absente` (l'imputation est la PR 9).
+- **Règle 6** : l'étape `proposition` n'écrit qu'un **brouillon** d'origine `ia` (jamais d'écriture
+  validée, de lettrage ni de pointage) : imputation (règle, historique du tiers, modèle sur
+  candidats), écriture construite par `compta-core`, confiance calculée par le code, repli manuel
+  sans brouillon (`tiers_inconnu`, `compte_a_creer`, `contexte_invalide`, etc.). Voir l'ADR 0039
+  (amendement de la PR 9).
 - **Routes** : `POST …/pieces/{piece}/retraitement` (nouvelle tentative motivée) et
   `GET …/pieces/{piece}/traitement` (historique des états).
 - **Tests** : `tests/extraction.rs` (PostgreSQL, fournisseur fictif : flux complet SN et ZZ, refus de
