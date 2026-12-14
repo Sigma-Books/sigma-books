@@ -82,6 +82,7 @@ struct FichierCatalogue {
     instance: Vec<Instance>,
     dossier_facultatif: Vec<Entree>,
     propre_au_client: Vec<Entree>,
+    propre_au_depot: Vec<Entree>,
     lecture_membre: Vec<Entree>,
     irreversible: Vec<Irreversible>,
     brouillard: Vec<Entree>,
@@ -106,6 +107,11 @@ impl FichierCatalogue {
                     .map(|e| ("propre_au_client", &e.nom)),
             )
             .chain(
+                self.propre_au_depot
+                    .iter()
+                    .map(|e| ("propre_au_depot", &e.nom)),
+            )
+            .chain(
                 self.security_definer
                     .iter()
                     .chain(&self.dossier_facultatif)
@@ -118,6 +124,7 @@ impl FichierCatalogue {
     fn etendre(&mut self, autre: Self) {
         self.ajout_seul.extend(autre.ajout_seul);
         self.propre_au_client.extend(autre.propre_au_client);
+        self.propre_au_depot.extend(autre.propre_au_depot);
         self.security_definer.extend(autre.security_definer);
         self.instance.extend(autre.instance);
         self.dossier_facultatif.extend(autre.dossier_facultatif);
@@ -217,7 +224,7 @@ struct PolitiqueSansContexte {
 }
 
 /// Droits de `sigma_ia` sur une table (ADR 0037 point 2, règle absolue 6) : le test compare cette
-/// liste aux droits réels, dans les deux sens. `update_colonnes` : `UPDATE` colonne par colonne.
+/// liste aux droits réels, dans les deux sens. `update_colonnes`, `select_colonnes` : `UPDATE`, `SELECT` colonne par colonne.
 /// `a_venir` : table qu'une PR ultérieure du lot crée (nom de la PR) ; absente du schéma, elle
 /// n'est pas exigée, présente, ses droits sont comparés comme les autres.
 #[derive(Deserialize)]
@@ -230,6 +237,9 @@ struct DroitIa {
     insert: bool,
     #[serde(default)]
     update_colonnes: Vec<String>,
+    /// `SELECT` colonne par colonne (aucun droit sur la table entière).
+    #[serde(default)]
+    select_colonnes: Vec<String>,
     a_venir: Option<String>,
     justification: String,
 }
@@ -242,6 +252,7 @@ struct Regles {
     instances_avec_rls: Vec<String>,
     dossier_facultatif: Vec<String>,
     propre_au_client: Vec<String>,
+    propre_au_depot: Vec<String>,
     lecture_membre: Vec<String>,
     ajout_seul: Vec<String>,
     security_definer: Vec<String>,
@@ -288,6 +299,11 @@ fn lire_droits(
         if d.insert {
             droits.insert("INSERT".to_owned());
         }
+        if !d.select_colonnes.is_empty() {
+            let mut colonnes = d.select_colonnes.clone();
+            colonnes.sort();
+            droits.insert(format!("SELECT({})", colonnes.join(",")));
+        }
         if !d.update_colonnes.is_empty() {
             let mut colonnes = d.update_colonnes.clone();
             colonnes.sort();
@@ -311,6 +327,11 @@ fn regles() -> Regles {
             f.propre_au_client
                 .iter()
                 .map(|e| ("propre_au_client", &e.nom, &e.justification)),
+        )
+        .chain(
+            f.propre_au_depot
+                .iter()
+                .map(|e| ("propre_au_depot", &e.nom, &e.justification)),
         )
         .chain(
             f.security_definer
@@ -392,6 +413,7 @@ fn regles() -> Regles {
             .collect(),
         dossier_facultatif: noms_de(&f.dossier_facultatif),
         propre_au_client: noms_de(&f.propre_au_client),
+        propre_au_depot: noms_de(&f.propre_au_depot),
         lecture_membre: noms_de(&f.lecture_membre),
         ajout_seul: noms_de(&f.ajout_seul),
         security_definer: noms_de(&f.security_definer),
@@ -722,15 +744,27 @@ fn formes_admises(table: &str, dossier_id: bool, regles: &Regles) -> Vec<String>
     bornees_a_soi(table, formes, regles)
 }
 
-/// Tables de la liste `propre_au_client` : le rôle du portail ne lit que ses propres lignes. Les
-/// formes admises sont celles de la table, **et** `(CURRENT_USER <> 'sigma_portail' OR
-/// utilisateur_id = sigma.utilisateur)` (aucune autre borne de rôle n'est admise).
+/// Tables des listes `propre_au_client` et `propre_au_depot` : le rôle du portail ne lit que ses
+/// propres lignes. Les formes admises sont celles de la table, **et** :
+/// - `propre_au_client` : `(CURRENT_USER <> 'sigma_portail' OR utilisateur_id = sigma.utilisateur)` ;
+/// - `propre_au_depot` (la ligne ne porte pas le déposant) : `(CURRENT_USER <> 'sigma_portail' OR
+///   EXISTS (dépôt du même cabinet, dossier et pièce par l'utilisateur du contexte))`.
+///
+/// Aucune autre borne de rôle n'est admise.
 fn bornees_a_soi(table: &str, formes: Vec<String>, regles: &Regles) -> Vec<String> {
-    if !regles.propre_au_client.iter().any(|t| t == table) {
-        return formes;
-    }
     let soi = egalite_contexte("utilisateur_id", "utilisateur");
-    let borne = format!("((CURRENT_USER <> 'sigma_portail'::name) OR {soi})");
+    let borne = if regles.propre_au_client.iter().any(|t| t == table) {
+        format!("((CURRENT_USER <> 'sigma_portail'::name) OR {soi})")
+    } else if regles.propre_au_depot.iter().any(|t| t == table) {
+        let depot = egalite_contexte("d.utilisateur_id", "utilisateur");
+        format!(
+            "((CURRENT_USER <> 'sigma_portail'::name) OR (EXISTS ( SELECT 1 FROM depot_portail d \
+             WHERE ((d.cabinet_id = {table}.cabinet_id) AND (d.dossier_id = {table}.dossier_id) \
+             AND (d.piece_id = {table}.piece_id) AND {depot}))))"
+        )
+    } else {
+        return formes;
+    };
     // PostgreSQL aplatit la conjonction : `(a AND b AND borne)`.
     formes
         .into_iter()
@@ -850,7 +884,9 @@ async fn ecarts_politiques(connexion: &mut PgConnection, regles: &Regles) -> Vec
                     ));
                 }
             } else if let Some(admises) = formes.get(&(schema.clone(), table.clone()))
-                && !admises.iter().any(|f| f == expression)
+                && !admises
+                    .iter()
+                    .any(|f| compacter(f) == compacter(expression))
                 && !(commande == "r"
                     && dans(&regles.lecture_membre, &schema, &table)
                     && compacter(expression) == forme_lecture_membre(&table))

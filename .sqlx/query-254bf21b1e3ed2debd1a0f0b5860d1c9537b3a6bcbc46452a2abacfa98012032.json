@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO depot_portail_decompte (cabinet_id, dossier_id, piece_id, deposee_le) VALUES ($1, $2, $3, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "254bf21b1e3ed2debd1a0f0b5860d1c9537b3a6bcbc46452a2abacfa98012032"
+}

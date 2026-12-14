@@ -5,7 +5,7 @@
 # sien. Le test les lit tous et refuse une table (ou fonction) déclarée deux fois, même dans deux
 # fichiers. Chaque entrée est justifiée ; toute modification passe par la revue de l'équipe core.
 # Listes possibles : `security_definer`, `ajout_seul`, `instance`, `lecture_membre`,
-# `dossier_facultatif`, `propre_au_client` ; une liste absente d'un fichier y est vide.
+# `dossier_facultatif`, `propre_au_client`, `propre_au_depot` ; une liste absente d'un fichier y est vide.
 #
 # Aucune exception pour les tables du référentiel (`dossier_referentiel`, `compte`, `journal`,
 # `exercice`, `periode`, `tiers`) : toutes sont des tables de dossier à la règle commune (RLS

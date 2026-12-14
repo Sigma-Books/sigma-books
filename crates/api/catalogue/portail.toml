@@ -26,6 +26,26 @@ justification = """
 Même borne pour l'appartenance : le rôle du portail ne lit que la sienne (les autres clients et les \
 membres du cabinet restent invisibles) ; la politique de `0001` ne bornait que le cabinet."""
 
+[[propre_au_client]]
+nom = "depot_portail"
+justification = """
+Le client ne lit que ses propres dépôts (spec §20 : « SES pièces envoyées ») : `utilisateur_id = \
+sigma.utilisateur` pour `sigma_portail`, `0670`. Le cabinet n'a que quatre colonnes d'identifiants \
+(sous-requête des politiques de `suivi_piece_portail` et `traitement_piece`)."""
+
+[[propre_au_depot]]
+nom = "suivi_piece_portail"
+justification = """
+Le suivi ne porte pas le déposant : le client ne lit que le suivi des pièces de **ses** dépôts (ligne \
+de `depot_portail` de son utilisateur, même cabinet, dossier et pièce), `0670`. Un autre client du \
+même dossier ne voit ni les dépôts ni le suivi du premier."""
+
+[[propre_au_depot]]
+nom = "traitement_piece"
+justification = """
+Même borne pour les états de traitement : le client ne lit que ceux de **ses** pièces (le dépôt écrit \
+sa ligne de registre avant la première ligne de traitement), `0670`."""
+
 [[dossier_facultatif]]
 nom = "acces_client"
 justification = """
@@ -41,6 +61,13 @@ justification = """
 Registre des pièces déposées par un client (clé d'idempotence, empreinte, métadonnées) : INSERT et \
 SELECT seuls pour le rôle du portail, aucun droit pour le rôle applicatif. Une ligne n'est jamais \
 modifiée ni supprimée : la clé d'une pièce déposée ne sert plus pour une autre (menace F1.27)."""
+
+[[ajout_seul]]
+nom = "depot_portail_decompte"
+justification = """
+Décompte sans identité des dépôts d'un dossier (cabinet, dossier, pièce, instant) : le plafond du \
+dossier (tous clients) ne peut plus se lire dans `depot_portail`, que le client ne lit que pour ses \
+propres dépôts (`0670`). INSERT et SELECT seuls pour le rôle du portail ; jamais modifié ni supprimé."""
 
 [[ajout_seul]]
 nom = "suivi_piece_portail"
@@ -91,14 +118,22 @@ nom = "depot_portail"
 select = true
 insert = true
 justification = """
-Dépôt idempotent du client et lecture de ses seuls dépôts (filtre par client dans chaque requête) ; \
-ajout seul."""
+Dépôt idempotent du client et lecture de ses seuls dépôts (filtre par client dans chaque requête et \
+politique `0670` : un autre client du même dossier n'en voit aucun) ; ajout seul."""
+
+[[droit_portail]]
+nom = "depot_portail_decompte"
+select = true
+insert = true
+justification = """
+Plafond du dossier (tous clients) : nombre de pièces déposées depuis un instant, sans identité du \
+déposant ; ajout seul, à chaque dépôt."""
 
 [[droit_portail]]
 nom = "suivi_piece_portail"
 select = true
 justification = """
-Sort de ses pièces : le client lit « en cours, acceptée, refusée » et le motif qui lui est destiné, \
+Sort de ses pièces (`0670` : celles de ses propres dépôts seulement) : le client lit « en cours, acceptée, refusée » et le motif qui lui est destiné, \
 jamais le lien vers une écriture ni le motif interne de l'écart."""
 
 [[droit_portail]]
@@ -114,11 +149,10 @@ select = true
 insert = true
 justification = """
 Première ligne `recue` de la pièce déposée (ADR 0039 point 1), par déclencheur seule admise pour ce \
-rôle. SELECT exigé et NON resserrable : le déclencheur de transition de `0607` relit la dernière \
-ligne de la pièce par `SELECT *` sous les droits de l'appelant (pas de `SECURITY DEFINER`), donc \
-toutes les colonnes et lignes du dossier du contexte (RLS cabinet et dossier) restent lisibles ; \
-états et codes seulement, jamais un contenu : résidu accepté, noté dans l'ADR 0042 (amendement de \
-la PR 13a)."""
+rôle. SELECT exigé par le déclencheur de transition de `0607`, qui relit la dernière ligne de la \
+pièce par `SELECT *` sous les droits de l'appelant (pas de `SECURITY DEFINER`) : droit sur toutes les \
+colonnes, donc pas de GRANT par colonnes ; mais la politique (`0670`) ne laisse voir au client que les \
+lignes de **ses** pièces (états et codes, jamais un contenu)."""
 
 [[droit_portail]]
 nom = "tache"

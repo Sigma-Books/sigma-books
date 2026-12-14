@@ -167,6 +167,14 @@ justification = """
 Contributeur du brouillon : l'IA y inscrit son utilisateur technique, sans quoi la séparation des tâches (ADR 0028) ne la verrait pas. INSERT seul."""
 
 [[droit_ia]]
+nom = "depot_portail"
+select_colonnes = ["cabinet_id", "dossier_id", "piece_id", "utilisateur_id"]
+justification = """
+Quatre colonnes d'identifiants seulement (jamais la clé d'idempotence ni l'empreinte) : la politique de \
+`traitement_piece` (`0670`) lit ce registre pour borner le rôle du portail à ses propres dépôts, et une \
+sous-requête de politique se lit sous les droits de l'appelant. Aucune écriture."""
+
+[[droit_ia]]
 nom = "traitement_piece"
 select = true
 insert = true

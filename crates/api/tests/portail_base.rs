@@ -10,6 +10,8 @@
 
 mod commun;
 
+use std::collections::BTreeSet;
+
 use api::base::IdUtilisateur;
 use commun::{
     CabinetTest, ROLE_PORTAIL, ajouter_membre, code_sql, creer_cabinet, creer_utilisateur, env,
@@ -380,7 +382,8 @@ async fn le_registre_de_depot_est_lie_a_un_client_et_a_sa_propre_piece() {
         .bind(&empreinte)
         .execute(&mut *tx)
         .await;
-    refus(r, "dépôt au nom d'un autre client", &["23503"]);
+    // Barrière de la politique (`0670` : `utilisateur_id` = utilisateur du contexte), puis clé étrangère.
+    refus(r, "dépôt au nom d'un autre client", &["23503", "42501"]);
     drop(tx);
     // Une pièce du cabinet (source autre que `portail`) ne s'inscrit pas au registre.
     let du_cabinet = commun::pieces::doter(&e.admin, c.cabinet, c.dossier, c.administrateur).await;
@@ -625,7 +628,7 @@ async fn le_role_du_portail_ne_planifie_et_ne_traite_que_ses_propres_pieces() {
         let (cab, dos) = (c.cabinet.uuid(), c.dossier.uuid());
         async move {
             let mut tx = pool.begin().await.unwrap();
-            contexte(&mut tx, Some(cab), Some(dos), None).await;
+            contexte(&mut tx, Some(cab), Some(dos), Some(client.uuid())).await;
             sqlx::query(
                 "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, objet, etat, \
                  cree_le, prochaine_tentative) \
@@ -664,7 +667,7 @@ async fn le_role_du_portail_ne_planifie_et_ne_traite_que_ses_propres_pieces() {
         let (cab, dos) = (c.cabinet.uuid(), c.dossier.uuid());
         async move {
             let mut tx = pool.begin().await.unwrap();
-            contexte(&mut tx, Some(cab), Some(dos), None).await;
+            contexte(&mut tx, Some(cab), Some(dos), Some(client.uuid())).await;
             sqlx::query(
                 "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, \
                  etat, cree_le) VALUES ($1, $2, $3, $4, 1, $5, now())",
@@ -687,7 +690,7 @@ async fn le_role_du_portail_ne_planifie_et_ne_traite_que_ses_propres_pieces() {
     refus(
         ligne(du_cabinet, "recue", 1).await,
         "réception d'une pièce du cabinet",
-        CHECK,
+        &["23514", "P0001", "42501"],
     );
     ligne(piece, "recue", 1).await.unwrap();
 }
@@ -756,4 +759,143 @@ async fn le_role_du_portail_ne_lit_que_ses_propres_affectations_et_appartenances
         .unwrap();
     assert!(vus.iter().any(|(u,)| *u == c2.uuid()), "{vus:?}");
     assert_eq!(vus.len(), 3);
+}
+
+/// Pièces lues (`SELECT piece_id FROM <table>`) dans le dossier de `c`, sous `pool`, pour
+/// l'utilisateur `user`.
+async fn pieces_lues(pool: &PgPool, table: &str, c: &CabinetTest, user: Uuid) -> BTreeSet<Uuid> {
+    let mut tx = pool.begin().await.unwrap();
+    contexte(
+        &mut tx,
+        Some(c.cabinet.uuid()),
+        Some(c.dossier.uuid()),
+        Some(user),
+    )
+    .await;
+    sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!("SELECT piece_id FROM {table}")))
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
+#[tokio::test]
+async fn deux_clients_d_un_meme_dossier_ne_lisent_ni_depots_ni_suivi_ni_traitement_l_un_de_l_autre()
+{
+    let e = env().await;
+    let c = creer_cabinet(&e.admin, "Cabinet A").await;
+    let c1 = client_de(&e.admin, &c).await;
+    let c2 = client_de(&e.admin, &c).await;
+    let p1 = depot_sous_portail(&c, c1).await;
+    let p2 = depot_sous_portail(&c, c2).await;
+    let portail = pool_sous_role(ROLE_PORTAIL).await;
+    // Première ligne de traitement de chaque pièce, par son client ; jamais pour la pièce de l'autre.
+    let recue = |user: Uuid, piece: Uuid| {
+        let pool = portail.clone();
+        let (cab, dos) = (c.cabinet.uuid(), c.dossier.uuid());
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            contexte(&mut tx, Some(cab), Some(dos), Some(user)).await;
+            let r = sqlx::query(
+                "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, \
+                 etat, cree_le) VALUES ($1, $2, $3, 1, 1, 'recue', now())",
+            )
+            .bind(cab)
+            .bind(dos)
+            .bind(piece)
+            .execute(&mut *tx)
+            .await;
+            if r.is_ok() {
+                tx.commit().await.unwrap();
+            }
+            r
+        }
+    };
+    refus(
+        recue(c1.uuid(), p2).await,
+        "traitement de la pièce d'un autre client",
+        &["23514", "P0001", "42501"],
+    );
+    recue(c1.uuid(), p1).await.unwrap();
+    recue(c2.uuid(), p2).await.unwrap();
+    // Un suivi par pièce (refusées par le cabinet), écrit par le rôle applicatif.
+    for piece in [p1, p2] {
+        let mut tx = e.application.begin().await.unwrap();
+        contexte(
+            &mut tx,
+            Some(c.cabinet.uuid()),
+            Some(c.dossier.uuid()),
+            None,
+        )
+        .await;
+        sqlx::query(
+            "UPDATE piece SET ecartee_le = now(), ecartee_par = $3, motif_ecart = 'x' \
+             WHERE cabinet_id = $1 AND id = $2",
+        )
+        .bind(c.cabinet.uuid())
+        .bind(piece)
+        .bind(c.administrateur.uuid())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO suivi_piece_portail (cabinet_id, dossier_id, piece_id, statut, \
+             motif_code, cree_le) VALUES ($1, $2, $3, 'refusee', 'autre', now())",
+        )
+        .bind(c.cabinet.uuid())
+        .bind(c.dossier.uuid())
+        .bind(piece)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    for table in ["depot_portail", "suivi_piece_portail", "traitement_piece"] {
+        assert_eq!(
+            pieces_lues(&portail, table, &c, c1.uuid()).await,
+            BTreeSet::from([p1]),
+            "{table} : le client 1 ne lit que ses pièces"
+        );
+        assert_eq!(
+            pieces_lues(&portail, table, &c, c2.uuid()).await,
+            BTreeSet::from([p2]),
+            "{table} : le client 2 ne lit que ses pièces"
+        );
+        // Sans utilisateur en contexte : rien.
+        let mut tx = portail.begin().await.unwrap();
+        contexte(
+            &mut tx,
+            Some(c.cabinet.uuid()),
+            Some(c.dossier.uuid()),
+            None,
+        )
+        .await;
+        let n: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(n, 0, "{table} sans utilisateur en contexte");
+    }
+    // Le cabinet voit tout (suivi, traitement) et, du registre, les seuls identifiants.
+    for table in ["depot_portail", "suivi_piece_portail", "traitement_piece"] {
+        assert_eq!(
+            pieces_lues(&e.application, table, &c, c.administrateur.uuid()).await,
+            BTreeSet::from([p1, p2]),
+            "{table} : le cabinet voit les deux"
+        );
+    }
+    let mut tx = e.application.begin().await.unwrap();
+    contexte(
+        &mut tx,
+        Some(c.cabinet.uuid()),
+        Some(c.dossier.uuid()),
+        None,
+    )
+    .await;
+    let r = sqlx::query("SELECT cle, empreinte FROM depot_portail")
+        .execute(&mut *tx)
+        .await;
+    refus(r, "clé d'idempotence lue par le cabinet", &["42501"]);
 }

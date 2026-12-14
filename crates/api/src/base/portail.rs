@@ -34,6 +34,7 @@ const LECTURES_PORTAIL: &[&str] = &[
     "acces\\_client",
     "parametres\\_fiscaux\\_dossier",
     "depot\\_portail",
+    "depot\\_portail\\_decompte",
     "suivi\\_piece\\_portail",
     "traitement\\_piece",
     "audit\\_tete\\_dossier",
@@ -44,6 +45,7 @@ const LECTURES_PORTAIL: &[&str] = &[
 const ECRITURES_PORTAIL: &[&str] = &[
     "piece",
     "depot\\_portail",
+    "depot\\_portail\\_decompte",
     "traitement\\_piece",
     "tache",
     "audit\\_dossier",
@@ -472,7 +474,9 @@ pub async fn compter_depots(
         r#"
         SELECT count(*) FILTER (WHERE utilisateur_id = $3 AND deposee_le >= $4) AS "heure!",
                count(*) FILTER (WHERE utilisateur_id = $3 AND deposee_le >= $5) AS "jour!",
-               count(*) FILTER (WHERE deposee_le >= $5) AS "dossier!"
+               (SELECT count(*) FROM depot_portail_decompte x
+                 WHERE x.cabinet_id = $1 AND x.dossier_id = $2 AND x.deposee_le >= $5)
+                   AS "dossier!"
         FROM depot_portail
         WHERE cabinet_id = $1 AND dossier_id = $2
         "#,
@@ -514,6 +518,17 @@ pub async fn inserer_depot(
         depot.nom_origine,
         depot.deposee_le,
         depot.expire_le,
+    )
+    .execute(tx.connexion())
+    .await?;
+    // Décompte du dossier, sans identité (le rôle ne lit que ses propres dépôts, `0670`).
+    sqlx::query!(
+        "INSERT INTO depot_portail_decompte (cabinet_id, dossier_id, piece_id, deposee_le) \
+         VALUES ($1, $2, $3, $4)",
+        cabinet.uuid(),
+        dossier.uuid(),
+        depot.piece,
+        depot.deposee_le,
     )
     .execute(tx.connexion())
     .await?;

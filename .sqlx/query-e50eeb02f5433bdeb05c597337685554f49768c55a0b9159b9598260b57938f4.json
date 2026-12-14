@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT count(*) FILTER (WHERE utilisateur_id = $3 AND deposee_le >= $4) AS \"heure!\",\n               count(*) FILTER (WHERE utilisateur_id = $3 AND deposee_le >= $5) AS \"jour!\",\n               count(*) FILTER (WHERE deposee_le >= $5) AS \"dossier!\"\n        FROM depot_portail\n        WHERE cabinet_id = $1 AND dossier_id = $2\n        ",
+  "query": "\n        SELECT count(*) FILTER (WHERE utilisateur_id = $3 AND deposee_le >= $4) AS \"heure!\",\n               count(*) FILTER (WHERE utilisateur_id = $3 AND deposee_le >= $5) AS \"jour!\",\n               (SELECT count(*) FROM depot_portail_decompte x\n                 WHERE x.cabinet_id = $1 AND x.dossier_id = $2 AND x.deposee_le >= $5)\n                   AS \"dossier!\"\n        FROM depot_portail\n        WHERE cabinet_id = $1 AND dossier_id = $2\n        ",
   "describe": {
     "columns": [
       {
@@ -37,5 +37,5 @@
       null
     ]
   },
-  "hash": "62607b45d48a1c80a6525ae8baece669c75d20940a3061d5a39c4166025b27bc"
+  "hash": "e50eeb02f5433bdeb05c597337685554f49768c55a0b9159b9598260b57938f4"
 }
