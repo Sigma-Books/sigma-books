@@ -43,49 +43,13 @@ CREATE POLICY acces_client_tenant ON acces_client
     FOR ALL
     USING (
         cabinet_id = NULLIF(current_setting('sigma.cabinet', true), '')::uuid
-        AND (NULLIF(current_setting('sigma.dossier', true), '') IS NULL
-             OR dossier_id = NULLIF(current_setting('sigma.dossier', true), '')::uuid)
+        AND dossier_id = NULLIF(current_setting('sigma.dossier', true), '')::uuid
     )
     WITH CHECK (
         cabinet_id = NULLIF(current_setting('sigma.cabinet', true), '')::uuid
-        AND (NULLIF(current_setting('sigma.dossier', true), '') IS NULL
-             OR dossier_id = NULLIF(current_setting('sigma.dossier', true), '')::uuid)
+        AND dossier_id = NULLIF(current_setting('sigma.dossier', true), '')::uuid
     );
--- Sans dossier en contexte (action du cabinet : affecter, retirer, lister), tous les dossiers du
--- cabinet ; avec un dossier (requête du client), ce dossier seul : même forme que `acces_dossier`
--- (`0001`). L'affectation est une action du cabinet pour que l'alerte « droits modifiés » (tâche
--- du cabinet, sans dossier cible) s'écrive dans la même transaction.
 
 -- Le cabinet affecte (INSERT) et retire (UPDATE des seules colonnes de retrait) ; jamais DELETE.
 GRANT SELECT, INSERT ON acces_client TO sigma_application;
 GRANT UPDATE (retire_le, retire_par) ON acces_client TO sigma_application;
-
--- Le retrait est irréversible et unique : on ne rouvre pas une affectation retirée, on ne réécrit
--- ni la date ni l'auteur du retrait (historique). Une nouvelle affectation est une nouvelle ligne.
-CREATE FUNCTION acces_client_retrait_definitif() RETURNS trigger
-    LANGUAGE plpgsql
-    SET search_path = pg_catalog, pg_temp
-AS $$
-BEGIN
-    IF OLD.retire_le IS NOT NULL THEN
-        RAISE EXCEPTION 'affectation déjà retirée : l''historique ne se réécrit pas'
-            USING ERRCODE = 'check_violation';
-    END IF;
-    IF NEW.retire_le IS NULL THEN
-        RAISE EXCEPTION 'le retrait d''une affectation ne se défait pas'
-            USING ERRCODE = 'check_violation';
-    END IF;
-    IF (NEW.cabinet_id, NEW.dossier_id, NEW.id, NEW.utilisateur_id, NEW.role, NEW.cree_le,
-        NEW.cree_par)
-       IS DISTINCT FROM
-       (OLD.cabinet_id, OLD.dossier_id, OLD.id, OLD.utilisateur_id, OLD.role, OLD.cree_le,
-        OLD.cree_par) THEN
-        RAISE EXCEPTION 'affectation immuable hors retrait' USING ERRCODE = 'check_violation';
-    END IF;
-    RETURN NEW;
-END
-$$;
-REVOKE EXECUTE ON FUNCTION acces_client_retrait_definitif() FROM PUBLIC;
-CREATE TRIGGER acces_client_retrait_definitif
-    BEFORE UPDATE ON acces_client
-    FOR EACH ROW EXECUTE FUNCTION acces_client_retrait_definitif();

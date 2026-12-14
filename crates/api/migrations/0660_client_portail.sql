@@ -39,33 +39,12 @@ ALTER TABLE appartenance ADD CONSTRAINT appartenance_role_unique
     UNIQUE (cabinet_id, utilisateur_id, role);
 
 -- Une appartenance de rôle `client` n'existe que pour un compte de portail, et réciproquement ;
--- son rôle ne passe jamais de `client` à un autre, ni l'inverse. Fonctions ordinaires (droits et
--- RLS de l'appelant, sans `SECURITY DEFINER`), `EXECUTE` retiré à `PUBLIC`, chemin de recherche
--- fixé.
---
--- Le contrôle d'insertion est **après** l'insertion : la RLS de `utilisateur` (`0001`) ne rend un
--- compte visible que par son utilisateur de contexte ou par l'appartenance qui le lie au cabinet ;
--- un compte neuf est donc invisible **avant** son appartenance (`0001` : créé « puis visible une
--- fois membre »). Lue après l'insertion, la ligne d'appartenance le rend visible (même cabinet,
--- imposé par `WITH CHECK`), et `portail` est toujours lu : jamais NULL pour un parcours valide. Un
--- compte tout de même illisible est refusé (le refus est la valeur par défaut), dans les deux sens.
-CREATE FUNCTION appartenance_role_fige() RETURNS trigger
-    LANGUAGE plpgsql
-    SET search_path = pg_catalog, pg_temp
-AS $$
-BEGIN
-    IF (OLD.role = 'client') <> (NEW.role = 'client') THEN
-        RAISE EXCEPTION 'le rôle client ne se change pas (ni vers client, ni depuis client)'
-            USING ERRCODE = 'check_violation';
-    END IF;
-    RETURN NEW;
-END
-$$;
-REVOKE EXECUTE ON FUNCTION appartenance_role_fige() FROM PUBLIC;
-CREATE TRIGGER appartenance_role_fige
-    BEFORE UPDATE OF role ON appartenance
-    FOR EACH ROW EXECUTE FUNCTION appartenance_role_fige();
-
+-- son rôle ne passe jamais de `client` à un autre, ni l'inverse. Fonction ordinaire (droits et RLS
+-- de l'appelant, sans `SECURITY DEFINER`), `EXECUTE` retiré à `PUBLIC`, chemin de recherche fixé.
+-- Si le compte est invisible à l'appelant (contexte d'utilisateur absent), `portail` est NULL :
+-- une appartenance `client` est alors refusée (le refus est la valeur par défaut) ; l'autre sens
+-- ne l'est que pour un compte de portail **lu**, ce que posent toujours les parcours de `api`
+-- (`sigma.utilisateur`, `crate::base::liens`).
 CREATE FUNCTION appartenance_portail_coherente() RETURNS trigger
     LANGUAGE plpgsql
     SET search_path = pg_catalog, pg_temp
@@ -73,24 +52,26 @@ AS $$
 DECLARE
     de_portail boolean;
 BEGIN
-    SELECT u.portail INTO de_portail FROM public.utilisateur u WHERE u.id = NEW.utilisateur_id;
-    IF de_portail IS NULL THEN
-        RAISE EXCEPTION 'compte introuvable ou invisible : appartenance refusée'
+    IF TG_OP = 'UPDATE' AND (OLD.role = 'client') <> (NEW.role = 'client') THEN
+        RAISE EXCEPTION 'le rôle client ne se change pas (ni vers client, ni depuis client)'
             USING ERRCODE = 'check_violation';
     END IF;
-    IF NEW.role = 'client' AND NOT de_portail THEN
-        RAISE EXCEPTION 'un client est un compte de portail' USING ERRCODE = 'check_violation';
+    IF TG_OP = 'INSERT' THEN
+        SELECT u.portail INTO de_portail FROM public.utilisateur u WHERE u.id = NEW.utilisateur_id;
+        IF NEW.role = 'client' AND de_portail IS NOT TRUE THEN
+            RAISE EXCEPTION 'un client est un compte de portail' USING ERRCODE = 'check_violation';
+        END IF;
+        IF NEW.role <> 'client' AND de_portail IS TRUE THEN
+            RAISE EXCEPTION 'un compte de portail n''est jamais membre du cabinet'
+                USING ERRCODE = 'check_violation';
+        END IF;
     END IF;
-    IF NEW.role <> 'client' AND de_portail THEN
-        RAISE EXCEPTION 'un compte de portail n''est jamais membre du cabinet'
-            USING ERRCODE = 'check_violation';
-    END IF;
-    RETURN NULL;
+    RETURN NEW;
 END
 $$;
 REVOKE EXECUTE ON FUNCTION appartenance_portail_coherente() FROM PUBLIC;
 CREATE TRIGGER appartenance_portail_coherente
-    AFTER INSERT ON appartenance
+    BEFORE INSERT OR UPDATE OF role ON appartenance
     FOR EACH ROW EXECUTE FUNCTION appartenance_portail_coherente();
 
 -- Une affectation de cabinet (`acces_dossier`, qui sert aux politiques du cabinet) n'est jamais
