@@ -366,6 +366,9 @@ pub struct EntreesConfiance<'a> {
     pub coordonnees: ComparaisonCoordonnees,
     /// Alerte d'immobilisation calculée par le code ([`alerte_immobilisation`]).
     pub immobilisation: bool,
+    /// La pièce déclarée facture est lue comme un **avoir** parce que son total est négatif
+    /// (L4-40, plan L4 PR 8) : la déduction est tracée et le niveau n'est jamais « élevé ».
+    pub avoir_deduit_du_total: bool,
     /// Alertes du modèle (consultatives).
     pub alertes_modele: &'a [AlerteModele],
 }
@@ -417,6 +420,8 @@ pub enum Raison {
     EcartDeChange,
     /// Seuil d'immobilisation atteint.
     ImmobilisationProbable,
+    /// Pièce déclarée facture lue comme un avoir d'après un total négatif.
+    AvoirDeduitDuTotal,
     // --- raisons de « élevé » ---
     /// Règle validée appliquée.
     RegleValidee,
@@ -450,6 +455,7 @@ impl Raison {
             Self::DeviseEtrangere => "devise_etrangere",
             Self::EcartDeChange => "ecart_de_change",
             Self::ImmobilisationProbable => "immobilisation_probable",
+            Self::AvoirDeduitDuTotal => "avoir_deduit_du_total",
             Self::RegleValidee => "regle_validee",
             Self::ImputationIdentiqueHistorique => "imputation_identique_historique",
         }
@@ -562,6 +568,9 @@ pub fn calculer_confiance(e: &EntreesConfiance<'_>) -> Confiance {
     if e.immobilisation {
         manques.push(Raison::ImmobilisationProbable);
     }
+    if e.avoir_deduit_du_total {
+        manques.push(Raison::AvoirDeduitDuTotal);
+    }
     match (manques.is_empty(), confirmation) {
         (true, Some(raison)) => Confiance {
             niveau: Niveau::Eleve,
@@ -633,6 +642,7 @@ mod tests {
             montant: ControleMontant::DansLaNorme,
             coordonnees: ComparaisonCoordonnees::Connues,
             immobilisation: false,
+            avoir_deduit_du_total: false,
             alertes_modele: &[],
         }
     }
@@ -736,6 +746,20 @@ mod tests {
         assert_eq!(calculer_confiance(&e).niveau(), Niveau::Moyen);
         e.coordonnees = ComparaisonCoordonnees::AucuneSurLeDocument;
         assert_eq!(calculer_confiance(&e).niveau(), Niveau::Eleve);
+    }
+
+    #[test]
+    fn un_avoir_deduit_d_un_total_negatif_n_est_jamais_eleve() {
+        let r = complet();
+        let mut e = base(&r);
+        e.avoir_deduit_du_total = true;
+        let c = calculer_confiance(&e);
+        assert_eq!(c.niveau(), Niveau::Moyen);
+        assert_eq!(c.raisons(), &[Raison::AvoirDeduitDuTotal]);
+        assert_eq!(Raison::AvoirDeduitDuTotal.code(), "avoir_deduit_du_total");
+        // Faible reste faible : la raison de déduction n'efface aucune raison de faiblesse.
+        e.champ_illisible = true;
+        assert_eq!(calculer_confiance(&e).niveau(), Niveau::Faible);
     }
 
     #[test]
@@ -924,6 +948,7 @@ mod tests {
             Raison::CoordonneesInconnues,
             Raison::DeviseEtrangere,
             Raison::ImmobilisationProbable,
+            Raison::AvoirDeduitDuTotal,
             Raison::RegleValidee,
             Raison::ImputationIdentiqueHistorique,
         ];
@@ -1114,6 +1139,7 @@ mod tests {
                 ComparaisonCoordonnees::TiersSansCoordonnee,
             ][d[8] as usize % 4],
             immobilisation: d[9] == 0,
+            avoir_deduit_du_total: d[12] == 0,
             alertes_modele: alertes,
         }
     }
@@ -1157,6 +1183,7 @@ mod tests {
                     ComparaisonCoordonnees::AucuneSurLeDocument | ComparaisonCoordonnees::Connues
                 ));
                 prop_assert!(!e.champ_illisible && !e.proposition.en_devise_etrangere() && !e.immobilisation);
+                prop_assert!(!e.avoir_deduit_du_total);
                 let confirmee = matches!(
                     e.imputation,
                     OrigineImputation::RegleValidee
