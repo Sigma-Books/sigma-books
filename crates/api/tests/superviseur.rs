@@ -464,6 +464,43 @@ async fn un_verdict_infecte_ou_indetermine_met_la_piece_en_quarantaine() {
 }
 
 #[tokio::test]
+async fn la_quarantaine_alerte_l_administrateur_une_seule_fois_par_dossier_sans_donnee_de_piece() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    // Deux pièces en quarantaine dans le même dossier : une seule alerte non terminée.
+    for _ in 0..2 {
+        let piece = m.recevoir(&pdf_une_page()).await;
+        let (av, _) = antivirus(Ok(Verdict::Infecte));
+        let sup = m.superviseur(bac.clone(), av, 3).await;
+        assert_eq!(sup.passer().await.unwrap().quarantaines, 1);
+        assert_eq!(m.etat(piece).await.0, EtatTraitement::Quarantaine);
+    }
+    let alertes: Vec<(String, Option<Uuid>, Option<Uuid>, String)> = sqlx::query_as(
+        "SELECT sujet, dossier_cible, objet, etat FROM tache \
+         WHERE nature = 'notification' AND sujet = 'piece_en_quarantaine' AND cabinet_cible = $1",
+    )
+    .bind(m.cabinet.cabinet.uuid())
+    .fetch_all(&m.admin)
+    .await
+    .unwrap();
+    assert_eq!(alertes.len(), 1, "{alertes:?}");
+    // Le dossier de la pièce, aucun objet : l'alerte ne désigne jamais la pièce ni son contenu.
+    assert_eq!(alertes[0].1, Some(m.cabinet.dossier.uuid()));
+    assert_eq!(alertes[0].2, None);
+    // Une pièce saine ne lève aucune alerte (autre dossier).
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tache WHERE sujet = 'piece_en_quarantaine' AND dossier_cible <> $1 \
+           AND cabinet_cible = $2",
+    )
+    .bind(m.cabinet.dossier.uuid())
+    .bind(m.cabinet.cabinet.uuid())
+    .fetch_one(&m.admin)
+    .await
+    .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
 async fn une_panne_de_l_antivirus_est_rejouee_puis_la_piece_est_en_quarantaine() {
     let Some(bac) = bac_reel().await else { return };
     let m = monde().await;

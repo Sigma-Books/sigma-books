@@ -236,6 +236,14 @@ pub fn alerte(
                  modification, consultez l'audit du dossier avant tout règlement.{dossier_texte}"
             ),
         ),
+        (S::PieceEnQuarantaine, _) => (
+            "Sigma Books : pièce en quarantaine",
+            format!(
+                "Une pièce déposée dans un dossier de votre cabinet a été mise en quarantaine par \
+                 l'analyse de sécurité : elle n'est pas traitée et reste inaccessible. Consultez \
+                 les pièces du dossier ; ne la rouvrez pas hors de Sigma Books.{dossier_texte}"
+            ),
+        ),
         (S::CodeRecuperationUtilise, _) => (
             "Sigma Books : code de récupération utilisé",
             "Un membre de votre cabinet vient d'utiliser un code de récupération. Si ce n'était \
