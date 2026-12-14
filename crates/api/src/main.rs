@@ -204,11 +204,12 @@ async fn preparer_extraction(
         refus("utilisateur_technique");
         return None;
     };
-    let (Ok(registre), Ok(protection), Ok(client), Ok(referentiel)) = (
+    let (Ok(registre), Ok(protection), Ok(client), Ok(referentiel), Ok(donnees)) = (
         fiscal::Registre::officiel(),
         fiscal::RegistreProtection::officiel(),
         api::ia::http::ClientHttps::avec_certificats_systeme(),
         syscohada::Referentiel::officiel(),
+        api::imputation::Donnees::officielles(),
     ) else {
         refus("donnees_embarquees");
         return None;
@@ -238,6 +239,7 @@ async fn preparer_extraction(
             config_ia,
             derives: Arc::clone(derives),
             registre: Arc::new(registre),
+            donnees: Arc::new(donnees),
             tolerance,
             limites: extraction.limites,
             horloge,

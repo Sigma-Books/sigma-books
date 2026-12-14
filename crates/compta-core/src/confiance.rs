@@ -168,6 +168,12 @@ impl ParametresMontant {
         fenetre_max: 30,
     };
 
+    /// Taille maximale de la fenêtre des montants comparables (écritures validées du tiers).
+    #[must_use]
+    pub const fn fenetre_max(&self) -> usize {
+        self.fenetre_max
+    }
+
     /// Construit des paramètres.
     ///
     /// # Errors

@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT i.tiers_id AS \"tiers_id!\"\n           FROM tiers_identifiant i\n           JOIN tiers t ON t.cabinet_id = i.cabinet_id AND t.dossier_id = i.dossier_id\n                       AND t.id = i.tiers_id\n           WHERE i.cabinet_id = $1 AND i.dossier_id = $2 AND t.actif\n             AND i.type = ANY($3) AND i.valeur_normalisee = $4\n           ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tiers_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tiers_identifiant",
+            "name": "tiers_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "38a92611f772e54a20bf9b7cebd9bf6107c513665942875b5def739ca0bdebcc"
+}

@@ -543,7 +543,7 @@ pub async fn verrouiller_date(
 
 // --- Écriture ----------------------------------------------------------------------------
 
-async fn inserer_lignes(
+pub(crate) async fn inserer_lignes(
     tx: &mut TransactionTenant,
     id: Uuid,
     lignes: &[LigneStockee],

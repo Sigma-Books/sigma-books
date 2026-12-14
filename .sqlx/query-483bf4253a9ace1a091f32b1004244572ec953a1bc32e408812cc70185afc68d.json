@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT numero_normalise AS \"numero!\" FROM tiers_compte_bancaire\n           WHERE cabinet_id = $1 AND dossier_id = $2 AND tiers_id = $3 ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "numero!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tiers_compte_bancaire",
+            "name": "numero_normalise"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "483bf4253a9ace1a091f32b1004244572ec953a1bc32e408812cc70185afc68d"
+}

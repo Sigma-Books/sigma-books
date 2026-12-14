@@ -104,6 +104,10 @@ pub enum SujetNotification {
     ReleveLignesEnAttente,
     /// Pointage pris dans un état figé puis rompu, sans nouvel état à la même date (ADR 0034).
     PointageFigeRompu,
+    /// Pièce déposée mise en quarantaine par l'analyse (antivirus, F4.7, B'5) ; dossier : celui de
+    /// la pièce. Aucune donnée de la pièce : l'administrateur la consulte dans l'application. Une
+    /// seule non terminée par dossier (index unique de `0692`).
+    PieceEnQuarantaine,
 }
 
 impl SujetNotification {
@@ -132,6 +136,7 @@ impl SujetNotification {
             Self::ReleveSoldesAmbigus => "releve_soldes_ambigus",
             Self::ReleveLignesEnAttente => "releve_lignes_en_attente",
             Self::PointageFigeRompu => "pointage_fige_rompu",
+            Self::PieceEnQuarantaine => "piece_en_quarantaine",
         }
     }
 
@@ -154,7 +159,7 @@ impl SujetNotification {
     }
 
     /// Tous les sujets.
-    pub const TOUS: [Self; 21] = [
+    pub const TOUS: [Self; 22] = [
         Self::ExportAuditCabinet,
         Self::ExportAuditDossier,
         Self::ExportIntegrite,
@@ -176,6 +181,7 @@ impl SujetNotification {
         Self::ReleveSoldesAmbigus,
         Self::ReleveLignesEnAttente,
         Self::PointageFigeRompu,
+        Self::PieceEnQuarantaine,
     ];
 
     /// Relit un nom stocké.

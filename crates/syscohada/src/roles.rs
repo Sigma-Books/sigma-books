@@ -25,14 +25,18 @@ pub enum RoleCompte {
     ChargePrelevement,
     /// Dette du dossier qui collecte le prélèvement ou la taxe et la reverse (décision B5).
     DetteCollectee,
+    /// Compte recevant l'écart d'arrondi de change d'une écriture proposée en devise étrangère
+    /// (L4, PR 9) : le constructeur de `compta-core` le reçoit en paramètre.
+    EcartChange,
 }
 
 impl RoleCompte {
     /// Tous les rôles, dans l'ordre.
-    pub const TOUS: [Self; 3] = [
+    pub const TOUS: [Self; 4] = [
         Self::AttenteReleve,
         Self::ChargePrelevement,
         Self::DetteCollectee,
+        Self::EcartChange,
     ];
 
     /// Code stable du rôle, tel qu'écrit dans les données.
@@ -42,6 +46,7 @@ impl RoleCompte {
             Self::AttenteReleve => "attente_releve",
             Self::ChargePrelevement => "charge_prelevement",
             Self::DetteCollectee => "dette_collectee",
+            Self::EcartChange => "ecart_change",
         }
     }
 

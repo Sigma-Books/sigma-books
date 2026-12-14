@@ -297,6 +297,7 @@ async fn assembler(
         config_ia: config,
         derives: Arc::clone(derives) as Arc<dyn StockageDerives>,
         registre: Arc::new(fiscal::Registre::officiel().unwrap()),
+        donnees: Arc::new(api::imputation::Donnees::officielles().unwrap()),
         tolerance: tolerance_du_pack(&referentiel.parametres_ia().unwrap()),
         limites: limites(),
         horloge,
@@ -497,7 +498,7 @@ fn etat(e: &str, c: Option<&str>) -> (String, Option<String>) {
 }
 
 #[tokio::test]
-async fn la_facture_traverse_classification_et_extraction_puis_le_repli_imputation_absente() {
+async fn la_facture_traverse_classification_et_extraction_puis_le_repli_tiers_inconnu() {
     let b = banc(
         "SN",
         &["SN"],
@@ -517,7 +518,7 @@ async fn la_facture_traverse_classification_et_extraction_puis_le_repli_imputati
             etat("analysee", None),
             etat("classee", None),
             etat("extraite", None),
-            etat("manuelle", Some("imputation_absente")),
+            etat("manuelle", Some("tiers_inconnu")),
         ]
     );
     assert_eq!(b.fictif.nombre_appels(), 2);
@@ -624,7 +625,7 @@ async fn le_pays_fictif_zz_autorise_traverse_le_pipeline_sans_valeur_de_pays_en_
     b.tout_passer().await;
     assert_eq!(
         b.etats().await.last().unwrap(),
-        &etat("manuelle", Some("imputation_absente"))
+        &etat("manuelle", Some("tiers_inconnu"))
     );
     // Aucun taux sourcé pour ZZ : le contrôle de taux n'est pas exécuté (jamais « réussi »).
     let controles: Vec<String> = sqlx::query_scalar(
@@ -896,7 +897,7 @@ async fn la_reprise_apres_extraite_ne_rappelle_pas_le_modele() {
         vec![
             etat("classee", None),
             etat("extraite", None),
-            etat("manuelle", Some("imputation_absente")),
+            etat("manuelle", Some("tiers_inconnu")),
         ]
     );
 }
@@ -939,7 +940,7 @@ async fn deux_passages_simultanes_ne_traitent_pas_deux_fois_la_meme_piece() {
         vec![
             etat("classee", None),
             etat("extraite", None),
-            etat("manuelle", Some("imputation_absente")),
+            etat("manuelle", Some("tiers_inconnu")),
         ]
     );
 }
@@ -1006,7 +1007,7 @@ async fn la_reprise_apres_arret_ne_rejoue_pas_l_etape_deja_ecrite() {
     assert_eq!(n, 1);
     assert_eq!(
         b.etats().await.last().unwrap(),
-        &etat("manuelle", Some("imputation_absente"))
+        &etat("manuelle", Some("tiers_inconnu"))
     );
 }
 
@@ -1176,7 +1177,7 @@ async fn un_rangement_impossible_laisse_la_tache_ouverte_et_la_reprise_ne_perd_p
     }
     assert_eq!(
         b.etats().await.last().unwrap(),
-        &etat("manuelle", Some("imputation_absente"))
+        &etat("manuelle", Some("tiers_inconnu"))
     );
     assert_eq!(
         tache_de(&b, "classification").await,
@@ -1575,4 +1576,584 @@ async fn sans_pipeline_d_analyse_actif_le_retraitement_est_refuse() {
     )
     .await;
     assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+}
+
+// --- Étape `proposition` (L4, PR 9) : imputation, brouillon d'origine `ia`, règle 6 --------------
+
+const NOM_FOURNISSEUR: &str = "Societe Secrete Exemple";
+
+impl Banc {
+    /// Référentiel officiel du dossier (exercice 2026) et un fournisseur du nom de la facture.
+    async fn avec_fournisseur(&self) -> Uuid {
+        let jour = time::Date::from_calendar_date(2026, time::Month::December, 1).unwrap();
+        commun::referentiel::doter_repris(
+            &self.env.admin,
+            self.cabinet.cabinet,
+            self.cabinet.dossier,
+            self.cabinet.administrateur,
+            jour,
+        )
+        .await;
+        let id = Uuid::new_v4();
+        let mut tx = ouvrir_transaction(&self.env.application, self.contexte)
+            .await
+            .unwrap();
+        api::base::tiers::creer(
+            &mut tx,
+            &api::base::tiers::NouveauTiers {
+                id,
+                code: None,
+                nom: compta_core::TexteCourt::parse(NOM_FOURNISSEUR).unwrap(),
+                genre: api::base::referentiel::TypeTiers::Fournisseur,
+                compte_collectif: commun::referentiel::comptes().fournisseur.clone(),
+                devise: None,
+                assujetti_tva: false,
+                soumis_retenue: false,
+            },
+        )
+        .await
+        .unwrap();
+        tx.confirmer().await.unwrap();
+        id
+    }
+
+    fn compte_de_charge() -> String {
+        let etat = api::base::referentiel::Modele::officiel().unwrap().etat();
+        let donnees = api::imputation::Donnees::officielles().unwrap();
+        let types =
+            api::imputation::candidats::types_du_document(&donnees.ecritures, "facture_achat");
+        let t = types
+            .iter()
+            .find(|t| t.code() == "achat_marchandises")
+            .expect("écriture type d'achat");
+        api::imputation::candidats::comptes_candidats(&etat.plan, &[*t])[0].to_string()
+    }
+
+    fn imputation(compte: Option<&str>) -> String {
+        let c = compte.map_or_else(|| "null".to_owned(), |c| format!("\"{c}\""));
+        format!(
+            r#"{{"version":1,"journal":null,"lignes":[{{"ligne":0,"compte":{c},"etiquette_tva":null}}],
+            "justification":"Fournitures","alertes":[]}}"#
+        )
+    }
+
+    async fn compter(&self, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql)
+            .bind(self.cabinet.cabinet.uuid())
+            .fetch_one(&self.env.admin)
+            .await
+            .unwrap()
+    }
+}
+
+async fn la_facture_d_un_tiers_connu_devient_un_brouillon_ia(
+    pays: &str,
+    taux: &str,
+    tva: &str,
+    ttc: &str,
+) {
+    let compte = Banc::compte_de_charge();
+    let b = banc(
+        pays,
+        &[pays],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture(taux, tva, ttc)),
+            reponse(&Banc::imputation(Some(&compte))),
+        ],
+    )
+    .await;
+    let tiers = b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await,
+        vec![
+            etat("recue", None),
+            etat("analysee", None),
+            etat("classee", None),
+            etat("extraite", None),
+            etat("proposee", None),
+        ]
+    );
+    // Règle 6 : un brouillon d'origine `ia`, jamais d'écriture validée, de lettrage ni de pointage.
+    assert_eq!(b.nombre("brouillon").await, 1);
+    for t in ["ecriture_validee", "lettrage", "pointage"] {
+        assert_eq!(b.nombre(t).await, 0, "{t}");
+    }
+    let (origine, confiance, devise): (String, Option<String>, String) = sqlx::query_as(
+        "SELECT origine, confiance, devise_tenue FROM brouillon WHERE cabinet_id = $1",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(origine, "ia");
+    // La qualité d'image n'est pas mesurée : « élevé » est inatteignable (échec fermé).
+    assert!(
+        matches!(confiance.as_deref(), Some("faible" | "moyen")),
+        "{confiance:?}"
+    );
+    assert_eq!(devise, "XOF");
+    // L'écriture est équilibrée, calculée par le code : TTC = débit tiers, TVA et charge au crédit.
+    let (debit, credit): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(sum(montant) FILTER (WHERE sens = 'debit'), 0)::text, \
+                COALESCE(sum(montant) FILTER (WHERE sens = 'credit'), 0)::text \
+         FROM brouillon_ligne WHERE cabinet_id = $1",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    let (debit, credit) = (
+        debit.parse::<Decimal>().unwrap(),
+        credit.parse::<Decimal>().unwrap(),
+    );
+    assert_eq!(debit, credit);
+    assert_eq!(debit, ttc.parse::<Decimal>().unwrap());
+    // La proposition relie l'extraction, le brouillon et le tiers ; l'étage est le modèle.
+    let (origine_imp, niveau, tiers_lu): (String, String, Uuid) = sqlx::query_as(
+        "SELECT origine_imputation, niveau, tiers_id FROM proposition_ia WHERE cabinet_id = $1",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!((origine_imp.as_str(), tiers_lu), ("modele", tiers));
+    assert_eq!(Some(niveau), confiance);
+    assert_eq!(
+        b.compter("SELECT count(*) FROM brouillon_piece WHERE cabinet_id = $1")
+            .await,
+        1
+    );
+    // Trois appels du modèle, trois réservations soldées (aucune réservation orpheline).
+    assert_eq!(b.fictif.nombre_appels(), 3);
+    assert_eq!(appels_comptabilises(&b).await, (3, 3));
+    // Audit : des codes seulement, jamais un champ lu sur le document (F2.11).
+    let contenus = b.audit().await;
+    assert!(
+        contenus.iter().all(|c| !c.contains("Secrete")
+            && !c.contains("ID-0001")
+            && !c.contains("Fournitures")),
+    );
+    assert!(contenus.iter().any(|c| c.contains("ProposerAuBrouillard")));
+    // Reprise : une seconde tâche de proposition n'écrit ni n'appelle rien de plus.
+    let mut tx = ouvrir_transaction(&b.env.application, b.contexte)
+        .await
+        .unwrap();
+    planifier_etape(&mut tx, NatureEtape::Proposition, b.piece)
+        .await
+        .unwrap();
+    tx.confirmer().await.unwrap();
+    b.tout_passer().await;
+    assert_eq!(b.nombre("brouillon").await, 1);
+    assert_eq!(b.fictif.nombre_appels(), 3);
+    assert_eq!(b.etats().await.len(), 5);
+}
+
+#[tokio::test]
+async fn une_facture_d_un_tiers_connu_devient_un_brouillon_ia_sn() {
+    la_facture_d_un_tiers_connu_devient_un_brouillon_ia("SN", "18", "18000", "118000").await;
+}
+
+#[tokio::test]
+async fn une_facture_d_un_tiers_connu_devient_un_brouillon_ia_zz() {
+    la_facture_d_un_tiers_connu_devient_un_brouillon_ia("ZZ", "7", "7000", "107000").await;
+}
+
+/// Sortie du modèle refusée ou sans compte : repli manuel, aucun brouillon, coût soldé.
+async fn imputation_refusee(reponse_modele: String, code: &str) {
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+            reponse(&reponse_modele),
+        ],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some(code)),
+        "{:?}",
+        b.etats().await
+    );
+    assert_eq!(b.nombre("brouillon").await, 0);
+    assert_eq!(
+        b.compter("SELECT count(*) FROM proposition_ia WHERE cabinet_id = $1")
+            .await,
+        0
+    );
+    assert_eq!(appels_comptabilises(&b).await, (3, 3));
+}
+
+#[tokio::test]
+async fn un_compte_hors_candidats_est_refuse_en_entier_sans_brouillon() {
+    // Un compte qui n'est pas un candidat proposé : jamais repris (ADR 0038 point 2).
+    imputation_refusee(Banc::imputation(Some("999999")), "schema").await;
+}
+
+#[tokio::test]
+async fn aucun_candidat_ne_convient_replie_vers_la_creation_de_compte_a_la_main() {
+    imputation_refusee(Banc::imputation(None), "compte_a_creer").await;
+}
+
+impl Banc {
+    /// Compte de TVA que l'imputation retient pour l'achat de marchandises (données du dépôt).
+    fn compte_de_tva() -> String {
+        let etat = api::base::referentiel::Modele::officiel().unwrap().etat();
+        let donnees = api::imputation::Donnees::officielles().unwrap();
+        let types =
+            api::imputation::candidats::types_du_document(&donnees.ecritures, "facture_achat");
+        let t = types
+            .iter()
+            .find(|t| t.code() == "achat_marchandises")
+            .expect("écriture type d'achat");
+        let troncs = t
+            .lignes()
+            .iter()
+            .find(|l| l.categorie() == syscohada::CategorieLigne::Tva)
+            .map(|l| l.troncs().to_vec())
+            .expect("ligne de TVA");
+        api::imputation::candidats::premier_compte_sous(&etat.plan, &troncs, |c| {
+            donnees.comptes_tva.role(c).is_some()
+        })
+        .expect("compte de TVA")
+        .to_string()
+    }
+
+    /// Écriture **validée** d'achat du tiers (chargée par le super-utilisateur : lecture seule de
+    /// l'historique), dans le premier journal d'achats du dossier.
+    async fn achat_valide_du_tiers(&self, tiers: Uuid, charge: &str) {
+        let (journal, code): (Uuid, String) = sqlx::query_as(
+            "SELECT id, code FROM journal WHERE dossier_id = $1 AND type = 'achats' \
+             ORDER BY code LIMIT 1",
+        )
+        .bind(self.cabinet.dossier.uuid())
+        .fetch_one(&self.env.admin)
+        .await
+        .unwrap();
+        let (exercice, annee): (Uuid, String) = sqlx::query_as(
+            "SELECT id, code FROM exercice WHERE dossier_id = $1 ORDER BY debut LIMIT 1",
+        )
+        .bind(self.cabinet.dossier.uuid())
+        .fetch_one(&self.env.admin)
+        .await
+        .unwrap();
+        let id = Uuid::new_v4();
+        let jour = time::Date::from_calendar_date(2026, time::Month::November, 15).unwrap();
+        sqlx::query(
+            "INSERT INTO ecriture_validee (cabinet_id, dossier_id, id, journal_id, exercice_id, \
+             sequence, numero, date_comptable, libelle, format, contenu_canonique, empreinte, \
+             empreinte_precedente, rang, valide_par, date_validation, valide_le) \
+             VALUES ($1, $2, $3, $4, $5, 1, $6, $7, 'Achat précédent', 1, 'fictif', $8, $9, 1, \
+                     $10, $7, now())",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .bind(self.cabinet.dossier.uuid())
+        .bind(id)
+        .bind(journal)
+        .bind(exercice)
+        .bind(format!("{code}-{annee}-000001"))
+        .bind(jour)
+        .bind(vec![1u8; 32])
+        .bind(vec![0u8; 32])
+        .bind(self.cabinet.administrateur.uuid())
+        .execute(&self.env.admin)
+        .await
+        .unwrap();
+        let collectif = commun::referentiel::comptes().fournisseur.to_string();
+        for (position, compte, sens, montant, tiers_id) in [
+            (1i16, charge.to_owned(), "debit", 100_000, None),
+            (2, Self::compte_de_tva(), "debit", 18_000, None),
+            (3, collectif, "credit", 118_000, Some(tiers)),
+        ] {
+            sqlx::query(
+                "INSERT INTO ecriture_validee_ligne (cabinet_id, dossier_id, ecriture_id, position, \
+                 compte_numero, sens, montant, tiers_id) VALUES ($1, $2, $3, $4, $5, $6, $7::text::numeric, $8)",
+            )
+            .bind(self.cabinet.cabinet.uuid())
+            .bind(self.cabinet.dossier.uuid())
+            .bind(id)
+            .bind(position)
+            .bind(compte)
+            .bind(sens)
+            .bind(montant.to_string())
+            .bind(tiers_id)
+            .execute(&self.env.admin)
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn l_historique_du_tiers_impute_sans_appeler_le_modele() {
+    let charge = Banc::compte_de_charge();
+    // Aucune réponse d'imputation programmée : un appel du modèle ferait échouer l'étape.
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+        ],
+    )
+    .await;
+    let tiers = b.avec_fournisseur().await;
+    b.achat_valide_du_tiers(tiers, &charge).await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("proposee", None),
+        "{:?}",
+        b.etats().await
+    );
+    // Deux appels seulement (classification, extraction) : l'imputation vient de l'historique.
+    assert_eq!(b.fictif.nombre_appels(), 2);
+    assert_eq!(appels_comptabilises(&b).await, (2, 2));
+    let (origine, fournisseur): (String, Option<String>) = sqlx::query_as(
+        "SELECT origine_imputation, fournisseur FROM proposition_ia WHERE cabinet_id = $1",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!((origine.as_str(), fournisseur), ("historique", None));
+    // Le brouillon reprend le compte de la dernière écriture validée ; il reste un brouillon.
+    let comptes: Vec<String> =
+        sqlx::query_scalar("SELECT compte_numero FROM brouillon_ligne WHERE cabinet_id = $1")
+            .bind(b.cabinet.cabinet.uuid())
+            .fetch_all(&b.env.admin)
+            .await
+            .unwrap();
+    assert!(comptes.contains(&charge), "{comptes:?}");
+    assert_eq!(b.nombre("brouillon").await, 1);
+    assert_eq!(
+        b.nombre("ecriture_validee").await,
+        1,
+        "seule celle de l'historique"
+    );
+}
+
+#[tokio::test]
+async fn un_compte_de_tiers_archive_replie_avant_l_appel_payant_du_modele() {
+    // Aucune réponse d'imputation programmée : le repli doit précéder l'appel (coût évité).
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+        ],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    sqlx::query("UPDATE compte SET actif = false WHERE dossier_id = $1 AND numero = $2")
+        .bind(b.cabinet.dossier.uuid())
+        .bind(commun::referentiel::comptes().fournisseur.as_str())
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("compte_tiers_absent")),
+        "{:?}",
+        b.etats().await
+    );
+    assert_eq!(b.fictif.nombre_appels(), 2, "aucun appel d'imputation");
+    assert_eq!(appels_comptabilises(&b).await, (2, 2));
+    assert_eq!(b.nombre("brouillon").await, 0);
+}
+
+#[tokio::test]
+async fn sigma_ia_ne_modifie_ni_ne_supprime_le_brouillon_propose() {
+    let compte = Banc::compte_de_charge();
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+            reponse(&Banc::imputation(Some(&compte))),
+        ],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(b.nombre("brouillon").await, 1);
+    let pool = pool_sous_role(ROLE_IA).await;
+    let mut tx = ouvrir_transaction(&pool, b.contexte).await.unwrap();
+    for requete in [
+        "UPDATE brouillon SET libelle = 'x'",
+        "DELETE FROM brouillon",
+        "UPDATE brouillon_ligne SET montant = 1",
+        "DELETE FROM brouillon_ligne",
+        "UPDATE proposition_ia SET niveau = 'eleve'",
+        "DELETE FROM proposition_ia",
+        "UPDATE brouillon_piece SET role = 'complementaire'",
+        "DELETE FROM brouillon_piece",
+        "UPDATE compte_role_dossier SET version = 9",
+        "INSERT INTO tiers_identifiant (cabinet_id, dossier_id) VALUES (gen_random_uuid(), gen_random_uuid())",
+    ] {
+        let e = sqlx::query(requete)
+            .execute(tx.connexion())
+            .await
+            .expect_err(requete);
+        let code = e
+            .as_database_error()
+            .and_then(|d| d.code().map(|c| c.to_string()));
+        assert_eq!(code.as_deref(), Some("42501"), "{requete}");
+        tx.annuler().await.unwrap();
+        tx = ouvrir_transaction(&pool, b.contexte).await.unwrap();
+    }
+    tx.annuler().await.unwrap();
+}
+
+#[tokio::test]
+async fn la_proposition_d_un_cabinet_ou_d_un_dossier_est_invisible_et_inecrivable_ailleurs() {
+    let compte = Banc::compte_de_charge();
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+            reponse(&Banc::imputation(Some(&compte))),
+        ],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(b.nombre("brouillon").await, 1);
+    let autre = creer_cabinet(&b.env.admin, "Autre cabinet").await;
+    let pool = pool_sous_role(ROLE_IA).await;
+    // Autre cabinet, puis autre dossier du même cabinet.
+    let contextes = [
+        ContexteTenant::dossier(autre.cabinet, autre.dossier, autre.administrateur),
+        ContexteTenant::dossier(
+            b.cabinet.cabinet,
+            b.cabinet.autre_dossier,
+            b.cabinet.administrateur,
+        ),
+    ];
+    for ctx in contextes {
+        let mut tx = ouvrir_transaction(&pool, ctx).await.unwrap();
+        for (table, sql) in [
+            ("proposition_ia", "SELECT count(*) FROM proposition_ia"),
+            ("brouillon", "SELECT count(*) FROM brouillon"),
+            ("brouillon_ligne", "SELECT count(*) FROM brouillon_ligne"),
+            ("brouillon_piece", "SELECT count(*) FROM brouillon_piece"),
+        ] {
+            let n: i64 = sqlx::query_scalar(sql)
+                .fetch_one(tx.connexion())
+                .await
+                .unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+        // Une ligne qui désigne le cabinet et le dossier de la pièce, depuis un autre contexte :
+        // refusée par le `WITH CHECK` de la politique (42501), jamais « 0 ligne insérée ».
+        let e = sqlx::query(
+            "INSERT INTO proposition_ia (cabinet_id, dossier_id, piece_id, tentative, brouillon_id, \
+             tiers_id, niveau, raisons, alertes, origine_imputation, ecriture_type, cree_le) \
+             VALUES ($1, $2, $3, 1, gen_random_uuid(), gen_random_uuid(), 'faible', ARRAY['essai'], \
+             '{}', 'regle', 'essai', now())",
+        )
+        .bind(b.cabinet.cabinet.uuid())
+        .bind(b.cabinet.dossier.uuid())
+        .bind(b.piece)
+        .execute(tx.connexion())
+        .await
+        .unwrap_err();
+        assert_eq!(commun::code_sql(&e).as_deref(), Some("42501"));
+        let _ = tx.annuler().await;
+    }
+}
+
+#[tokio::test]
+async fn les_reglages_d_imputation_se_posent_ensemble_ou_pas_du_tout() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet reglages").await;
+    let ecrire = |colonnes: &'static str, valeurs: &'static str| {
+        let admin = env.admin.clone();
+        let (cabinet, dossier, admin_id) =
+            (c.cabinet.uuid(), c.dossier.uuid(), c.administrateur.uuid());
+        async move {
+            let sql = format!(
+                "INSERT INTO parametre_ia_dossier (cabinet_id, dossier_id, modifie_par, modifie_le, {colonnes}) \
+                 VALUES ($1, $2, $3, now(), {valeurs}) \
+                 ON CONFLICT (cabinet_id, dossier_id) DO UPDATE SET {}",
+                colonnes
+                    .split(", ")
+                    .map(|k| format!("{k} = EXCLUDED.{k}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(cabinet)
+                .bind(dossier)
+                .bind(admin_id)
+                .execute(&admin)
+                .await
+        }
+    };
+    // Un réglage partiel du contrôle de montant est refusé ; complet, ou absent, il est accepté.
+    assert!(ecrire("montant_comparables_min", "10").await.is_err());
+    assert!(
+        ecrire(
+            "montant_comparables_min, montant_ecarts_types, montant_fenetre_max",
+            "10, 2, 5"
+        )
+        .await
+        .is_err(),
+        "la fenêtre est au moins égale au minimum"
+    );
+    assert!(
+        ecrire(
+            "montant_comparables_min, montant_ecarts_types, montant_fenetre_max",
+            "10, 2, 30"
+        )
+        .await
+        .is_ok()
+    );
+    assert!(ecrire("exemples_historique_max", "3").await.is_ok());
+    assert!(ecrire("seuil_immobilisation", "0").await.is_err());
+    // Le rôle applicatif ne les modifie pas : ni route, ni action Cedar, ni audit avant la PR 17.
+    for colonne in [
+        "seuil_immobilisation = 1",
+        "exemples_historique_max = 1",
+        "montant_fenetre_max = 30",
+    ] {
+        let e = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE parametre_ia_dossier SET {colonne}"
+        )))
+        .execute(&env.application)
+        .await
+        .unwrap_err();
+        assert_eq!(commun::code_sql(&e).as_deref(), Some("42501"), "{colonne}");
+    }
+    // Le rôle de compte d'écart de change est admis par la contrainte de `compte_role_dossier`.
+    let definition: String = sqlx::query_scalar(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+         WHERE conname = 'compte_role_dossier_role_check'",
+    )
+    .fetch_one(&env.admin)
+    .await
+    .unwrap();
+    assert!(definition.contains("ecart_change"), "{definition}");
 }

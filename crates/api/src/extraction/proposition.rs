@@ -1,0 +1,736 @@
+//! Étape `proposition` : imputation, écriture proposée, confiance et brouillon d'origine `ia`
+//! (L4, PR 9 ; spec §8.4 à §8.7 ; ADR 0036 à 0039 ; règle absolue 6).
+//!
+//! # Déroulé
+//! 1. **lecture** sous `sigma_ia` (décision Cedar `LireContexteImputation`) : état, extraction
+//!    **revalidée** (jamais reprise telle que stockée), plan et journaux, tiers, historique validé du
+//!    tiers, compte d'écart de change et réglages du dossier ; **aucune écriture** ;
+//! 2. **cascade d'imputation** ([`crate::imputation`]) : règle validée (couture : aucune table avant
+//!    la PR 11a), historique du tiers, puis le modèle, qui choisit parmi des candidats ; l'appel
+//!    passe par [`ServiceIa`](crate::ia::service::ServiceIa) (interrupteurs, localisation, plafonds,
+//!    réservation de coût **soldée sur tous les chemins**) ;
+//! 3. **construction** de l'écriture par `compta_core` (montants **recalculés**, équilibre par le
+//!    type), **score de confiance calculé par le code** ;
+//! 4. **une** transaction `sigma_ia` ([`Pipeline::enregistrer`]) : décision Cedar
+//!    `ProposerAuBrouillard`, verrou de la pièce, brouillon d'origine `ia`, `proposition_ia`,
+//!    transition `extraite` vers `proposee`, audit. Rien n'est validé : le brouillon se corrige et se
+//!    valide à la main (règle absolue 6) ; « élevé » ne rend l'écriture qu'**éligible** à la
+//!    validation par lot.
+//!
+//! # Repli manuel, jamais de pièce orpheline
+//! Toute donnée manquante ou refusée (`donnees_incompletes`, `tiers_inconnu`, `compte_a_creer`,
+//! `devise_sans_cours`, `ecart_change_absent`, …) range la pièce en `manuelle` avec un code stable
+//! et **sans brouillon** : un échec n'écrit jamais un brouillon à moitié construit. Une panne
+//! d'infrastructure rejoue la tâche (délai doublé) puis range la pièce à la dernière tentative.
+//!
+//! # Ce qui n'est pas fait ici (choix Sigma, signalé dans la PR)
+//! - **Qualité d'image** : aucune mesure n'existe avant le protocole 3 du bac à sable (ADR 0035
+//!   point 4 : reportée). Elle est donc prise « intermédiaire » : **jamais « élevé »** tant qu'elle
+//!   n'est pas mesurée (échec fermé).
+//! - **Étiquettes fiscales** : non posées par l'IA (`etiquette: None`) ; elles se posent à la
+//!   relecture du brouillon, la validation les contrôle.
+//! - **Devise étrangère** : aucune table de cours ; le contrôle de devise est bloquant à
+//!   l'extraction. Si une telle pièce atteignait cette étape, le constructeur refuserait
+//!   (`devise_sans_cours`) : la devise n'est jamais ramenée en silence à celle de tenue.
+
+use std::collections::BTreeMap;
+
+use authz::ActionIa;
+use compta_core::controles_piece::ResultatControle;
+use compta_core::{
+    Coordonnee, DeviseTenue, Journaux, NatureDocument, NaturePiece, NumeroCompte,
+    ParametresMontant, PlanComptes, QualiteImage, QualiteLecture, VersionParametres,
+};
+use ia::schema::{Extraction, Facture};
+use ia::valeurs::{AvecDecimal, DepuisTexte, Taux};
+use ia::{
+    Candidat, ContexteImputation, Delimiteur, ErreurRequete, FournisseurModele, LigneContexte,
+    ParametresContexte, RequeteModele, valider_imputation,
+};
+use rust_decimal::Decimal;
+use uuid::Uuid;
+
+use super::{Ecriture, Lecture, Ligne, Pipeline, Sortie, Sortie2, frontiere, valider_sortie};
+use crate::base::brouillard::LigneStockee;
+use crate::base::extraction::{brouillon_ia_existe, lire_classification, lire_extraction};
+use crate::base::imputation::{
+    EcritureHistorique, NouveauBrouillonIa, NouvelleProposition, ProvenanceModele,
+    ReglagesImputation, TiersLu, compte_du_role, coordonnees_du_tiers, historique_du_tiers,
+    reglages_imputation, tiers_actifs, tiers_par_identifiant,
+};
+use crate::base::referentiel::{charger_plan_et_journaux, nom_type_journal};
+use crate::base::traitement::EtatTraitement;
+use crate::base::{ErreurBase, TransactionTenant, ouvrir_transaction};
+use crate::imputation::assemblage::{
+    Assemblee, Choix, Entree, EntreeScore, assembler, controles_prealables, evaluer, rapport,
+};
+use crate::imputation::candidats::{comptes_candidats, types_du_document};
+use crate::imputation::historique::{exemples, reprise};
+use crate::imputation::lignes::{LigneALire, date_de, lignes_a_imputer};
+use crate::imputation::reconnaissance::{identifiant_normalise, reconnaitre};
+use crate::imputation::{Etage, TEXTE_BLOC_MAX};
+use crate::parametres_fiscaux::ParametresDuDossier;
+use crate::serveur::journal::CIBLE;
+
+/// Tout ce que la lecture rend à l'imputation (valeurs possédées : la transaction est fermée avant
+/// l'appel au modèle).
+struct Preparation {
+    l: Lecture,
+    facture: Facture,
+    nature: NatureDocument,
+    document: &'static str,
+    lignes: Vec<LigneALire>,
+    tiers: TiersLu,
+    plan: PlanComptes,
+    journaux: Journaux,
+    ids_journaux: BTreeMap<compta_core::CodeJournal, Uuid>,
+    historique: Vec<EcritureHistorique>,
+    coordonnees_tiers: Vec<Coordonnee>,
+    controles: Vec<ResultatControle>,
+    champ_illisible: bool,
+    lecture: QualiteLecture,
+    reglages: ReglagesImputation,
+    compte_ecart: Option<NumeroCompte>,
+    version_parametres: Option<(String, VersionParametres)>,
+    tenue: DeviseTenue,
+}
+
+/// Issue de la lecture : prête, ou une sortie (reprise, sans objet, repli).
+type Lue = Result<Preparation, Sortie>;
+
+fn qualite_de(texte: &str) -> QualiteLecture {
+    match texte {
+        "lisible" => QualiteLecture::Lisible,
+        "incomplet" => QualiteLecture::Incomplet,
+        // Illisible ou valeur inattendue : échec fermé.
+        _ => QualiteLecture::Illisible,
+    }
+}
+
+fn alerte_du_modele(a: ia::AlerteModele) -> compta_core::AlerteModele {
+    use compta_core::AlerteModele as C;
+    use ia::AlerteModele as I;
+    match a {
+        I::ImmobilisationProbable => C::ImmobilisationProbable,
+        I::CcaProbable => C::CcaProbable,
+        I::TvaNonRecuperablePossible => C::TvaNonRecuperablePossible,
+        I::TiersNouveau => C::TiersNouveau,
+        I::CompteACreer => C::CompteACreer,
+        I::Devise => C::Devise,
+        I::RetenueALaSource => C::RetenueALaSource,
+    }
+}
+
+fn parametres_montant(r: &ReglagesImputation) -> ParametresMontant {
+    r.montant
+        .and_then(|(min, k, fenetre)| {
+            ParametresMontant::nouveaux(min as usize, k, fenetre as usize).ok()
+        })
+        .unwrap_or(ParametresMontant::DE_DEPART)
+}
+
+impl<F: FournisseurModele + 'static> Pipeline<F> {
+    /// Étape `proposition`. Voir le module.
+    pub(super) async fn proposer(
+        &self,
+        tache: &crate::base::taches::AnalysePrise,
+        derniere: bool,
+    ) -> Result<Sortie, ErreurBase> {
+        let i = &self.0;
+        let _ = self.verdict(ActionIa::LireContexteImputation, tache)?;
+        let mut tx = ouvrir_transaction(&i.pool_ia, Self::contexte(tache, i.agent)).await?;
+        let lue = self.preparer(&mut tx, tache).await;
+        tx.annuler().await?;
+        let prep = match lue? {
+            Ok(prep) => prep,
+            Err(sortie) => return Ok(sortie),
+        };
+        let t = prep.l.courant.tentative;
+        let manuel = |code: &'static str| {
+            Ok(Sortie::Ecrire(Ecriture::manuelle(
+                EtatTraitement::Extraite,
+                t,
+                "proposition",
+                code,
+            )))
+        };
+
+        // Avant tout appel payant : devise, compte du tiers, comptes de TVA et journal ne dépendent
+        // pas du choix du modèle.
+        if let Err(code) = self.controles_prealables(&prep) {
+            return manuel(code);
+        }
+        // Étage 1 : règle validée. Aucune table avant la PR 11a : aucune règle ne s'applique.
+        // Étage 2 : historique du même tiers.
+        let mut modele: Option<ProvenanceModele> = None;
+        let mut decision = self.depuis_historique(&prep);
+        if let Some(Err(code)) = &decision
+            && !matches!(*code, "imputation_incompatible" | "journal_indetermine")
+        {
+            return manuel(code);
+        }
+        // Étage 3 : le modèle, si l'historique n'a pas conclu.
+        if !matches!(decision, Some(Ok(_))) {
+            match self.interroger(tache, &prep, derniere).await? {
+                Ok((choix, provenance)) => {
+                    modele = Some(provenance);
+                    decision = Some(self.assembler(&prep, choix));
+                }
+                Err(s) => return Ok(s.en(EtatTraitement::Extraite, t, "proposition")),
+            }
+        }
+        let (choix, assemblee) = match decision {
+            Some(Ok(d)) => d,
+            Some(Err(code)) => return manuel(code),
+            None => return manuel("imputation_absente"),
+        };
+        match self.construire_ecriture(tache, &prep, &choix, &assemblee, modele) {
+            Ok(e) => Ok(Sortie::Ecrire(e)),
+            Err(code) => manuel(code),
+        }
+    }
+
+    /// Lit tout ce qu'exige l'imputation, sous le contexte de tenant du dossier.
+    #[allow(clippy::too_many_lines)] // Une lecture linéaire : chaque repli manuel a sa ligne.
+    async fn preparer(
+        &self,
+        tx: &mut TransactionTenant,
+        tache: &crate::base::taches::AnalysePrise,
+    ) -> Result<Lue, ErreurBase> {
+        let i = &self.0;
+        let l = match self
+            .lire_dans(
+                tx,
+                tache,
+                EtatTraitement::Extraite,
+                EtatTraitement::Proposee,
+                true,
+            )
+            .await?
+        {
+            Ok(l) => l,
+            Err(s) => return Ok(Err(s)),
+        };
+        let t = l.courant.tentative;
+        let manuel = |code: &'static str| {
+            Ok(Err(Sortie::Ecrire(Ecriture::manuelle(
+                EtatTraitement::Extraite,
+                t,
+                "proposition",
+                code,
+            ))))
+        };
+        // Idempotence (ADR 0039 point 2) : aucun brouillon d'origine `ia` déjà lié à la pièce.
+        if brouillon_ia_existe(tx, tache.piece).await? {
+            return manuel("proposition_existante");
+        }
+        let Some(lue) = lire_extraction(tx, tache.piece, t).await? else {
+            return manuel("schema");
+        };
+        let (type_document, nature, document) = match lue.type_document.as_str() {
+            "facture_achat" => (
+                ia::TypeDocument::FactureAchat,
+                NatureDocument::Achat,
+                "facture_achat",
+            ),
+            "facture_vente" => (
+                ia::TypeDocument::FactureVente,
+                NatureDocument::Vente,
+                "facture_vente",
+            ),
+            // Reçu, avis de virement, relevé : aucune écriture type de facture ; la pièce se traite
+            // à la main (les relevés ont leur propre voie, L3).
+            _ => return manuel("imputation_absente"),
+        };
+        // La sortie stockée est **revalidée** : jamais reprise sans contrôle (ADR 0038 point 2).
+        let Some((extraction, alertes, _)) = valider_sortie(
+            lue.donnees.as_bytes(),
+            type_document,
+            &l.devise_tenue,
+            l.decimales_tenue,
+            &i.limites,
+        ) else {
+            return manuel("schema");
+        };
+        let controles = self.controler(&extraction, &l)?;
+        let Extraction::Facture(facture) = extraction else {
+            return manuel("schema");
+        };
+        let lignes = match lignes_a_imputer(&facture) {
+            Ok(v) => v,
+            Err(code) => return manuel(code),
+        };
+        let date = match date_de(&facture) {
+            Ok(d) => d,
+            Err(code) => return manuel(code),
+        };
+        let classification = lire_classification(tx, tache.piece, t).await?;
+        let lecture = classification.map_or(QualiteLecture::Illisible, |c| qualite_de(&c.qualite));
+
+        let tenue = Self::devise_de_tenue(&l)?;
+        let (cabinet, dossier) = (tache.cabinet, tache.dossier);
+        let (plan, journaux, _, ids_journaux, _) =
+            charger_plan_et_journaux(tx, cabinet, dossier).await?;
+
+        let Some(tiers) = Self::retrouver_le_tiers(tx, &l.pays, &facture, nature).await? else {
+            return manuel("tiers_inconnu");
+        };
+        let id = tiers.id;
+
+        let reglages = reglages_imputation(tx).await?;
+        let types = types_du_document(&i.donnees.ecritures, document);
+        let Some(genre_journal) = types.first().and_then(|t| t.type_journal()) else {
+            return manuel("imputation_absente");
+        };
+        let (historique, coordonnees_tiers) = Self::lire_du_tiers(
+            tx,
+            id,
+            genre_journal,
+            &parametres_montant(&reglages),
+            reglages.exemples_max.or(i.donnees.exemples_par_defaut),
+        )
+        .await?;
+        // Compte d'écart de change : celui que le dossier a désigné, sinon aucun (jamais un
+        // numéro inventé : le constructeur refusera si un écart apparaît).
+        let compte_ecart = compte_du_role(tx, syscohada::RoleCompte::EcartChange.code())
+            .await?
+            .and_then(|n| NumeroCompte::parse(&n).ok());
+        let version_parametres = self.version_des_parametres(&l, date);
+        Ok(Ok(Preparation {
+            champ_illisible: alertes
+                .iter()
+                .any(|a| matches!(a, ia::AlerteCode::ChampIllisible(_))),
+            l,
+            facture,
+            nature,
+            document,
+            lignes,
+            tiers,
+            plan,
+            journaux,
+            ids_journaux,
+            historique,
+            coordonnees_tiers,
+            controles,
+            lecture,
+            reglages,
+            compte_ecart,
+            version_parametres,
+            tenue,
+        }))
+    }
+
+    /// Tiers du dossier désigné par la pièce : correspondance **exacte** de l'identifiant légal
+    /// (types du paquet du pays), puis du nom ; unique, sinon inconnu (choix Sigma : l'IA ne crée
+    /// ni ne devine jamais un tiers).
+    async fn retrouver_le_tiers(
+        tx: &mut TransactionTenant,
+        pays: &str,
+        facture: &Facture,
+        nature: NatureDocument,
+    ) -> Result<Option<TiersLu>, ErreurBase> {
+        let (partie, genre) = match nature {
+            NatureDocument::Achat => (facture.emetteur.as_ref(), "fournisseur"),
+            NatureDocument::Vente => (facture.destinataire.as_ref(), "client"),
+        };
+        let tiers = tiers_actifs(tx).await?;
+        let types_identifiant: Vec<String> = syscohada::PackPays::officiel()
+            .ok()
+            .and_then(|pack| pack.pays_par_code(pays))
+            .map_or_else(Vec::new, |pays| {
+                pays.identifiants()
+                    .iter()
+                    .map(|t| t.code().to_owned())
+                    .collect()
+            });
+        let par_identifiant = match partie
+            .and_then(|x| x.identifiant_fiscal.as_ref())
+            .and_then(|v| identifiant_normalise(v.as_str()))
+        {
+            Some(v) if !types_identifiant.is_empty() => {
+                tiers_par_identifiant(tx, &types_identifiant, &v).await?
+            }
+            _ => Vec::new(),
+        };
+        let nom = partie
+            .and_then(|x| x.nom.as_ref())
+            .map(ia::valeurs::TexteCourt::as_str);
+        Ok(reconnaitre(nom, genre, &tiers, &par_identifiant)
+            .and_then(|id| tiers.into_iter().find(|x| x.id == id)))
+    }
+
+    /// Historique validé du tiers (assez d'écritures pour le contrôle de montant et les exemples) et
+    /// ses coordonnées bancaires normalisées.
+    async fn lire_du_tiers(
+        tx: &mut TransactionTenant,
+        tiers: Uuid,
+        genre_journal: compta_core::TypeJournal,
+        montant: &ParametresMontant,
+        exemples_max: Option<u32>,
+    ) -> Result<(Vec<EcritureHistorique>, Vec<Coordonnee>), ErreurBase> {
+        let limite = montant
+            .fenetre_max()
+            .max(compta_core::confiance::DERNIERES_ECRITURES)
+            .max(exemples_max.unwrap_or(0) as usize);
+        let limite = i64::try_from(limite).unwrap_or(i64::MAX);
+        let historique =
+            historique_du_tiers(tx, tiers, nom_type_journal(genre_journal), limite).await?;
+        let coordonnees = coordonnees_du_tiers(tx, tiers)
+            .await?
+            .iter()
+            .filter_map(|c| Coordonnee::normaliser(c))
+            .collect();
+        Ok((historique, coordonnees))
+    }
+
+    /// Version des paramètres fiscaux applicable à la date du document, si le pays en a une.
+    fn version_des_parametres(
+        &self,
+        l: &Lecture,
+        date: time::Date,
+    ) -> Option<(String, VersionParametres)> {
+        ParametresDuDossier::nouveau(&self.0.registre, &l.pays, &l.propres)
+            .applicable(date)
+            .and_then(|v| {
+                let id = v.identifiant().to_owned();
+                VersionParametres::parse(&id).ok().map(|vp| (id, vp))
+            })
+    }
+
+    fn devise_de_tenue(l: &Lecture) -> Result<DeviseTenue, ErreurBase> {
+        let devise = compta_core::Devise::parse(&l.devise_tenue)
+            .map_err(|_| ErreurBase::Donnee("devise de tenue du dossier"))?;
+        let decimales = u8::try_from(l.decimales_tenue)
+            .map_err(|_| ErreurBase::Donnee("décimales de la devise de tenue"))?;
+        DeviseTenue::nouvelle(devise, decimales)
+            .map_err(|_| ErreurBase::Donnee("devise de tenue du dossier"))
+    }
+
+    /// Entrée de l'assemblage pour un choix d'imputation.
+    fn entree<'a>(&'a self, prep: &'a Preparation, choix: &'a Choix) -> Entree<'a> {
+        Entree {
+            plan: &prep.plan,
+            journaux: &prep.journaux,
+            donnees: &self.0.donnees,
+            document: prep.document,
+            nature: prep.nature,
+            nature_piece: NaturePiece::Facture,
+            facture: &prep.facture,
+            lignes: &prep.lignes,
+            tiers: &prep.tiers,
+            tenue: prep.tenue,
+            // Aucune table de cours : une devise étrangère est refusée par le constructeur.
+            cours: None,
+            compte_ecart_change: prep.compte_ecart.clone(),
+            version_parametres: prep.version_parametres.as_ref().map(|(_, v)| v.clone()),
+            choix,
+        }
+    }
+
+    /// Contrôles indépendants du modèle, **avant** tout appel payant.
+    fn controles_prealables(&self, prep: &Preparation) -> Result<(), &'static str> {
+        let vide = Choix {
+            etage: Etage::Modele,
+            journal: None,
+            comptes: Vec::new(),
+            alertes_modele: Vec::new(),
+        };
+        controles_prealables(&self.entree(prep, &vide))
+    }
+
+    /// Assemble l'écriture pour un choix d'imputation.
+    fn assembler(
+        &self,
+        prep: &Preparation,
+        choix: Choix,
+    ) -> Result<(Choix, Assemblee), &'static str> {
+        let assemblee = assembler(&self.entree(prep, &choix))?;
+        Ok((choix, assemblee))
+    }
+
+    /// Étage 2 : imputation de la dernière écriture validée du tiers, si elle conclut.
+    /// `None` : l'historique ne conclut pas (le modèle prend la suite).
+    fn depuis_historique(
+        &self,
+        prep: &Preparation,
+    ) -> Option<Result<(Choix, Assemblee), &'static str>> {
+        let i = &self.0;
+        let r = reprise(&prep.plan, &i.donnees.comptes_tva, &prep.historique)?;
+        let choix = Choix {
+            etage: Etage::Historique,
+            journal: compta_core::CodeJournal::parse(&r.journal).ok(),
+            comptes: vec![r.compte; prep.lignes.len()],
+            alertes_modele: Vec::new(),
+        };
+        Some(self.assembler(prep, choix))
+    }
+
+    /// Ce que le modèle voit : candidats (comptes d'après le sens normal du plan, journaux du type),
+    /// lignes et exemples d'historique. `None` : aucun candidat, donc rien à demander.
+    fn contexte_modele(&self, prep: &Preparation) -> Option<(ContexteImputation, usize)> {
+        let donnees = &self.0.donnees;
+        let types = types_du_document(&donnees.ecritures, prep.document);
+        let comptes = comptes_candidats(&prep.plan, &types);
+        let genre = types.first().and_then(|t| t.type_journal())?;
+        if comptes.is_empty() {
+            return None;
+        }
+        let candidat = |code: &str, libelle: &str| Candidat {
+            code: code.to_owned(),
+            libelle: libelle.to_owned(),
+        };
+        let journaux = prep
+            .journaux
+            .journaux()
+            .filter(|j| j.genre() == genre)
+            .map(|j| candidat(j.code().as_str(), j.intitule().as_str()))
+            .collect();
+        let comptes = comptes
+            .iter()
+            .filter_map(|c| {
+                prep.plan
+                    .compte(c)
+                    .map(|x| candidat(c.as_str(), x.intitule().as_str()))
+            })
+            .collect();
+        let exemples_max = prep
+            .reglages
+            .exemples_max
+            .or(donnees.exemples_par_defaut)
+            .map_or(0, |n| n as usize);
+        let contexte = ContexteImputation {
+            emetteur: Some(prep.tiers.nom.clone()),
+            lignes: prep
+                .lignes
+                .iter()
+                .map(|l| LigneContexte {
+                    libelle: l.libelle.clone(),
+                    taux_tva: l.taux.and_then(|t| Taux::depuis_texte(&t.to_string())),
+                })
+                .collect(),
+            comptes,
+            journaux,
+            // Les étiquettes fiscales ne sont pas posées par l'IA (voir le module).
+            etiquettes_tva: Vec::new(),
+            historique: exemples(&donnees.comptes_tva, &prep.historique, exemples_max),
+        };
+        Some((contexte, exemples_max))
+    }
+
+    /// Un compte par ligne du document, parmi ceux que le modèle a choisis (déjà restreints aux
+    /// candidats par `ia`). Ligne absente : sortie incomplète (`schema`) ; « aucun ne convient » :
+    /// le modèle ne crée pas de compte (`compte_a_creer`).
+    fn choix_du_modele(
+        imputation: &ia::schema::Imputation,
+        lignes: usize,
+    ) -> Result<Choix, &'static str> {
+        let mut par_ligne: BTreeMap<u32, Option<NumeroCompte>> = BTreeMap::new();
+        for ligne in &imputation.lignes {
+            par_ligne.insert(
+                ligne.ligne,
+                ligne
+                    .compte
+                    .as_deref()
+                    .and_then(|c| NumeroCompte::parse(c).ok()),
+            );
+        }
+        let mut comptes = Vec::with_capacity(lignes);
+        for rang in 0..lignes {
+            let rang = u32::try_from(rang).map_err(|_| "schema")?;
+            match par_ligne.get(&rang) {
+                None => return Err("schema"),
+                Some(None) => return Err("compte_a_creer"),
+                Some(Some(c)) => comptes.push(c.clone()),
+            }
+        }
+        Ok(Choix {
+            etage: Etage::Modele,
+            journal: imputation
+                .journal
+                .as_deref()
+                .and_then(|j| compta_core::CodeJournal::parse(j).ok()),
+            comptes,
+            alertes_modele: imputation
+                .alertes
+                .iter()
+                .map(|a| alerte_du_modele(*a))
+                .collect(),
+        })
+    }
+
+    /// Étage 3 : le modèle choisit parmi les candidats. Aucun compte, journal, tiers ni étiquette
+    /// n'est créé ; une sortie hors candidats est refusée en entier par `ia`.
+    async fn interroger(
+        &self,
+        tache: &crate::base::taches::AnalysePrise,
+        prep: &Preparation,
+        derniere: bool,
+    ) -> Result<Result<(Choix, ProvenanceModele), Sortie2>, ErreurBase> {
+        let Some((contexte, exemples_max)) = self.contexte_modele(prep) else {
+            return Ok(Err(Sortie2::Manuelle("compte_a_creer")));
+        };
+        let delimiteur = Delimiteur::new(frontiere()?);
+        let requete = match RequeteModele::imputation(
+            &contexte,
+            &ParametresContexte {
+                exemples_max,
+                texte_max: TEXTE_BLOC_MAX,
+            },
+            &delimiteur,
+            self.bornes(),
+        ) {
+            Ok(r) => r,
+            // Un champ du document (libellé, nom du tiers) qui fausserait la structure du bloc :
+            // refusé, la pièce se traite à la main.
+            Err(ErreurRequete::ChampInvalide | ErreurRequete::Delimitation(_)) => {
+                return Ok(Err(Sortie2::Manuelle("contexte_invalide")));
+            }
+            Err(ErreurRequete::SansLigne) => {
+                return Ok(Err(Sortie2::Manuelle("donnees_incompletes")));
+            }
+            // Bornes, exemples ou type : une erreur de configuration ou de programmation, pas un
+            // plafond de coût ; l'étape est rejouée puis abandonnée (jamais mal étiquetée).
+            Err(_) => return Err(ErreurBase::Donnee("requête d'imputation invalide")),
+        };
+        let tentative = prep.l.courant.tentative;
+        let (octets, fournisseur, modele) = match self
+            .appeler(
+                tache,
+                &prep.l.pays,
+                tache.piece,
+                tentative,
+                &requete,
+                derniere,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(s) => return Ok(Err(s)),
+        };
+        let Ok(sortie) = valider_imputation(&octets, &self.0.limites, &contexte.candidats()) else {
+            return Ok(Err(Sortie2::Manuelle("schema")));
+        };
+        let (imputation, _) = sortie.into_parts();
+        let choix = match Self::choix_du_modele(&imputation, prep.lignes.len()) {
+            Ok(c) => c,
+            Err(code) => return Ok(Err(Sortie2::Manuelle(code))),
+        };
+        Ok(Ok((
+            choix,
+            ProvenanceModele {
+                fournisseur,
+                modele,
+                prompt_nom: requete.prompt().nom.to_owned(),
+                prompt_version: requete.prompt().version,
+            },
+        )))
+    }
+
+    /// Score, brouillon et proposition à écrire.
+    fn construire_ecriture(
+        &self,
+        tache: &crate::base::taches::AnalysePrise,
+        prep: &Preparation,
+        choix: &Choix,
+        a: &Assemblee,
+        modele: Option<ProvenanceModele>,
+    ) -> Result<Ecriture, &'static str> {
+        let i = &self.0;
+        let t = prep.l.courant.tentative;
+        let ttc_lu = prep.facture.total_ttc.valeur().map(AvecDecimal::decimal);
+        let controles = rapport(
+            prep.controles.clone(),
+            ttc_lu,
+            a.proposition.totaux().ttc,
+            i.tolerance,
+        );
+        let bases: Vec<Decimal> = prep.lignes.iter().map(|l| l.base).collect();
+        let lues: Vec<Coordonnee> = prep
+            .facture
+            .coordonnees_bancaires
+            .iter()
+            .filter_map(|c| Coordonnee::normaliser(c.as_str()))
+            .collect();
+        let evaluation = evaluer(&EntreeScore {
+            assemblee: a,
+            controles: &controles,
+            lecture: prep.lecture,
+            champ_illisible: prep.champ_illisible,
+            devise_absente: matches!(prep.facture.devise, ia::valeurs::Champ::Absent),
+            // Non mesurée avant le protocole 3 du bac à sable : jamais « élevé » (voir le module).
+            qualite_image: QualiteImage::Intermediaire,
+            choix,
+            tiers: prep.tiers.id,
+            historique: &prep.historique,
+            parametres_montant: parametres_montant(&prep.reglages),
+            seuil_immobilisation: prep.reglages.seuil_immobilisation,
+            bases: &bases,
+            coordonnees_lues: &lues,
+            coordonnees_tiers: &prep.coordonnees_tiers,
+        });
+        let journal_id = *prep
+            .ids_journaux
+            .get(&a.journal)
+            .ok_or("journal_indetermine")?;
+        let mut lignes = Vec::new();
+        for l in a.proposition.ecriture().lignes() {
+            let mut stockee = LigneStockee::depuis(l).map_err(|_| "proposition_refusee")?;
+            if l.tiers().is_some() {
+                stockee.date_echeance = a.echeance;
+            }
+            lignes.push(stockee);
+        }
+        let niveau = evaluation.niveau.code();
+        let raisons: Vec<String> = evaluation.raisons.iter().map(|r| (*r).to_owned()).collect();
+        let brouillon = NouveauBrouillonIa {
+            id: Uuid::new_v4(),
+            journal_id,
+            date: a.date,
+            libelle: a.libelle.clone(),
+            lignes,
+            devise_tenue: prep.tenue.devise().code().to_owned(),
+            decimales_tenue: prep.tenue.decimales(),
+            version_parametres: prep.version_parametres.as_ref().map(|(id, _)| id.clone()),
+            niveau,
+            raisons: raisons.clone(),
+            alertes: evaluation.alertes.clone(),
+            piece: tache.piece,
+        };
+        let proposition = NouvelleProposition {
+            piece: tache.piece,
+            tentative: t,
+            brouillon: brouillon.id,
+            tiers: prep.tiers.id,
+            niveau,
+            raisons,
+            alertes: evaluation.alertes,
+            origine_imputation: choix.etage.code(),
+            ecriture_type: a.type_code.clone(),
+            modele,
+            instant: i.horloge.maintenant(),
+        };
+        // Codes seulement dans l'audit (F2.11) : niveau, étage, type d'écriture.
+        let audit = vec![
+            ("niveau", niveau.to_owned()),
+            ("imputation", choix.etage.code().to_owned()),
+            ("ecriture_type", a.type_code.clone()),
+        ];
+        tracing::info!(
+            target: CIBLE,
+            piece = %tache.piece,
+            niveau,
+            imputation = choix.etage.code(),
+            "écriture proposée au brouillard"
+        );
+        Ok(Ecriture {
+            attendu: EtatTraitement::Extraite,
+            tentative: t,
+            etape: "proposition",
+            lignes: vec![Ligne::Brouillon(Box::new((brouillon, proposition)))],
+            vers: vec![(EtatTraitement::Proposee, None)],
+            suite: None,
+            manuelle: false,
+            audit,
+        })
+    }
+}

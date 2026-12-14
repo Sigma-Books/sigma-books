@@ -25,6 +25,7 @@ pub mod extraction;
 pub mod facteurs;
 pub mod horodatage;
 pub mod ia;
+pub mod imputation;
 pub mod instance;
 pub mod parametres_fiscaux;
 pub mod pieces;

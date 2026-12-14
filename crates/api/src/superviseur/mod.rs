@@ -64,7 +64,8 @@ use self::bac_a_sable::{BacASable, ErreurBac, Issue};
 use crate::alertes::delai_de_rejeu;
 use crate::base::audit::{PorteeAudit, inscrire};
 use crate::base::taches::{
-    AnalysePrise, NatureEtape, ouvrir_transaction_travailleur, planifier_etape,
+    AnalysePrise, NatureEtape, SujetNotification, alerter, ouvrir_transaction_travailleur,
+    planifier_etape,
 };
 use crate::base::traitement::{
     CodeManuel, EtatTraitement, IssueBacASable, NouveauDerive, NouvelleAnalyse, ajouter_etat,
@@ -892,6 +893,11 @@ impl Superviseur {
                 instant + self.reglages.conservation_derives,
             )
             .await?;
+        }
+        if etat == EtatTraitement::Quarantaine {
+            // Même transaction : l'alerte n'existe que si la quarantaine est écrite. Une seule
+            // alerte non terminée par dossier (index unique de `0692`), sans donnée de la pièce.
+            alerter(&mut tx, SujetNotification::PieceEnQuarantaine, None, None).await?;
         }
         let tentative = courant.tentative.to_string();
         let nombre = derives.len().to_string();

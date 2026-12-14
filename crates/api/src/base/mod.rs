@@ -49,6 +49,7 @@ pub mod editions_tiers;
 pub mod evenement;
 pub mod extraction;
 pub mod facteurs;
+pub mod imputation;
 pub mod integrite;
 pub mod jetons;
 pub mod lettrage;

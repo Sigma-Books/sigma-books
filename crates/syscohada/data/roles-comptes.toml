@@ -7,7 +7,7 @@
 # dossier choisit, et la suggestion reste « à confirmer » par la personne indiquée.
 #
 # Champs d'un rôle :
-# - code : `attente_releve`, `charge_prelevement` ou `dette_collectee` (liste fermée, connue du
+# - code : `attente_releve`, `charge_prelevement`, `dette_collectee` ou `ecart_change` (liste fermée, connue du
 #   code ; chacun présent une fois) ;
 # - designation_obligatoire : la désignation est exigée avant le premier usage du rôle (sinon elle
 #   est facultative et ne bloque aucune validation, ADR 0026) ;
@@ -64,3 +64,23 @@ designation_obligatoire = false
 lettrable = false
 a_confirmer_par = "fiscaliste"
 source = "JO n° 7853 du 02/10/2025, loi n° 2025-17, art. 220 ter 2) (l'opérateur prélève et verse), p. PDF 15, et art. 396 (assujettis à la taxe sur les transferts) avec la sous-section 4 « obligations du redevable légal » (collecte sur chaque opération et reversement), p. PDF 15 ; comptabilisation non dite : ADR 0034 point 10 (décision B5 du 2026-11-27)"
+
+# L4 PR 9 : compte d'écart de change des écritures proposées par l'IA en devise étrangère. Le
+# constructeur de l'écriture (`compta-core::proposition`) porte les écarts d'arrondi par ligne sur
+# **un** compte d'écart. Odoo n'a **pas** de compte de change pour cela : sa ligne d'équilibrage
+# automatique (`account/models/account_move.py:3226-3262`) prend le compte par défaut du journal ou,
+# à défaut, le compte d'attente de la société (`_get_automatic_balancing_account`, `:3218-3223`) ;
+# Tryton désigne deux comptes de change, perte et gain, dans `account.configuration`
+# (`account_invoice/invoice.py:1289-1317`, `_get_exchange_move_line`). Les deux moteurs ne
+# convergent donc pas sur le compte : **choix Sigma**, un rôle que le dossier désigne. La liste
+# officielle porte les comptes de pertes et de gains de change (656, 676, 756, 776) ; la spec §26
+# point 6 (2026-12-14) tranche 656/756 pour la différence de règlement (L6), pas pour cet écart :
+# **aucune suggestion**. Sans
+# désignation, l'imputation d'une pièce en devise étrangère se replie sur le traitement manuel
+# (`ecart_change_absent`) : aucun numéro n'est jamais inventé (règle absolue 9).
+[[role]]
+code = "ecart_change"
+designation_obligatoire = false
+lettrable = false
+a_confirmer_par = "expert_comptable"
+source = "Spécification §6.6 (devise étrangère, écart de change) et §26 (comptes d'écart non tranchés) ; PR 8 de L4 (amendement de l'ADR 0039 : « compte d'écart de change : à arbitrer ») ; Odoo account/models/account_move.py:3218-3262 (compte du journal ou d'attente, pas un compte de change) ; Tryton account_invoice/invoice.py:1289-1317 ; choix Sigma"
