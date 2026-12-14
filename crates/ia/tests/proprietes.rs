@@ -213,3 +213,37 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Un total négatif sur une facture donne toujours l'avoir de même opération, avec le même
+    /// montant en valeur absolue et l'alerte ; une facture à total positif n'est jamais changée.
+    #[test]
+    fn le_total_negatif_donne_l_avoir_de_meme_operation(
+        mantisse in 1_i64..1_000_000_000_000,
+        echelle in 0_u32..=2,
+        achat in any::<bool>(),
+    ) {
+        let montant = Decimal::new(mantisse, echelle);
+        let (code, facture, avoir) = if achat {
+            ("facture_achat", TypeDocument::FactureAchat, TypeDocument::AvoirAchat)
+        } else {
+            ("facture_vente", TypeDocument::FactureVente, TypeDocument::AvoirVente)
+        };
+        let brut = |signe: &str| json!({
+            "version": 1, "type_document": code, "devise": "ZZD",
+            "total_ttc": format!("{signe}{montant}"),
+        });
+        let lire = |v: &Value| valider_extraction(
+            v.to_string().as_bytes(), facture, &limites(), &contexte());
+        let (e, alertes) = lire(&brut("-")).unwrap().into_parts();
+        prop_assert_eq!(e.type_document(), avoir);
+        prop_assert!(alertes.iter().any(|a| a.code() == "total_negatif"));
+        let Extraction::Facture(f) = e else { panic!("facture") };
+        prop_assert_eq!(f.total_ttc.valeur().unwrap().valeur(), montant);
+        let (e, alertes) = lire(&brut("")).unwrap().into_parts();
+        prop_assert_eq!(e.type_document(), facture);
+        prop_assert!(!alertes.iter().any(|a| a.code() == "total_negatif"));
+    }
+}

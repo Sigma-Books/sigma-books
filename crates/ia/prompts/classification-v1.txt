@@ -11,5 +11,6 @@ RÈGLES ABSOLUES
 
 FORMAT (version 1)
 {"version": 1, "type_document": <type>, "qualite": <qualite>}
-- type_document : "facture_achat", "facture_vente", "recu", "releve_bancaire", "releve_mobile_money", "avis_virement", "note_de_frais", "recapitulatif_paie" ou "autre".
+- type_document : "facture_achat", "facture_vente", "avoir_achat", "avoir_vente", "recu", "releve_bancaire", "releve_mobile_money", "avis_virement", "note_de_frais", "recapitulatif_paie" ou "autre".
 - qualite : "lisible", "illisible" ou "incomplet" (page manquante, document rogné).
+- Un avoir (note de crédit : retour, rabais, remise ou ristourne) est "avoir_achat" s'il est émis par un fournisseur à l'entité qui tient la comptabilité, "avoir_vente" s'il est émis par cette entité à un client. Une facture reste une facture : ne la classe en avoir que si le document se présente lui-même comme un avoir ou une note de crédit.

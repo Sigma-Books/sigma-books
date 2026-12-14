@@ -362,6 +362,8 @@ pub struct EntreeScore<'a> {
     pub champ_illisible: bool,
     /// Le document ne porte aucune devise : celle de tenue est supposée (alerte `devise_absente`).
     pub devise_absente: bool,
+    /// Pièce déclarée facture lue comme un avoir d'après un total négatif : jamais « élevé ».
+    pub avoir_deduit_du_total: bool,
     /// Qualité d'image mesurée par le code.
     pub qualite_image: QualiteImage,
     /// Étage de l'imputation.
@@ -457,6 +459,7 @@ pub fn evaluer(e: &EntreeScore<'_>) -> Evaluation {
         montant,
         coordonnees,
         immobilisation,
+        avoir_deduit_du_total: e.avoir_deduit_du_total,
         alertes_modele: &e.choix.alertes_modele,
     });
     let mut alertes: Vec<String> = e
@@ -975,6 +978,7 @@ mod tests {
                 lecture: QualiteLecture::Lisible,
                 champ_illisible: false,
                 devise_absente: absente,
+                avoir_deduit_du_total: false,
                 qualite_image: QualiteImage::Suffisante,
                 choix: &c,
                 tiers: fournisseur.id,
@@ -1019,6 +1023,7 @@ mod tests {
             lecture: QualiteLecture::Lisible,
             champ_illisible: false,
             devise_absente: false,
+            avoir_deduit_du_total: false,
             qualite_image: QualiteImage::Suffisante,
             choix: &c,
             tiers: t.id,
@@ -1122,5 +1127,379 @@ mod tests {
     #[test]
     fn les_taux_se_lisent_en_forme_canonique() {
         assert!(TauxTva::parse("7.5").is_ok());
+    }
+
+    // --- Avoirs (L4-40, PR 9b) : contre-passation de la facture, mêmes comptes, sens inversé ---
+
+    /// Opération d'un cas d'avoir : codes de document, type d'écriture, genre du tiers.
+    struct Operation {
+        facture: &'static str,
+        avoir: &'static str,
+        type_facture: &'static str,
+        type_avoir: &'static str,
+        genre: &'static str,
+        nature: NatureDocument,
+        emetteur_ou_destinataire: &'static str,
+    }
+    const ACHAT: Operation = Operation {
+        facture: "facture_achat",
+        avoir: "avoir_achat",
+        type_facture: "achat_marchandises",
+        type_avoir: "avoir_achat_marchandises",
+        genre: "fournisseur",
+        nature: NatureDocument::Achat,
+        emetteur_ou_destinataire: "emetteur",
+    };
+    const VENTE: Operation = Operation {
+        facture: "facture_vente",
+        avoir: "avoir_vente",
+        type_facture: "vente_marchandises",
+        type_avoir: "avoir_vente_marchandises",
+        genre: "client",
+        nature: NatureDocument::Vente,
+        emetteur_ou_destinataire: "destinataire",
+    };
+
+    fn type_de(t: &Operation, avoir: bool) -> ia::TypeDocument {
+        match (t.nature, avoir) {
+            (NatureDocument::Achat, false) => ia::TypeDocument::FactureAchat,
+            (NatureDocument::Achat, true) => ia::TypeDocument::AvoirAchat,
+            (NatureDocument::Vente, false) => ia::TypeDocument::FactureVente,
+            (NatureDocument::Vente, true) => ia::TypeDocument::AvoirVente,
+        }
+    }
+
+    fn json_piece(
+        t: &Operation,
+        avoir: bool,
+        cas: &Cas,
+        base: &str,
+        tva: &str,
+        ttc: &str,
+    ) -> String {
+        let code = if avoir { t.avoir } else { t.facture };
+        format!(
+            r#"{{"version":1,"type_document":"{code}","numero":"X-1","date":"2026-03-10",
+            "{partie}":{{"nom":"Dupont SARL"}},
+            "lignes":[{{"designation":"Lot","quantite":"1","prix_unitaire":"{base}",
+                        "montant_ht":"{base}","taux_tva":"{t}"}}],
+            "total_ht":"{base}","tva":[{{"taux":"{t}","montant":"{tva}"}}],
+            "total_ttc":"{ttc}","devise":"{d}"}}"#,
+            partie = t.emetteur_ou_destinataire,
+            t = cas.taux,
+            d = cas.devise,
+        )
+    }
+
+    fn tiers_de(plan: &PlanComptes, t: &Operation) -> TiersLu {
+        let d = donnees();
+        let types = types_du_document(&d.ecritures, t.facture);
+        let troncs = types[0]
+            .lignes()
+            .iter()
+            .find(|l| l.categorie() == CategorieLigne::Tiers)
+            .map(|l| l.troncs().to_vec())
+            .unwrap();
+        let collectif = premier_compte_sous(plan, &troncs, |c| {
+            plan.compte(c)
+                .is_some_and(compta_core::Compte::est_collectif)
+        })
+        .unwrap()
+        .to_string();
+        TiersLu {
+            id: Uuid::from_u128(7),
+            nom: "Dupont SARL".to_owned(),
+            genre: t.genre.to_owned(),
+            compte_collectif: collectif,
+        }
+    }
+
+    /// Compte offert par l'écriture type `code_type` du document `document`.
+    fn compte_du_type(document: &str, code_type: &str) -> NumeroCompte {
+        let d = donnees();
+        let types = types_du_document(&d.ecritures, document);
+        let t = types.iter().find(|t| t.code() == code_type).unwrap();
+        comptes_candidats(&plan(), &[t])[0].clone()
+    }
+
+    /// Assemble la facture ou l'avoir de l'opération, sur le compte donné.
+    fn assembler_piece(
+        t: &Operation,
+        avoir: bool,
+        cas: &Cas,
+        base: &str,
+        compte: NumeroCompte,
+    ) -> Result<Assemblee, &'static str> {
+        let plan = plan();
+        let journaux = journaux(&plan);
+        let donnees = donnees();
+        let tva = "0.00";
+        let f = crate::imputation::essais::piece(
+            &json_piece(t, avoir, cas, base, tva, base),
+            type_de(t, avoir),
+            cas.devise,
+        );
+        let lignes = lignes_a_imputer(&f).unwrap();
+        let tiers = tiers_de(&plan, t);
+        let c = choix(Etage::Modele, vec![compte]);
+        let mut e = entree(cas, &plan, &journaux, &donnees, &f, &lignes, &tiers, &c);
+        e.document = if avoir { t.avoir } else { t.facture };
+        e.nature = t.nature;
+        e.nature_piece = if avoir {
+            NaturePiece::Avoir
+        } else {
+            NaturePiece::Facture
+        };
+        assembler(&e)
+    }
+
+    /// (compte, sens, montant) de chaque ligne, triées.
+    fn lignes_de(a: &Assemblee) -> Vec<(String, Sens, Decimal)> {
+        let mut v: Vec<_> = a
+            .proposition
+            .ecriture()
+            .lignes()
+            .iter()
+            .map(|l| (l.compte().to_string(), l.sens(), l.debit().max(l.credit())))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn inverse(s: Sens) -> Sens {
+        match s {
+            Sens::Debit => Sens::Credit,
+            Sens::Credit => Sens::Debit,
+        }
+    }
+
+    #[test]
+    fn un_avoir_est_la_contre_passation_de_la_facture_pour_chaque_operation_et_chaque_pays() {
+        for cas in [&SENEGAL, &ZZ] {
+            for t in [&ACHAT, &VENTE] {
+                let compte = compte_du_type(t.facture, t.type_facture);
+                // Le compte offert par l'avoir est celui de la facture (D3 : contre-passer le compte
+                // de la facture).
+                assert_eq!(compte_du_type(t.avoir, t.type_avoir), compte, "{}", t.avoir);
+                let facture = assembler_piece(t, false, cas, "100000.00", compte.clone()).unwrap();
+                let avoir = assembler_piece(t, true, cas, "100000.00", compte).unwrap();
+                assert_eq!(avoir.type_code, t.type_avoir);
+                assert_eq!(facture.type_code, t.type_facture);
+                assert_eq!(avoir.journal, facture.journal);
+                let (f, a) = (lignes_de(&facture), lignes_de(&avoir));
+                assert_eq!(f.len(), a.len());
+                // Mêmes comptes, mêmes montants, sens inversé sur chaque ligne.
+                let mut miroir: Vec<_> = f
+                    .iter()
+                    .map(|(c, s, m)| (c.clone(), inverse(*s), *m))
+                    .collect();
+                miroir.sort();
+                assert_eq!(a, miroir, "{} {}", t.avoir, cas.devise);
+                // Équilibrée, montants positifs.
+                let debit: Decimal = avoir
+                    .proposition
+                    .ecriture()
+                    .lignes()
+                    .iter()
+                    .map(compta_core::Ligne::debit)
+                    .sum();
+                let credit: Decimal = avoir
+                    .proposition
+                    .ecriture()
+                    .lignes()
+                    .iter()
+                    .map(compta_core::Ligne::credit)
+                    .sum();
+                assert_eq!(debit, credit);
+                assert!(a.iter().all(|(_, _, m)| *m > Decimal::ZERO));
+                // Compte du tiers : 401x au débit (avoir d'achat), 411x au crédit (avoir de vente).
+                let tiers: Vec<_> = avoir
+                    .proposition
+                    .ecriture()
+                    .lignes()
+                    .iter()
+                    .filter(|l| l.tiers().is_some())
+                    .collect();
+                assert_eq!(tiers.len(), 1);
+                let attendu = if t.nature == NatureDocument::Achat {
+                    Sens::Debit
+                } else {
+                    Sens::Credit
+                };
+                assert_eq!(tiers[0].sens(), attendu, "{}", t.avoir);
+            }
+        }
+    }
+
+    #[test]
+    fn une_tva_d_avoir_est_sur_le_meme_compte_que_celle_de_la_facture_sens_inverse() {
+        for cas in [&SENEGAL, &ZZ] {
+            for t in [&ACHAT, &VENTE] {
+                let compte = compte_du_type(t.facture, t.type_facture);
+                let plan = plan();
+                let journaux = journaux(&plan);
+                let donnees = donnees();
+                let ligne_tva = |avoir: bool| {
+                    let f = crate::imputation::essais::piece(
+                        &json_piece(t, avoir, cas, "1000.00", "0.00", "1000.00"),
+                        type_de(t, avoir),
+                        cas.devise,
+                    );
+                    let lignes = lignes_a_imputer(&f).unwrap();
+                    let tiers = tiers_de(&plan, t);
+                    let c = choix(Etage::Modele, vec![compte.clone()]);
+                    let mut e = entree(cas, &plan, &journaux, &donnees, &f, &lignes, &tiers, &c);
+                    e.document = if avoir { t.avoir } else { t.facture };
+                    e.nature = t.nature;
+                    e.nature_piece = if avoir {
+                        NaturePiece::Avoir
+                    } else {
+                        NaturePiece::Facture
+                    };
+                    let a = assembler(&e).unwrap();
+                    let tva: Vec<_> = a
+                        .proposition
+                        .ecriture()
+                        .lignes()
+                        .iter()
+                        .filter(|l| donnees.comptes_tva.role(l.compte()).is_some())
+                        .map(|l| (l.compte().to_string(), l.sens()))
+                        .collect();
+                    tva
+                };
+                let (f, a) = (ligne_tva(false), ligne_tva(true));
+                assert_eq!(f.len(), 1, "taux {} : une ligne de TVA", cas.taux);
+                assert_eq!(a.len(), 1);
+                assert_eq!(a[0].0, f[0].0, "même compte de TVA");
+                assert_eq!(a[0].1, inverse(f[0].1), "sens inversé");
+            }
+        }
+    }
+
+    #[test]
+    fn un_avoir_non_ventile_est_le_seul_a_offrir_un_compte_a_sens_inverse() {
+        // Le compte de la facture est refusé par le type « non ventilé », et réciproquement : un
+        // choix qui mélange les deux familles ne fait pas une écriture (D3).
+        let ventile = compte_du_type("avoir_achat", "avoir_achat_marchandises");
+        let non_ventile = compte_du_type("avoir_achat", "avoir_achat_non_ventile");
+        assert_ne!(ventile, non_ventile);
+        let a = assembler_piece(&ACHAT, true, &SENEGAL, "1000.00", non_ventile.clone()).unwrap();
+        assert_eq!(a.type_code, "avoir_achat_non_ventile");
+        // Une facture d'achat ne peut jamais imputer ce compte : aucun type de facture ne l'admet.
+        assert_eq!(
+            assembler_piece(&ACHAT, false, &SENEGAL, "1000.00", non_ventile.clone()).err(),
+            Some("imputation_incompatible")
+        );
+        // Deux lignes de familles différentes : aucun type ne les admet toutes les deux.
+        let plan = plan();
+        let d = donnees();
+        let types = types_du_document(&d.ecritures, "avoir_achat");
+        assert!(type_pour(&plan, &types, &[ventile, non_ventile]).is_none());
+    }
+
+    /// Exigence de la PR 6d : un tronc couvre ses descendants du plan (le tronc des achats de
+    /// marchandises couvre le compte des rabais obtenus, de sens normal inverse ; celui des
+    /// ventes, le compte des rabais accordés). Un avoir n'impute jamais l'un de ces comptes par
+    /// un type ventilé, et une facture ne l'impute jamais : seul le type « non ventilé » l'admet
+    /// (D3). Le filtre vient du sens normal d'après le plan, jamais d'un numéro codé.
+    #[test]
+    fn un_avoir_ne_confond_jamais_le_compte_de_rabais_avec_celui_de_son_tronc() {
+        let plan = plan();
+        let d = donnees();
+        for t in [&ACHAT, &VENTE] {
+            let types = types_du_document(&d.ecritures, t.avoir);
+            let (non_ventile, ventiles): (Vec<_>, Vec<_>) = types
+                .iter()
+                .copied()
+                .partition(|x| x.code().ends_with("non_ventile"));
+            assert_eq!(non_ventile.len(), 1, "{}", t.avoir);
+            let par_ventile = comptes_candidats(&plan, &ventiles);
+            let rabais = comptes_candidats(&plan, &non_ventile);
+            assert_ne!(rabais.len(), 0);
+            // Le plan couvre bien ces comptes par un tronc de charge ou de produit ventilé : sans
+            // le filtre par le sens, ils seraient offerts deux fois.
+            let troncs: Vec<String> = ventiles
+                .iter()
+                .flat_map(|x| x.lignes())
+                .flat_map(syscohada::LigneType::troncs)
+                .map(ToString::to_string)
+                .collect();
+            assert!(
+                rabais
+                    .iter()
+                    .any(|c| troncs.iter().any(|tr| c.to_string().starts_with(tr))),
+                "{} : un compte de rabais est sous un tronc ventilé",
+                t.avoir
+            );
+            for c in &rabais {
+                assert!(
+                    !par_ventile.contains(c),
+                    "{} : {c} offert deux fois",
+                    t.avoir
+                );
+                for cas in [&SENEGAL, &ZZ] {
+                    // Facture : jamais ; avoir : par le seul type « non ventilé ».
+                    assert_eq!(
+                        assembler_piece(t, false, cas, "1000.00", c.clone()).err(),
+                        Some("imputation_incompatible"),
+                        "{} sur {c}",
+                        t.facture
+                    );
+                    let a = assembler_piece(t, true, cas, "1000.00", c.clone()).unwrap();
+                    assert!(a.type_code.ends_with("non_ventile"), "{}", a.type_code);
+                }
+            }
+            // Chaque compte ventilé (des types dont le compte de tiers est celui du tiers du test :
+            // l'immobilisation passe par un autre collectif) est contre-passé par un type ventilé,
+            // jamais par le type « non ventilé », et l'écriture reste équilibrée.
+            let tiers = tiers_de(&plan, t);
+            let du_tiers: Vec<&EcritureType> = ventiles
+                .iter()
+                .copied()
+                .filter(|x| compte_du_tiers(&plan, &tiers, x).is_ok())
+                .collect();
+            assert_ne!(du_tiers.len(), 0);
+            for c in &comptes_candidats(&plan, &du_tiers) {
+                for cas in [&SENEGAL, &ZZ] {
+                    let a = assembler_piece(t, true, cas, "1000.00", c.clone())
+                        .unwrap_or_else(|e| panic!("{} sur {c} : {e}", t.avoir));
+                    assert!(!a.type_code.ends_with("non_ventile"), "{c}");
+                    let l = lignes_de(&a);
+                    let somme =
+                        |s: Sens| l.iter().filter(|x| x.1 == s).map(|x| x.2).sum::<Decimal>();
+                    assert_eq!(somme(Sens::Debit), somme(Sens::Credit));
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+        /// Pour des bases quelconques, l'avoir d'une opération est le miroir exact de la facture :
+        /// équilibré, mêmes comptes et mêmes montants, sens inversé sur chaque ligne.
+        #[test]
+        fn l_avoir_est_toujours_le_miroir_equilibre_de_la_facture(
+            centimes in 1_i64..10_000_000_000,
+            achat in proptest::prelude::any::<bool>(),
+            sn in proptest::prelude::any::<bool>(),
+        ) {
+            let t = if achat { &ACHAT } else { &VENTE };
+            let cas = if sn { &SENEGAL } else { &ZZ };
+            let base = Decimal::new(centimes, 2).to_string();
+            let compte = compte_du_type(t.facture, t.type_facture);
+            let facture = assembler_piece(t, false, cas, &base, compte.clone()).unwrap();
+            let avoir = assembler_piece(t, true, cas, &base, compte).unwrap();
+            let mut miroir: Vec<_> = lignes_de(&facture)
+                .into_iter()
+                .map(|(c, s, m)| (c, inverse(s), m))
+                .collect();
+            miroir.sort();
+            proptest::prop_assert_eq!(lignes_de(&avoir), miroir);
+            let lignes = avoir.proposition.ecriture().lignes();
+            let debit: Decimal = lignes.iter().map(compta_core::Ligne::debit).sum();
+            let credit: Decimal = lignes.iter().map(compta_core::Ligne::credit).sum();
+            proptest::prop_assert_eq!(debit, credit);
+        }
     }
 }

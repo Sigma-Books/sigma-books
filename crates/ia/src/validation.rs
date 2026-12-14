@@ -23,7 +23,9 @@ use crate::schema::{
     AlerteCode, AvisVirement, Classification, Extraction, Facture, Imputation, Recu, Releve,
     TypeDocument, VERSION_SCHEMA,
 };
-use crate::valeurs::{AvecDecimal, Champ, CodeDevise, TexteCourt};
+use crate::valeurs::{
+    AvecDecimal, Champ, CodeDevise, DepuisTexte, Montant, MontantSigne, TexteCourt,
+};
 
 /// Sortie validée et ses alertes calculées par le code. Seul ce module la construit : une
 /// valeur de ce type **est** la preuve que la sortie a passé la validation.
@@ -296,6 +298,64 @@ impl<'a> Verificateur<'a> {
     }
 }
 
+/// Texte d'un montant du JSON brut s'il est un **décimal négatif** (`-120.00`), sans son signe.
+fn montant_negatif(brut: Option<&Value>) -> Option<Montant> {
+    let texte = brut?.as_str()?;
+    if MontantSigne::depuis_texte(texte)?.decimal() < rust_decimal::Decimal::ZERO {
+        Montant::depuis_texte(texte.strip_prefix('-')?)
+    } else {
+        None
+    }
+}
+
+/// Un **total négatif sur une « facture »** est un avoir (L4-40, plan L4 PR 8) : jamais converti
+/// sans trace.
+///
+/// Si le type attendu est une facture et que `total_ttc` ou `total_ht` est un décimal négatif, la
+/// pièce devient l'avoir de même opération : ses montants **négatifs** (totaux, lignes, TVA,
+/// retenues) sont pris en valeur absolue, les autres champs sont inchangés, et le chemin du total
+/// qui a décidé est rendu pour l'alerte. Un avoir **déclaré** (type attendu `avoir_*`) ne subit
+/// aucune conversion : un montant négatif y reste illisible, comme partout ailleurs. Le JSON brut
+/// a déjà passé la lecture stricte (`lire`) : il n'est relu que pour voir le signe que `Montant`
+/// refuse.
+fn total_negatif_d_une_facture(f: &mut Facture, octets: &[u8]) -> Option<&'static str> {
+    let avoir = f.type_document.avoir_correspondant()?;
+    let brut: Value = serde_json::from_slice(octets).ok()?;
+    let chemin = if montant_negatif(brut.get("total_ttc")).is_some() {
+        "total_ttc"
+    } else if montant_negatif(brut.get("total_ht")).is_some() {
+        "total_ht"
+    } else {
+        return None;
+    };
+    let reprendre = |champ: &mut Champ<Montant>, valeur: Option<&Value>| {
+        if champ.est_illisible()
+            && let Some(m) = montant_negatif(valeur)
+        {
+            *champ = Champ::Valeur(m);
+        }
+    };
+    reprendre(&mut f.total_ht, brut.get("total_ht"));
+    reprendre(&mut f.total_ttc, brut.get("total_ttc"));
+    let element = |cle: &str, i: usize, champ: &'static str| {
+        brut.get(cle)
+            .and_then(Value::as_array)
+            .and_then(|l| l.get(i))
+            .and_then(|o| o.get(champ))
+    };
+    for (i, l) in f.lignes.iter_mut().enumerate() {
+        reprendre(&mut l.montant_ht, element("lignes", i, "montant_ht"));
+    }
+    for (i, t) in f.tva.iter_mut().enumerate() {
+        reprendre(&mut t.montant, element("tva", i, "montant"));
+    }
+    for (i, r) in f.retenues.iter_mut().enumerate() {
+        reprendre(&mut r.montant, element("retenues", i, "montant"));
+    }
+    f.type_document = avoir;
+    Some(chemin)
+}
+
 fn verifier_facture(f: &mut Facture, v: &mut Verificateur<'_>) -> Result<(), ErreurSortie> {
     v.devise(&mut f.devise);
     v.partie(
@@ -309,6 +369,7 @@ fn verifier_facture(f: &mut Facture, v: &mut Verificateur<'_>) -> Result<(), Err
         f.destinataire.as_ref(),
     )?;
     v.texte("numero", f.numero.as_ref())?;
+    v.texte("facture_origine", f.facture_origine.as_ref())?;
     v.texte("mode_paiement", f.mode_paiement.as_ref())?;
     v.champ("date", &f.date);
     v.champ("echeance", &f.echeance);
@@ -455,14 +516,25 @@ pub fn valider_extraction(
     }
     let mut v = Verificateur::pour_extraction(limites, contexte);
     let valeur = match attendu {
-        TypeDocument::FactureAchat | TypeDocument::FactureVente => {
+        TypeDocument::FactureAchat
+        | TypeDocument::FactureVente
+        | TypeDocument::AvoirAchat
+        | TypeDocument::AvoirVente => {
             let mut f: Facture = lire(octets)?;
             controler_version(f.version)?;
             controler_type(
                 f.type_document,
-                &[TypeDocument::FactureAchat, TypeDocument::FactureVente],
+                &[
+                    TypeDocument::FactureAchat,
+                    TypeDocument::FactureVente,
+                    TypeDocument::AvoirAchat,
+                    TypeDocument::AvoirVente,
+                ],
                 attendu,
             )?;
+            if let Some(chemin) = total_negatif_d_une_facture(&mut f, octets) {
+                v.ajouter(AlerteCode::TotalNegatif(chemin));
+            }
             verifier_facture(&mut f, &mut v)?;
             Extraction::Facture(f)
         }

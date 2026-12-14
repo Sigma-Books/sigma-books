@@ -55,8 +55,8 @@ use crate::base::brouillard::LigneStockee;
 use crate::base::extraction::{brouillon_ia_existe, lire_classification, lire_extraction};
 use crate::base::imputation::{
     EcritureHistorique, NouveauBrouillonIa, NouvelleProposition, ProvenanceModele,
-    ReglagesImputation, TiersLu, compte_du_role, coordonnees_du_tiers, historique_du_tiers,
-    reglages_imputation, tiers_actifs, tiers_par_identifiant,
+    ReglagesImputation, TiersLu, compte_du_role, coordonnees_du_tiers, factures_du_tiers,
+    historique_du_tiers, reglages_imputation, tiers_actifs, tiers_par_identifiant,
 };
 use crate::base::referentiel::{charger_plan_et_journaux, nom_type_journal};
 use crate::base::traitement::EtatTraitement;
@@ -67,10 +67,47 @@ use crate::imputation::assemblage::{
 use crate::imputation::candidats::{comptes_candidats, types_du_document};
 use crate::imputation::historique::{exemples, reprise};
 use crate::imputation::lignes::{LigneALire, date_de, lignes_a_imputer};
+use crate::imputation::origine::{Lien, proposer_le_lien};
 use crate::imputation::reconnaissance::{identifiant_normalise, reconnaitre};
 use crate::imputation::{Etage, TEXTE_BLOC_MAX};
 use crate::parametres_fiscaux::ParametresDuDossier;
 use crate::serveur::journal::CIBLE;
+
+/// Alertes de la proposition, plus celle du lien d'origine s'il est introuvable ou ambigu
+/// (information, jamais bloquante), triées et sans doublon.
+fn avec_alerte_du_lien(mut alertes: Vec<String>, lien: Lien) -> Vec<String> {
+    if let Some(a) = lien.alerte() {
+        alertes.push(a.to_owned());
+        alertes.sort();
+        alertes.dedup();
+    }
+    alertes
+}
+
+/// Préfixe de l'alerte de l'extraction qui trace un avoir déduit d'un total négatif
+/// (`ia::AlerteCode::TotalNegatif`, stockée sous la forme `code:chemin`).
+const ALERTE_TOTAL_NEGATIF: &str = "total_negatif";
+
+/// Factures du tiers comparées au numéro cité par un avoir (les plus récentes d'abord ; borne
+/// d'instance de lecture, choix Sigma : un tiers a rarement davantage de factures ouvertes que
+/// l'historique utile).
+const FACTURES_COMPAREES_MAX: i64 = 500;
+
+/// Type de la pièce extraite : type de document de `ia`, opération, nature de pièce (facture ou
+/// avoir, décision D1) et code du document des écritures types.
+fn type_de_la_piece(
+    code: &str,
+) -> Option<(ia::TypeDocument, NatureDocument, NaturePiece, &'static str)> {
+    use ia::TypeDocument as T;
+    let (t, nature, nature_piece) = match code {
+        "facture_achat" => (T::FactureAchat, NatureDocument::Achat, NaturePiece::Facture),
+        "facture_vente" => (T::FactureVente, NatureDocument::Vente, NaturePiece::Facture),
+        "avoir_achat" => (T::AvoirAchat, NatureDocument::Achat, NaturePiece::Avoir),
+        "avoir_vente" => (T::AvoirVente, NatureDocument::Vente, NaturePiece::Avoir),
+        _ => return None,
+    };
+    Some((t, nature, nature_piece, t.code()))
+}
 
 /// Tout ce que la lecture rend à l'imputation (valeurs possédées : la transaction est fermée avant
 /// l'appel au modèle).
@@ -79,6 +116,11 @@ struct Preparation {
     facture: Facture,
     nature: NatureDocument,
     document: &'static str,
+    nature_piece: NaturePiece,
+    /// Pièce déclarée facture lue comme un avoir d'après un total négatif (alerte de l'extraction).
+    avoir_deduit: bool,
+    /// Lien proposé vers la facture d'origine (avoir seulement ; décision D4).
+    lien: Lien,
     lignes: Vec<LigneALire>,
     tiers: TiersLu,
     plan: PlanComptes,
@@ -244,20 +286,12 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         let Some(lue) = lire_extraction(tx, tache.piece, t).await? else {
             return manuel("schema");
         };
-        let (type_document, nature, document) = match lue.type_document.as_str() {
-            "facture_achat" => (
-                ia::TypeDocument::FactureAchat,
-                NatureDocument::Achat,
-                "facture_achat",
-            ),
-            "facture_vente" => (
-                ia::TypeDocument::FactureVente,
-                NatureDocument::Vente,
-                "facture_vente",
-            ),
+        let Some((type_document, nature, nature_piece, document)) =
+            type_de_la_piece(lue.type_document.as_str())
+        else {
             // Reçu, avis de virement, relevé : aucune écriture type de facture ; la pièce se traite
             // à la main (les relevés ont leur propre voie, L3).
-            _ => return manuel("imputation_absente"),
+            return manuel("imputation_absente");
         };
         // La sortie stockée est **revalidée** : jamais reprise sans contrôle (ADR 0038 point 2).
         let Some((extraction, alertes, _)) = valider_sortie(
@@ -293,6 +327,25 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             return manuel("tiers_inconnu");
         };
         let id = tiers.id;
+        // Avoir : le lien vers la facture d'origine est **proposé**, jamais exigé (décision D4).
+        let lien = if nature_piece == NaturePiece::Avoir {
+            let type_facture = match nature {
+                NatureDocument::Achat => "facture_achat",
+                NatureDocument::Vente => "facture_vente",
+            };
+            let candidates =
+                factures_du_tiers(tx, id, type_facture, tache.piece, FACTURES_COMPAREES_MAX)
+                    .await?;
+            proposer_le_lien(
+                facture
+                    .facture_origine
+                    .as_ref()
+                    .map(ia::valeurs::TexteCourt::as_str),
+                &candidates,
+            )
+        } else {
+            Lien::NonCite
+        };
 
         let reglages = reglages_imputation(tx).await?;
         let types = types_du_document(&i.donnees.ecritures, document);
@@ -321,6 +374,12 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             facture,
             nature,
             document,
+            nature_piece,
+            avoir_deduit: lue
+                .alertes
+                .iter()
+                .any(|a| a.starts_with(ALERTE_TOTAL_NEGATIF)),
+            lien,
             lignes,
             tiers,
             plan,
@@ -431,7 +490,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             donnees: &self.0.donnees,
             document: prep.document,
             nature: prep.nature,
-            nature_piece: NaturePiece::Facture,
+            nature_piece: prep.nature_piece,
             facture: &prep.facture,
             lignes: &prep.lignes,
             tiers: &prep.tiers,
@@ -671,6 +730,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             lecture: prep.lecture,
             champ_illisible: prep.champ_illisible,
             devise_absente: matches!(prep.facture.devise, ia::valeurs::Champ::Absent),
+            avoir_deduit_du_total: prep.avoir_deduit,
             // Non mesurée avant le protocole 3 du bac à sable : jamais « élevé » (voir le module).
             qualite_image: QualiteImage::Intermediaire,
             choix,
@@ -694,6 +754,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             }
             lignes.push(stockee);
         }
+        let alertes = avec_alerte_du_lien(evaluation.alertes, prep.lien);
         let niveau = evaluation.niveau.code();
         let raisons: Vec<String> = evaluation.raisons.iter().map(|r| (*r).to_owned()).collect();
         let brouillon = NouveauBrouillonIa {
@@ -707,7 +768,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             version_parametres: prep.version_parametres.as_ref().map(|(id, _)| id.clone()),
             niveau,
             raisons: raisons.clone(),
-            alertes: evaluation.alertes.clone(),
+            alertes: alertes.clone(),
             piece: tache.piece,
         };
         let proposition = NouvelleProposition {
@@ -717,10 +778,11 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             tiers: prep.tiers.id,
             niveau,
             raisons,
-            alertes: evaluation.alertes,
+            alertes,
             origine_imputation: choix.etage.code(),
             ecriture_type: a.type_code.clone(),
             modele,
+            facture_origine: prep.lien.piece(),
             instant: i.horloge.maintenant(),
         };
         // Codes seulement dans l'audit (F2.11) : niveau, étage, type d'écriture.
