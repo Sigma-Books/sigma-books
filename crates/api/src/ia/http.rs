@@ -225,7 +225,7 @@ impl ClientHttps {
     }
 
     fn avec_racines(racines: tokio_rustls::rustls::RootCertStore) -> Result<Self, ErreurClient> {
-        let fournisseur = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let fournisseur = Arc::new(super::tls::fournisseur_ring());
         let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(fournisseur)
             .with_safe_default_protocol_versions()
             .map_err(|_| ErreurClient::Tls)?

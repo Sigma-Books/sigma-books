@@ -129,6 +129,7 @@ dependencies = [
  "rust_decimal",
  "rustls",
  "rustls-native-certs",
+ "rustls-webpki",
  "rusty-s3",
  "serde",
  "serde_json",

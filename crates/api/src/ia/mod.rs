@@ -25,3 +25,4 @@ pub mod fournisseur;
 pub mod http;
 pub mod protocole;
 pub mod service;
+pub(crate) mod tls;

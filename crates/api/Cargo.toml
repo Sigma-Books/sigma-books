@@ -56,6 +56,7 @@ hyper-util.workspace = true
 rusty-s3.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
+rustls-webpki.workspace = true
 tokio-rustls.workspace = true
 # Totaux de l'aperçu d'un relevé, conditions de règlement et résiduels de l'échéancier, en décimal
 # exact (déjà dépendance de `compta-core` et de `formats`, aucune nouvelle crate au graphe).
