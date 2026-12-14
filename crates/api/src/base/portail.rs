@@ -167,19 +167,21 @@ pub enum IssueAffectation {
     DejaAffecte,
 }
 
-/// Affecte le client `client` au dossier du contexte. Le client doit avoir une appartenance
-/// **active** de rôle `client` dans le cabinet du contexte (clé étrangère composite de la table :
-/// la ligne ne peut viser qu'un client).
+/// Affecte le client `client` au dossier `dossier` du cabinet du contexte (contexte de cabinet :
+/// la politique de `acces_client` admet alors tout dossier du cabinet, comme `acces_dossier`). Le
+/// client doit avoir une appartenance **active** de rôle `client` dans ce cabinet (clé étrangère
+/// composite de la table : la ligne ne peut viser qu'un client).
 ///
 /// # Errors
-/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+/// Erreur de PostgreSQL.
 pub async fn affecter_client(
     tx: &mut TransactionTenant,
     client: IdUtilisateur,
+    dossier: IdDossier,
     par: IdUtilisateur,
     instant: OffsetDateTime,
 ) -> Result<IssueAffectation, ErreurBase> {
-    let (cabinet, dossier) = tenant(tx)?;
+    let cabinet = tx.contexte().id_cabinet();
     let actif = sqlx::query_scalar!(
         "SELECT actif FROM appartenance \
          WHERE cabinet_id = $1 AND utilisateur_id = $2 AND role = 'client' FOR SHARE",
@@ -212,18 +214,19 @@ pub async fn affecter_client(
     })
 }
 
-/// Retire l'affectation vivante du client au dossier du contexte (l'historique reste). Faux si
-/// le client n'y était pas affecté.
+/// Retire l'affectation vivante du client au dossier `dossier` (l'historique reste). Faux si le
+/// client n'y était pas affecté.
 ///
 /// # Errors
-/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+/// Erreur de PostgreSQL.
 pub async fn retirer_client(
     tx: &mut TransactionTenant,
     client: IdUtilisateur,
+    dossier: IdDossier,
     par: IdUtilisateur,
     instant: OffsetDateTime,
 ) -> Result<bool, ErreurBase> {
-    let (cabinet, dossier) = tenant(tx)?;
+    let cabinet = tx.contexte().id_cabinet();
     let n = sqlx::query!(
         "UPDATE acces_client SET retire_le = $4, retire_par = $5 \
          WHERE cabinet_id = $1 AND dossier_id = $2 AND utilisateur_id = $3 AND retire_le IS NULL",
@@ -246,23 +249,24 @@ pub struct ClientAffecte {
     pub utilisateur: IdUtilisateur,
     /// Nom.
     pub nom: String,
+    /// Dossier de l'affectation.
+    pub dossier: IdDossier,
     /// Affecté depuis.
     pub depuis: OffsetDateTime,
 }
 
-/// Les clients affectés (affectation vivante) au dossier du contexte, par nom.
+/// Les affectations vivantes des clients du cabinet du contexte, par nom puis par dossier.
 ///
 /// # Errors
-/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+/// Erreur de PostgreSQL.
 pub async fn lister_clients(tx: &mut TransactionTenant) -> Result<Vec<ClientAffecte>, ErreurBase> {
-    let (cabinet, dossier) = tenant(tx)?;
+    let cabinet = tx.contexte().id_cabinet();
     let lignes = sqlx::query!(
-        "SELECT u.id, u.nom, a.cree_le FROM acces_client a \
+        "SELECT u.id, u.nom, a.dossier_id, a.cree_le FROM acces_client a \
          JOIN utilisateur u ON u.id = a.utilisateur_id \
-         WHERE a.cabinet_id = $1 AND a.dossier_id = $2 AND a.retire_le IS NULL \
-         ORDER BY u.nom, u.id",
+         WHERE a.cabinet_id = $1 AND a.retire_le IS NULL \
+         ORDER BY u.nom, u.id, a.dossier_id",
         cabinet.uuid(),
-        dossier.uuid(),
     )
     .fetch_all(tx.connexion())
     .await?;
@@ -271,6 +275,7 @@ pub async fn lister_clients(tx: &mut TransactionTenant) -> Result<Vec<ClientAffe
         .map(|l| ClientAffecte {
             utilisateur: IdUtilisateur::depuis_uuid(l.id),
             nom: l.nom,
+            dossier: IdDossier::depuis_uuid(l.dossier_id),
             depuis: l.cree_le,
         })
         .collect())
@@ -351,40 +356,48 @@ pub struct NouveauDepot<'a> {
     pub expire_le: OffsetDateTime,
 }
 
-/// Verrou de dépôt du dossier du contexte : sérialise les dépôts concurrents d'un même dossier
-/// (rejeu d'une clé, doublons) jusqu'à la fin de la transaction. Verrou consultatif : le rôle du
-/// portail ne peut pas verrouiller une ligne de `dossier` (aucun `UPDATE`).
+/// Tente de prendre le verrou **non bloquant** de dépôt du dossier (tenu jusqu'à la fin de la
+/// transaction) : un seul dépôt s'écrit à la fois par dossier, pour que rejeu, doublon et débit se
+/// lisent sur un état stable. Faux si un autre dépôt est en cours : l'appelant répond aussitôt
+/// (429), sans attendre ni garder une connexion du pool partagé entre cabinets.
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
-pub async fn verrouiller_depots(tx: &mut TransactionTenant) -> Result<(), ErreurBase> {
+pub async fn essayer_verrou_depots(tx: &mut TransactionTenant) -> Result<bool, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
-    sqlx::query!(
-        "SELECT pg_advisory_xact_lock(hashtextextended('portail:' || $1::text || ':' || $2::text, 0))",
+    let pris = sqlx::query_scalar!(
+        r#"SELECT pg_try_advisory_xact_lock(hashtextextended('portail:' || $1::text || ':' || $2::text, 0)) AS "pris!""#,
         cabinet.uuid().to_string(),
         dossier.uuid().to_string(),
     )
     .fetch_one(tx.connexion())
     .await?;
-    Ok(())
+    Ok(pris)
 }
 
-/// Dépôt de l'utilisateur du contexte portant la clé `cle`, dans le dossier du contexte.
+/// Dépôt de l'utilisateur du contexte portant la clé `cle`, dans le dossier du contexte, avec son
+/// sort réel (rejeu d'un dépôt : le client reçoit l'état véritable de sa pièce).
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
 pub async fn depot_par_cle(
     tx: &mut TransactionTenant,
     cle: Uuid,
-) -> Result<Option<Depot>, ErreurBase> {
+) -> Result<Option<PieceSuivie>, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
     let utilisateur = tx.contexte().id_utilisateur().uuid();
-    let ligne = sqlx::query_as!(
-        Depot,
-        "SELECT piece_id AS piece, cle, empreinte, type_contenu, taille, nom_origine, deposee_le, \
-                expire_le \
-         FROM depot_portail \
-         WHERE cabinet_id = $1 AND dossier_id = $2 AND utilisateur_id = $3 AND cle = $4",
+    let l = sqlx::query!(
+        r#"
+        SELECT d.piece_id, d.cle, d.empreinte, d.type_contenu, d.taille, d.nom_origine,
+               d.deposee_le, d.expire_le,
+               s.statut AS "statut?", s.motif_code AS "motif_code?",
+               s.motif_texte AS "motif_texte?"
+        FROM depot_portail d
+        LEFT JOIN suivi_piece_portail s
+               ON s.cabinet_id = d.cabinet_id AND s.dossier_id = d.dossier_id
+              AND s.piece_id = d.piece_id
+        WHERE d.cabinet_id = $1 AND d.dossier_id = $2 AND d.utilisateur_id = $3 AND d.cle = $4
+        "#,
         cabinet.uuid(),
         dossier.uuid(),
         utilisateur,
@@ -392,7 +405,21 @@ pub async fn depot_par_cle(
     )
     .fetch_optional(tx.connexion())
     .await?;
-    Ok(ligne)
+    Ok(l.map(|l| PieceSuivie {
+        depot: Depot {
+            piece: l.piece_id,
+            cle: l.cle,
+            empreinte: l.empreinte,
+            type_contenu: l.type_contenu,
+            taille: l.taille,
+            nom_origine: l.nom_origine,
+            deposee_le: l.deposee_le,
+            expire_le: l.expire_le,
+        },
+        statut: l.statut,
+        motif_code: l.motif_code,
+        motif_texte: l.motif_texte,
+    }))
 }
 
 /// Dépôts **du client du contexte**, dans le dossier du contexte, de même empreinte et **non
@@ -428,20 +455,23 @@ pub async fn depots_de_meme_empreinte(
     Ok(lignes)
 }
 
-/// Nombre de dépôts du client du contexte, et du dossier entier, depuis `depuis`.
+/// Nombre de dépôts du client du contexte depuis `depuis_heure`, du client depuis `depuis_jour`,
+/// et du dossier entier depuis `depuis_jour` : `(client par heure, client par jour, dossier par
+/// jour)`.
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
 pub async fn compter_depots(
     tx: &mut TransactionTenant,
-    depuis_client: OffsetDateTime,
-    depuis_dossier: OffsetDateTime,
-) -> Result<(i64, i64), ErreurBase> {
+    depuis_heure: OffsetDateTime,
+    depuis_jour: OffsetDateTime,
+) -> Result<(i64, i64, i64), ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
     let utilisateur = tx.contexte().id_utilisateur().uuid();
     let l = sqlx::query!(
         r#"
-        SELECT count(*) FILTER (WHERE utilisateur_id = $3 AND deposee_le >= $4) AS "client!",
+        SELECT count(*) FILTER (WHERE utilisateur_id = $3 AND deposee_le >= $4) AS "heure!",
+               count(*) FILTER (WHERE utilisateur_id = $3 AND deposee_le >= $5) AS "jour!",
                count(*) FILTER (WHERE deposee_le >= $5) AS "dossier!"
         FROM depot_portail
         WHERE cabinet_id = $1 AND dossier_id = $2
@@ -449,12 +479,12 @@ pub async fn compter_depots(
         cabinet.uuid(),
         dossier.uuid(),
         utilisateur,
-        depuis_client,
-        depuis_dossier,
+        depuis_heure,
+        depuis_jour,
     )
     .fetch_one(tx.connexion())
     .await?;
-    Ok((l.client, l.dossier))
+    Ok((l.heure, l.jour, l.dossier))
 }
 
 /// Inscrit le dépôt au registre. Appelée **après** l'insertion de la pièce, dans la même

@@ -761,9 +761,8 @@ async fn decider_portail(
     if garde.principal.role != Role::Client {
         return Err(ErreurApi::Introuvable);
     }
-    if lire_dossier(tx, dossier).await?.is_none() {
-        return Err(ErreurApi::Introuvable);
-    }
+    // Une seule lecture, quel que soit le cas (dossier inexistant, d'autrui ou non affecté) : la
+    // ligne d'affectation porte le dossier (clé étrangère) ; durée comparable, réponse identique.
     let Some(acces) = portail::lire_acces_client(tx, dossier).await? else {
         return Err(ErreurApi::Introuvable);
     };

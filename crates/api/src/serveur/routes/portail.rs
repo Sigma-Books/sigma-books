@@ -42,7 +42,7 @@ use crate::base::audit::PorteeAudit;
 use crate::base::organisation::lire_dossier;
 use crate::base::portail::{
     Depot, NouveauDepot, PieceSuivie, compter_depots, depot_par_cle, depots_de_meme_empreinte,
-    inserer_depot, lister_depots, recevoir_piece, verrouiller_depots,
+    essayer_verrou_depots, inserer_depot, lister_depots, recevoir_piece,
 };
 use crate::pieces::base::{NouvellePiece, inserer_piece};
 use crate::pieces::interne;
@@ -98,18 +98,22 @@ pub struct ReglagesPortail {
     pub cle_vie: Duration,
     /// Dépôts par client et par heure.
     pub depots_heure_max: i64,
+    /// Dépôts par client et par jour (inférieur au plafond du dossier : un seul client ne le
+    /// consomme pas à lui seul).
+    pub depots_client_jour_max: i64,
     /// Dépôts par dossier et par jour (tous clients du dossier).
     pub depots_dossier_jour_max: i64,
 }
 
 impl Default for ReglagesPortail {
     /// Valeurs d'amorçage de l'ADR 0042 : 10 Mio, clé valable 7 jours, 60 dépôts par heure et par
-    /// client, 500 par jour et par dossier. Choix Sigma, ajustables par l'instance.
+    /// client, 200 par jour et par client, 500 par jour et par dossier. Choix Sigma, ajustables par l'instance.
     fn default() -> Self {
         Self {
             taille_max: 10 * 1024 * 1024,
             cle_vie: Duration::from_hours(168),
             depots_heure_max: 60,
+            depots_client_jour_max: 200,
             depots_dossier_jour_max: 500,
         }
     }
@@ -136,7 +140,8 @@ impl std::fmt::Debug for UrlBasePortail {
 /// Lit les réglages du portail et l'URL du rôle `sigma_portail`. Variables facultatives :
 /// `SIGMA_URL_BASE_PORTAIL` (absente : portail inactif, ses routes répondent 404),
 /// `SIGMA_PORTAIL_TAILLE_MAX_OCTETS` (1 à 104 857 600), `SIGMA_PORTAIL_CLE_VIE_JOURS` (1 à 90),
-/// `SIGMA_PORTAIL_DEPOTS_HEURE_MAX` (1 à 10 000), `SIGMA_PORTAIL_DEPOTS_DOSSIER_JOUR_MAX`
+/// `SIGMA_PORTAIL_DEPOTS_HEURE_MAX` (1 à 10 000), `SIGMA_PORTAIL_DEPOTS_CLIENT_JOUR_MAX`,
+/// `SIGMA_PORTAIL_DEPOTS_DOSSIER_JOUR_MAX`
 /// (1 à 100 000). Les durées de session sont lues avec celles du cabinet
 /// ([`crate::serveur::session::configurer`]).
 ///
@@ -170,6 +175,9 @@ pub fn configurer(
     }
     if let Some(n) = entier(env, "SIGMA_PORTAIL_DEPOTS_HEURE_MAX", 1..=10_000)? {
         r.depots_heure_max = n;
+    }
+    if let Some(n) = entier(env, "SIGMA_PORTAIL_DEPOTS_CLIENT_JOUR_MAX", 1..=100_000)? {
+        r.depots_client_jour_max = n;
     }
     if let Some(n) = entier(env, "SIGMA_PORTAIL_DEPOTS_DOSSIER_JOUR_MAX", 1..=100_000)? {
         r.depots_dossier_jour_max = n;
@@ -306,6 +314,11 @@ async fn deposer(
     let pieces = requete
         .pieces
         .ok_or(ErreurApi::Interne(CategorieErreur::Stockage))?;
+    // Sans analyse, un dépôt EXTERNE ne passerait par aucun bac à sable (ADR 0035) : refusé, 503,
+    // avant toute lecture ou écriture (le client réessaie, sa file hors ligne reprend).
+    if !pieces.analyse_active() {
+        return Err(ErreurApi::DelaiDepasse);
+    }
     let reglages = requete.portail;
     let lus = parametres(requete.parametres, &["cle", "nom", "empreinte", "doublon"])?;
     let cle = valeur(&lus, "cle")
@@ -376,28 +389,23 @@ async fn inscrire_depot(
         empreinte,
     } = depot_recu;
     let reglages = requete.portail;
-    // Les dépôts d'un même dossier se sérialisent : rejeu, doublon et débit se lisent sur un état
-    // stable.
-    verrouiller_depots(tx).await?;
+    // Rejeu d'abord, **sans verrou** : une lecture, qui ne retient aucune connexion en attente.
+    // Il laisse une trace d'audit comme tout POST ; il est borné par le débit par utilisateur du
+    // pipeline (pas de verrou, pas d'écriture autre que l'audit).
     let instant = maintenant();
-    if let Some(existant) = depot_par_cle(tx, cle).await? {
-        // Même clé : même pièce si le contenu est le même et la clé vit encore (F1.27).
-        if existant.expire_le <= instant {
-            return Err(conflit(MotifConflit::CleDepotExpiree));
-        }
-        if existant.empreinte != empreinte.octets().as_slice() {
-            return Err(conflit(MotifConflit::CleDepotAutreContenu));
-        }
-        let mut trace = trace(dossier, existant.piece);
-        trace.donnees.push(("issue", "rejeu".to_owned()));
-        return Ok(Resultat {
-            reponse: (
-                StatusCode::OK,
-                Json(VueDepot::new(&existant, suivi_en_cours(), None)),
-            )
-                .into_response(),
-            traces: vec![trace],
-        });
+    if let Some(r) = rejouer(tx, dossier, cle, empreinte, instant).await? {
+        return Ok(r);
+    }
+    // Les dépôts d'un même dossier se sérialisent, **sans attente** : un dépôt en cours pour ce
+    // dossier fait répondre 429 aussitôt (aucune connexion du pool, partagé entre cabinets, ne
+    // dort sur un verrou pendant l'écriture de l'objet sous verrou). La concurrence est donc de
+    // un dépôt par dossier.
+    if !essayer_verrou_depots(tx).await? {
+        return Err(ErreurApi::TropDeRequetes { reessayer_dans: 1 });
+    }
+    // Relecture sous verrou : un rejeu concurrent a pu s'inscrire entre-temps.
+    if let Some(r) = rejouer(tx, dossier, cle, empreinte, instant).await? {
+        return Ok(r);
     }
     limiter_debits(tx, reglages, instant).await?;
     let doublons = depots_de_meme_empreinte(tx, empreinte.octets().as_slice()).await?;
@@ -438,9 +446,7 @@ async fn inscrire_depot(
         expire_le,
     };
     inserer_depot(tx, &depot).await?;
-    if pieces.analyse_active() {
-        recevoir_piece(tx, id, stocke.instant).await?;
-    }
+    recevoir_piece(tx, id, stocke.instant).await?;
 
     let trace = trace_du_depot(dossier, id, type_piece, taille, empreinte, &doublons);
     let vue = Depot {
@@ -454,13 +460,35 @@ async fn inscrire_depot(
         expire_le,
     };
     Ok(Resultat {
-        reponse: (
-            StatusCode::CREATED,
-            Json(VueDepot::new(&vue, suivi_en_cours(), None)),
-        )
-            .into_response(),
+        reponse: (StatusCode::CREATED, Json(VueDepot::new(&vue, None, None))).into_response(),
         traces: vec![trace],
     })
+}
+
+/// Rejeu d'un dépôt : même clé, même contenu, clé vivante : la **même pièce** et son état réel
+/// (F1.27). Même clé et autre contenu, ou clé expirée : 409. `None` : clé inconnue.
+async fn rejouer(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    cle: Uuid,
+    empreinte: Empreinte,
+    instant: OffsetDateTime,
+) -> Result<Option<Resultat>, ErreurApi> {
+    let Some(existant) = depot_par_cle(tx, cle).await? else {
+        return Ok(None);
+    };
+    if existant.depot.expire_le <= instant {
+        return Err(conflit(MotifConflit::CleDepotExpiree));
+    }
+    if existant.depot.empreinte != empreinte.octets().as_slice() {
+        return Err(conflit(MotifConflit::CleDepotAutreContenu));
+    }
+    let mut trace = trace(dossier, existant.depot.piece);
+    trace.donnees.push(("issue", "rejeu".to_owned()));
+    Ok(Some(Resultat {
+        reponse: (StatusCode::OK, Json(VueDepot::suivie(&existant))).into_response(),
+        traces: vec![trace],
+    }))
 }
 
 /// Trace d'audit d'un dépôt effectif : type, taille et empreinte (ni nom de fichier ni contenu), et
@@ -497,10 +525,6 @@ fn trace_du_depot(
     trace
 }
 
-fn suivi_en_cours() -> Option<&'static str> {
-    None
-}
-
 fn trace(dossier: &DossierAutorise, piece: Uuid) -> Trace {
     Trace::new(PorteeAudit::Dossier(dossier.id()), "piece", piece)
 }
@@ -519,18 +543,16 @@ async fn limiter_debits(
     reglages: &ReglagesPortail,
     instant: OffsetDateTime,
 ) -> Result<(), ErreurApi> {
-    let (client, dossier) = compter_depots(
+    let (heure, jour, dossier) = compter_depots(
         tx,
         instant - time::Duration::hours(1),
         instant - time::Duration::days(1),
     )
     .await?;
-    if client >= reglages.depots_heure_max {
-        return Err(ErreurApi::TropDeRequetes {
-            reessayer_dans: 3600,
-        });
-    }
-    if dossier >= reglages.depots_dossier_jour_max {
+    if heure >= reglages.depots_heure_max
+        || jour >= reglages.depots_client_jour_max
+        || dossier >= reglages.depots_dossier_jour_max
+    {
         return Err(ErreurApi::TropDeRequetes {
             reessayer_dans: 3600,
         });
@@ -577,6 +599,7 @@ mod tests {
         assert_eq!(r.taille_max, 10 * 1024 * 1024);
         assert_eq!(r.cle_vie, Duration::from_hours(168));
         assert_eq!(r.depots_heure_max, 60);
+        assert_eq!(r.depots_client_jour_max, 200);
         assert_eq!(r.depots_dossier_jour_max, 500);
     }
 
