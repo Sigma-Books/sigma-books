@@ -1,12 +1,12 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT pg_advisory_xact_lock(hashtextextended('portail:' || $1::text || ':' || $2::text, 0))",
+  "query": "SELECT pg_try_advisory_xact_lock(hashtextextended('portail:' || $1::text || ':' || $2::text, 0)) AS \"pris!\"",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "pg_advisory_xact_lock",
-        "type_info": "Void",
+        "name": "pris!",
+        "type_info": "Bool",
         "origin": "Expression"
       }
     ],
@@ -20,5 +20,5 @@
       null
     ]
   },
-  "hash": "a29c66e70d25f059faf42490d6327a2a59c7f1ad488f09f3850827390418977f"
+  "hash": "213505090a3fab3f34948b503da6ccc4caab329a217b3bbadb7c6eab243dde05"
 }

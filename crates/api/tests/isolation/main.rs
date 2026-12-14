@@ -236,7 +236,9 @@ fn a_une_sous_ressource(route: &Route) -> bool {
 }
 
 fn a_un_dossier(route: &Route) -> bool {
-    route.chemin.contains("{dossier}")
+    // Une route de cabinet qui cite un dossier (retrait d'une affectation de client) le prend
+    // comme paramètre : il n'est pas le dossier du contexte, la décision est celle du cabinet.
+    route.chemin.contains("{dossier}") && route.portee != api::serveur::routes::Portee::Cabinet
 }
 
 /// Appelle une route avec sa méthode (et, pour une mutation, les en-têtes anti-CSRF).

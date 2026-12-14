@@ -28,7 +28,7 @@ use crate::base::administration::{
     self as adm, CreationInvitation, CreationReinitialisation, NouvelleInvitation, ROLES,
 };
 use crate::base::audit::PorteeAudit;
-use crate::base::organisation::{lire_appartenance, lire_dossier, lire_dossier_visible};
+use crate::base::organisation::{lire_appartenance, lire_dossier};
 use crate::base::portail;
 use crate::base::session::MotifRevocation;
 use crate::base::taches::{
@@ -189,29 +189,28 @@ pub const ROUTES: &[Route] = &[
         Action::InviterClient,
         Cas::InviterClient,
     ),
-    // Affectation d'un client à un dossier (ADR 0042 point 2) : décidée sur le dossier (visible
-    // de l'administrateur), changement de droits (ré-authentification).
-    Route {
-        methode: Methode::Post,
-        chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/clients",
-        action: ActionRoute::Cabinet(Action::AffecterClient),
-        portee: Portee::Dossier,
-        cas_usage: CasUsage::Administration(Cas::AffecterClient),
-    },
-    Route {
-        methode: Methode::Delete,
-        chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/clients/{client}",
-        action: ActionRoute::Cabinet(Action::AffecterClient),
-        portee: Portee::Dossier,
-        cas_usage: CasUsage::Administration(Cas::RetirerClient),
-    },
-    Route {
-        methode: Methode::Get,
-        chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/clients",
-        action: ActionRoute::Cabinet(Action::AffecterClient),
-        portee: Portee::Dossier,
-        cas_usage: CasUsage::Administration(Cas::ListerClients),
-    },
+    // Affectation d'un client à un dossier, retrait, liste (ADR 0042 point 2) : décidées sur le
+    // **cabinet** (le dossier est dans la requête), comme l'affectation d'un membre, pour que
+    // l'alerte « droits modifiés » (tâche du cabinet, sans dossier cible) s'écrive dans la
+    // transaction. Changement de droits : ré-authentification.
+    cabinet(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/clients/{client}/dossiers",
+        Action::AffecterClient,
+        Cas::AffecterClient,
+    ),
+    cabinet(
+        Methode::Delete,
+        "/api/cabinets/{cabinet}/clients/{client}/dossiers/{dossier}",
+        Action::AffecterClient,
+        Cas::RetirerClient,
+    ),
+    cabinet(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/clients",
+        Action::AffecterClient,
+        Cas::ListerClients,
+    ),
     cabinet(
         Methode::Post,
         "/api/cabinets/{cabinet}/invitations/{invitation}/renvoi",
@@ -313,13 +312,14 @@ struct CorpsInvitationClient {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CorpsAffectationClient {
-    client: Uuid,
+    dossier: Uuid,
 }
 
 #[derive(Serialize)]
 struct VueClient {
     id: String,
     nom: String,
+    dossier: String,
     depuis: String,
 }
 
@@ -849,87 +849,75 @@ async fn creer_invitation(
     Ok(rendre(StatusCode::CREATED, vue, vec![t]))
 }
 
-/// Le dossier du chemin, relu visible de l'administrateur : défense en profondeur de la décision.
-async fn dossier_du_chemin(
-    tx: &mut TransactionTenant,
-    garde: &Garde,
-) -> Result<crate::serveur::pipeline::DossierAutorise, ErreurApi> {
-    let id = tx.contexte().id_dossier().ok_or(ErreurApi::Introuvable)?;
-    let dossier = lire_dossier_visible(tx, id)
-        .await?
-        .ok_or(ErreurApi::Introuvable)?;
-    garde.dossier_du_chemin(dossier)
+fn trace_client(client: Uuid, dossier: IdDossier) -> Trace {
+    let mut t = trace("acces_client", client);
+    t.donnees.push(("dossier", dossier.to_string()));
+    t
 }
 
-fn trace_dossier(dossier: &crate::serveur::pipeline::DossierAutorise, client: Uuid) -> Trace {
-    Trace::new(PorteeAudit::Dossier(dossier.id()), "acces_client", client)
-}
-
-/// Affecte un client au dossier du chemin. Le client doit déjà avoir accepté son invitation
-/// (appartenance de rôle `client`, active) : sinon 404, comme un identifiant inconnu.
+/// Affecte un client au dossier du corps. Le client doit déjà avoir accepté son invitation
+/// (appartenance de rôle `client`, active) : sinon 404, comme un identifiant inconnu. Changement
+/// de droits : alerte aux administrateurs (spec §21, F1.10), comme l'affectation d'un membre.
 async fn affecter_client(
     tx: &mut TransactionTenant,
     garde: &Garde,
     requete: &Requete<'_>,
 ) -> Result<Resultat, ErreurApi> {
     administrateurs_verrouilles(tx, garde).await?;
-    let dossier = dossier_du_chemin(tx, garde).await?;
     let corps: CorpsAffectationClient = corps(requete.corps)?;
-    let client = IdUtilisateur::depuis_uuid(corps.client);
-    if corps.client.is_nil() {
-        return Err(ErreurApi::RequeteInvalide);
+    let client = IdUtilisateur::depuis_uuid(id_chemin(requete.chemin, "client")?);
+    let dossier = IdDossier::depuis_uuid(corps.dossier);
+    if corps.dossier.is_nil() || lire_dossier(tx, dossier).await?.is_none() {
+        return Err(ErreurApi::Introuvable);
     }
-    match portail::affecter_client(tx, client, garde.utilisateur(), requete.maintenant).await? {
+    match portail::affecter_client(tx, client, dossier, garde.utilisateur(), requete.maintenant)
+        .await?
+    {
         portail::IssueAffectation::Affecte(_) => {}
         portail::IssueAffectation::ClientInconnu => return Err(ErreurApi::Introuvable),
         portail::IssueAffectation::DejaAffecte => {
             return Err(conflit(MotifConflit::ClientDejaAffecte));
         }
     }
-    // Pas d'alerte aux administrateurs ici : les alertes sont des tâches du cabinet (sans dossier
-    // cible, `tache_alertes_sans_dossier`) et cette action s'exécute dans le contexte du dossier ;
-    // l'entrée d'audit du dossier en tient lieu (choix Sigma, noté dans la PR).
-    let t = trace_dossier(&dossier, corps.client);
+    alerte(tx, garde, SujetNotification::DroitsModifies, client).await?;
+    let t = trace_client(client.uuid(), dossier);
     Ok(rendre(
         StatusCode::CREATED,
-        serde_json::json!({"client": client.to_string(), "dossier": dossier.id().to_string()}),
+        serde_json::json!({"client": client.to_string(), "dossier": dossier.to_string()}),
         vec![t],
     ))
 }
 
 /// Retire l'affectation du client au dossier du chemin ; ses prochaines requêtes sont refusées
-/// (l'affectation est relue à chaque requête, F1.29).
+/// (l'affectation est relue à chaque requête, F1.29). Alerte aux administrateurs.
 async fn retirer_client(
     tx: &mut TransactionTenant,
     garde: &Garde,
     requete: &Requete<'_>,
 ) -> Result<Resultat, ErreurApi> {
     administrateurs_verrouilles(tx, garde).await?;
-    let dossier = dossier_du_chemin(tx, garde).await?;
-    let client = id_chemin(requete.chemin, "client")?;
-    if !portail::retirer_client(
-        tx,
-        IdUtilisateur::depuis_uuid(client),
-        garde.utilisateur(),
-        requete.maintenant,
-    )
-    .await?
+    let client = IdUtilisateur::depuis_uuid(id_chemin(requete.chemin, "client")?);
+    let dossier = IdDossier::depuis_uuid(id_chemin(requete.chemin, "dossier")?);
+    if !portail::retirer_client(tx, client, dossier, garde.utilisateur(), requete.maintenant)
+        .await?
     {
         return Err(ErreurApi::Introuvable);
     }
-    let t = trace_dossier(&dossier, client);
+    alerte(tx, garde, SujetNotification::DroitsModifies, client).await?;
+    let t = trace_client(client.uuid(), dossier);
     Ok(rendre(StatusCode::OK, serde_json::json!({}), vec![t]))
 }
 
+/// Les affectations vivantes des clients du cabinet.
 async fn lister_clients(tx: &mut TransactionTenant, garde: &Garde) -> Result<Resultat, ErreurApi> {
     administrateurs_verrouilles(tx, garde).await?;
-    dossier_du_chemin(tx, garde).await?;
     let vues: Vec<VueClient> = portail::lister_clients(tx)
         .await?
         .into_iter()
         .map(|c| VueClient {
             id: c.utilisateur.to_string(),
             nom: c.nom,
+            dossier: c.dossier.to_string(),
             depuis: horodatage(c.depuis),
         })
         .collect();

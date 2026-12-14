@@ -41,7 +41,7 @@ namespace Sigma {
   // Inviter un client au portail (changement de droits : ré-authentification).
   action InviterClient appliesTo { principal: Appartenance, resource: Cabinet, context: Contexte };
   // Affecter un client à un dossier (changement de droits : ré-authentification).
-  action AffecterClient appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  action AffecterClient appliesTo { principal: Appartenance, resource: Cabinet, context: Contexte };
   // Retraiter une pièce.
   action RetraiterPiece appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // Confirmer ou refuser un doublon ou une fusion proposés.

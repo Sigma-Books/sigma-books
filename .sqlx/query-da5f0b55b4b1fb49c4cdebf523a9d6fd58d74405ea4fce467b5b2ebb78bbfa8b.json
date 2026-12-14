@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT u.id, u.nom, a.cree_le FROM acces_client a JOIN utilisateur u ON u.id = a.utilisateur_id WHERE a.cabinet_id = $1 AND a.dossier_id = $2 AND a.retire_le IS NULL ORDER BY u.nom, u.id",
+  "query": "SELECT u.id, u.nom, a.dossier_id, a.cree_le FROM acces_client a JOIN utilisateur u ON u.id = a.utilisateur_id WHERE a.cabinet_id = $1 AND a.retire_le IS NULL ORDER BY u.nom, u.id, a.dossier_id",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,17 @@
       },
       {
         "ordinal": 2,
+        "name": "dossier_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "acces_client",
+            "name": "dossier_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
         "name": "cree_le",
         "type_info": "Timestamptz",
         "origin": {
@@ -39,15 +50,15 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid",
         "Uuid"
       ]
     },
     "nullable": [
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "13b1ef1d73b972cbf7c63835eade075876796830fb2e087e970973a56a26379b"
+  "hash": "da5f0b55b4b1fb49c4cdebf523a9d6fd58d74405ea4fce467b5b2ebb78bbfa8b"
 }

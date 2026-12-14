@@ -252,8 +252,9 @@ actions! {
     GererAdresseDepot => Dossier,
     /// Inviter un client au portail (administrateur ; ré-authentification).
     InviterClient => Cabinet,
-    /// Affecter un client à un dossier (administrateur ; ré-authentification).
-    AffecterClient => Dossier,
+    /// Affecter un client à un dossier, ou le retirer (administrateur ; ré-authentification) :
+    /// décidée sur le cabinet, le dossier étant dans la requête, comme l'affectation d'un membre.
+    AffecterClient => Cabinet,
     /// Retraiter une pièce (administrateur, valideur, collaborateur).
     RetraiterPiece => Dossier,
     /// Confirmer ou refuser un doublon ou une fusion proposés (comme la ligne précédente).

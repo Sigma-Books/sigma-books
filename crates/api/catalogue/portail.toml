@@ -12,6 +12,15 @@
 # bornes propres au rôle (seule une pièce de source `portail`, une première ligne de traitement
 # `recue`, une tâche `analyse`) sont des déclencheurs (`0663`), qui lisent `current_user`.
 
+[[dossier_facultatif]]
+nom = "acces_client"
+justification = """
+Affecter, retirer et lister les clients sont des actions du cabinet (sans dossier choisi), pour que \
+l'alerte « droits modifiés » (tâche du cabinet, sans dossier cible) s'écrive dans la même \
+transaction : même forme que `acces_dossier` (`0001`). Une requête du client, elle, a toujours son \
+dossier en contexte (politique `dossier_id = sigma.dossier`) ; l'affectation est relue par la requête \
+et par Cedar."""
+
 [[ajout_seul]]
 nom = "depot_portail"
 justification = """
@@ -31,7 +40,9 @@ nom = "appartenance"
 select = true
 justification = """
 Le pipeline relit l'appartenance du client (rôle, actif) à chaque requête (même lecture que celle du \
-cabinet, sous la RLS du cabinet)."""
+cabinet, sous la RLS du cabinet). La RLS ne borne que le cabinet : le rôle pourrait lire les autres \
+appartenances du cabinet (identifiants, rôles) ; résidu accepté (aucune route ne les renvoie, les \
+requêtes sont fixes dans `base/portail.rs`), noté dans l'ADR 0042 (amendement de la PR 13a)."""
 
 [[droit_portail]]
 nom = "cabinet"
@@ -88,7 +99,9 @@ select = true
 insert = true
 justification = """
 Première ligne `recue` de la pièce déposée (ADR 0039 point 1), par déclencheur seule admise pour ce \
-rôle ; SELECT exigé par la clé étrangère composite de la table."""
+rôle. SELECT exigé par le déclencheur de transition de `0607`, qui relit la dernière ligne de la \
+pièce ; la lecture porte sur les lignes du dossier du contexte (RLS cabinet et dossier), états et \
+codes seulement, jamais un contenu : résidu accepté, noté dans l'ADR 0042 (amendement de la PR 13a)."""
 
 [[droit_portail]]
 nom = "tache"
