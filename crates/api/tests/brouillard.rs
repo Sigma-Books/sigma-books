@@ -1150,7 +1150,21 @@ async fn cloture_refusee_avec_un_brouillon_dans_la_periode_et_creation_refusee_a
         StatusCode::CONFLICT,
         "date_dans_periode_cloturee",
     );
-    let ouvert = b.nouveau("Dans la période du jour").await;
+    // Un brouillon d'une période ouverte (la deuxième : celle du jour peut être la première, en
+    // janvier, donc clôturée ici).
+    let debut_suivante: time::Date = sqlx::query_scalar("SELECT debut FROM periode WHERE id = $1")
+        .bind(b.periodes[1])
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap();
+    let r = b
+        .creer(
+            b.c.collaborateur,
+            &corps(&j, &texte_date(debut_suivante), &lignes, ""),
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let ouvert: Uuid = r.json()["id"].as_str().unwrap().parse().unwrap();
     let vers_cloture = corps(&j, &date0, &lignes, r#","version":1"#);
     attendre(
         &b.poster(
