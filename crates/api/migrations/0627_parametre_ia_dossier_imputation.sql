@@ -10,8 +10,9 @@
 --   `montant_*`                 contrôle d'anomalie de montant (moyenne et écarts-types d'Odoo,
 --                               `account_move.py:2321`, `:2355` : valeurs de départ dans
 --                               `compta_core::confiance::ParametresMontant::DE_DEPART`).
--- La route d'écriture, son action Cedar et son audit sont ceux de l'interface des paramètres IA
--- (PR 17) ; d'ici là le réglage se pose en base par l'exploitant.
+-- **Aucun droit d'écriture** n'est donné au rôle applicatif ici : sans route, action Cedar ni audit,
+-- un `UPDATE` direct contournerait l'audit chaîné. La PR 17 (interface des paramètres IA) ouvrira
+-- le droit avec sa route ; d'ici là, le réglage se pose en base par l'exploitant (super-utilisateur).
 ALTER TABLE parametre_ia_dossier
     ADD COLUMN seuil_immobilisation numeric(20, 8) CHECK (seuil_immobilisation > 0),
     ADD COLUMN exemples_historique_max integer
@@ -27,6 +28,3 @@ ALTER TABLE parametre_ia_dossier
         (montant_comparables_min IS NULL) = (montant_ecarts_types IS NULL)
         AND (montant_comparables_min IS NULL) = (montant_fenetre_max IS NULL)
         AND (montant_fenetre_max IS NULL OR montant_fenetre_max >= montant_comparables_min));
-GRANT UPDATE (seuil_immobilisation, exemples_historique_max, montant_comparables_min,
-              montant_ecarts_types, montant_fenetre_max)
-    ON parametre_ia_dossier TO sigma_application;

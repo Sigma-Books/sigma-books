@@ -60,6 +60,17 @@ pub fn comptes_sous_tronc(plan: &PlanComptes, tronc: &NumeroCompte) -> Vec<Numer
         .collect()
 }
 
+/// Comptes **imputables** sous `tronc` : de mouvement, actifs, de sens compatible (voir
+/// [`comptes_sous_tronc`]) et **non collectifs** (un compte collectif exige un tiers : il n'est
+/// jamais un compte de charge, de produit ni d'immobilisation à proposer).
+#[must_use]
+pub fn comptes_imputables(plan: &PlanComptes, tronc: &NumeroCompte) -> Vec<NumeroCompte> {
+    comptes_sous_tronc(plan, tronc)
+        .into_iter()
+        .filter(|c| plan.compte(c).is_some_and(|x| !x.est_collectif()))
+        .collect()
+}
+
 /// Comptes candidats de l'imputation pour des écritures types : la réunion, sans doublon et dans
 /// l'ordre de première apparition, des comptes sous les troncs des lignes de charge, de produit
 /// et d'immobilisation.
@@ -74,7 +85,7 @@ pub fn comptes_candidats(plan: &PlanComptes, types: &[&EcritureType]) -> Vec<Num
             .filter(|l| CATEGORIES_IMPUTEES.contains(&l.categorie()))
         {
             for tronc in ligne.troncs() {
-                for c in comptes_sous_tronc(plan, tronc) {
+                for c in comptes_imputables(plan, tronc) {
                     if vus.insert(c.clone()) {
                         comptes.push(c);
                     }
@@ -93,7 +104,7 @@ pub fn type_admet(plan: &PlanComptes, t: &EcritureType, compte: &NumeroCompte) -
         .iter()
         .filter(|l| CATEGORIES_IMPUTEES.contains(&l.categorie()))
         .flat_map(syscohada::LigneType::troncs)
-        .any(|tronc| comptes_sous_tronc(plan, tronc).contains(compte))
+        .any(|tronc| comptes_imputables(plan, tronc).contains(compte))
 }
 
 /// Première écriture type (ordre des données) qui admet **tous** les comptes : l'écriture d'une
@@ -269,5 +280,40 @@ mod tests {
         // Deux comptes de types différents : aucun type ne les admet tous les deux.
         let autre = comptes_candidats(&plan, &[services])[0].clone();
         assert!(type_pour(&plan, &types, &[compte, autre]).is_none());
+    }
+
+    #[test]
+    fn un_compte_archive_ou_collectif_n_est_jamais_candidat() {
+        use compta_core::CompteReference;
+        let d = donnees();
+        let types = types_du_document(&d.ecritures, "facture_achat");
+        let candidats = comptes_candidats(&plan(), &types);
+        assert_ne!(candidats.len(), 0);
+        // Archivé : retiré des candidats, et de ce que le type admet.
+        let archive = candidats[0].clone();
+        let mut p = plan();
+        p.desactiver(&archive).unwrap();
+        assert!(!comptes_candidats(&p, &types).contains(&archive));
+        assert!(!types.iter().any(|t| type_admet(&p, t, &archive)));
+        // Collectif : un compte marqué collectif au référentiel n'est jamais offert (il exigerait
+        // un tiers sur une ligne de charge ou de produit).
+        let collectif = candidats[1].clone();
+        let references: Vec<CompteReference> = syscohada::Referentiel::officiel()
+            .unwrap()
+            .comptes()
+            .map(|c| {
+                CompteReference::nouveau(
+                    c.numero().clone(),
+                    c.intitule().clone(),
+                    c.sens(),
+                    c.est_collectif() || c.numero() == &collectif,
+                )
+                .unwrap()
+            })
+            .collect();
+        let p = PlanComptes::depuis_referentiel(references).unwrap();
+        assert!(p.compte(&collectif).unwrap().est_collectif());
+        assert!(!comptes_candidats(&p, &types).contains(&collectif));
+        assert!(!types.iter().any(|t| type_admet(&p, t, &collectif)));
     }
 }

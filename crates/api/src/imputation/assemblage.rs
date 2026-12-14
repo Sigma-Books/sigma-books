@@ -145,39 +145,47 @@ fn devise_du_document(facture: &Facture, tenue: DeviseTenue) -> Result<DeviseTen
     }
 }
 
-/// Compte du tiers : celui du tiers s'il relève des troncs du type, sinon le premier compte
-/// collectif sous ces troncs. Le type du tiers doit être celui que l'écriture type attend.
-fn compte_du_tiers(e: &Entree<'_>, t: &EcritureType) -> Result<NumeroCompte, &'static str> {
+/// Compte du tiers : **celui du tiers**, qui doit être un compte collectif de mouvement actif sous
+/// les troncs de la ligne de tiers du type. Aucune substitution : un tiers dont le compte ne
+/// convient pas à ce type d'écriture (autre compte collectif, compte archivé ou de regroupement)
+/// se range en traitement manuel (`compte_tiers_absent`). Le type du tiers doit être celui que
+/// l'écriture type attend.
+fn compte_du_tiers(
+    plan: &PlanComptes,
+    tiers: &TiersLu,
+    t: &EcritureType,
+) -> Result<NumeroCompte, &'static str> {
     let ligne_tiers = t
         .lignes()
         .iter()
         .find(|l| l.categorie() == CategorieLigne::Tiers)
         .ok_or("compte_tiers_absent")?;
-    if ligne_tiers.tiers() != Some(e.tiers.genre.as_str()) {
+    if ligne_tiers.tiers() != Some(tiers.genre.as_str()) {
         return Err("tiers_inconnu");
     }
-    NumeroCompte::parse(&e.tiers.compte_collectif)
-        .ok()
-        .filter(|c| {
-            ligne_tiers
-                .troncs()
-                .iter()
-                .any(|tr| tr.est_ascendant_ou_egal(c))
-                && e.plan.compte_de_mouvement_actif(c).is_ok()
-        })
-        .or_else(|| {
-            premier_compte_sous(e.plan, ligne_tiers.troncs(), |c| {
-                e.plan
-                    .compte(c)
-                    .is_some_and(compta_core::Compte::est_collectif)
-            })
-        })
-        .ok_or("compte_tiers_absent")
+    let propre = NumeroCompte::parse(&tiers.compte_collectif).map_err(|_| "compte_tiers_absent")?;
+    let sous_les_troncs = ligne_tiers
+        .troncs()
+        .iter()
+        .any(|tr| tr.est_ascendant_ou_egal(&propre));
+    let collectif_actif = plan
+        .compte_de_mouvement_actif(&propre)
+        .is_ok_and(compta_core::Compte::est_collectif);
+    if sous_les_troncs && collectif_actif {
+        Ok(propre)
+    } else {
+        Err("compte_tiers_absent")
+    }
 }
 
 /// Comptes de TVA : un par taux présent, tous sous les troncs de la ligne de TVA du type.
-fn comptes_de_tva(e: &Entree<'_>, t: &EcritureType) -> Result<Vec<CompteTaxe>, &'static str> {
-    let mut taux: Vec<_> = e.lignes.iter().filter_map(|l| l.taux).collect();
+fn comptes_de_tva(
+    plan: &PlanComptes,
+    donnees: &Donnees,
+    lignes: &[LigneALire],
+    t: &EcritureType,
+) -> Result<Vec<CompteTaxe>, &'static str> {
+    let mut taux: Vec<_> = lignes.iter().filter_map(|l| l.taux).collect();
     taux.sort_by_key(|t| t.valeur());
     taux.dedup();
     if taux.is_empty() {
@@ -188,8 +196,8 @@ fn comptes_de_tva(e: &Entree<'_>, t: &EcritureType) -> Result<Vec<CompteTaxe>, &
         .iter()
         .find(|l| l.categorie() == CategorieLigne::Tva)
         .ok_or("compte_tva_absent")?;
-    let compte = premier_compte_sous(e.plan, ligne_tva.troncs(), |c| {
-        e.donnees.comptes_tva.role(c).is_some()
+    let compte = premier_compte_sous(plan, ligne_tva.troncs(), |c| {
+        donnees.comptes_tva.role(c).is_some()
     })
     .ok_or("compte_tva_absent")?;
     Ok(taux
@@ -202,6 +210,53 @@ fn comptes_de_tva(e: &Entree<'_>, t: &EcritureType) -> Result<Vec<CompteTaxe>, &
         .collect())
 }
 
+/// Écritures types de la pièce dont le tiers, les comptes de TVA et le journal sont disponibles
+/// **sans le choix d'imputation**. Aucune ne convient : le code de repli de la première.
+fn types_compatibles<'a>(e: &Entree<'a>) -> Result<Vec<&'a EcritureType>, &'static str> {
+    let mut premiere_erreur: Option<&'static str> = None;
+    let mut compatibles = Vec::new();
+    for t in types_du_document(&e.donnees.ecritures, e.document) {
+        let resultat = compte_du_tiers(e.plan, e.tiers, t)
+            .and_then(|_| comptes_de_tva(e.plan, e.donnees, e.lignes, t))
+            .and_then(|_| {
+                let genre = t.type_journal().ok_or("journal_indetermine")?;
+                if e.journaux.journaux().any(|j| j.genre() == genre) {
+                    Ok(())
+                } else {
+                    Err("journal_indetermine")
+                }
+            });
+        match resultat {
+            Ok(()) => compatibles.push(t),
+            Err(code) => {
+                premiere_erreur.get_or_insert(code);
+            }
+        }
+    }
+    if compatibles.is_empty() {
+        Err(premiere_erreur.unwrap_or("imputation_absente"))
+    } else {
+        Ok(compatibles)
+    }
+}
+
+/// Contrôles **indépendants du modèle**, à faire **avant** tout appel payant : devise du document
+/// (jamais ramenée en silence à la devise de tenue, et sans cours le constructeur refuserait),
+/// compte du tiers, comptes de TVA et journal du type. Le choix d'imputation (`e.choix`) n'est pas
+/// lu.
+///
+/// # Errors
+/// Code de repli manuel : `donnees_incompletes`, `devise_sans_cours`, `tiers_inconnu`,
+/// `compte_tiers_absent`, `compte_tva_absent`, `journal_indetermine` ou `imputation_absente`.
+pub fn controles_prealables(e: &Entree<'_>) -> Result<(), &'static str> {
+    date_de(e.facture)?;
+    let devise = devise_du_document(e.facture, e.tenue)?;
+    if devise.devise() != e.tenue.devise() && e.cours.is_none() {
+        return Err("devise_sans_cours");
+    }
+    types_compatibles(e).map(|_| ())
+}
+
 /// Construit l'écriture proposée.
 ///
 /// # Errors
@@ -211,13 +266,13 @@ pub fn assembler(e: &Entree<'_>) -> Result<Assemblee, &'static str> {
     if e.choix.comptes.len() != e.lignes.len() || e.lignes.is_empty() {
         return Err("imputation_incompatible");
     }
-    let types = types_du_document(&e.donnees.ecritures, e.document);
+    let types = types_compatibles(e)?;
     let t = type_pour(e.plan, &types, &e.choix.comptes).ok_or("imputation_incompatible")?;
     let genre = t.type_journal().ok_or("journal_indetermine")?;
     let journal = journal_de(e.journaux, genre, e.choix.journal.as_ref())?;
 
-    let compte_tiers = compte_du_tiers(e, t)?;
-    let taxes = comptes_de_tva(e, t)?;
+    let compte_tiers = compte_du_tiers(e.plan, e.tiers, t)?;
+    let taxes = comptes_de_tva(e.plan, e.donnees, e.lignes, t)?;
 
     let libelle = libelle(
         &e.tiers.nom,
@@ -305,6 +360,8 @@ pub struct EntreeScore<'a> {
     pub lecture: QualiteLecture,
     /// Un champ a été jugé illisible par la validation de la sortie.
     pub champ_illisible: bool,
+    /// Le document ne porte aucune devise : celle de tenue est supposée (alerte `devise_absente`).
+    pub devise_absente: bool,
     /// Qualité d'image mesurée par le code.
     pub qualite_image: QualiteImage,
     /// Étage de l'imputation.
@@ -430,6 +487,9 @@ pub fn evaluer(e: &EntreeScore<'_>) -> Evaluation {
     }
     if proposition.en_devise_etrangere() {
         ajoute("devise");
+    }
+    if e.devise_absente {
+        ajoute("devise_absente");
     }
     if proposition.ecart_de_change().is_some() {
         ajoute("ecart_de_change");
@@ -746,6 +806,191 @@ mod tests {
         assert!(a.echeance_ecartee);
     }
 
+    fn collectif_sous_les_troncs_de(
+        document: &str,
+        plan: &PlanComptes,
+    ) -> (Vec<NumeroCompte>, NumeroCompte) {
+        let d = donnees();
+        let types = types_du_document(&d.ecritures, document);
+        let troncs = types[0]
+            .lignes()
+            .iter()
+            .find(|l| l.categorie() == CategorieLigne::Tiers)
+            .map(|l| l.troncs().to_vec())
+            .unwrap();
+        let compte = premier_compte_sous(plan, &troncs, |c| {
+            plan.compte(c)
+                .is_some_and(compta_core::Compte::est_collectif)
+        })
+        .unwrap();
+        (troncs, compte)
+    }
+
+    fn assembler_avec_tiers(
+        plan: &PlanComptes,
+        tiers: &TiersLu,
+    ) -> Result<Assemblee, &'static str> {
+        let journaux = journaux(plan);
+        let donnees = donnees();
+        let f = facture(&json(&SENEGAL, "XOF", "100.00", "18.00", "118.00"), "XOF");
+        let lignes = lignes_a_imputer(&f).unwrap();
+        let c = choix(Etage::Modele, vec![compte_de("achat_marchandises")]);
+        assembler(&entree(
+            &SENEGAL, plan, &journaux, &donnees, &f, &lignes, tiers, &c,
+        ))
+    }
+
+    #[test]
+    fn le_compte_collectif_d_un_autre_type_de_tiers_n_est_jamais_substitue() {
+        // Le collectif d'un client sur une facture d'achat : refus, pas de repli sur un autre compte.
+        let plan = plan();
+        let (_, client) = collectif_sous_les_troncs_de("facture_vente", &plan);
+        let mut tiers = tiers(&plan);
+        tiers.compte_collectif = client.to_string();
+        assert_eq!(
+            assembler_avec_tiers(&plan, &tiers).err(),
+            Some("compte_tiers_absent")
+        );
+        // Un compte inconnu ou mal formé : même refus.
+        tiers.compte_collectif = "pas un compte".to_owned();
+        assert_eq!(
+            assembler_avec_tiers(&plan, &tiers).err(),
+            Some("compte_tiers_absent")
+        );
+    }
+
+    #[test]
+    fn un_compte_de_tiers_archive_ou_de_regroupement_est_refuse() {
+        let mut plan = plan();
+        let tiers = tiers(&plan);
+        assert!(assembler_avec_tiers(&plan, &tiers).is_ok());
+        // Un compte de regroupement (il a des comptes enfants) : le tronc lui-même.
+        let (troncs, collectif) = collectif_sous_les_troncs_de("facture_achat", &plan);
+        let mut regroupement = tiers.clone();
+        regroupement.compte_collectif = troncs[0].to_string();
+        assert!(plan.compte_de_mouvement_actif(&troncs[0]).is_err());
+        assert_eq!(
+            assembler_avec_tiers(&plan, &regroupement).err(),
+            Some("compte_tiers_absent")
+        );
+        // Archivé : refusé aussi.
+        plan.desactiver(&collectif).unwrap();
+        assert_eq!(
+            assembler_avec_tiers(&plan, &tiers).err(),
+            Some("compte_tiers_absent")
+        );
+    }
+
+    #[test]
+    fn les_controles_prealables_ne_lisent_pas_le_choix_et_refusent_avant_l_appel() {
+        let plan = plan();
+        let journaux = journaux(&plan);
+        let donnees = donnees();
+        let vide = choix(Etage::Modele, Vec::new());
+        let f = facture(&json(&SENEGAL, "XOF", "100.00", "18.00", "118.00"), "XOF");
+        let lignes = lignes_a_imputer(&f).unwrap();
+        let fournisseur = tiers(&plan);
+        let e = entree(
+            &SENEGAL,
+            &plan,
+            &journaux,
+            &donnees,
+            &f,
+            &lignes,
+            &fournisseur,
+            &vide,
+        );
+        assert_eq!(controles_prealables(&e), Ok(()));
+        // Tiers d'un autre type que celui de l'écriture type.
+        let mut client = fournisseur.clone();
+        client.genre = "client".to_owned();
+        let e = entree(
+            &SENEGAL, &plan, &journaux, &donnees, &f, &lignes, &client, &vide,
+        );
+        assert_eq!(controles_prealables(&e), Err("tiers_inconnu"));
+        // Compte du tiers hors des troncs.
+        let (_, vente) = collectif_sous_les_troncs_de("facture_vente", &plan);
+        let mut hors = fournisseur.clone();
+        hors.compte_collectif = vente.to_string();
+        let e = entree(
+            &SENEGAL, &plan, &journaux, &donnees, &f, &lignes, &hors, &vide,
+        );
+        assert_eq!(controles_prealables(&e), Err("compte_tiers_absent"));
+        // Devise étrangère sans cours : refus avant tout appel ; avec cours, la devise passe.
+        let etrangere = facture(&json(&ZZ, "ZZE", "100.00", "7.50", "107.50"), "ZZD");
+        let lignes_e = lignes_a_imputer(&etrangere).unwrap();
+        let mut e = entree(
+            &ZZ,
+            &plan,
+            &journaux,
+            &donnees,
+            &etrangere,
+            &lignes_e,
+            &fournisseur,
+            &vide,
+        );
+        assert_eq!(controles_prealables(&e), Err("devise_sans_cours"));
+        e.cours = Some(cours_demi());
+        assert_eq!(controles_prealables(&e), Ok(()));
+        // Aucun journal du type attendu : refus avant l'appel.
+        let sans_journal = Journaux::new();
+        let e = entree(
+            &SENEGAL,
+            &plan,
+            &sans_journal,
+            &donnees,
+            &f,
+            &lignes,
+            &fournisseur,
+            &vide,
+        );
+        assert_eq!(controles_prealables(&e), Err("journal_indetermine"));
+    }
+
+    #[test]
+    fn une_devise_absente_du_document_leve_l_alerte_devise_absente() {
+        let mut score = None;
+        for absente in [false, true] {
+            let plan = plan();
+            let journaux = journaux(&plan);
+            let donnees = donnees();
+            let f = facture(&json(&SENEGAL, "XOF", "100.00", "18.00", "118.00"), "XOF");
+            let lignes = lignes_a_imputer(&f).unwrap();
+            let fournisseur = tiers(&plan);
+            let c = choix(Etage::Modele, vec![compte_de("achat_marchandises")]);
+            let a = assembler(&entree(
+                &SENEGAL,
+                &plan,
+                &journaux,
+                &donnees,
+                &f,
+                &lignes,
+                &fournisseur,
+                &c,
+            ))
+            .unwrap();
+            let evaluation = evaluer(&EntreeScore {
+                assemblee: &a,
+                controles: &controles_reussis(),
+                lecture: QualiteLecture::Lisible,
+                champ_illisible: false,
+                devise_absente: absente,
+                qualite_image: QualiteImage::Suffisante,
+                choix: &c,
+                tiers: fournisseur.id,
+                historique: &[],
+                parametres_montant: ParametresMontant::DE_DEPART,
+                seuil_immobilisation: None,
+                bases: &[Decimal::from(100)],
+                coordonnees_lues: &[],
+                coordonnees_tiers: &[],
+            });
+            score = Some(evaluation.alertes.contains(&"devise_absente".to_owned()));
+            assert_eq!(score, Some(absente));
+        }
+        assert_eq!(score, Some(true));
+    }
+
     fn evaluer_cas(
         etage: Etage,
         historique: &[EcritureHistorique],
@@ -773,6 +1018,7 @@ mod tests {
             controles,
             lecture: QualiteLecture::Lisible,
             champ_illisible: false,
+            devise_absente: false,
             qualite_image: QualiteImage::Suffisante,
             choix: &c,
             tiers: t.id,

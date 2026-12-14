@@ -44,8 +44,8 @@ use compta_core::{
 use ia::schema::{Extraction, Facture};
 use ia::valeurs::{AvecDecimal, DepuisTexte, Taux};
 use ia::{
-    Candidat, ContexteImputation, Delimiteur, FournisseurModele, LigneContexte, ParametresContexte,
-    RequeteModele, valider_imputation,
+    Candidat, ContexteImputation, Delimiteur, ErreurRequete, FournisseurModele, LigneContexte,
+    ParametresContexte, RequeteModele, valider_imputation,
 };
 use rust_decimal::Decimal;
 use uuid::Uuid;
@@ -62,7 +62,7 @@ use crate::base::referentiel::{charger_plan_et_journaux, nom_type_journal};
 use crate::base::traitement::EtatTraitement;
 use crate::base::{ErreurBase, TransactionTenant, ouvrir_transaction};
 use crate::imputation::assemblage::{
-    Assemblee, Choix, Entree, EntreeScore, assembler, evaluer, rapport,
+    Assemblee, Choix, Entree, EntreeScore, assembler, controles_prealables, evaluer, rapport,
 };
 use crate::imputation::candidats::{comptes_candidats, types_du_document};
 use crate::imputation::historique::{exemples, reprise};
@@ -155,6 +155,11 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             )))
         };
 
+        // Avant tout appel payant : devise, compte du tiers, comptes de TVA et journal ne dépendent
+        // pas du choix du modèle.
+        if let Err(code) = self.controles_prealables(&prep) {
+            return manuel(code);
+        }
         // Étage 1 : règle validée. Aucune table avant la PR 11a : aucune règle ne s'applique.
         // Étage 2 : historique du même tiers.
         let mut modele: Option<ProvenanceModele> = None;
@@ -401,13 +406,9 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             .map_err(|_| ErreurBase::Donnee("devise de tenue du dossier"))
     }
 
-    /// Assemble l'écriture pour un choix d'imputation.
-    fn assembler(
-        &self,
-        prep: &Preparation,
-        choix: Choix,
-    ) -> Result<(Choix, Assemblee), &'static str> {
-        let assemblee = assembler(&Entree {
+    /// Entrée de l'assemblage pour un choix d'imputation.
+    fn entree<'a>(&'a self, prep: &'a Preparation, choix: &'a Choix) -> Entree<'a> {
+        Entree {
             plan: &prep.plan,
             journaux: &prep.journaux,
             donnees: &self.0.donnees,
@@ -422,8 +423,28 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             cours: None,
             compte_ecart_change: prep.compte_ecart.clone(),
             version_parametres: prep.version_parametres.as_ref().map(|(_, v)| v.clone()),
-            choix: &choix,
-        })?;
+            choix,
+        }
+    }
+
+    /// Contrôles indépendants du modèle, **avant** tout appel payant.
+    fn controles_prealables(&self, prep: &Preparation) -> Result<(), &'static str> {
+        let vide = Choix {
+            etage: Etage::Modele,
+            journal: None,
+            comptes: Vec::new(),
+            alertes_modele: Vec::new(),
+        };
+        controles_prealables(&self.entree(prep, &vide))
+    }
+
+    /// Assemble l'écriture pour un choix d'imputation.
+    fn assembler(
+        &self,
+        prep: &Preparation,
+        choix: Choix,
+    ) -> Result<(Choix, Assemblee), &'static str> {
+        let assemblee = assembler(&self.entree(prep, &choix))?;
         Ok((choix, assemblee))
     }
 
@@ -549,7 +570,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             return Ok(Err(Sortie2::Manuelle("compte_a_creer")));
         };
         let delimiteur = Delimiteur::new(frontiere()?);
-        let Ok(requete) = RequeteModele::imputation(
+        let requete = match RequeteModele::imputation(
             &contexte,
             &ParametresContexte {
                 exemples_max,
@@ -557,8 +578,19 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             },
             &delimiteur,
             self.bornes(),
-        ) else {
-            return Ok(Err(Sortie2::Manuelle("plafond")));
+        ) {
+            Ok(r) => r,
+            // Un champ du document (libellé, nom du tiers) qui fausserait la structure du bloc :
+            // refusé, la pièce se traite à la main.
+            Err(ErreurRequete::ChampInvalide | ErreurRequete::Delimitation(_)) => {
+                return Ok(Err(Sortie2::Manuelle("contexte_invalide")));
+            }
+            Err(ErreurRequete::SansLigne) => {
+                return Ok(Err(Sortie2::Manuelle("donnees_incompletes")));
+            }
+            // Bornes, exemples ou type : une erreur de configuration ou de programmation, pas un
+            // plafond de coût ; l'étape est rejouée puis abandonnée (jamais mal étiquetée).
+            Err(_) => return Err(ErreurBase::Donnee("requête d'imputation invalide")),
         };
         let tentative = prep.l.courant.tentative;
         let (octets, fournisseur, modele) = match self
@@ -624,6 +656,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             controles: &controles,
             lecture: prep.lecture,
             champ_illisible: prep.champ_illisible,
+            devise_absente: matches!(prep.facture.devise, ia::valeurs::Champ::Absent),
             // Non mesurée avant le protocole 3 du bac à sable : jamais « élevé » (voir le module).
             qualite_image: QualiteImage::Intermediaire,
             choix,
