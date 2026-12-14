@@ -122,6 +122,9 @@ pub fn montants_comparables(historique: &[EcritureHistorique], tiers: Uuid) -> V
 mod tests {
     use super::*;
     use crate::base::imputation::LigneHistorique;
+    use crate::imputation::candidats::{comptes_candidats, premier_compte_sous, types_du_document};
+    use crate::imputation::essais::{donnees, plan};
+    use syscohada::CategorieLigne;
 
     fn ligne(compte: &str, debit: bool, montant: i64, tiers: Option<Uuid>) -> LigneHistorique {
         LigneHistorique {
@@ -140,14 +143,46 @@ mod tests {
             .unwrap()
     }
 
+    /// Compte de charge de l'écriture type d'achat de marchandises (n-ième candidat des données).
+    fn charge(rang: usize) -> String {
+        let d = donnees();
+        let types = types_du_document(&d.ecritures, "facture_achat");
+        let t = types
+            .iter()
+            .find(|t| t.code() == "achat_marchandises")
+            .unwrap();
+        comptes_candidats(&plan(), &[*t])[rang].to_string()
+    }
+
+    /// Premier compte des données pour la ligne de cette catégorie de l'écriture type d'achat.
+    fn compte_de(categorie: CategorieLigne) -> String {
+        let d = donnees();
+        let plan = plan();
+        let types = types_du_document(&d.ecritures, "facture_achat");
+        let troncs = types[0]
+            .lignes()
+            .iter()
+            .find(|l| l.categorie() == categorie)
+            .map(|l| l.troncs().to_vec())
+            .unwrap();
+        premier_compte_sous(&plan, &troncs, |c| match categorie {
+            CategorieLigne::Tva => d.comptes_tva.role(c).is_some(),
+            _ => plan
+                .compte(c)
+                .is_some_and(compta_core::Compte::est_collectif),
+        })
+        .unwrap()
+        .to_string()
+    }
+
     fn ecriture(compte: &str, tiers: Uuid, ttc: i64) -> EcritureHistorique {
         EcritureHistorique {
             libelle: "Achat".to_owned(),
             journal: "AC".to_owned(),
             lignes: vec![
                 ligne(compte, true, ttc - 18, None),
-                ligne("4452", true, 18, None),
-                ligne("401", false, ttc, Some(tiers)),
+                ligne(&compte_de(CategorieLigne::Tva), true, 18, None),
+                ligne(&compte_de(CategorieLigne::Tiers), false, ttc, Some(tiers)),
             ],
         }
     }
@@ -155,18 +190,18 @@ mod tests {
     #[test]
     fn les_lignes_de_tva_et_de_tiers_ne_sont_pas_des_imputations() {
         let t = Uuid::from_u128(1);
-        let c = comptes_d_imputation(&tva(), &ecriture("6011", t, 118));
+        let c = comptes_d_imputation(&tva(), &ecriture(&charge(0), t, 118));
         assert_eq!(
             c.iter().map(NumeroCompte::as_str).collect::<Vec<_>>(),
-            vec!["6011"]
+            vec![charge(0).as_str()]
         );
     }
 
     #[test]
     fn deux_comptes_dans_la_derniere_ecriture_ne_donnent_pas_de_reprise() {
         let t = Uuid::from_u128(1);
-        let mut e = ecriture("6011", t, 118);
-        e.lignes.insert(1, ligne("6012", true, 10, None));
+        let mut e = ecriture(&charge(0), t, 118);
+        e.lignes.insert(1, ligne(&charge(1), true, 10, None));
         let plan = PlanComptes::depuis_referentiel(
             syscohada::Referentiel::officiel()
                 .unwrap()
@@ -180,12 +215,12 @@ mod tests {
     #[test]
     fn les_montants_comparables_ecartent_les_ecritures_en_devise() {
         let t = Uuid::from_u128(1);
-        let mut etrangere = ecriture("6011", t, 200);
+        let mut etrangere = ecriture(&charge(0), t, 200);
         etrangere.lignes[0].en_devise = true;
         let h = [
-            ecriture("6011", t, 118),
+            ecriture(&charge(0), t, 118),
             etrangere,
-            ecriture("6011", t, 236),
+            ecriture(&charge(0), t, 236),
         ];
         assert_eq!(
             montants_comparables(&h, t),
@@ -196,10 +231,10 @@ mod tests {
     #[test]
     fn les_exemples_sont_bornes_et_sans_montant() {
         let t = Uuid::from_u128(1);
-        let h = [ecriture("6011", t, 118), ecriture("6055", t, 59)];
+        let h = [ecriture(&charge(0), t, 118), ecriture(&charge(1), t, 59)];
         let e = exemples(&tva(), &h, 1);
         assert_eq!(e.len(), 1);
-        assert_eq!(e[0].compte, "6011");
-        assert!(exemples(&tva(), &h, 0).is_empty());
+        assert_eq!(e[0].compte, charge(0));
+        assert_eq!(exemples(&tva(), &h, 0).len(), 0);
     }
 }

@@ -1,0 +1,106 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT e.id AS \"id!\", e.libelle AS \"libelle!\", e.journal AS \"journal!\",\n                  l.compte_numero, l.sens, l.montant::text AS \"montant!\", l.tiers_id,\n                  (l.devise IS NOT NULL) AS \"en_devise!\"\n           FROM (\n               SELECT ev.id, ev.libelle, j.code AS journal, ev.date_comptable, ev.rang\n               FROM ecriture_validee ev\n               JOIN journal j ON j.cabinet_id = ev.cabinet_id AND j.dossier_id = ev.dossier_id\n                             AND j.id = ev.journal_id\n               WHERE ev.cabinet_id = $1 AND ev.dossier_id = $2 AND j.type = $3\n                 AND ev.origine_id IS NULL\n                 AND NOT EXISTS (\n                     SELECT 1 FROM ecriture_validee c\n                     WHERE c.cabinet_id = ev.cabinet_id AND c.dossier_id = ev.dossier_id\n                       AND c.origine_id = ev.id)\n                 AND EXISTS (\n                     SELECT 1 FROM ecriture_validee_ligne t\n                     WHERE t.cabinet_id = ev.cabinet_id AND t.dossier_id = ev.dossier_id\n                       AND t.ecriture_id = ev.id AND t.tiers_id = $4)\n               ORDER BY ev.date_comptable DESC, ev.rang DESC\n               LIMIT $5\n           ) e\n           JOIN ecriture_validee_ligne l\n             ON l.cabinet_id = $1 AND l.dossier_id = $2 AND l.ecriture_id = e.id\n           ORDER BY e.date_comptable DESC, e.rang DESC, l.position",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "libelle!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee",
+            "name": "libelle"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "journal!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "journal",
+            "name": "code"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "compte_numero",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee_ligne",
+            "name": "compte_numero"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "sens",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee_ligne",
+            "name": "sens"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "montant!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "tiers_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee_ligne",
+            "name": "tiers_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "en_devise!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      true,
+      null
+    ]
+  },
+  "hash": "e4ce6cdeca693aa97662bd0f20c70ebf816120e39d2ece92766c74c9d17f8b59"
+}

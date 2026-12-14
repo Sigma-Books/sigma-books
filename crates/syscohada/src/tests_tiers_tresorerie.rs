@@ -630,6 +630,6 @@ fn role_ecart_change_sans_suggestion_ni_obligation() {
     assert!(!d.designation_obligatoire());
     assert!(!d.lettrable());
     assert_eq!(d.a_confirmer_par(), Confirmation::ExpertComptable);
-    assert!(d.suggestions().is_empty());
+    assert_eq!(d.suggestions().len(), 0);
     assert_eq!(RoleCompte::EcartChange.code(), "ecart_change");
 }

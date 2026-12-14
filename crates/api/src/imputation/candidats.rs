@@ -171,7 +171,7 @@ mod tests {
             "le plan officiel porte un compte inverse sous le tronc"
         );
         let offerts = comptes_sous_tronc(&plan, tronc);
-        assert!(!offerts.is_empty());
+        assert_ne!(offerts.len(), 0);
         for i in &inverses {
             assert!(!offerts.contains(i), "{i} ne doit pas être offert");
         }
@@ -228,7 +228,7 @@ mod tests {
                 .iter()
                 .all(|c| sens_compatibles(SensNormal::Debiteur, sens(&plan, c)))
         );
-        assert!(!par_non_ventile.is_empty());
+        assert_ne!(par_non_ventile.len(), 0);
         assert!(
             par_non_ventile
                 .iter()

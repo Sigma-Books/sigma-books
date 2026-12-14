@@ -141,11 +141,11 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         let mut tx = ouvrir_transaction(&i.pool_ia, Self::contexte(tache, i.agent)).await?;
         let lue = self.preparer(&mut tx, tache).await;
         tx.annuler().await?;
-        let p = match lue? {
-            Ok(p) => p,
+        let prep = match lue? {
+            Ok(prep) => prep,
             Err(sortie) => return Ok(sortie),
         };
-        let t = p.l.courant.tentative;
+        let t = prep.l.courant.tentative;
         let manuel = |code: &'static str| {
             Ok(Sortie::Ecrire(Ecriture::manuelle(
                 EtatTraitement::Extraite,
@@ -158,7 +158,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         // Étage 1 : règle validée. Aucune table avant la PR 11a : aucune règle ne s'applique.
         // Étage 2 : historique du même tiers.
         let mut modele: Option<ProvenanceModele> = None;
-        let mut decision = self.depuis_historique(&p);
+        let mut decision = self.depuis_historique(&prep);
         if let Some(Err(code)) = &decision
             && !matches!(*code, "imputation_incompatible" | "journal_indetermine")
         {
@@ -166,10 +166,10 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         }
         // Étage 3 : le modèle, si l'historique n'a pas conclu.
         if !matches!(decision, Some(Ok(_))) {
-            match self.interroger(tache, &p, derniere).await? {
+            match self.interroger(tache, &prep, derniere).await? {
                 Ok((choix, provenance)) => {
                     modele = Some(provenance);
-                    decision = Some(self.assembler(&p, choix));
+                    decision = Some(self.assembler(&prep, choix));
                 }
                 Err(s) => return Ok(s.en(EtatTraitement::Extraite, t, "proposition")),
             }
@@ -179,13 +179,14 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             Some(Err(code)) => return manuel(code),
             None => return manuel("imputation_absente"),
         };
-        match self.construire_ecriture(tache, &p, &choix, &assemblee, modele) {
+        match self.construire_ecriture(tache, &prep, &choix, &assemblee, modele) {
             Ok(e) => Ok(Sortie::Ecrire(e)),
             Err(code) => manuel(code),
         }
     }
 
     /// Lit tout ce qu'exige l'imputation, sous le contexte de tenant du dossier.
+    #[allow(clippy::too_many_lines)] // Une lecture linéaire : chaque repli manuel a sa ligne.
     async fn preparer(
         &self,
         tx: &mut TransactionTenant,
@@ -266,71 +267,30 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         let (plan, journaux, _, ids_journaux, _) =
             charger_plan_et_journaux(tx, cabinet, dossier).await?;
 
-        // Tiers : correspondance exacte (identifiant légal du paquet du pays, puis nom).
-        let (partie, genre) = match nature {
-            NatureDocument::Achat => (facture.emetteur.as_ref(), "fournisseur"),
-            NatureDocument::Vente => (facture.destinataire.as_ref(), "client"),
-        };
-        let tiers = tiers_actifs(tx).await?;
-        let types_identifiant: Vec<String> = syscohada::PackPays::officiel()
-            .ok()
-            .and_then(|p| p.pays_par_code(&l.pays))
-            .map(|p| {
-                p.identifiants()
-                    .iter()
-                    .map(|t| t.code().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let par_identifiant = match partie
-            .and_then(|p| p.identifiant_fiscal.as_ref())
-            .and_then(|v| identifiant_normalise(v.as_str()))
-        {
-            Some(v) if !types_identifiant.is_empty() => {
-                tiers_par_identifiant(tx, &types_identifiant, &v).await?
-            }
-            _ => Vec::new(),
-        };
-        let nom = partie
-            .and_then(|p| p.nom.as_ref())
-            .map(ia::valeurs::TexteCourt::as_str);
-        let Some(id) = reconnaitre(nom, genre, &tiers, &par_identifiant) else {
+        let Some(tiers) = Self::retrouver_le_tiers(tx, &l.pays, &facture, nature).await? else {
             return manuel("tiers_inconnu");
         };
-        let Some(tiers) = tiers.into_iter().find(|x| x.id == id) else {
-            return manuel("tiers_inconnu");
-        };
+        let id = tiers.id;
 
         let reglages = reglages_imputation(tx).await?;
         let types = types_du_document(&i.donnees.ecritures, document);
         let Some(genre_journal) = types.first().and_then(|t| t.type_journal()) else {
             return manuel("imputation_absente");
         };
-        let exemples_max = reglages.exemples_max.or(i.donnees.exemples_par_defaut);
-        let fenetre = reglages.montant.map_or(30, |(_, _, f)| f);
-        let limite = i64::from(
-            fenetre
-                .max(u32::try_from(compta_core::confiance::DERNIERES_ECRITURES).unwrap_or(3))
-                .max(exemples_max.unwrap_or(0)),
-        );
-        let historique =
-            historique_du_tiers(tx, id, nom_type_journal(genre_journal), limite).await?;
-        let coordonnees_tiers = coordonnees_du_tiers(tx, id)
-            .await?
-            .iter()
-            .filter_map(|c| Coordonnee::normaliser(c))
-            .collect();
+        let (historique, coordonnees_tiers) = Self::lire_du_tiers(
+            tx,
+            id,
+            genre_journal,
+            &parametres_montant(&reglages),
+            reglages.exemples_max.or(i.donnees.exemples_par_defaut),
+        )
+        .await?;
         // Compte d'écart de change : celui que le dossier a désigné, sinon aucun (jamais un
         // numéro inventé : le constructeur refusera si un écart apparaît).
         let compte_ecart = compte_du_role(tx, syscohada::RoleCompte::EcartChange.code())
             .await?
             .and_then(|n| NumeroCompte::parse(&n).ok());
-        let version_parametres = ParametresDuDossier::nouveau(&i.registre, &l.pays, &l.propres)
-            .applicable(date)
-            .and_then(|v| {
-                let id = v.identifiant().to_owned();
-                VersionParametres::parse(&id).ok().map(|vp| (id, vp))
-            });
+        let version_parametres = self.version_des_parametres(&l, date);
         Ok(Ok(Preparation {
             champ_illisible: alertes
                 .iter()
@@ -355,6 +315,83 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         }))
     }
 
+    /// Tiers du dossier désigné par la pièce : correspondance **exacte** de l'identifiant légal
+    /// (types du paquet du pays), puis du nom ; unique, sinon inconnu (choix Sigma : l'IA ne crée
+    /// ni ne devine jamais un tiers).
+    async fn retrouver_le_tiers(
+        tx: &mut TransactionTenant,
+        pays: &str,
+        facture: &Facture,
+        nature: NatureDocument,
+    ) -> Result<Option<TiersLu>, ErreurBase> {
+        let (partie, genre) = match nature {
+            NatureDocument::Achat => (facture.emetteur.as_ref(), "fournisseur"),
+            NatureDocument::Vente => (facture.destinataire.as_ref(), "client"),
+        };
+        let tiers = tiers_actifs(tx).await?;
+        let types_identifiant: Vec<String> = syscohada::PackPays::officiel()
+            .ok()
+            .and_then(|pack| pack.pays_par_code(pays))
+            .map_or_else(Vec::new, |pays| {
+                pays.identifiants()
+                    .iter()
+                    .map(|t| t.code().to_owned())
+                    .collect()
+            });
+        let par_identifiant = match partie
+            .and_then(|x| x.identifiant_fiscal.as_ref())
+            .and_then(|v| identifiant_normalise(v.as_str()))
+        {
+            Some(v) if !types_identifiant.is_empty() => {
+                tiers_par_identifiant(tx, &types_identifiant, &v).await?
+            }
+            _ => Vec::new(),
+        };
+        let nom = partie
+            .and_then(|x| x.nom.as_ref())
+            .map(ia::valeurs::TexteCourt::as_str);
+        Ok(reconnaitre(nom, genre, &tiers, &par_identifiant)
+            .and_then(|id| tiers.into_iter().find(|x| x.id == id)))
+    }
+
+    /// Historique validé du tiers (assez d'écritures pour le contrôle de montant et les exemples) et
+    /// ses coordonnées bancaires normalisées.
+    async fn lire_du_tiers(
+        tx: &mut TransactionTenant,
+        tiers: Uuid,
+        genre_journal: compta_core::TypeJournal,
+        montant: &ParametresMontant,
+        exemples_max: Option<u32>,
+    ) -> Result<(Vec<EcritureHistorique>, Vec<Coordonnee>), ErreurBase> {
+        let limite = montant
+            .fenetre_max()
+            .max(compta_core::confiance::DERNIERES_ECRITURES)
+            .max(exemples_max.unwrap_or(0) as usize);
+        let limite = i64::try_from(limite).unwrap_or(i64::MAX);
+        let historique =
+            historique_du_tiers(tx, tiers, nom_type_journal(genre_journal), limite).await?;
+        let coordonnees = coordonnees_du_tiers(tx, tiers)
+            .await?
+            .iter()
+            .filter_map(|c| Coordonnee::normaliser(c))
+            .collect();
+        Ok((historique, coordonnees))
+    }
+
+    /// Version des paramètres fiscaux applicable à la date du document, si le pays en a une.
+    fn version_des_parametres(
+        &self,
+        l: &Lecture,
+        date: time::Date,
+    ) -> Option<(String, VersionParametres)> {
+        ParametresDuDossier::nouveau(&self.0.registre, &l.pays, &l.propres)
+            .applicable(date)
+            .and_then(|v| {
+                let id = v.identifiant().to_owned();
+                VersionParametres::parse(&id).ok().map(|vp| (id, vp))
+            })
+    }
+
     fn devise_de_tenue(l: &Lecture) -> Result<DeviseTenue, ErreurBase> {
         let devise = compta_core::Devise::parse(&l.devise_tenue)
             .map_err(|_| ErreurBase::Donnee("devise de tenue du dossier"))?;
@@ -365,22 +402,26 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
     }
 
     /// Assemble l'écriture pour un choix d'imputation.
-    fn assembler(&self, p: &Preparation, choix: Choix) -> Result<(Choix, Assemblee), &'static str> {
+    fn assembler(
+        &self,
+        prep: &Preparation,
+        choix: Choix,
+    ) -> Result<(Choix, Assemblee), &'static str> {
         let assemblee = assembler(&Entree {
-            plan: &p.plan,
-            journaux: &p.journaux,
+            plan: &prep.plan,
+            journaux: &prep.journaux,
             donnees: &self.0.donnees,
-            document: p.document,
-            nature: p.nature,
+            document: prep.document,
+            nature: prep.nature,
             nature_piece: NaturePiece::Facture,
-            facture: &p.facture,
-            lignes: &p.lignes,
-            tiers: &p.tiers,
-            tenue: p.tenue,
+            facture: &prep.facture,
+            lignes: &prep.lignes,
+            tiers: &prep.tiers,
+            tenue: prep.tenue,
             // Aucune table de cours : une devise étrangère est refusée par le constructeur.
             cours: None,
-            compte_ecart_change: p.compte_ecart.clone(),
-            version_parametres: p.version_parametres.as_ref().map(|(_, v)| v.clone()),
+            compte_ecart_change: prep.compte_ecart.clone(),
+            version_parametres: prep.version_parametres.as_ref().map(|(_, v)| v.clone()),
             choix: &choix,
         })?;
         Ok((choix, assemblee))
@@ -390,60 +431,55 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
     /// `None` : l'historique ne conclut pas (le modèle prend la suite).
     fn depuis_historique(
         &self,
-        p: &Preparation,
+        prep: &Preparation,
     ) -> Option<Result<(Choix, Assemblee), &'static str>> {
         let i = &self.0;
-        let r = reprise(&p.plan, &i.donnees.comptes_tva, &p.historique)?;
+        let r = reprise(&prep.plan, &i.donnees.comptes_tva, &prep.historique)?;
         let choix = Choix {
             etage: Etage::Historique,
             journal: compta_core::CodeJournal::parse(&r.journal).ok(),
-            comptes: vec![r.compte; p.lignes.len()],
+            comptes: vec![r.compte; prep.lignes.len()],
             alertes_modele: Vec::new(),
         };
-        Some(self.assembler(p, choix))
+        Some(self.assembler(prep, choix))
     }
 
-    /// Étage 3 : le modèle choisit parmi les candidats. Aucun compte, journal, tiers ni étiquette
-    /// n'est créé ; une sortie hors candidats est refusée en entier par `ia`.
-    async fn interroger(
-        &self,
-        tache: &crate::base::taches::AnalysePrise,
-        p: &Preparation,
-        derniere: bool,
-    ) -> Result<Result<(Choix, ProvenanceModele), Sortie2>, ErreurBase> {
-        let i = &self.0;
-        let types = types_du_document(&i.donnees.ecritures, p.document);
-        let comptes = comptes_candidats(&p.plan, &types);
-        let genre = types.first().and_then(|t| t.type_journal());
-        if comptes.is_empty() || genre.is_none() {
-            return Ok(Err(Sortie2::Manuelle("compte_a_creer")));
+    /// Ce que le modèle voit : candidats (comptes d'après le sens normal du plan, journaux du type),
+    /// lignes et exemples d'historique. `None` : aucun candidat, donc rien à demander.
+    fn contexte_modele(&self, prep: &Preparation) -> Option<(ContexteImputation, usize)> {
+        let donnees = &self.0.donnees;
+        let types = types_du_document(&donnees.ecritures, prep.document);
+        let comptes = comptes_candidats(&prep.plan, &types);
+        let genre = types.first().and_then(|t| t.type_journal())?;
+        if comptes.is_empty() {
+            return None;
         }
         let candidat = |code: &str, libelle: &str| Candidat {
             code: code.to_owned(),
             libelle: libelle.to_owned(),
         };
-        let journaux: Vec<Candidat> = p
+        let journaux = prep
             .journaux
             .journaux()
-            .filter(|j| Some(j.genre()) == genre)
+            .filter(|j| j.genre() == genre)
             .map(|j| candidat(j.code().as_str(), j.intitule().as_str()))
             .collect();
-        let candidats_comptes: Vec<Candidat> = comptes
+        let comptes = comptes
             .iter()
             .filter_map(|c| {
-                p.plan
+                prep.plan
                     .compte(c)
                     .map(|x| candidat(c.as_str(), x.intitule().as_str()))
             })
             .collect();
-        let n = p
+        let exemples_max = prep
             .reglages
             .exemples_max
-            .or(i.donnees.exemples_par_defaut)
+            .or(donnees.exemples_par_defaut)
             .map_or(0, |n| n as usize);
         let contexte = ContexteImputation {
-            emetteur: Some(p.tiers.nom.clone()),
-            lignes: p
+            emetteur: Some(prep.tiers.nom.clone()),
+            lignes: prep
                 .lignes
                 .iter()
                 .map(|l| LigneContexte {
@@ -451,17 +487,72 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                     taux_tva: l.taux.and_then(|t| Taux::depuis_texte(&t.to_string())),
                 })
                 .collect(),
-            comptes: candidats_comptes,
+            comptes,
             journaux,
             // Les étiquettes fiscales ne sont pas posées par l'IA (voir le module).
             etiquettes_tva: Vec::new(),
-            historique: exemples(&i.donnees.comptes_tva, &p.historique, n),
+            historique: exemples(&donnees.comptes_tva, &prep.historique, exemples_max),
+        };
+        Some((contexte, exemples_max))
+    }
+
+    /// Un compte par ligne du document, parmi ceux que le modèle a choisis (déjà restreints aux
+    /// candidats par `ia`). Ligne absente : sortie incomplète (`schema`) ; « aucun ne convient » :
+    /// le modèle ne crée pas de compte (`compte_a_creer`).
+    fn choix_du_modele(
+        imputation: &ia::schema::Imputation,
+        lignes: usize,
+    ) -> Result<Choix, &'static str> {
+        let mut par_ligne: BTreeMap<u32, Option<NumeroCompte>> = BTreeMap::new();
+        for ligne in &imputation.lignes {
+            par_ligne.insert(
+                ligne.ligne,
+                ligne
+                    .compte
+                    .as_deref()
+                    .and_then(|c| NumeroCompte::parse(c).ok()),
+            );
+        }
+        let mut comptes = Vec::with_capacity(lignes);
+        for rang in 0..lignes {
+            let rang = u32::try_from(rang).map_err(|_| "schema")?;
+            match par_ligne.get(&rang) {
+                None => return Err("schema"),
+                Some(None) => return Err("compte_a_creer"),
+                Some(Some(c)) => comptes.push(c.clone()),
+            }
+        }
+        Ok(Choix {
+            etage: Etage::Modele,
+            journal: imputation
+                .journal
+                .as_deref()
+                .and_then(|j| compta_core::CodeJournal::parse(j).ok()),
+            comptes,
+            alertes_modele: imputation
+                .alertes
+                .iter()
+                .map(|a| alerte_du_modele(*a))
+                .collect(),
+        })
+    }
+
+    /// Étage 3 : le modèle choisit parmi les candidats. Aucun compte, journal, tiers ni étiquette
+    /// n'est créé ; une sortie hors candidats est refusée en entier par `ia`.
+    async fn interroger(
+        &self,
+        tache: &crate::base::taches::AnalysePrise,
+        prep: &Preparation,
+        derniere: bool,
+    ) -> Result<Result<(Choix, ProvenanceModele), Sortie2>, ErreurBase> {
+        let Some((contexte, exemples_max)) = self.contexte_modele(prep) else {
+            return Ok(Err(Sortie2::Manuelle("compte_a_creer")));
         };
         let delimiteur = Delimiteur::new(frontiere()?);
         let Ok(requete) = RequeteModele::imputation(
             &contexte,
             &ParametresContexte {
-                exemples_max: n,
+                exemples_max,
                 texte_max: TEXTE_BLOC_MAX,
             },
             &delimiteur,
@@ -469,52 +560,28 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         ) else {
             return Ok(Err(Sortie2::Manuelle("plafond")));
         };
-        let t = p.l.courant.tentative;
+        let tentative = prep.l.courant.tentative;
         let (octets, fournisseur, modele) = match self
-            .appeler(tache, &p.l.pays, tache.piece, t, &requete, derniere)
+            .appeler(
+                tache,
+                &prep.l.pays,
+                tache.piece,
+                tentative,
+                &requete,
+                derniere,
+            )
             .await
         {
             Ok(r) => r,
             Err(s) => return Ok(Err(s)),
         };
-        let Ok(sortie) = valider_imputation(&octets, &i.limites, &contexte.candidats()) else {
+        let Ok(sortie) = valider_imputation(&octets, &self.0.limites, &contexte.candidats()) else {
             return Ok(Err(Sortie2::Manuelle("schema")));
         };
         let (imputation, _) = sortie.into_parts();
-        let mut par_ligne: BTreeMap<u32, Option<NumeroCompte>> = BTreeMap::new();
-        for l in &imputation.lignes {
-            par_ligne.insert(
-                l.ligne,
-                l.compte
-                    .as_deref()
-                    .and_then(|c| NumeroCompte::parse(c).ok()),
-            );
-        }
-        let mut comptes_choisis = Vec::with_capacity(p.lignes.len());
-        for k in 0..p.lignes.len() {
-            let Ok(k) = u32::try_from(k) else {
-                return Ok(Err(Sortie2::Manuelle("schema")));
-            };
-            match par_ligne.get(&k) {
-                // Ligne absente de la réponse : sortie incomplète.
-                None => return Ok(Err(Sortie2::Manuelle("schema"))),
-                // « Aucun candidat ne convient » : le modèle ne crée pas de compte.
-                Some(None) => return Ok(Err(Sortie2::Manuelle("compte_a_creer"))),
-                Some(Some(c)) => comptes_choisis.push(c.clone()),
-            }
-        }
-        let choix = Choix {
-            etage: Etage::Modele,
-            journal: imputation
-                .journal
-                .as_deref()
-                .and_then(|j| compta_core::CodeJournal::parse(j).ok()),
-            comptes: comptes_choisis,
-            alertes_modele: imputation
-                .alertes
-                .iter()
-                .map(|a| alerte_du_modele(*a))
-                .collect(),
+        let choix = match Self::choix_du_modele(&imputation, prep.lignes.len()) {
+            Ok(c) => c,
+            Err(code) => return Ok(Err(Sortie2::Manuelle(code))),
         };
         Ok(Ok((
             choix,
@@ -531,22 +598,22 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
     fn construire_ecriture(
         &self,
         tache: &crate::base::taches::AnalysePrise,
-        p: &Preparation,
+        prep: &Preparation,
         choix: &Choix,
         a: &Assemblee,
         modele: Option<ProvenanceModele>,
     ) -> Result<Ecriture, &'static str> {
         let i = &self.0;
-        let t = p.l.courant.tentative;
-        let ttc_lu = p.facture.total_ttc.valeur().map(AvecDecimal::decimal);
+        let t = prep.l.courant.tentative;
+        let ttc_lu = prep.facture.total_ttc.valeur().map(AvecDecimal::decimal);
         let controles = rapport(
-            p.controles.clone(),
+            prep.controles.clone(),
             ttc_lu,
             a.proposition.totaux().ttc,
             i.tolerance,
         );
-        let bases: Vec<Decimal> = p.lignes.iter().map(|l| l.base).collect();
-        let lues: Vec<Coordonnee> = p
+        let bases: Vec<Decimal> = prep.lignes.iter().map(|l| l.base).collect();
+        let lues: Vec<Coordonnee> = prep
             .facture
             .coordonnees_bancaires
             .iter()
@@ -555,20 +622,20 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         let evaluation = evaluer(&EntreeScore {
             assemblee: a,
             controles: &controles,
-            lecture: p.lecture,
-            champ_illisible: p.champ_illisible,
+            lecture: prep.lecture,
+            champ_illisible: prep.champ_illisible,
             // Non mesurée avant le protocole 3 du bac à sable : jamais « élevé » (voir le module).
             qualite_image: QualiteImage::Intermediaire,
             choix,
-            tiers: p.tiers.id,
-            historique: &p.historique,
-            parametres_montant: parametres_montant(&p.reglages),
-            seuil_immobilisation: p.reglages.seuil_immobilisation,
+            tiers: prep.tiers.id,
+            historique: &prep.historique,
+            parametres_montant: parametres_montant(&prep.reglages),
+            seuil_immobilisation: prep.reglages.seuil_immobilisation,
             bases: &bases,
             coordonnees_lues: &lues,
-            coordonnees_tiers: &p.coordonnees_tiers,
+            coordonnees_tiers: &prep.coordonnees_tiers,
         });
-        let journal_id = *p
+        let journal_id = *prep
             .ids_journaux
             .get(&a.journal)
             .ok_or("journal_indetermine")?;
@@ -588,9 +655,9 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             date: a.date,
             libelle: a.libelle.clone(),
             lignes,
-            devise_tenue: p.tenue.devise().code().to_owned(),
-            decimales_tenue: p.tenue.decimales(),
-            version_parametres: p.version_parametres.as_ref().map(|(id, _)| id.clone()),
+            devise_tenue: prep.tenue.devise().code().to_owned(),
+            decimales_tenue: prep.tenue.decimales(),
+            version_parametres: prep.version_parametres.as_ref().map(|(id, _)| id.clone()),
             niveau,
             raisons: raisons.clone(),
             alertes: evaluation.alertes.clone(),
@@ -600,7 +667,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             piece: tache.piece,
             tentative: t,
             brouillon: brouillon.id,
-            tiers: p.tiers.id,
+            tiers: prep.tiers.id,
             niveau,
             raisons,
             alertes: evaluation.alertes,

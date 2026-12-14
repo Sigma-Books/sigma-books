@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.numero FROM compte_role_dossier r JOIN compte c ON c.cabinet_id = r.cabinet_id AND c.dossier_id = r.dossier_id AND c.id = r.compte_id WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.role = $3 ORDER BY r.version DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "numero",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "compte",
+            "name": "numero"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d4d7d9867e607e74c56c19006f115e6169217ede101cf97304f866b1e006813f"
+}

@@ -20,7 +20,7 @@ use compta_core::{
 use compta_core::{CodeControle, TypeJournal};
 use ia::schema::Facture;
 use rust_decimal::Decimal;
-use syscohada::CategorieLigne;
+use syscohada::{CategorieLigne, EcritureType};
 use time::Date;
 use uuid::Uuid;
 
@@ -145,22 +145,9 @@ fn devise_du_document(facture: &Facture, tenue: DeviseTenue) -> Result<DeviseTen
     }
 }
 
-/// Construit l'écriture proposée.
-///
-/// # Errors
-/// Code de repli manuel (liste fermée de [`crate::base::traitement::CODES_MANUELS_PIPELINE`]).
-pub fn assembler(e: &Entree<'_>) -> Result<Assemblee, &'static str> {
-    let date = date_de(e.facture)?;
-    if e.choix.comptes.len() != e.lignes.len() || e.lignes.is_empty() {
-        return Err("imputation_incompatible");
-    }
-    let types = types_du_document(&e.donnees.ecritures, e.document);
-    let t = type_pour(e.plan, &types, &e.choix.comptes).ok_or("imputation_incompatible")?;
-    let genre = t.type_journal().ok_or("journal_indetermine")?;
-    let journal = journal_de(e.journaux, genre, e.choix.journal.as_ref())?;
-
-    // Compte du tiers : celui du tiers s'il relève des troncs du type, sinon le premier compte
-    // collectif sous ces troncs. Le type du tiers doit être celui que le type d'écriture attend.
+/// Compte du tiers : celui du tiers s'il relève des troncs du type, sinon le premier compte
+/// collectif sous ces troncs. Le type du tiers doit être celui que l'écriture type attend.
+fn compte_du_tiers(e: &Entree<'_>, t: &EcritureType) -> Result<NumeroCompte, &'static str> {
     let ligne_tiers = t
         .lignes()
         .iter()
@@ -169,8 +156,8 @@ pub fn assembler(e: &Entree<'_>) -> Result<Assemblee, &'static str> {
     if ligne_tiers.tiers() != Some(e.tiers.genre.as_str()) {
         return Err("tiers_inconnu");
     }
-    let propre = NumeroCompte::parse(&e.tiers.compte_collectif).ok();
-    let compte_tiers = propre
+    NumeroCompte::parse(&e.tiers.compte_collectif)
+        .ok()
         .filter(|c| {
             ligne_tiers
                 .troncs()
@@ -185,32 +172,52 @@ pub fn assembler(e: &Entree<'_>) -> Result<Assemblee, &'static str> {
                     .is_some_and(compta_core::Compte::est_collectif)
             })
         })
-        .ok_or("compte_tiers_absent")?;
+        .ok_or("compte_tiers_absent")
+}
 
-    // Comptes de TVA : un par taux présent, tous sous les troncs de la ligne de TVA du type.
+/// Comptes de TVA : un par taux présent, tous sous les troncs de la ligne de TVA du type.
+fn comptes_de_tva(e: &Entree<'_>, t: &EcritureType) -> Result<Vec<CompteTaxe>, &'static str> {
     let mut taux: Vec<_> = e.lignes.iter().filter_map(|l| l.taux).collect();
     taux.sort_by_key(|t| t.valeur());
     taux.dedup();
-    let taxes = if taux.is_empty() {
-        Vec::new()
-    } else {
-        let ligne_tva = t
-            .lignes()
-            .iter()
-            .find(|l| l.categorie() == CategorieLigne::Tva)
-            .ok_or("compte_tva_absent")?;
-        let compte = premier_compte_sous(e.plan, ligne_tva.troncs(), |c| {
-            e.donnees.comptes_tva.role(c).is_some()
-        })
+    if taux.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ligne_tva = t
+        .lignes()
+        .iter()
+        .find(|l| l.categorie() == CategorieLigne::Tva)
         .ok_or("compte_tva_absent")?;
-        taux.iter()
-            .map(|t| CompteTaxe {
-                taux: *t,
-                compte: compte.clone(),
-                etiquette: None,
-            })
-            .collect()
-    };
+    let compte = premier_compte_sous(e.plan, ligne_tva.troncs(), |c| {
+        e.donnees.comptes_tva.role(c).is_some()
+    })
+    .ok_or("compte_tva_absent")?;
+    Ok(taux
+        .iter()
+        .map(|t| CompteTaxe {
+            taux: *t,
+            compte: compte.clone(),
+            etiquette: None,
+        })
+        .collect())
+}
+
+/// Construit l'écriture proposée.
+///
+/// # Errors
+/// Code de repli manuel (liste fermée de [`crate::base::traitement::CODES_MANUELS_PIPELINE`]).
+pub fn assembler(e: &Entree<'_>) -> Result<Assemblee, &'static str> {
+    let date = date_de(e.facture)?;
+    if e.choix.comptes.len() != e.lignes.len() || e.lignes.is_empty() {
+        return Err("imputation_incompatible");
+    }
+    let types = types_du_document(&e.donnees.ecritures, e.document);
+    let t = type_pour(e.plan, &types, &e.choix.comptes).ok_or("imputation_incompatible")?;
+    let genre = t.type_journal().ok_or("journal_indetermine")?;
+    let journal = journal_de(e.journaux, genre, e.choix.journal.as_ref())?;
+
+    let compte_tiers = compte_du_tiers(e, t)?;
+    let taxes = comptes_de_tva(e, t)?;
 
     let libelle = libelle(
         &e.tiers.nom,
@@ -474,11 +481,22 @@ mod tests {
     }
 
     fn tiers(plan: &PlanComptes) -> TiersLu {
-        let collectif = plan
-            .comptes()
-            .find(|c| c.est_collectif() && c.numero().as_str() == "401")
-            .map(|c| c.numero().to_string())
-            .unwrap_or_default();
+        // Compte collectif des données : premier compte collectif sous les troncs de la ligne de
+        // tiers de l'écriture type d'achat (aucun numéro écrit ici).
+        let d = donnees();
+        let types = types_du_document(&d.ecritures, "facture_achat");
+        let troncs = types[0]
+            .lignes()
+            .iter()
+            .find(|l| l.categorie() == CategorieLigne::Tiers)
+            .map(|l| l.troncs().to_vec())
+            .unwrap();
+        let collectif = premier_compte_sous(plan, &troncs, |c| {
+            plan.compte(c)
+                .is_some_and(compta_core::Compte::est_collectif)
+        })
+        .unwrap()
+        .to_string();
         TiersLu {
             id: Uuid::from_u128(7),
             nom: "Dupont SARL".to_owned(),
@@ -494,6 +512,7 @@ mod tests {
         comptes_candidats(&plan(), &[t])[0].clone()
     }
 
+    #[allow(clippy::too_many_arguments)] // Montage d'un cas de test : une ligne par dépendance.
     fn entree<'a>(
         cas: &Cas,
         plan: &'a PlanComptes,
@@ -679,13 +698,22 @@ mod tests {
             "emetteur":{"nom":"Dupont SARL"},
             "lignes":[{"designation":"A","montant_ht":"3.00"},{"designation":"B","montant_ht":"3.00"}],
             "devise":"ZZE"}"#;
-        let f = facture(doc, "ZZD");
-        let lignes = lignes_a_imputer(&f).unwrap();
-        let t = tiers(&plan);
+        let document = facture(doc, "ZZD");
+        let lignes = lignes_a_imputer(&document).unwrap();
+        let fournisseur = tiers(&plan);
         let compte = compte_de("achat_marchandises");
-        let c = choix(Etage::Modele, vec![compte.clone(), compte]);
+        let selection = choix(Etage::Modele, vec![compte.clone(), compte]);
         let tenue = DeviseTenue::nouvelle(Devise::parse("ZZD").unwrap(), 0).unwrap();
-        let mut e = entree(&ZZ, &plan, &journaux, &donnees, &f, &lignes, &t, &c);
+        let mut e = entree(
+            &ZZ,
+            &plan,
+            &journaux,
+            &donnees,
+            &document,
+            &lignes,
+            &fournisseur,
+            &selection,
+        );
         e.tenue = tenue;
         e.cours = Some(cours_demi());
         assert_eq!(assembler(&e).err(), Some("ecart_change_absent"));
@@ -693,8 +721,7 @@ mod tests {
         let ecart = plan
             .comptes()
             .find(|c| {
-                c.numero().classe() == 6
-                    && !c.est_collectif()
+                !c.est_collectif()
                     && plan.compte_de_mouvement_actif(c.numero()).is_ok()
                     && c.numero() != &compte_de("achat_marchandises")
             })
@@ -777,7 +804,7 @@ mod tests {
     fn le_modele_seul_ne_donne_jamais_un_niveau_eleve() {
         let e = evaluer_cas(Etage::Modele, &[], &controles_reussis(), vec![], None);
         assert_ne!(e.niveau, Niveau::Eleve);
-        assert!(!e.raisons.is_empty());
+        assert_ne!(e.raisons.len(), 0);
     }
 
     #[test]

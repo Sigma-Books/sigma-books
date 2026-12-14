@@ -74,7 +74,7 @@ mod tests {
             id: Uuid::from_u128(n),
             nom: nom.to_owned(),
             genre: genre.to_owned(),
-            compte_collectif: "401".to_owned(),
+            compte_collectif: String::new(),
         }
     }
 
