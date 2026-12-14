@@ -57,10 +57,20 @@ fn le_tableau_8_6_est_entierement_represente() {
         "virement_interne_entree",
         "prelevement_paiement_recu_client",
         "prelevement_paiement_recu_produit",
+        // Avoirs (L4-40).
+        "avoir_achat_marchandises",
+        "avoir_achat_matieres_fournitures",
+        "avoir_transport",
+        "avoir_services_exterieurs",
+        "avoir_immobilisation",
+        "avoir_achat_non_ventile",
+        "avoir_vente_marchandises",
+        "avoir_prestation_services",
+        "avoir_vente_non_ventile",
     ] {
         assert!(codes.contains(&attendu), "type absent : {attendu}");
     }
-    assert_eq!(codes.len(), 16);
+    assert_eq!(codes.len(), 25);
 }
 
 #[test]
@@ -242,15 +252,15 @@ fn le_prelevement_n_apparait_que_par_un_code_generique() {
 fn applicables_suit_les_prelevements_du_pays() {
     let t = types();
     let sans: Vec<&str> = t.applicables(&[]).map(EcritureType::code).collect();
-    assert_eq!(sans.len(), 14);
+    assert_eq!(sans.len(), 23);
     assert!(!sans.iter().any(|c| c.starts_with("prelevement")));
     let avec: Vec<&str> = t
         .applicables(&["PRELEVEMENT_PAIEMENT_RECU", "TAXE_TRANSFERT_ARGENT"])
         .map(EcritureType::code)
         .collect();
-    assert_eq!(avec.len(), 16);
+    assert_eq!(avec.len(), 25);
     // Un autre prélèvement du pays n'active pas ces types.
-    assert_eq!(t.applicables(&["TAXE_TRANSFERT_ARGENT"]).count(), 14);
+    assert_eq!(t.applicables(&["TAXE_TRANSFERT_ARGENT"]).count(), 23);
 }
 
 #[test]
@@ -327,7 +337,194 @@ fn le_type_de_journal_est_celui_du_document() {
         if e.documents().iter().any(|d| d == "facture_vente") {
             assert_eq!(e.type_journal(), Some(TypeJournal::Ventes), "{}", e.code());
         }
+        // Un avoir se passe dans le journal de sa facture (spec §8.2 : achats, ventes).
+        if e.documents().iter().any(|d| d == "avoir_achat") {
+            assert_eq!(e.type_journal(), Some(TypeJournal::Achats), "{}", e.code());
+        }
+        if e.documents().iter().any(|d| d == "avoir_vente") {
+            assert_eq!(e.type_journal(), Some(TypeJournal::Ventes), "{}", e.code());
+        }
     }
+}
+
+// --- Avoirs (L4-40) --------------------------------------------------------------------------
+
+/// Codes des types d'avoir qui contre-passent un type de facture (les autres sont les types
+/// « non ventilés », seconds candidats de la décision D3).
+const AVOIRS_MIROIRS: [&str; 7] = [
+    "achat_marchandises",
+    "achat_matieres_fournitures",
+    "transport",
+    "services_exterieurs",
+    "immobilisation",
+    "vente_marchandises",
+    "prestation_services",
+];
+
+#[test]
+fn les_documents_d_avoir_sont_declares_comme_tels() {
+    let t = types();
+    for (code, avoir) in [
+        ("facture_achat", false),
+        ("facture_vente", false),
+        ("avoir_achat", true),
+        ("avoir_vente", true),
+        ("releve_bancaire", false),
+        ("releve_mobile_money", false),
+    ] {
+        let d = t.documents().iter().find(|d| d.code() == code).unwrap();
+        assert_eq!(d.est_avoir(), avoir, "{code}");
+    }
+    let avoirs: Vec<&str> = t
+        .types()
+        .iter()
+        .filter(|e| e.est_avoir())
+        .map(EcritureType::code)
+        .collect();
+    assert_eq!(avoirs.len(), 9);
+    for e in t.types() {
+        assert_eq!(
+            e.est_avoir(),
+            e.code().starts_with("avoir_"),
+            "{}",
+            e.code()
+        );
+    }
+}
+
+/// D1, D2 et D8 : l'avoir reprend les troncs, les rôles de TVA et les types de tiers de sa
+/// facture, ligne à ligne, avec le sens inversé ; même type de journal.
+#[test]
+fn l_avoir_est_la_contre_passation_de_la_facture() {
+    let t = types();
+    for code in AVOIRS_MIROIRS {
+        let facture = t.type_de_code(code).unwrap();
+        let avoir = t.type_de_code(&format!("avoir_{code}")).unwrap();
+        assert_eq!(avoir.type_journal(), facture.type_journal(), "{code}");
+        assert_eq!(avoir.lignes().len(), facture.lignes().len(), "{code}");
+        assert!(avoir.est_complete(), "{code}");
+        assert_eq!(avoir.a_confirmer_par(), Confirmation::ExpertComptable);
+        let achat = facture.documents() == ["facture_achat"];
+        assert_eq!(
+            avoir.documents(),
+            [if achat { "avoir_achat" } else { "avoir_vente" }]
+        );
+        for (la, lf) in avoir.lignes().iter().zip(facture.lignes()) {
+            assert_eq!(la.sens(), lf.sens().inverse(), "{code}");
+            assert_eq!(la.categorie(), lf.categorie(), "{code}");
+            assert_eq!(la.troncs(), lf.troncs(), "{code}");
+            assert_eq!(la.role_tva(), lf.role_tva(), "{code}");
+            assert_eq!(la.tiers(), lf.tiers(), "{code}");
+        }
+    }
+}
+
+/// D2 : le compte du tiers d'un avoir est 401x ou 411x (collectif de la facture), jamais 409 ou
+/// 419 ; la TVA est celle de la facture (D8) ; chaque ligne cite une page.
+#[test]
+fn le_tiers_et_la_tva_d_un_avoir_sont_ceux_de_la_facture() {
+    let t = types();
+    for e in t.types().iter().filter(|e| e.est_avoir()) {
+        let achat = e.documents() == ["avoir_achat"];
+        for l in e.lignes() {
+            assert!(l.source().contains("p. PDF"), "{}", e.code());
+            match l.categorie() {
+                CategorieLigne::Tiers => {
+                    let attendus: &[&str] = if e.code() == "avoir_immobilisation" {
+                        &["481", "404"]
+                    } else if achat {
+                        &["401"]
+                    } else {
+                        &["411"]
+                    };
+                    assert_eq!(troncs(l.troncs()), attendus, "{}", e.code());
+                    // Fournisseur : débit (dette diminuée) ; client : crédit (créance diminuée).
+                    assert_eq!(l.sens(), if achat { Sens::Debit } else { Sens::Credit });
+                }
+                CategorieLigne::Tva => {
+                    // TVA récupérable de l'achat au crédit, TVA facturée de la vente au débit.
+                    assert_eq!(l.sens(), if achat { Sens::Credit } else { Sens::Debit });
+                    assert_eq!(
+                        l.role_tva(),
+                        Some(if achat {
+                            RoleCompteTva::Recuperable
+                        } else {
+                            RoleCompteTva::Facturee
+                        })
+                    );
+                }
+                CategorieLigne::Charge | CategorieLigne::Immobilisation => {
+                    assert!(achat);
+                    assert_eq!(l.sens(), Sens::Credit, "{}", e.code());
+                }
+                CategorieLigne::Produit => {
+                    assert!(!achat);
+                    assert_eq!(l.sens(), Sens::Debit, "{}", e.code());
+                }
+                autre => panic!("{} : catégorie inattendue {autre:?}", e.code()),
+            }
+        }
+    }
+}
+
+/// D3 : le défaut est la contre-passation du compte de la facture ; les comptes « non ventilés »
+/// (6019 à 6089, 7019) ne figurent que dans des types seconds, après les types miroirs, et
+/// signalent leur confirmation attendue.
+#[test]
+fn les_comptes_non_ventiles_ne_sont_que_des_seconds_candidats() {
+    let t = types();
+    let tous = tous(&t);
+    assert_eq!(
+        troncs(&t.troncs_candidats("avoir_achat", CategorieLigne::Charge, &tous)),
+        [
+            "601", "602", "604", "605", "61", "62", "63", "6019", "6029", "6049", "6059", "6089"
+        ]
+    );
+    assert_eq!(
+        troncs(&t.troncs_candidats("avoir_vente", CategorieLigne::Produit, &tous)),
+        ["701", "706", "7019"]
+    );
+    assert_eq!(
+        troncs(&t.troncs_candidats("avoir_achat", CategorieLigne::Immobilisation, &tous)),
+        ["21", "22", "23", "24"]
+    );
+    for code in ["avoir_achat_non_ventile", "avoir_vente_non_ventile"] {
+        let e = t.type_de_code(code).unwrap();
+        assert_eq!(e.a_confirmer_par(), Confirmation::ExpertComptable);
+        assert!(e.source().contains("D3"), "{code}");
+        // Le type second vient après tous les types miroirs de la même pièce.
+        let rang = |c: &str| t.types().iter().position(|x| x.code() == c).unwrap();
+        for miroir in AVOIRS_MIROIRS {
+            let m = format!("avoir_{miroir}");
+            if t.type_de_code(&m).unwrap().documents() == e.documents() {
+                assert!(rang(&m) < rang(code), "{m} avant {code}");
+            }
+        }
+    }
+    // Aucun type de facture ne porte ces comptes à terminaison 9 comme tronc.
+    for e in t.types().iter().filter(|e| !e.est_avoir()) {
+        for l in e.lignes() {
+            for tronc in l.troncs() {
+                assert!(!["6019", "7019"].contains(&tronc.as_str()), "{}", e.code());
+            }
+        }
+    }
+}
+
+#[test]
+fn les_sources_des_avoirs_citent_le_guide_et_aucun_pays() {
+    let t = types();
+    for e in t.types().iter().filter(|e| e.est_avoir()) {
+        assert!(e.source().contains("L4-40"), "{}", e.code());
+        assert!(e.source().contains("Guide"), "{}", e.code());
+    }
+    // La contradiction du Guide avec la liste officielle (D3) est dite, pas masquée.
+    assert!(
+        t.type_de_code("avoir_vente_non_ventile")
+            .unwrap()
+            .source()
+            .contains("CONTRADICTION")
+    );
 }
 
 // --- Jeu de données factice (pays ZZ) --------------------------------------------------------
@@ -381,6 +578,42 @@ fn un_jeu_factice_zz_se_charge_sans_toucher_au_socle() {
 fn rejette_un_champ_inconnu_comme_un_pays() {
     let texte = TEXTE.replacen("complete = true", "complete = true\npays = \"ZZ\"", 1);
     assert!(rejet(&texte).contains("pays"));
+}
+
+#[test]
+fn rejette_un_avoir_au_sens_de_la_facture() {
+    // Une charge au débit sur un avoir d'achat : c'est le sens d'une facture.
+    let texte = TEXTE.replacen(
+        "sens = \"credit\"\ncategorie = \"charge\"\ntroncs = [\"601\"]",
+        "sens = \"debit\"\ncategorie = \"charge\"\ntroncs = [\"601\"]",
+        2,
+    );
+    assert!(rejet(&texte).contains("sens inattendu"));
+    // Une TVA récupérable au débit sur un avoir d'achat, une TVA facturée au crédit sur un avoir
+    // de vente.
+    let texte = TEXTE.replacen(
+        "sens = \"credit\"\ncategorie = \"tva\"\nrole_tva = \"recuperable\"",
+        "sens = \"debit\"\ncategorie = \"tva\"\nrole_tva = \"recuperable\"",
+        1,
+    );
+    assert!(rejet(&texte).contains("sens inattendu"));
+}
+
+#[test]
+fn rejette_un_type_qui_melange_facture_et_avoir() {
+    let texte = TEXTE.replacen(
+        "documents = [\"avoir_achat\"]",
+        "documents = [\"avoir_achat\", \"facture_achat\"]",
+        1,
+    );
+    assert!(rejet(&texte).contains("mélangées"));
+}
+
+#[test]
+fn rejette_un_avoir_declare_sur_une_facture() {
+    // Retirer `avoir = true` rend le type d'avoir faux : ses lignes ont le sens inverse.
+    let texte = TEXTE.replacen("avoir = true", "avoir = false", 1);
+    assert!(rejet(&texte).contains("sens inattendu"));
 }
 
 #[test]
