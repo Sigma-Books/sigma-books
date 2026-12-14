@@ -27,7 +27,9 @@ empêchent le retour du problème. Les règles courtes sont dans `CLAUDE.md` («
 | Marge | 35 Go |
 
 Les budgets 1 et 2 tiennent avec les mesures ci-dessous (répertoire partagé d'environ 10 Go,
-worktrees de 0,1 Go chacun hors compilation). Le budget Docker tient si le cache BuildKit reste
+worktrees de 0,1 Go chacun hors compilation). Le budget global est inchangé avec deux
+emplacements de compilation : chacun est plafonné à 12 Go (`SIGMA_TARGET_MAX_GO`), et le second
+n'existe que si le mainteneur autorise une seconde compilation en parallèle. Le budget Docker tient si le cache BuildKit reste
 sous 5 Go.
 
 ## Mesures en place
@@ -38,6 +40,15 @@ sous 5 Go.
    Cargo verrouille le répertoire, deux compilations simultanées s'attendent. Les crates du
    dépôt sont recompilées par worktree (chemins différents) mais coexistent sans se gêner.
    Le clone principal garde son propre `target/` (0,5 Go).
+   **Deux emplacements (autorisation du mainteneur du 2026-12-14, « ok pour deux compilations en
+   parallèle »)** : emplacement **A** `.worktrees/.target` (défaut, sans variable) et emplacement
+   **B** `.worktrees/.target-b`, choisi avec `export CARGO_TARGET_DIR=<clone principal>/.worktrees/.target-b`
+   (à poser dans chaque commande cargo ou sqlx de l'agent B ; `scripts/cargo-propre.sh` la respecte).
+   Au plus **deux agents compilent en parallèle, un par emplacement**, attribués par le coordinateur des agents (le maître, sur instruction du mainteneur) ;
+   un troisième attend (`pgrep -x cargo; pgrep -x rustc`). Aucun `target/` local par worktree.
+   Chaque emplacement a son plafond de 12 Go : `scripts/disque-audit.sh` et
+   `scripts/disque-nettoyer.sh` traitent A et, s'il existe, B. Ne jamais utiliser `pgrep -f` (il
+   se voit lui-même) : `pgrep -x`.
    **Limite constatée** : ces binaires du dépôt (surtout les tests d'intégration de `api`) sont
    recréés pour chaque worktree et chaque jeu d'options (`--all-features`, `clippy`…) et
    s'accumulent : 35 Go en une journée de trois agents avant que le profil allégé soit fusionné
@@ -74,7 +85,8 @@ Seuils (`SIGMA_BUDGET_GO`, `SIGMA_ALERTE_PCT`, `SIGMA_CRITIQUE_PCT`) : alerte à
 1. **Créer** seulement pour une PR : `git worktree add -b <branche> .worktrees/<nom> origin/main`.
    Vérifier `scripts/disque-audit.sh --alerte`. Réutiliser un worktree existant et propre plutôt
    qu'en créer un (`git switch -c`).
-2. **Travailler** : commits fréquents ; un seul agent compile à la fois.
+2. **Travailler** : commits fréquents ; au plus deux agents compilent en parallèle, un par
+   emplacement de compilation (A ou B, voir « Mesures en place »).
 3. **Valider** : push, PR ouverte.
 4. **Nettoyer dès l'ouverture de la PR si plus aucun travail n'est en cours** (sinon après la
    fusion) : `git worktree remove .worktrees/<nom>` (sans `--force` : Git refuse s'il reste du
@@ -92,6 +104,10 @@ supprimés en fin de tâche), ses fichiers temporaires.
 - Conteneurs de test : nom préfixé `sigma-l2-` ou `sigma-test-`, **sans volume anonyme**
   (`docker run --rm`, ou `-v` nommé supprimé avec le conteneur). Un `postgres` lancé sans `--rm` ni
   volume nommé laisse un volume anonyme.
+- Fin de vie d'un conteneur de test : `docker stop <nom>` (le `--rm` retire aussi son volume) ou
+  `docker rm -fv <nom>`. **Jamais `docker rm -f` sans `-v`** : 19 volumes anonymes (12 Go) ont ainsi
+  été laissés du 8 au 14 décembre 2026. Avec deux compilations en parallèle, chaque agent a son
+  conteneur (`sigma-test-<pr>`) et son port libre.
 - Politique permanente du ramasse-miettes BuildKit : elle se règle dans `/etc/docker/daemon.json`
   (configuration du démon, hors du dépôt, redémarrage de Docker requis). À appliquer par le
   mainteneur s'il le souhaite :
