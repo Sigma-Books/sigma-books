@@ -1978,6 +1978,66 @@ async fn un_compte_de_tiers_archive_replie_avant_l_appel_payant_du_modele() {
 }
 
 #[tokio::test]
+async fn un_champ_qui_fausserait_le_contexte_replie_vers_le_manuel_avant_tout_appel() {
+    // Aucune réponse d'imputation programmée : le repli précède l'appel payant.
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+        ],
+    )
+    .await;
+    let tiers = b.avec_fournisseur().await;
+    // Le nom du tiers du dossier (envoyé au modèle) porte un saut de ligne : il fausserait la
+    // structure du bloc. La reconnaissance (blancs normalisés) trouve encore le tiers.
+    sqlx::query("UPDATE tiers SET nom = $3 WHERE dossier_id = $1 AND id = $2")
+        .bind(b.cabinet.dossier.uuid())
+        .bind(tiers)
+        .bind("Societe\nSecrete Exemple")
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("contexte_invalide")),
+        "{:?}",
+        b.etats().await
+    );
+    assert_eq!(b.fictif.nombre_appels(), 2, "aucun appel d'imputation");
+    assert_eq!(appels_comptabilises(&b).await, (2, 2));
+    assert_eq!(b.nombre("brouillon").await, 0);
+}
+
+#[tokio::test]
+async fn une_facture_sans_date_replie_vers_donnees_incompletes_avant_tout_appel() {
+    let sans_date = facture("18", "18000", "118000").replace(r#""date":"2026-12-01","#, "");
+    assert_ne!(sans_date, facture("18", "18000", "118000"));
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![reponse(CLASSIFICATION), reponse(&sans_date)],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("donnees_incompletes")),
+        "{:?}",
+        b.etats().await
+    );
+    assert_eq!(b.fictif.nombre_appels(), 2);
+    assert_eq!(b.nombre("brouillon").await, 0);
+}
+
+#[tokio::test]
 async fn sigma_ia_ne_modifie_ni_ne_supprime_le_brouillon_propose() {
     let compte = Banc::compte_de_charge();
     let b = banc(
@@ -2146,6 +2206,32 @@ async fn les_reglages_d_imputation_se_posent_ensemble_ou_pas_du_tout() {
         .await
         .unwrap_err();
         assert_eq!(commun::code_sql(&e).as_deref(), Some("42501"), "{colonne}");
+    }
+    // Ni à la création de la ligne : l'insertion du rôle applicatif est limitée aux colonnes de `0610`.
+    let autre = creer_cabinet(&env.admin, "Cabinet reglages insertion").await;
+    for colonne in [
+        "seuil_immobilisation",
+        "exemples_historique_max",
+        "montant_comparables_min",
+    ] {
+        let mut tx = ouvrir_transaction(
+            &env.application,
+            ContexteTenant::dossier(autre.cabinet, autre.dossier, autre.administrateur),
+        )
+        .await
+        .unwrap();
+        let e = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO parametre_ia_dossier (cabinet_id, dossier_id, modifie_par, modifie_le, {colonne}) \
+             VALUES ($1, $2, $3, now(), 5)"
+        )))
+        .bind(autre.cabinet.uuid())
+        .bind(autre.dossier.uuid())
+        .bind(autre.administrateur.uuid())
+        .execute(tx.connexion())
+        .await
+        .unwrap_err();
+        assert_eq!(commun::code_sql(&e).as_deref(), Some("42501"), "{colonne}");
+        let _ = tx.annuler().await;
     }
     // Le rôle de compte d'écart de change est admis par la contrainte de `compte_role_dossier`.
     let definition: String = sqlx::query_scalar(
