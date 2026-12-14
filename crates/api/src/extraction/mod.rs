@@ -43,6 +43,7 @@
 
 pub mod config;
 pub mod controles;
+mod proposition;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,9 +67,12 @@ use self::controles::{ParametresDossier, bloquant_en_echec, controler, encoder, 
 use crate::alertes::delai_de_rejeu;
 use crate::base::appel_ia::contexte_ia;
 use crate::base::extraction::{
-    NouvelleClassification, NouvelleExtraction, PageADeposer, Provenance, brouillon_ia_existe,
-    exercices_ouverts, inserer_classification, inserer_extraction, lire_classification,
-    lire_dossier, pages_de_la_tentative,
+    NouvelleClassification, NouvelleExtraction, PageADeposer, Provenance, exercices_ouverts,
+    inserer_classification, inserer_extraction, lire_classification, lire_dossier,
+    pages_de_la_tentative,
+};
+use crate::base::imputation::{
+    NouveauBrouillonIa, NouvelleProposition, inserer_brouillon_ia, inserer_proposition,
 };
 use crate::base::taches::{
     AnalysePrise, NatureEtape, ouvrir_transaction_travailleur, planifier_etape,
@@ -83,6 +87,7 @@ use crate::base::{
 };
 use crate::ia::config::ConfigurationIa;
 use crate::ia::service::{DemandeAppel, RefusIa, ServiceIa};
+use crate::imputation::Donnees;
 use crate::parametres_fiscaux::{ParametresDuDossier, lire_propres};
 use crate::pieces::base::lire_piece;
 use crate::pieces::{CleDerive, StockageDerives};
@@ -151,6 +156,8 @@ enum Sortie {
 enum Ligne {
     Classification(NouvelleClassification),
     Extraction(Box<NouvelleExtraction>),
+    /// Brouillon d'origine `ia` et la proposition qui le relie à l'extraction (PR 9).
+    Brouillon(Box<(NouveauBrouillonIa, NouvelleProposition)>),
 }
 
 struct Ecriture {
@@ -162,6 +169,8 @@ struct Ecriture {
     vers: Vec<(EtatTraitement, Option<&'static str>)>,
     suite: Option<NatureEtape>,
     manuelle: bool,
+    /// Données supplémentaires de la trace d'audit de l'écriture (codes seulement, F2.11).
+    audit: Vec<(&'static str, String)>,
 }
 
 impl Ecriture {
@@ -180,6 +189,7 @@ impl Ecriture {
             vers: vec![(EtatTraitement::Manuelle, Some(code))],
             suite: None,
             manuelle: true,
+            audit: Vec::new(),
         }
     }
 }
@@ -193,6 +203,7 @@ struct Interne<F> {
     config_ia: Arc<ConfigurationIa>,
     derives: Arc<dyn StockageDerives>,
     registre: Arc<Registre>,
+    donnees: Arc<Donnees>,
     tolerance: Tolerance,
     limites: LimitesSortie,
     horloge: Arc<dyn Horloge>,
@@ -234,6 +245,8 @@ pub struct Composants<F> {
     pub derives: Arc<dyn StockageDerives>,
     /// Paquets de pays et socle fiscal.
     pub registre: Arc<Registre>,
+    /// Écritures types et comptes de TVA de l'imputation ([`Donnees::officielles`]).
+    pub donnees: Arc<Donnees>,
     /// Tolérance d'arithmétique ([`tolerance_du_pack`]).
     pub tolerance: Tolerance,
     /// Bornes de validation de la sortie du modèle.
@@ -291,6 +304,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             config_ia: c.config_ia,
             derives: c.derives,
             registre: c.registre,
+            donnees: c.donnees,
             tolerance: c.tolerance,
             limites: c.limites,
             horloge: c.horloge,
@@ -534,7 +548,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         let sortie = match nature {
             NatureEtape::Classification => self.classifier(tache, derniere).await?,
             NatureEtape::Extraction => self.extraire(tache, derniere).await?,
-            NatureEtape::Proposition => self.proposer(tache).await?,
+            NatureEtape::Proposition => self.proposer(tache, derniere).await?,
         };
         let maintenant = i.horloge.maintenant();
         let (fin, issue, suite) = match sortie {
@@ -809,6 +823,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             vers: vec![(EtatTraitement::Classee, None)],
             suite: Some(NatureEtape::Extraction),
             manuelle: false,
+            audit: Vec::new(),
         }))
     }
 
@@ -894,6 +909,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             suite: (!bloquant).then_some(NatureEtape::Proposition),
             manuelle: bloquant,
             vers,
+            audit: Vec::new(),
         }))
     }
 
@@ -942,45 +958,6 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         ))
     }
 
-    /// Étape `proposition` : contrôle d'idempotence (aucun brouillon d'origine `ia` lié à la
-    /// pièce, ADR 0039 point 2), puis repli `imputation_absente` (l'imputation et la construction
-    /// de l'écriture sont celles de la PR 9). **Aucun brouillon n'est écrit ici.**
-    async fn proposer(&self, tache: &AnalysePrise) -> Result<Sortie, ErreurBase> {
-        let i = &self.0;
-        let _ = self.verdict(ActionIa::LireContexteImputation, tache)?;
-        let mut tx = ouvrir_transaction(&i.pool_ia, Self::contexte(tache, i.agent)).await?;
-        let lu = async {
-            let courant = etat_courant(&mut tx, tache.piece).await?;
-            let Some(c) = courant else {
-                return Ok::<_, ErreurBase>(Err(Sortie::SansObjet));
-            };
-            match c.etat {
-                EtatTraitement::Extraite => {}
-                EtatTraitement::Proposee => return Ok(Err(Sortie::DejaFait(None))),
-                _ => return Ok(Err(Sortie::SansObjet)),
-            }
-            let existe = brouillon_ia_existe(&mut tx, tache.piece).await?;
-            Ok(Ok((c.tentative, existe)))
-        }
-        .await;
-        tx.annuler().await?;
-        let (tentative, existe) = match lu? {
-            Ok(v) => v,
-            Err(s) => return Ok(s),
-        };
-        let code = if existe {
-            "proposition_existante"
-        } else {
-            "imputation_absente"
-        };
-        Ok(Sortie::Ecrire(Ecriture::manuelle(
-            EtatTraitement::Extraite,
-            tentative,
-            "proposition",
-            code,
-        )))
-    }
-
     /// Écrit lignes, transitions et audit dans **une** transaction `sigma_ia`, sous le verrou de
     /// la pièce. `false` : l'état n'est plus celui attendu, rien n'est écrit.
     async fn enregistrer(&self, tache: &AnalysePrise, e: &Ecriture) -> Result<bool, ErreurBase> {
@@ -1002,6 +979,11 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             match ligne {
                 Ligne::Classification(c) => inserer_classification(&mut tx, c).await?,
                 Ligne::Extraction(x) => inserer_extraction(&mut tx, x).await?,
+                Ligne::Brouillon(b) => {
+                    inserer_brouillon_ia(&mut tx, &b.0, instant).await?;
+                    inserer_proposition(&mut tx, &b.1).await?;
+                    true
+                }
             };
         }
         let mut dernier = e.attendu;
@@ -1023,6 +1005,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         if let Some(c) = code_final {
             ecriture.donnees.push(("code", c.to_owned()));
         }
+        ecriture.donnees.extend(e.audit.iter().cloned());
         let audit = |_| ErreurBase::Audit("trace d'audit de l'acteur IA");
         inscrire_traces_ia(
             &mut tx,

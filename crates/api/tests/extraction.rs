@@ -297,6 +297,7 @@ async fn assembler(
         config_ia: config,
         derives: Arc::clone(derives) as Arc<dyn StockageDerives>,
         registre: Arc::new(fiscal::Registre::officiel().unwrap()),
+        donnees: Arc::new(api::imputation::Donnees::officielles().unwrap()),
         tolerance: tolerance_du_pack(&referentiel.parametres_ia().unwrap()),
         limites: limites(),
         horloge,
@@ -497,7 +498,7 @@ fn etat(e: &str, c: Option<&str>) -> (String, Option<String>) {
 }
 
 #[tokio::test]
-async fn la_facture_traverse_classification_et_extraction_puis_le_repli_imputation_absente() {
+async fn la_facture_traverse_classification_et_extraction_puis_le_repli_tiers_inconnu() {
     let b = banc(
         "SN",
         &["SN"],
@@ -517,7 +518,7 @@ async fn la_facture_traverse_classification_et_extraction_puis_le_repli_imputati
             etat("analysee", None),
             etat("classee", None),
             etat("extraite", None),
-            etat("manuelle", Some("imputation_absente")),
+            etat("manuelle", Some("tiers_inconnu")),
         ]
     );
     assert_eq!(b.fictif.nombre_appels(), 2);
@@ -624,7 +625,7 @@ async fn le_pays_fictif_zz_autorise_traverse_le_pipeline_sans_valeur_de_pays_en_
     b.tout_passer().await;
     assert_eq!(
         b.etats().await.last().unwrap(),
-        &etat("manuelle", Some("imputation_absente"))
+        &etat("manuelle", Some("tiers_inconnu"))
     );
     // Aucun taux sourcé pour ZZ : le contrôle de taux n'est pas exécuté (jamais « réussi »).
     let controles: Vec<String> = sqlx::query_scalar(
@@ -896,7 +897,7 @@ async fn la_reprise_apres_extraite_ne_rappelle_pas_le_modele() {
         vec![
             etat("classee", None),
             etat("extraite", None),
-            etat("manuelle", Some("imputation_absente")),
+            etat("manuelle", Some("tiers_inconnu")),
         ]
     );
 }
@@ -939,7 +940,7 @@ async fn deux_passages_simultanes_ne_traitent_pas_deux_fois_la_meme_piece() {
         vec![
             etat("classee", None),
             etat("extraite", None),
-            etat("manuelle", Some("imputation_absente")),
+            etat("manuelle", Some("tiers_inconnu")),
         ]
     );
 }
@@ -1006,7 +1007,7 @@ async fn la_reprise_apres_arret_ne_rejoue_pas_l_etape_deja_ecrite() {
     assert_eq!(n, 1);
     assert_eq!(
         b.etats().await.last().unwrap(),
-        &etat("manuelle", Some("imputation_absente"))
+        &etat("manuelle", Some("tiers_inconnu"))
     );
 }
 
@@ -1176,7 +1177,7 @@ async fn un_rangement_impossible_laisse_la_tache_ouverte_et_la_reprise_ne_perd_p
     }
     assert_eq!(
         b.etats().await.last().unwrap(),
-        &etat("manuelle", Some("imputation_absente"))
+        &etat("manuelle", Some("tiers_inconnu"))
     );
     assert_eq!(
         tache_de(&b, "classification").await,

@@ -134,7 +134,11 @@ impl CodeManuel {
 
 /// Codes stables du repli manuel émis par le pipeline d'extraction (L4, PR 8 ; ADR 0039 point 3,
 /// liste fermée, complétée par l'amendement de la PR 8 : `type_non_pris_en_charge`,
-/// `imputation_absente`). Une chaîne hors de cette liste n'est jamais inscrite par le pipeline.
+/// `imputation_absente`, et par celui de la PR 9 : `donnees_incompletes`, `tiers_inconnu`,
+/// `compte_a_creer`, `imputation_incompatible`, `journal_indetermine`, `compte_tiers_absent`,
+/// `compte_tva_absent`, `compte_hors_plan`, `devise_sans_cours`, `ecart_change_absent`,
+/// `ecart_change_refuse`, `proposition_refusee`). Une chaîne hors de cette liste n'est jamais
+/// inscrite par le pipeline.
 pub const CODES_MANUELS_PIPELINE: &[&str] = &[
     "schema",
     "localisation_refusee",
@@ -148,6 +152,18 @@ pub const CODES_MANUELS_PIPELINE: &[&str] = &[
     "imputation_absente",
     "stockage",
     "empreinte",
+    "donnees_incompletes",
+    "tiers_inconnu",
+    "compte_a_creer",
+    "imputation_incompatible",
+    "journal_indetermine",
+    "compte_tiers_absent",
+    "compte_tva_absent",
+    "compte_hors_plan",
+    "devise_sans_cours",
+    "ecart_change_absent",
+    "ecart_change_refuse",
+    "proposition_refusee",
 ];
 
 /// Verrouille la pièce pour la durée de la transaction par un verrou consultatif (`pg_advisory_xact_lock`),

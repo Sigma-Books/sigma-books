@@ -1110,7 +1110,7 @@ pub async fn charger(tx: &mut TransactionTenant) -> Result<Option<ReferentielDos
 }
 
 /// Plan et journaux relus, avec leurs identifiants.
-type PlanEtJournauxRelus = (
+pub(crate) type PlanEtJournauxRelus = (
     PlanComptes,
     Journaux,
     BTreeMap<NumeroCompte, Uuid>,
@@ -1118,7 +1118,7 @@ type PlanEtJournauxRelus = (
     BTreeMap<NumeroCompte, BTreeSet<TypeTiers>>,
 );
 
-async fn charger_plan_et_journaux(
+pub(crate) async fn charger_plan_et_journaux(
     tx: &mut TransactionTenant,
     cabinet: Uuid,
     dossier: Uuid,

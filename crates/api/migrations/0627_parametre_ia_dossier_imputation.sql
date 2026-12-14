@@ -20,7 +20,13 @@ ALTER TABLE parametre_ia_dossier
         CHECK (montant_comparables_min BETWEEN 2 AND 1000),
     ADD COLUMN montant_ecarts_types numeric(6, 3) CHECK (montant_ecarts_types >= 0),
     ADD COLUMN montant_fenetre_max integer
-        CHECK (montant_fenetre_max BETWEEN 2 AND 1000);
+        CHECK (montant_fenetre_max BETWEEN 2 AND 1000),
+    -- Les trois paramètres du contrôle de montant vont ensemble (tous posés ou aucun) : sans cela,
+    -- un réglage partiel mélangerait une valeur du dossier et une valeur de départ.
+    ADD CONSTRAINT parametre_ia_montant_ensemble CHECK (
+        (montant_comparables_min IS NULL) = (montant_ecarts_types IS NULL)
+        AND (montant_comparables_min IS NULL) = (montant_fenetre_max IS NULL)
+        AND (montant_fenetre_max IS NULL OR montant_fenetre_max >= montant_comparables_min));
 GRANT UPDATE (seuil_immobilisation, exemples_historique_max, montant_comparables_min,
               montant_ecarts_types, montant_fenetre_max)
     ON parametre_ia_dossier TO sigma_application;
