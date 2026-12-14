@@ -145,6 +145,8 @@ fn chaque_etape_et_chaque_type_ont_leur_consigne() {
     for t in [
         TypeDocument::FactureAchat,
         TypeDocument::FactureVente,
+        TypeDocument::AvoirAchat,
+        TypeDocument::AvoirVente,
         TypeDocument::Recu,
         TypeDocument::ReleveBancaire,
         TypeDocument::ReleveMobileMoney,
@@ -171,6 +173,7 @@ fn le_format_decrit_les_memes_cles_que_le_schema() {
         "emetteur",
         "destinataire",
         "numero",
+        "facture_origine",
         "date",
         "echeance",
         "lignes",
