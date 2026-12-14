@@ -233,11 +233,22 @@ Exercices du dossier : le contrôle de date d'une pièce lue (`controler_date`, 
 
 [[droit_ia]]
 nom = "proposition_ia"
-a_venir = "PR 9"
 select = true
 insert = true
 justification = """
-Lien extraction vers brouillon proposé, niveau et raisons de confiance : donnée dérivée. Créée par la PR 9 du lot, qui pose ses GRANT."""
+Lien extraction vers brouillon proposé, niveau et raisons de confiance : donnée dérivée, ajout seul (SELECT pour relire à la reprise, INSERT pour écrire). Aucun effet comptable : le brouillon seul peut le devenir, par validation humaine. Migrations `0625` et `0626` (PR 9) ; amende l'ADR 0037 point 2."""
+
+[[droit_ia]]
+nom = "tiers_identifiant"
+select = true
+justification = """
+Identifiants légaux des tiers (valeur normalisée) : reconnaître le tiers d'une pièce par une correspondance exacte, comme Tryton `document_incoming_ocr/document.py:349-362` ; l'IA ne crée jamais de tiers. Lecture seule. Migration `0626` (PR 9) ; amende l'ADR 0037 point 2."""
+
+[[droit_ia]]
+nom = "compte_role_dossier"
+select = true
+justification = """
+Comptes désignés par le dossier pour un rôle (ici le compte d'écart de change, rôle `ecart_change`) : le constructeur d'écriture le reçoit en paramètre, aucun numéro n'est inventé. Lecture seule. Migration `0626` (PR 9) ; amende l'ADR 0037 point 2."""
 
 [[droit_ia]]
 nom = "doublon_piece"

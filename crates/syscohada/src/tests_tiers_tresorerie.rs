@@ -417,6 +417,12 @@ designation_obligatoire = false
 lettrable = false
 a_confirmer_par = "fiscaliste"
 source = "s"
+[[role]]
+code = "ecart_change"
+designation_obligatoire = false
+lettrable = false
+a_confirmer_par = "expert_comptable"
+source = "s"
 "#;
 
 fn suggestion(numero: &str, intitule: &str, page: u16) -> String {
@@ -613,4 +619,17 @@ fn une_marque_virement_interne_invalide_est_refusee() {
             "{marques:?} : {erreur}"
         );
     }
+}
+
+#[test]
+fn role_ecart_change_sans_suggestion_ni_obligation() {
+    // L4 PR 9 : le constructeur reçoit le compte d'écart en paramètre ; aucune source ne le
+    // tranche (spec §26), donc aucune suggestion de numéro, désignation facultative.
+    let roles = roles();
+    let d = roles.definition(RoleCompte::EcartChange).unwrap();
+    assert!(!d.designation_obligatoire());
+    assert!(!d.lettrable());
+    assert_eq!(d.a_confirmer_par(), Confirmation::ExpertComptable);
+    assert!(d.suggestions().is_empty());
+    assert_eq!(RoleCompte::EcartChange.code(), "ecart_change");
 }

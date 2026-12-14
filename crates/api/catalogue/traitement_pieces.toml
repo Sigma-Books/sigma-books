@@ -36,3 +36,12 @@ point 2) : INSERT et SELECT seuls pour `sigma_ia`, aucun droit pour le rôle app
 n'est jamais modifiée ni supprimée ; clé primaire (cabinet, dossier, pièce, tentative, étape), \
 RLS forcée sur cabinet ET dossier. Ne porte ni nom de fichier ni contenu brut du document hors des \
 champs validés ; les alertes et contrôles sont des codes."""
+
+[[ajout_seul]]
+nom = "proposition_ia"
+justification = """
+Proposition de l'IA pour une pièce (ADR 0039 points 2, 5 et 6) : INSERT et SELECT seuls pour `sigma_ia`, \
+aucun droit pour le rôle applicatif. Une ligne n'est jamais modifiée ni supprimée ; clé primaire \
+(cabinet, dossier, pièce, tentative), RLS forcée sur cabinet ET dossier ; pas de clé étrangère vers \
+`brouillon` (le cabinet peut le supprimer sans effacer la trace). Ne porte que des codes stables \
+(niveau, raisons, alertes, origine de l'imputation) et des identifiants."""
