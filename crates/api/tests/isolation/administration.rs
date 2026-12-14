@@ -125,8 +125,8 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             Delete,
             "/membres/{membre}/suspension" | "/separation-taches" | "/invitations/{invitation}",
         ) => vec![admin_a(ok()), multi_a(conflit())],
-        // Dossier inexistant dans le corps d'exemple, accès ou session inexistants : 404.
-        // Affectation d'un client à un dossier : client inexistant, 404 ; liste vide, 200.
+        // Dossier inexistant dans le corps d'exemple, accès ou session inexistants : 404 ;
+        // affectation ou retrait d'un client inexistant (ou d'un autre cabinet) : 404.
         (Post, "/membres/{membre}/acces" | "/clients/{client}/dossiers")
         | (
             Delete,
@@ -146,7 +146,7 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
         }
         // Invitation d'un client (L4 PR 13a) : même issue que l'invitation d'un membre.
         (Post, "/clients/invitations") => vec![admin_a(Cree), multi_a(conflit())],
-        // Affectation d'un client à un dossier : client inexistant, 404 ; liste vide, 200.
+        // Liste des clients du cabinet : vide, 200.
         (Get, "/clients") => vec![admin_a(ok())],
         _ => return None,
     };
