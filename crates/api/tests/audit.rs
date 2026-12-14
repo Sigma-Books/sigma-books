@@ -863,10 +863,13 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
     // Rapprochement (L3, PR 13a) : `{pointage}` est celui que crée la route de pointage, rompu
     // ensuite.
     let mut pointage = uuid::Uuid::nil();
-    for route in ROUTES
-        .iter()
-        .filter(|r| r.methode == Methode::Post && r.portee.du_cabinet())
-    {
+    // Les routes du portail ne s'ouvrent qu'à un client : leur trace est vérifiée par
+    // `portail.rs` (dépôt, audit sans nom de fichier ni contenu).
+    for route in ROUTES.iter().filter(|r| {
+        r.methode == Methode::Post
+            && r.portee.du_cabinet()
+            && r.portee != api::serveur::routes::Portee::Portail
+    }) {
         let (cabinet_avant, dossier_avant) = (
             verification(&routeur, &c, None).await["nombre"]
                 .as_u64()
@@ -1033,6 +1036,22 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
         {
             // Affectation d'un dossier réel du cabinet.
             let corps = format!(r#"{{"dossier":"{}"}}"#, c.autre_dossier);
+            commun::serveur::envoyer(&routeur, &chemin, Some(c.administrateur), &corps, None).await
+        } else if route.cas_usage
+            == CasUsage::Administration(api::serveur::routes::administration::Cas::AffecterClient)
+        {
+            // Affectation d'un client réel (compte de portail, appartenance `client`) au dossier.
+            let client = api::base::IdUtilisateur::nouveau();
+            let mut tx = env.admin.begin().await.unwrap();
+            commun::creer_utilisateur(&mut tx, client, "Client").await;
+            sqlx::query("UPDATE utilisateur SET portail = true WHERE id = $1")
+                .bind(client.uuid())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            commun::ajouter_membre(&mut tx, c.cabinet, client, "client").await;
+            tx.commit().await.unwrap();
+            let corps = format!(r#"{{"client":"{client}"}}"#);
             commun::serveur::envoyer(&routeur, &chemin, Some(c.administrateur), &corps, None).await
         } else if route.cas_usage
             == CasUsage::ParametresFiscaux(api::serveur::routes::parametres_fiscaux::Cas::Creer)
