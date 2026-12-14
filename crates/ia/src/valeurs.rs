@@ -15,8 +15,8 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use rust_decimal::Decimal;
-use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
+use serde::{Deserialize, Serialize, Serializer};
 use time::{Date, Month};
 
 /// Longueur maximale d'un nombre décimal en texte (choix Sigma ; `Decimal` en porte 28
@@ -83,6 +83,18 @@ impl<'de, T: DepuisTexte> Visitor<'de> for VisiteurChamp<T> {
 
     fn visit_str<E: de::Error>(self, texte: &str) -> Result<Self::Value, E> {
         Ok(T::depuis_texte(texte).map_or(Champ::Illisible, Champ::Valeur))
+    }
+}
+
+/// Réécriture : absent = `null`, valeur = sa forme texte, illisible = chaîne vide (qui se relit
+/// « illisible » : aucune valeur ne se lit depuis une chaîne vide).
+impl<T: fmt::Display> Serialize for Champ<T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Absent => s.serialize_none(),
+            Self::Valeur(v) => s.collect_str(v),
+            Self::Illisible => s.serialize_str(""),
+        }
     }
 }
 
@@ -196,6 +208,18 @@ impl DateIso {
     }
 }
 
+impl fmt::Display for DateIso {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:04}-{:02}-{:02}",
+            self.0.year(),
+            u8::from(self.0.month()),
+            self.0.day()
+        )
+    }
+}
+
 impl DepuisTexte for DateIso {
     fn depuis_texte(texte: &str) -> Option<Self> {
         let o = texte.as_bytes();
@@ -233,6 +257,12 @@ impl CodeDevise {
     }
 }
 
+impl fmt::Display for CodeDevise {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 impl DepuisTexte for CodeDevise {
     fn depuis_texte(texte: &str) -> Option<Self> {
         (texte.len() == 3 && texte.bytes().all(|b| b.is_ascii_uppercase()))
@@ -243,7 +273,7 @@ impl DepuisTexte for CodeDevise {
 /// Texte court tiré d'un document ou écrit par le modèle. **Jamais interprété** : affiché comme
 /// du texte (ADR 0038 point 3). La longueur, les caractères de contrôle et les caractères
 /// bidirectionnels sont contrôlés par le validateur, qui connaît la borne.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TexteCourt(String);
 

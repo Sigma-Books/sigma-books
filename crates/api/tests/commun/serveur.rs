@@ -227,6 +227,16 @@ pub fn application_base(env: &super::Env, reglages: Reglages) -> Etat {
     application_avec(env.application.clone(), env.lecture_audit.clone(), reglages)
 }
 
+/// Comme [`application_base`], avec le pipeline d'analyse déclaré actif : un dépôt est reçu par le
+/// traitement (état `recue`, tâche `analyse`) et un retraitement est admis (PR 8).
+pub fn application_base_analyse_active(env: &super::Env, reglages: Reglages) -> Etat {
+    let etat = application_base(env, reglages);
+    etat.pieces()
+        .expect("service des pièces branché")
+        .activer_analyse();
+    etat
+}
+
 fn application_avec(pool: PgPool, lecture_audit: PgPool, mut reglages: Reglages) -> Etat {
     if reglages.facteurs.cle_instance.is_none() {
         reglages.facteurs.cle_instance = Some(cle_de_test());
@@ -543,7 +553,7 @@ pub fn corps_de(route: &Route) -> &'static str {
         CasUsage::Pieces(pieces::Cas::CreerInterne) => {
             r#"{"date":"2026-11-19","motif":"Régularisation de test"}"#
         }
-        CasUsage::Pieces(pieces::Cas::Ecarter | pieces::Cas::Liberer) => {
+        CasUsage::Pieces(pieces::Cas::Ecarter | pieces::Cas::Liberer | pieces::Cas::Retraiter) => {
             r#"{"motif":"Dépôt erroné"}"#
         }
         // Voie administration (PR 9a).

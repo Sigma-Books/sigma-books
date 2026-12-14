@@ -55,6 +55,10 @@ pub enum Cas {
     Ecarter,
     /// Libération d'une pièce de la quarantaine par un acte humain motivé (administrateur).
     Liberer,
+    /// Nouvelle tentative de traitement d'une pièce en traitement manuel (PR 8).
+    Retraiter,
+    /// Historique des états de traitement d'une pièce (ajout seul, PR 8).
+    Traitement,
 }
 
 /// Tranche du module. Champ de journal propre : `alerte` (liste fermée : `piece_alteree`,
@@ -115,6 +119,23 @@ pub const ROUTES: &[Route] = &[
         portee: Portee::Dossier,
         cas_usage: CasUsage::Pieces(Cas::Liberer),
     },
+    // Retraitement (PR 8, ADR 0039 point 4) : une nouvelle tentative `manuelle -> recue`, motivée,
+    // par les rôles qui déposent (matrice de l'action `RetraiterPiece`).
+    Route {
+        methode: Methode::Post,
+        chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/retraitement",
+        action: ActionRoute::Cabinet(Action::RetraiterPiece),
+        portee: Portee::Dossier,
+        cas_usage: CasUsage::Pieces(Cas::Retraiter),
+    },
+    // Historique des états de la pièce : les rôles qui consultent les éditions.
+    Route {
+        methode: Methode::Get,
+        chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/traitement",
+        action: ActionRoute::Cabinet(Action::ConsulterEditions),
+        portee: Portee::Dossier,
+        cas_usage: CasUsage::Pieces(Cas::Traitement),
+    },
 ];
 
 /// Limites propres d'une route du module (taille du corps, délai) : le dépôt reçoit une pièce
@@ -158,6 +179,11 @@ pub(crate) async fn executer(
             exiger_administrateur_frais(tx, garde).await?;
             liberer(tx, &dossier, requete).await
         }
+        Cas::Retraiter => {
+            exiger_deposant(tx).await?;
+            retraiter(tx, &dossier, requete).await
+        }
+        Cas::Traitement => traitement(tx, requete).await,
     }
 }
 
@@ -961,6 +987,101 @@ async fn liberer(
         traces: vec![trace],
     })
 }
+
+/// Retraitement d'une pièce en traitement manuel : une nouvelle tentative (`manuelle -> recue`,
+/// tâche `analyse` dans la même transaction), un motif obligatoire, une entrée d'audit chaînée. Une
+/// pièce qui sort de la quarantaine (code `liberee`) n'entre jamais dans le pipeline d'IA ; une
+/// pièce hors traitement manuel est en cours de traitement ; sans pipeline d'analyse actif, la
+/// tentative ne serait jamais prise. Dans ces trois cas : `409 piece_non_retraitable`.
+async fn retraiter(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    let pieces = service(requete)?;
+    parametres(requete.parametres, &[])?;
+    let Json(CorpsEcart { motif: texte }) =
+        Json::<CorpsEcart>::from_bytes(requete.corps).map_err(|_| ErreurApi::RequeteInvalide)?;
+    let motif = motif(&texte)?;
+    let id = id_chemin(requete.chemin, "piece")?;
+    let piece = lire_piece(tx, id).await?.ok_or(ErreurApi::Introuvable)?;
+    if piece.ecart.is_some() {
+        return Err(ErreurApi::Introuvable);
+    }
+    let non_retraitable = || ErreurApi::Conflit {
+        motif: MotifConflit::PieceNonRetraitable,
+        nombre: None,
+    };
+    if !pieces.analyse_active() {
+        return Err(non_retraitable());
+    }
+    let avant = etat_courant(tx, id).await?.ok_or_else(non_retraitable)?;
+    if avant.etat != EtatTraitement::Manuelle
+        || avant.code.as_deref() == Some(crate::base::traitement::CODE_LIBEREE)
+    {
+        return Err(non_retraitable());
+    }
+    if !recevoir_piece(tx, id, maintenant()).await? {
+        return Err(non_retraitable());
+    }
+    let apres = etat_courant(tx, id).await?.ok_or_else(non_retraitable)?;
+    let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "piece", id);
+    trace.motif = Some(motif);
+    trace.champs.push((
+        "traitement",
+        Some(format!(
+            "{}:{}",
+            avant.etat.nom(),
+            avant.code.as_deref().unwrap_or("")
+        )),
+        Some(format!("{}:{}", apres.etat.nom(), apres.tentative)),
+    ));
+    Ok(Resultat {
+        reponse: Json(VuePiece::new(dossier, &piece).avec_traitement(Some(&apres))).into_response(),
+        traces: vec![trace],
+    })
+}
+
+/// Une ligne d'historique (états et codes stables ; jamais un contenu).
+#[derive(Serialize)]
+struct VueTransition {
+    rang: i32,
+    tentative: i32,
+    etat: String,
+    code: Option<String>,
+    cree_le: String,
+}
+
+/// Historique des états de traitement de la pièce, du plus ancien au plus récent, borné.
+async fn traitement(
+    tx: &mut TransactionTenant,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    parametres(requete.parametres, &[])?;
+    // Une pièce écartée reste consultable (comme son contenu) : l'historique est un fait.
+    let piece = piece_du_chemin(tx, requete).await?;
+    let lignes = crate::base::extraction::historique(tx, piece.id, HISTORIQUE_MAX).await?;
+    let mut vue = Vec::with_capacity(lignes.len());
+    for t in lignes {
+        vue.push(VueTransition {
+            rang: t.rang,
+            tentative: t.tentative,
+            etat: t.etat,
+            code: t.code,
+            cree_le: t
+                .cree_le
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(|_| ErreurApi::Interne(CategorieErreur::Stockage))?,
+        });
+    }
+    Ok(Resultat {
+        reponse: Json(vue).into_response(),
+        traces: Vec::new(),
+    })
+}
+
+/// Transitions rendues au plus (une pièce en compte quelques-unes par tentative).
+const HISTORIQUE_MAX: i64 = 200;
 
 #[cfg(test)]
 mod tests {

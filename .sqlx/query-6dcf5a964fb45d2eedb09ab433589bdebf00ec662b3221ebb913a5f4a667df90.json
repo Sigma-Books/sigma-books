@@ -1,0 +1,81 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT type_document, donnees::text AS \"donnees!\", total_ttc::text AS total_ttc,\n                  devise, alertes, controles\n           FROM extraction\n           WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND tentative = $4\n             AND etape = 'extraction'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "type_document",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "extraction",
+            "name": "type_document"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "donnees!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "total_ttc",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "devise",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "extraction",
+            "name": "devise"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "alertes",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "extraction",
+            "name": "alertes"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "controles",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "extraction",
+            "name": "controles"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "6dcf5a964fb45d2eedb09ab433589bdebf00ec662b3221ebb913a5f4a667df90"
+}

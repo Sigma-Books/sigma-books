@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT 1 FROM brouillon_piece bp\n               JOIN brouillon b ON b.cabinet_id = bp.cabinet_id AND b.dossier_id = bp.dossier_id\n                               AND b.id = bp.brouillon_id\n               WHERE bp.cabinet_id = $1 AND bp.dossier_id = $2 AND bp.piece_id = $3\n                 AND b.origine = 'ia'\n           ) AS \"existe!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "existe!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9ec6802f626022dab0f1d0638e55a1f944ad800f3c63d9cb6452414291bc4781"
+}

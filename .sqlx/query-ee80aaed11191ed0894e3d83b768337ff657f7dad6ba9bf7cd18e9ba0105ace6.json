@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO extraction (cabinet_id, dossier_id, piece_id, tentative, etape, type_document, qualite, fournisseur, modele, prompt_nom, prompt_version, schema_version, cree_le) VALUES ($1, $2, $3, $4, 'classification', $5, $6, $7, $8, $9, $10, $11, $12)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ee80aaed11191ed0894e3d83b768337ff657f7dad6ba9bf7cd18e9ba0105ace6"
+}

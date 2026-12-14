@@ -21,6 +21,7 @@ pub mod base;
 pub mod contexte_dossier;
 pub mod courriel;
 pub mod envoi;
+pub mod extraction;
 pub mod facteurs;
 pub mod horodatage;
 pub mod ia;

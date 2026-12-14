@@ -101,7 +101,9 @@ async fn demarrer_analyse(
     config: &Configuration,
     pool: &sqlx::PgPool,
     stockage: &Arc<dyn api::pieces::Stockage>,
+    derives: Option<Arc<dyn api::pieces::StockageDerives>>,
     pieces: &Pieces,
+    suite_ia: bool,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let Some(analyse) = &config.analyse else {
         tracing::info!(
@@ -126,10 +128,6 @@ async fn demarrer_analyse(
     let antivirus: Arc<dyn api::superviseur::antivirus::Antivirus> = Arc::new(
         api::superviseur::clamav::Clamav::new(analyse.antivirus.clone(), horloge.clone()),
     );
-    let derives: Option<Arc<dyn api::pieces::StockageDerives>> =
-        api::pieces::derives::StockageDerivesS3::new(analyse.derives.clone())
-            .ok()
-            .map(|d| Arc::new(d) as Arc<dyn api::pieces::StockageDerives>);
     match api::superviseur::demarrer(
         pool.clone(),
         Arc::clone(stockage),
@@ -142,6 +140,7 @@ async fn demarrer_analyse(
     .await
     {
         Ok(superviseur) => {
+            let superviseur = superviseur.avec_suite_ia(suite_ia);
             pieces.activer_analyse();
             tracing::info!(target: journal::CIBLE, "analyse des pièces démarrée");
             Some(tokio::spawn(async move { superviseur.superviser().await }))
@@ -157,6 +156,96 @@ async fn demarrer_analyse(
     }
 }
 
+/// Compartiment des dérivés de l'analyse (partagé par le superviseur et le pipeline d'extraction).
+fn derives_de_l_analyse(config: &Configuration) -> Option<Arc<dyn api::pieces::StockageDerives>> {
+    let analyse = config.analyse.as_ref()?;
+    api::pieces::derives::StockageDerivesS3::new(analyse.derives.clone())
+        .ok()
+        .map(|d| Arc::new(d) as Arc<dyn api::pieces::StockageDerives>)
+}
+
+/// Pipeline d'extraction (L4 PR 8) : classification, extraction, repli manuel. **Échoue fermé** :
+/// sans IA activée, sans URL du rôle `sigma_ia`, sans dérivés, sans utilisateur technique ou avec
+/// un rôle trop privilégié, aucune boucle ne démarre et aucune tâche d'étape n'est planifiée (la
+/// pièce reste `analysee`). Rend le pipeline prêt ; le binaire lance sa boucle après avoir branché
+/// la planification dans le superviseur.
+async fn preparer_extraction(
+    config: &Configuration,
+    pool: &sqlx::PgPool,
+    autorisation: &Arc<Autorisation>,
+    derives: Option<&Arc<dyn api::pieces::StockageDerives>>,
+) -> Option<api::extraction::Pipeline<api::ia::fournisseur::FournisseurHttp>> {
+    use api::base::acteur_ia::{FonctionTechnique, ouvrir_pool_ia, utilisateur_technique};
+    let (Some(ia), Some(extraction)) = (&config.ia, &config.extraction) else {
+        tracing::info!(
+            target: journal::CIBLE,
+            "extraction des pièces par l'IA désactivée (SIGMA_IA_ACTIVEE, SIGMA_URL_BASE_IA)"
+        );
+        return None;
+    };
+    let refus = |code: &'static str| {
+        tracing::error!(
+            target: journal::CIBLE,
+            erreur = code,
+            "extraction des pièces : démarrage refusé, pipeline arrêté"
+        );
+    };
+    let Some(derives) = derives else {
+        refus("derives_absents");
+        return None;
+    };
+    let Ok(pool_ia) =
+        ouvrir_pool_ia(extraction.url_base_ia.as_str(), ReglagesPool::default()).await
+    else {
+        refus("role_ia");
+        return None;
+    };
+    let Ok(Some(agent)) = utilisateur_technique(pool, FonctionTechnique::Ia).await else {
+        refus("utilisateur_technique");
+        return None;
+    };
+    let (Ok(registre), Ok(protection), Ok(client), Ok(referentiel)) = (
+        fiscal::Registre::officiel(),
+        fiscal::RegistreProtection::officiel(),
+        api::ia::http::ClientHttps::avec_certificats_systeme(),
+        syscohada::Referentiel::officiel(),
+    ) else {
+        refus("donnees_embarquees");
+        return None;
+    };
+    let tolerance = referentiel
+        .parametres_ia()
+        .map_or(compta_core::controles_piece::Tolerance::NULLE, |p| {
+            api::extraction::tolerance_du_pack(&p)
+        });
+    let horloge: Arc<dyn api::serveur::session::Horloge> = Arc::new(HorlogeSysteme);
+    let config_ia = Arc::new(ia.clone());
+    let service = api::ia::service::ServiceIa::http(
+        Arc::clone(&config_ia),
+        pool.clone(),
+        Arc::new(protection),
+        Arc::clone(&horloge),
+        &client,
+    );
+    tracing::info!(target: journal::CIBLE, "extraction des pièces par l'IA démarrée");
+    Some(api::extraction::Pipeline::new(
+        api::extraction::Composants {
+            pool: pool.clone(),
+            pool_ia,
+            autorisation: Arc::clone(autorisation),
+            agent,
+            service,
+            config_ia,
+            derives: Arc::clone(derives),
+            registre: Arc::new(registre),
+            tolerance,
+            limites: extraction.limites,
+            horloge,
+            reglages: extraction.reglages,
+        },
+    ))
+}
+
 #[allow(clippy::too_many_lines)] // Composition du binaire : une ligne par module démarré.
 async fn demarrer() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -164,7 +253,7 @@ async fn demarrer() -> Result<(), String> {
         return commande(c).await;
     }
     let config = Configuration::depuis_environnement().map_err(|e| e.to_string())?;
-    let autorisation = Autorisation::charger().map_err(|e| e.to_string())?;
+    let autorisation = Arc::new(Autorisation::charger().map_err(|e| e.to_string())?);
     // Référentiel officiel copié dans chaque nouveau dossier (voie comptabilité, PR 11) :
     // invalide, le serveur ne démarre pas.
     api::base::referentiel::Modele::officiel().map_err(|e| e.to_string())?;
@@ -207,7 +296,7 @@ async fn demarrer() -> Result<(), String> {
     let application = Application::new(
         pool,
         pool_lecture_audit,
-        Arc::new(autorisation),
+        autorisation.clone(),
         Arc::new(authentification),
         config.reglages.clone(),
     );
@@ -223,7 +312,24 @@ async fn demarrer() -> Result<(), String> {
     // Voie L4, traitement des pièces (PR 4) : le pipeline est optionnel et **échoue fermé**
     // (ADR 0035 point 3). Sans bac à sable qui se confine, sans antivirus, il ne démarre pas :
     // aucune analyse n'est planifiée, les pièces restent en traitement manuel, l'instance démarre.
-    let boucle_analyse = demarrer_analyse(&config, &pool_analyse, &stockage, &pieces).await;
+    let derives = derives_de_l_analyse(&config);
+    let extraction =
+        preparer_extraction(&config, &pool_analyse, &autorisation, derives.as_ref()).await;
+    let boucle_analyse = demarrer_analyse(
+        &config,
+        &pool_analyse,
+        &stockage,
+        derives,
+        &pieces,
+        extraction.is_some(),
+    )
+    .await;
+    // Sans analyse (refusée, désactivée), aucune pièce n'atteint `analysee` : pas de boucle
+    // d'extraction non plus.
+    let boucle_extraction = match (&boucle_analyse, extraction) {
+        (Some(_), Some(pipeline)) => Some(tokio::spawn(async move { pipeline.superviser().await })),
+        _ => None,
+    };
     if application.brancher_pieces(pieces).is_err() {
         return Err("pièces : service déjà branché".to_owned());
     }
@@ -272,6 +378,9 @@ async fn demarrer() -> Result<(), String> {
     boucle.abort();
     boucle_alertes.abort();
     if let Some(b) = boucle_analyse {
+        b.abort();
+    }
+    if let Some(b) = boucle_extraction {
         b.abort();
     }
     boucle_lettrage

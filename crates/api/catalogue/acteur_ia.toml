@@ -220,19 +220,24 @@ Interrupteur et restriction de politique de l'IA du dossier : lecture seule (l'a
 
 [[droit_ia]]
 nom = "extraction"
-a_venir = "PR 8"
 select = true
 insert = true
 justification = """
-Champs structurés lus sur une pièce, validés par schéma : donnée dérivée. Créée par la PR 8 du lot, qui pose ses GRANT."""
+Champs structurés lus sur une pièce, validés par schéma (ADR 0038) : donnée dérivée, INSERT seul (une tentative ne réécrit jamais une extraction), SELECT pour la reprise idempotente et la relecture du type retenu à la classification. Migrations `0621` et `0622` (PR 8) ; le rôle applicatif n'y a aucun droit."""
+
+[[droit_ia]]
+nom = "exercice"
+select = true
+justification = """
+Exercices du dossier : le contrôle de date d'une pièce lue (`controler_date`, spec §8.4) compare la date aux exercices ouverts. Lecture seule, aucune écriture. Migration `0622` (PR 8) ; amende l'ADR 0037 point 2 (liste des droits de `sigma_ia`)."""
 
 [[droit_ia]]
 nom = "proposition_ia"
-a_venir = "PR 8"
+a_venir = "PR 9"
 select = true
 insert = true
 justification = """
-Lien extraction vers brouillon proposé, niveau et raisons de confiance : donnée dérivée. Créée par la PR 8 du lot, qui pose ses GRANT."""
+Lien extraction vers brouillon proposé, niveau et raisons de confiance : donnée dérivée. Créée par la PR 9 du lot, qui pose ses GRANT."""
 
 [[droit_ia]]
 nom = "doublon_piece"

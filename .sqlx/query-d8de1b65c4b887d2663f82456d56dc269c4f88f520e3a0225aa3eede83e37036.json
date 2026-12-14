@@ -1,0 +1,79 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT rang, tentative, etat, code, cree_le FROM traitement_piece WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 ORDER BY rang LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "rang",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "traitement_piece",
+            "name": "rang"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tentative",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "traitement_piece",
+            "name": "tentative"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "etat",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "traitement_piece",
+            "name": "etat"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "traitement_piece",
+            "name": "code"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "cree_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "traitement_piece",
+            "name": "cree_le"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "d8de1b65c4b887d2663f82456d56dc269c4f88f520e3a0225aa3eede83e37036"
+}

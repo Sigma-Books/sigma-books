@@ -132,6 +132,45 @@ impl CodeManuel {
     }
 }
 
+/// Codes stables du repli manuel émis par le pipeline d'extraction (L4, PR 8 ; ADR 0039 point 3,
+/// liste fermée, complétée par l'amendement de la PR 8 : `type_non_pris_en_charge`,
+/// `imputation_absente`). Une chaîne hors de cette liste n'est jamais inscrite par le pipeline.
+pub const CODES_MANUELS_PIPELINE: &[&str] = &[
+    "schema",
+    "localisation_refusee",
+    "ia_desactivee",
+    "plafond",
+    "plafond_non_configure",
+    "indisponible",
+    "controle_bloquant",
+    "proposition_existante",
+    "type_non_pris_en_charge",
+    "imputation_absente",
+    "stockage",
+    "empreinte",
+];
+
+/// Verrouille la pièce pour la durée de la transaction par un verrou consultatif (`pg_advisory_xact_lock`),
+/// à la place de [`verrouiller_piece`] pour un rôle qui n'a pas le droit `UPDATE` sur `piece`
+/// (`sigma_ia` : `SELECT … FOR UPDATE` l'exige). La clé est dérivée de l'identifiant de la pièce
+/// (UUID aléatoire, donc sans collision utile) ; la clé primaire de `traitement_piece` et ses
+/// déclencheurs restent la barrière qui tranche une course.
+///
+/// # Errors
+/// Erreur de PostgreSQL.
+pub async fn verrouiller_piece_ia(
+    tx: &mut TransactionTenant,
+    piece: Uuid,
+) -> Result<(), ErreurBase> {
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0)) AS verrou",
+        piece.to_string(),
+    )
+    .fetch_one(tx.connexion())
+    .await?;
+    Ok(())
+}
+
 /// État courant d'une pièce : la dernière ligne de `traitement_piece`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EtatCourant {

@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT pays, devise_tenue, decimales_tenue FROM dossier WHERE cabinet_id = $1 AND id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pays",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dossier",
+            "name": "pays"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "devise_tenue",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dossier",
+            "name": "devise_tenue"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "decimales_tenue",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "dossier",
+            "name": "decimales_tenue"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "9bfae779ca1a8a80aa1acb08e7cbbab3de99f95838e955936f82bf389073738b"
+}

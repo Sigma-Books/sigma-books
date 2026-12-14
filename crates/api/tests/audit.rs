@@ -52,6 +52,16 @@ fn routeur_sans_limite(env: &Env) -> Router {
     routeur(&application_base(env, reglages))
 }
 
+/// Comme [`routeur_sans_limite`], l'analyse des pièces déclarée active (retraitement, PR 8).
+fn routeur_sans_limite_analyse_active(env: &Env) -> Router {
+    let mut reglages = Reglages::new(ORIGINE.to_owned());
+    reglages.debit_utilisateur.capacite = 100_000;
+    reglages.debit_adresse.capacite = 100_000;
+    routeur(&commun::serveur::application_base_analyse_active(
+        env, reglages,
+    ))
+}
+
 async fn creer_dossier(
     routeur: &Router,
     c: &CabinetTest,
@@ -813,7 +823,7 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
     // routes des prélèvements, PR 14).
     // Plus de 300 requêtes (chaque mutation et quatre vérifications) : limites de débit relevées,
     // elles ne sont pas l'objet de ce test (PR 9b, 62 mutations).
-    let routeur = routeur_sans_limite(&env);
+    let routeur = routeur_sans_limite_analyse_active(&env);
     // Voie pièces (PR 12) : `{piece}` désigne la dernière pièce créée par une route précédente.
     let mut piece = uuid::Uuid::new_v4();
     // Voie brouillard (PR 13a) : `{brouillon}` est celui que crée la première route du module ;
@@ -1246,6 +1256,40 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 &chemin,
                 Some(c.administrateur),
                 r#"{"motif":"Faux positif de l'antivirus"}"#,
+                None,
+            )
+            .await
+        } else if route.cas_usage == CasUsage::Pieces(api::serveur::routes::pieces::Cas::Retraiter)
+        {
+            // Retraitement (PR 8) : une pièce neuve en traitement manuel (reçue, puis rangée par
+            // le pipeline d'extraction : ici en ajout direct sous le rôle d'administration).
+            let a_retraiter =
+                commun::pieces::doter(&env.admin, c.cabinet, c.dossier, c.administrateur).await;
+            let chemin = chemin.replace(&piece.to_string(), &a_retraiter.to_string());
+            for (rang, etat, code) in [
+                (1, "recue", None),
+                (2, "analysee", None),
+                (3, "manuelle", Some("imputation_absente")),
+            ] {
+                sqlx::query(
+                    "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, \
+                     tentative, etat, code, cree_le) VALUES ($1, $2, $3, $4, 1, $5, $6, now())",
+                )
+                .bind(c.cabinet.uuid())
+                .bind(c.dossier.uuid())
+                .bind(a_retraiter)
+                .bind(rang)
+                .bind(etat)
+                .bind(code)
+                .execute(&env.admin)
+                .await
+                .unwrap();
+            }
+            commun::serveur::envoyer(
+                &routeur,
+                &chemin,
+                Some(c.administrateur),
+                r#"{"motif":"Nouvelle tentative après correction"}"#,
                 None,
             )
             .await

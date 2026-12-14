@@ -623,6 +623,63 @@ pub struct AnalysePrise {
     pub prise: Uuid,
 }
 
+/// Étape du pipeline d'extraction d'une pièce analysée (L4, PR 8 ; ADR 0039 point 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NatureEtape {
+    /// Type de document et qualité de lecture.
+    Classification,
+    /// Champs structurés et contrôles déterministes.
+    Extraction,
+    /// Proposition au brouillard.
+    Proposition,
+}
+
+impl NatureEtape {
+    /// Valeur de la colonne `nature`.
+    #[must_use]
+    pub const fn nom(self) -> &'static str {
+        match self {
+            Self::Classification => "classification",
+            Self::Extraction => "extraction",
+            Self::Proposition => "proposition",
+        }
+    }
+}
+
+/// Crée la tâche d'étape de la pièce, due tout de suite, dans la transaction de l'appelant : elle
+/// n'existe que si la transition qui la précède est validée. Une tâche non terminée de la même
+/// étape et de la même pièce existe déjà : rien n'est ajouté (`false`, index unique de `0620`). La
+/// tâche ne porte que des identifiants.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn planifier_etape(
+    tx: &mut TransactionTenant,
+    nature: NatureEtape,
+    piece: Uuid,
+) -> Result<bool, ErreurBase> {
+    let c = tx.contexte();
+    let dossier = c.id_dossier().ok_or(ErreurBase::Donnee(
+        "tâche d'étape hors du contexte d'un dossier",
+    ))?;
+    let cabinet = c.id_cabinet();
+    let n = sqlx::query!(
+        "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, objet, etat, \
+                            cree_le, prochaine_tentative) \
+         VALUES ($1, $2, 'piece', $3, $4, $5, 'en_attente', now(), now()) \
+         ON CONFLICT DO NOTHING",
+        Uuid::new_v4(),
+        nature.nom(),
+        cabinet.uuid(),
+        dossier.uuid(),
+        piece,
+    )
+    .execute(tx.connexion())
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+
 /// Passage de lettrage automatique d'un dossier pris par le travailleur.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LettragePris {
@@ -919,6 +976,22 @@ impl TransactionTravailleur {
         limite: i64,
     ) -> Result<Vec<AnalysePrise>, ErreurBase> {
         self.prendre_pieces("analyse", maintenant, bail, limite)
+            .await
+    }
+
+    /// Prend au plus `limite` tâches d'étape du pipeline d'extraction échues (L4, PR 8) : même
+    /// mécanique (bail, jeton de prise, `SKIP LOCKED`).
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL.
+    pub async fn prendre_etapes(
+        &mut self,
+        nature: NatureEtape,
+        maintenant: OffsetDateTime,
+        bail: time::Duration,
+        limite: i64,
+    ) -> Result<Vec<AnalysePrise>, ErreurBase> {
+        self.prendre_pieces(nature.nom(), maintenant, bail, limite)
             .await
     }
 

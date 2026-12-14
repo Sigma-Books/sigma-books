@@ -762,3 +762,38 @@ fn les_cles_de_forme_suivent_les_schemas() {
     // Le balayage a bien lu les schémas.
     assert!(listes_objets.len() >= 4 && listes_scalaires.len() == 2 && objets.len() == 5);
 }
+
+/// La sortie validée se réécrit en JSON et se **relit à l'identique** par le même validateur
+/// (stockage de la sortie validée, revalidation à la relecture), y compris les champs vidés.
+#[test]
+fn la_sortie_validee_se_reecrit_et_se_relit_a_l_identique() {
+    let mut v = facture();
+    v["date"] = json!("2025-02-30"); // illisible : vidé par le validateur
+    v["echeance"] = Value::Null;
+    v["lignes"][0]["designation"] = json!("=cmd|' /C calc'!A0"); // alerte de formule
+    let (e, alertes) = extraire(&v, TypeDocument::FactureAchat)
+        .unwrap()
+        .into_parts();
+    assert!(!alertes.is_empty());
+    let texte = serde_json::to_string(&e).unwrap();
+    let (relue, alertes_relues) = valider_extraction(
+        texte.as_bytes(),
+        TypeDocument::FactureAchat,
+        &limites(),
+        &contexte(),
+    )
+    .unwrap()
+    .into_parts();
+    assert_eq!(relue, e);
+    assert_eq!(
+        alertes_relues
+            .iter()
+            .map(AlerteCode::code)
+            .collect::<Vec<_>>(),
+        alertes.iter().map(AlerteCode::code).collect::<Vec<_>>()
+    );
+    // Les montants restent des chaînes décimales (jamais de nombre JSON).
+    let json: Value = serde_json::from_str(&texte).unwrap();
+    assert_eq!(json["total_ttc"], json!("120.60"));
+    assert_eq!(json["date"], json!(""));
+}

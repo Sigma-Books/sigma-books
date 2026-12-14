@@ -94,7 +94,7 @@ Sous-plages de la voie L4 (réservées par la PR 2 du lot, après vérification 
 | `0600`–`0604` | Acteur IA (PR 5) : `0600` utilisateurs techniques (colonne `technique`, les deux lignes de l'instance, politique de lecture), `0601` refus d'appartenance, de facteur et de session pour un utilisateur technique, `0602` colonnes `origine`, `confiance`, `confiance_raisons`, `alertes` du brouillon et déclencheur d'origine, `0603` droits de `sigma_ia` (le rôle lui-même est créé par l'approvisionnement), `0604` déclencheurs : `sigma_ia` n'ajoute lignes, pièces et contributeurs qu'à un brouillon d'origine `ia`. Les droits de `sigma_ia` sur le traitement des pièces (`0607` à `0609`, numéros supérieurs) sont dans `0691` (`0690` : libération de la quarantaine, PR 4c) |
 | `0605`–`0609` | Traitement des pièces : source de la pièce (`0605`), nature `analyse` de `tache` (`0606`), `traitement_piece` (`0607`), `analyse_piece` (`0608`) : PR 4a ; dérivés et tâche de purge (`0609`) : PR 4b |
 | `0610`–`0619` | Fournisseur (PR 7) : `0610` `parametre_ia_dossier` (interrupteur du dossier, faux par défaut, restriction facultative), `0611` `appel_ia` (ajout seul : réservation puis résultat, aucun contenu), `0612` `consommation_ia_cabinet` (cumul mensuel verrouillé) et droits de `sigma_ia` (ADR 0036 et 0039, amendements de la PR 7) |
-| `0620`–`0629` | Extraction et propositions : `extraction`, `proposition_ia` (PR 8 : `0620`–`0624` ; PR 9 : `0625`–`0629`) |
+| `0620`–`0629` | Extraction et propositions (PR 8 : `0620`–`0624` ; PR 9 : `0625`–`0629`) : `0620` natures de tâche `classification`, `extraction`, `proposition` et leur index d'unicité, `0621` `extraction` (ajout seul, RLS forcée, aucun droit pour le rôle applicatif), `0622` droits de `sigma_ia` (`extraction` en `SELECT, INSERT`, `exercice` en `SELECT`) ; `proposition_ia` : PR 9 (ADR 0037 et 0039, amendements de la PR 8) |
 | `0630`–`0639` | Déduplication : `doublon_piece`, décisions (PR 10) |
 | `0640`–`0649` | Règles : `regle_imputation` et versions, `correction`, état de règle (PR 11a : `0640`–`0644` ; PR 11b : `0645`–`0649`) |
 | `0650`–`0659` | Relevés extraits, avis de virement, `proposition_rapprochement` (PR 12a : `0650`–`0654` ; PR 12b : `0655`–`0659`) |
@@ -206,6 +206,7 @@ Chaque module lit ses variables et les documente dans une table de sa documentat
 | `SIGMA_PIECES_S3_REGION`, `SIGMA_PIECES_S3_STYLE`, `SIGMA_PIECES_TAILLE_MAX`, `SIGMA_PIECES_RETENTION_ANS`, `SIGMA_PIECES_DELAI_DEPOT` | non | pièces (`src/pieces/config.rs`) |
 | `SIGMA_ANALYSE_ACTIVE` (`1` active) puis, **si actif et sans valeur par défaut**, `SIGMA_ANALYSE_BINAIRE` (chemin absolu), `_PAGES_MAX`, `_LARGEUR_MAX`, `_HAUTEUR_MAX`, `_PIXELS_MAX`, `_TAILLE_SORTIE_MIO`, `_DELAI_SECONDES`, `_MEMOIRE_MIO`, `_RESOLUTION_DPI` ; facultatives : `_PERIODE_SECONDES`, `_TENTATIVES_MAX`, `_LOT`, `_RELANCE_SECONDES`, `_DELAI_EXTERNE_SECONDES` (délai de chaque appel au stockage et à l'antivirus, au moins égal au délai de l'antivirus), `_BAIL_MARGE_SECONDES` ; antivirus et dérivés : `SIGMA_ANTIVIRUS_ADRESSE`, `SIGMA_ANTIVIRUS_DELAI_SECONDES`, `SIGMA_ANTIVIRUS_SIGNATURES_AGE_MAX_HEURES`, `SIGMA_DERIVES_S3_COMPARTIMENT`, `SIGMA_DERIVES_PURGE_HEURES` (obligatoires, sans défaut), `SIGMA_DERIVES_S3_CLE`/`_SECRET` (facultatives, par paire) | non | analyse des pièces par le bac à sable (`src/superviseur/config.rs` ; L4, ADR 0035) : pipeline optionnel, refus de démarrer sans bac à sable ni antivirus |
 | `SIGMA_IA_ACTIVEE` (`1` active ; absente ou `0` : **aucun appel**) puis, **si actif et sans valeur par défaut**, `SIGMA_IA_POLITIQUE` (chemin absolu du fichier de déclarations, modèle `ia-politique.toml.example`), `_DELAI_SECONDES`, `_JETONS_SORTIE_MAX`, `_REPONSE_MAX_OCTETS`, `_DEVISE`, `_FUSEAU` ; clé de chaque fournisseur à jeton porteur : `SIGMA_IA_CLE_<NOM>` ; plafonds, **tous ou aucun** (aucun : aucun appel, `plafond_non_configure`) : `SIGMA_IA_PLAFOND_PIECE_PAGES`, `_PIECE_APPELS`, `_PIECE_COUT`, `_CABINET_MOIS_COUT`, `_CABINET_MOIS_PIECES`, `_DOSSIER_MOIS_COUT`, `_DOSSIER_MOIS_PIECES` ; facultatives : `SIGMA_IA_TENTATIVES_MAX` (2), `SIGMA_IA_ATTENTE_REPRISE_SECONDES` (1) | non | fournisseur de modèle sortant (`src/ia/config.rs` ; L4, ADR 0036 et 0039) : aucune valeur de pays ni de fournisseur par défaut ; clé jamais dans le dépôt ni dans un journal |
+| `SIGMA_URL_BASE_IA` (URL PostgreSQL du rôle `sigma_ia` ; absente : **pipeline d'extraction inactif**) et, **si elle est donnée avec l'IA activée et sans valeur par défaut**, les bornes de la sortie du modèle `SIGMA_IA_SORTIE_TAILLE_MAX_OCTETS`, `_PROFONDEUR_MAX`, `_LIGNES_MAX`, `_MOUVEMENTS_MAX`, `_LIGNES_TVA_MAX`, `_RETENUES_MAX`, `_COORDONNEES_MAX`, `_ALERTES_MAX`, `_TEXTE_MAX`, `_JUSTIFICATION_MAX` ; facultatives : `SIGMA_EXTRACTION_PERIODE_SECONDES` (5), `_TENTATIVES_MAX` (5), `_LOT` (10), `_RELANCE_SECONDES` (5), `_DELAI_PAGE_SECONDES` (60), `_BAIL_MARGE_SECONDES` (120) | non | pipeline d'extraction des pièces (`src/extraction/config.rs` ; L4, ADR 0039, amendement de la PR 8) : aucune valeur de pays ; l'URL contient un mot de passe, jamais journalisée |
 | `SIGMA_ALERTES_FREQUENCE_HEURES`, `SIGMA_ALERTES_RAPPEL_JOURS`, `SIGMA_ALERTES_ECHEANCE_GRACE_JOURS`, `SIGMA_ALERTES_FIN_DE_MOIS_DELAI_JOURS`, `SIGMA_ALERTES_TENTATIVES_MAX`, `SIGMA_ALERTES_DELAI_REQUETE_SECONDES` | non | alertes de L3 (`src/alertes.rs`) |
 | `SIGMA_LETTRAGE_EVENEMENTS_ACTIF`, `SIGMA_LETTRAGE_EVENEMENTS_PERIODE_SECONDES`, `SIGMA_LETTRAGE_EVENEMENTS_TENTATIVES_MAX`, `SIGMA_LETTRAGE_EVENEMENTS_DELAI_REQUETE_SECONDES`, `SIGMA_LETTRAGE_EVENEMENTS_PAGES_MAX`, `SIGMA_LETTRAGE_EVENEMENTS_GROUPES_PAR_PAGE` | non | lettrage automatique par événements (`src/serveur/routes/lettrage/evenements.rs`) |
 
@@ -1024,6 +1025,35 @@ appel réel** tant qu'un fournisseur n'est pas retenu (B1) et qu'aucune pièce r
 - **Pays** : `fiscal::RegistreProtection` (série `protection-donnees.toml` par pays, ADR 0030 amendé) fournit l'obligation de stockage sur le territoire ; aucun pays n'est écrit dans le code.
 - **Reporté** : route d'administration du réglage, action Cedar et audit (PR 17), alerte `plafond_ia` (PR 9).
 - **Tests** : `tests/fournisseur_ia.rs` (PostgreSQL : désactivé par défaut, localisation, plafonds, concurrence, essais, ajout seul, isolation, droits de `sigma_ia`) ; unitaires dans `src/ia/*` (client contre un serveur local en clair, configuration, déclarations, protocole, adresses) ; `ia/tests/politique.rs`, `fiscal/tests/protection.rs`.
+
+## Pipeline d'extraction (L4-20, PR 8 ; ADR 0022, 0037, 0038, 0039)
+
+Module `api::extraction` (boucle supervisée, étapes, contrôles, configuration) et
+`api::base::extraction` (accès aux tables). Il ne démarre que si l'IA est activée **et** que
+`SIGMA_URL_BASE_IA` est fournie ; il **échoue fermé** (pas de compartiment des dérivés, rôle
+`sigma_ia` trop privilégié, utilisateur technique absent : aucune boucle, aucune tâche planifiée, la
+pièce reste `analysee`).
+
+- **Flux** : `analysee` → tâche `classification` (planifiée par le superviseur dans la transaction de
+  l'état) → `classee` → tâche `extraction` → `extraite` → tâche `proposition` → `manuelle`.
+  Chaque étape : lecture sous `sigma_ia` (Cedar), lecture des pages hors transaction (empreinte
+  recalculée), appel gardé, validation de la sortie (**non fiable**), écriture en une transaction
+  (Cedar, verrou, états, audit v2), puis planification de la suite.
+- **Reprise** : l'état est relu à chaque prise ; une étape déjà écrite n'est pas rejouée.
+  Une étape épuisée range la pièce en `manuelle` **avant** de terminer la tâche (jamais de pièce
+  sans tâche) ; un arrêt entre la réponse du modèle et l'écriture rejoue l'appel (comptabilisé).
+  Les pièces déjà `analysee` à l'activation du pipeline ne sont pas rattrapées (ADR 0039).
+- **Repli** : tout échec mène à `manuelle` avec un code stable (`CODES_MANUELS_PIPELINE`) ; une
+  panne d'infrastructure rejoue la tâche (délai doublé) puis range la pièce.
+- **Règle 6** : aucun brouillon, aucune écriture validée ; l'étape `proposition` n'est qu'un contrôle
+  d'idempotence suivi de `imputation_absente` (l'imputation est la PR 9).
+- **Routes** : `POST …/pieces/{piece}/retraitement` (nouvelle tentative motivée) et
+  `GET …/pieces/{piece}/traitement` (historique des états).
+- **Tests** : `tests/extraction.rs` (PostgreSQL, fournisseur fictif : flux complet SN et ZZ, refus de
+  localisation, IA désactivée, sorties hostiles, contrôle bloquant, page altérée, reprise, rejeu,
+  droits de `sigma_ia`, isolation, routes) ; unitaires dans `src/extraction/*` ;
+  `tests/superviseur.rs` (chaînage). Les tests du lot partagent la file de tâches de la base : le
+  fichier sérialise ses bancs.
 
 ## Travailler en voies parallèles
 

@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT type_document, qualite FROM extraction WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND tentative = $4 AND etape = 'classification'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "type_document",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "extraction",
+            "name": "type_document"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "qualite",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "extraction",
+            "name": "qualite"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "bd0233c4bfdcd76d8d78a472b4a873993ecbdaaed8cece60e42ea8c6cdd6d8f7"
+}

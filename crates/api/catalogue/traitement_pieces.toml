@@ -27,3 +27,12 @@ justification = """
 Verdict du bac à sable et de l'antivirus pour une tentative d'analyse (ADR 0035 points 4 et 5) : \
 INSERT et SELECT seuls pour le rôle applicatif ; un verdict n'est jamais récrit. Ne porte ni nom de \
 fichier ni contenu : type réel, nombre de pages, dimensions, code stable."""
+
+[[ajout_seul]]
+nom = "extraction"
+justification = """
+Sortie validée du modèle pour une étape (`classification` ou `extraction`) d'une tentative (ADR 0038 \
+point 2) : INSERT et SELECT seuls pour `sigma_ia`, aucun droit pour le rôle applicatif. Une ligne \
+n'est jamais modifiée ni supprimée ; clé primaire (cabinet, dossier, pièce, tentative, étape), \
+RLS forcée sur cabinet ET dossier. Ne porte ni nom de fichier ni contenu brut du document hors des \
+champs validés ; les alertes et contrôles sont des codes."""
