@@ -129,7 +129,7 @@ pub struct Classification {
 }
 
 /// Une partie (émetteur, destinataire, commerçant, donneur d'ordre, bénéficiaire).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Partie {
     /// Nom.
@@ -142,7 +142,7 @@ pub struct Partie {
 }
 
 /// Ligne de facture.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LigneFacture {
     /// Désignation.
@@ -163,7 +163,7 @@ pub struct LigneFacture {
 }
 
 /// TVA d'un taux.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TvaParTaux {
     /// Taux, en pourcentage.
@@ -175,7 +175,7 @@ pub struct TvaParTaux {
 }
 
 /// Retenue mentionnée sur le document.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Retenue {
     /// Libellé.
@@ -187,7 +187,7 @@ pub struct Retenue {
 }
 
 /// Facture (achat ou vente), spec §8.3.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Facture {
     /// Version du schéma.
@@ -236,7 +236,7 @@ pub struct Facture {
 }
 
 /// Reçu ou ticket, spec §8.3.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recu {
     /// Version du schéma.
@@ -267,7 +267,7 @@ pub struct Recu {
 }
 
 /// Sens d'un mouvement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sens {
     /// Débit du compte.
@@ -277,7 +277,7 @@ pub enum Sens {
 }
 
 /// Mouvement d'un relevé.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mouvement {
     /// Date d'opération.
@@ -301,7 +301,7 @@ pub struct Mouvement {
 }
 
 /// Relevé bancaire ou de monnaie électronique, spec §8.3.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Releve {
     /// Version du schéma.
@@ -335,7 +335,7 @@ pub struct Releve {
 }
 
 /// Avis de virement, spec §8.3.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AvisVirement {
     /// Version du schéma.
@@ -376,6 +376,19 @@ pub enum Extraction {
     Releve(Releve),
     /// Avis de virement.
     AvisVirement(AvisVirement),
+}
+
+/// Réécriture de la sortie **validée** (champs illisibles vidés par le validateur) : le JSON
+/// obtenu se relit par le même schéma, ce qui permet de la **revalider** à chaque relecture.
+impl Serialize for Extraction {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Facture(v) => v.serialize(s),
+            Self::Recu(v) => v.serialize(s),
+            Self::Releve(v) => v.serialize(s),
+            Self::AvisVirement(v) => v.serialize(s),
+        }
+    }
 }
 
 /// Alertes que le **modèle** peut signaler (spec §8.5), liste fermée. Elles sont

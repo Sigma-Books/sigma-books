@@ -395,15 +395,28 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             piece = %tache.piece,
             tache = %tache.id,
             etape = nature.nom(),
-            erreur = match erreur {
-                ErreurBase::Sqlx(_) => "base",
-                ErreurBase::Audit(_) => "audit",
-                _ => "donnee",
-            },
+            erreur = categorie(erreur),
             epuisee,
             "étape d'une pièce en erreur"
         );
         if !epuisee {
+            return false;
+        }
+        // Ordre : la pièce d'abord, la tâche ensuite. Les deux écritures passent par deux pools
+        // (rôle `sigma_ia` / rôle d'application) et ne peuvent partager une transaction ; dans cet
+        // ordre, aucune panne intermédiaire ne laisse une pièce sans tâche : si le rangement échoue,
+        // la tâche reste prise et revient à l'expiration du bail (nouvel essai) ; si c'est la
+        // clôture qui échoue, la tâche revient, trouve la pièce déjà en `manuelle` et se clôt « sans
+        // objet ».
+        if let Err(e) = self.ranger_apres_abandon(tache, nature).await {
+            tracing::error!(
+                target: CIBLE,
+                piece = %tache.piece,
+                tache = %tache.id,
+                etape = nature.nom(),
+                erreur = categorie(&e),
+                "rangement manuel d'une étape épuisée impossible, la tâche reste ouverte"
+            );
             return false;
         }
         let maintenant = i.horloge.maintenant();
@@ -415,13 +428,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             tx.confirmer().await?;
             Ok::<bool, ErreurBase>(t)
         };
-        let terminee = abandon.await.unwrap_or(false);
-        if terminee {
-            // Au mieux : la pièce n'attend pas indéfiniment une étape abandonnée, elle passe en
-            // traitement manuel (retraitement possible). Un échec laisse la pièce à son état.
-            let _ = self.ranger_apres_abandon(tache, nature).await;
-        }
-        terminee
+        abandon.await.unwrap_or(false)
     }
 
     /// Range en `manuelle` (`indisponible`) la pièce d'une étape abandonnée, si elle en est encore
@@ -805,7 +812,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             Ok(r) => r,
             Err(s) => return Ok(s.en(EtatTraitement::Classee, t, "extraction")),
         };
-        let Some((extraction, alertes, texte)) = self.valider_sortie(octets, type_document, &l)
+        let Some((extraction, alertes, texte)) = self.valider_sortie(&octets, type_document, &l)
         else {
             return manuel("schema");
         };
@@ -841,29 +848,19 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         }))
     }
 
-    /// La sortie du modèle est **non fiable** : validée par schéma et bornes (`ia`). Rend la valeur
-    /// validée, ses alertes et le texte JSON à inscrire ; `None` : refusée en entier (code `schema`).
-    ///
-    /// Contexte de validation : la devise de tenue du dossier est la seule connue (aucune table de
-    /// devises dans les données du dépôt) ; une autre devise est lue « illisible ».
     fn valider_sortie(
         &self,
-        octets: Vec<u8>,
+        octets: &[u8],
         type_document: TypeDocument,
         l: &Lecture,
     ) -> Option<(Extraction, Vec<ia::AlerteCode>, String)> {
-        let code = ia::valeurs::CodeDevise::new(&l.devise_tenue)?;
-        let decimales = u8::try_from(l.decimales_tenue).ok()?;
-        let contexte =
-            ContexteSortie::new(code.clone(), vec![DeviseConnue { code, decimales }]).ok()?;
-        let sortie = valider_extraction(&octets, type_document, &self.0.limites, &contexte).ok()?;
-        // jsonb refuse U+0000 : une sortie qui en porte (même dans un champ vidé) est refusée.
-        let texte = String::from_utf8(octets).ok()?;
-        if texte.contains("\\u0000") {
-            return None;
-        }
-        let (extraction, alertes) = sortie.into_parts();
-        Some((extraction, alertes, texte))
+        valider_sortie(
+            octets,
+            type_document,
+            &l.devise_tenue,
+            l.decimales_tenue,
+            &self.0.limites,
+        )
     }
 
     fn controler(
@@ -1038,6 +1035,68 @@ impl Sortie2 {
     }
 }
 
+/// Devise **déclarée** par le modèle au niveau du document (`devise`), si c'est un code bien
+/// formé. Lecture bornée par la taille déjà vérifiée par l'appelant ; la valeur ne sert qu'à
+/// **ne pas effacer** une devise étrangère à la validation (voir [`valider_sortie`]).
+fn devise_declaree(octets: &[u8]) -> Option<ia::valeurs::CodeDevise> {
+    let v: serde_json::Value = serde_json::from_slice(octets).ok()?;
+    ia::valeurs::CodeDevise::new(v.get("devise")?.as_str()?)
+}
+
+/// La sortie du modèle est **non fiable** : validée par schéma et bornes (`ia`). Rend la valeur
+/// validée, ses alertes et le **JSON de la sortie validée réécrite** (qui se relit par le même
+/// validateur : la revalidation de la PR 9 repart de ce texte, jamais des octets du modèle).
+/// `None` : refusée en entier (code `schema`).
+///
+/// Contexte : la devise de tenue du dossier est la seule dont l'échelle soit connue (aucune table de
+/// devises dans les données du dépôt). Une devise **déclarée différente** est ajoutée au contexte
+/// avec l'échelle maximale admise, uniquement pour qu'elle soit **conservée telle quelle** dans
+/// l'extraction (jamais effacée en silence : `ia` vide toute devise inconnue) ; le contrôle de
+/// devise la refuse ensuite (cours requis, spec §8.4), d'où le repli manuel `controle_bloquant`.
+#[must_use]
+pub fn valider_sortie(
+    octets: &[u8],
+    type_document: TypeDocument,
+    devise_tenue: &str,
+    decimales_tenue: i16,
+    limites: &LimitesSortie,
+) -> Option<(Extraction, Vec<ia::AlerteCode>, String)> {
+    if octets.len() > limites.taille_max_octets {
+        return None;
+    }
+    let code = ia::valeurs::CodeDevise::new(devise_tenue)?;
+    let decimales = u8::try_from(decimales_tenue).ok()?;
+    let mut connues = vec![DeviseConnue {
+        code: code.clone(),
+        decimales,
+    }];
+    if let Some(autre) = devise_declaree(octets).filter(|d| *d != code) {
+        connues.push(DeviseConnue {
+            code: autre,
+            decimales: ia::contexte::DECIMALES_PLAFOND,
+        });
+    }
+    let contexte = ContexteSortie::new(code, connues).ok()?;
+    let sortie = valider_extraction(octets, type_document, limites, &contexte).ok()?;
+    let (extraction, alertes) = sortie.into_parts();
+    // Ce qui est stocké est la sortie **validée** réécrite (champs illisibles vidés), jamais les
+    // octets du modèle. jsonb refuse U+0000 : une sortie qui en porte est refusée.
+    let texte = serde_json::to_string(&extraction).ok()?;
+    if texte.contains("\\u0000") {
+        return None;
+    }
+    Some((extraction, alertes, texte))
+}
+
+/// Catégorie d'une erreur pour le journal (jamais son détail).
+const fn categorie(erreur: &ErreurBase) -> &'static str {
+    match erreur {
+        ErreurBase::Sqlx(_) => "base",
+        ErreurBase::Audit(_) => "audit",
+        _ => "donnee",
+    }
+}
+
 fn provenance(requete: &RequeteModele, fournisseur: String, modele: String) -> Provenance {
     Provenance {
         fournisseur,
@@ -1067,5 +1126,113 @@ struct AbandonAuDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbandonAuDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::assert_is_empty)]
+    use super::*;
+
+    fn limites() -> LimitesSortie {
+        LimitesSortie {
+            taille_max_octets: 64 * 1024,
+            profondeur_max: 8,
+            lignes_max: 20,
+            mouvements_max: 50,
+            lignes_tva_max: 5,
+            retenues_max: 5,
+            coordonnees_max: 3,
+            alertes_max: 7,
+            texte_max: 80,
+            justification_max: 200,
+        }
+    }
+
+    fn facture(devise: &str) -> Vec<u8> {
+        format!(
+            r#"{{"version":1,"type_document":"facture_achat","numero":"F-1","date":"2026-03-10",
+            "lignes":[{{"designation":"A","quantite":"1","prix_unitaire":"100.00",
+                        "montant_ht":"100.00","taux_tva":"10"}}],
+            "total_ht":"100.00","tva":[{{"taux":"10","montant":"10.00"}}],
+            "total_ttc":"110.00","devise":"{devise}"}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn une_devise_etrangere_est_conservee_jamais_effacee() {
+        // Pays fictif ZZ : devise de tenue « ZZD », autre devise « ZZE ».
+        let (e, alertes, texte) = valider_sortie(
+            &facture("ZZE"),
+            TypeDocument::FactureAchat,
+            "ZZD",
+            2,
+            &limites(),
+        )
+        .unwrap();
+        let Extraction::Facture(f) = e else {
+            panic!("facture attendue")
+        };
+        assert_eq!(
+            f.devise.valeur().map(ia::valeurs::CodeDevise::as_str),
+            Some("ZZE")
+        );
+        assert!(alertes.is_empty(), "{alertes:?}");
+        assert!(texte.contains("ZZE"));
+    }
+
+    #[test]
+    fn la_devise_de_tenue_et_une_devise_mal_formee_se_valident_comme_avant() {
+        let (e, _, _) = valider_sortie(
+            &facture("ZZD"),
+            TypeDocument::FactureAchat,
+            "ZZD",
+            2,
+            &limites(),
+        )
+        .unwrap();
+        let Extraction::Facture(f) = e else {
+            panic!("facture attendue")
+        };
+        assert_eq!(
+            f.devise.valeur().map(ia::valeurs::CodeDevise::as_str),
+            Some("ZZD")
+        );
+        // Forme invalide : illisible (alerte), jamais prise pour une devise.
+        let (e, alertes, _) = valider_sortie(
+            &facture("zzd"),
+            TypeDocument::FactureAchat,
+            "ZZD",
+            2,
+            &limites(),
+        )
+        .unwrap();
+        let Extraction::Facture(f) = e else {
+            panic!("facture attendue")
+        };
+        assert!(f.devise.est_illisible());
+        assert!(!alertes.is_empty());
+    }
+
+    #[test]
+    fn le_texte_stocke_est_la_sortie_validee_et_se_relit() {
+        let (e, _, texte) = valider_sortie(
+            &facture("ZZE"),
+            TypeDocument::FactureAchat,
+            "ZZD",
+            2,
+            &limites(),
+        )
+        .unwrap();
+        let (relue, _, _) = valider_sortie(
+            texte.as_bytes(),
+            TypeDocument::FactureAchat,
+            "ZZD",
+            2,
+            &limites(),
+        )
+        .unwrap();
+        assert_eq!(relue, e);
     }
 }

@@ -1036,6 +1036,9 @@ pièce reste `analysee`).
   recalculée), appel gardé, validation de la sortie (**non fiable**), écriture en une transaction
   (Cedar, verrou, états, audit v2), puis planification de la suite.
 - **Reprise** : l'état est relu à chaque prise ; une étape déjà écrite n'est pas rejouée.
+  Une étape épuisée range la pièce en `manuelle` **avant** de terminer la tâche (jamais de pièce
+  sans tâche) ; un arrêt entre la réponse du modèle et l'écriture rejoue l'appel (comptabilisé).
+  Les pièces déjà `analysee` à l'activation du pipeline ne sont pas rattrapées (ADR 0039).
 - **Repli** : tout échec mène à `manuelle` avec un code stable (`CODES_MANUELS_PIPELINE`) ; une
   panne d'infrastructure rejoue la tâche (délai doublé) puis range la pièce.
 - **Règle 6** : aucun brouillon, aucune écriture validée ; l'étape `proposition` n'est qu'un contrôle

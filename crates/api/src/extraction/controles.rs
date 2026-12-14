@@ -49,17 +49,21 @@ fn valeur<M: AvecDecimal>(c: &Champ<M>) -> Option<Decimal> {
     c.valeur().map(AvecDecimal::decimal)
 }
 
-fn devise_lue(c: &Champ<CodeDevise>) -> Option<Devise> {
-    c.valeur().and_then(|d| Devise::parse(d.as_str()).ok())
-}
-
 fn devise(champ: &Champ<CodeDevise>, p: &ParametresDossier<'_>) -> ResultatControle {
-    devise_lue(champ).map_or_else(
-        || non_applicable(CodeControle::Devise),
+    // Une devise présente mais illisible (ou que le moteur ne lit pas) n'est jamais ignorée en
+    // silence : échec bloquant, la pièce passe au traitement manuel.
+    let echec = || ResultatControle {
+        controle: CodeControle::Devise,
+        issue: Issue::Echec,
+    };
+    match champ {
+        Champ::Absent => non_applicable(CodeControle::Devise),
+        Champ::Illisible => echec(),
         // Aucun cours n'est disponible à ce stade : une devise étrangère est un échec bloquant
         // (spec §8.4 : « cours requis »).
-        |d| controler_devise(d, p.tenue, None),
-    )
+        Champ::Valeur(d) => Devise::parse(d.as_str())
+            .map_or_else(|_| echec(), |d| controler_devise(d, p.tenue, None)),
+    }
 }
 
 fn date(champ: &Champ<ia::valeurs::DateIso>, p: &ParametresDossier<'_>) -> ResultatControle {
@@ -310,6 +314,21 @@ mod tests {
         let r = lancer(&e, Some("10"));
         assert_eq!(issue(&r, CodeControle::Devise), Issue::Echec);
         assert!(bloquant_en_echec(&r));
+    }
+
+    #[test]
+    fn une_devise_illisible_est_bloquante_jamais_ignoree() {
+        let mut v = facture("110.00", "10", "ZZD");
+        v["devise"] = json!("zzd");
+        let e = extraire(&v, TypeDocument::FactureAchat);
+        let r = lancer(&e, Some("10"));
+        assert_eq!(issue(&r, CodeControle::Devise), Issue::Echec);
+        assert!(bloquant_en_echec(&r));
+        // Devise absente : non applicable, non bloquant.
+        v.as_object_mut().unwrap().remove("devise");
+        let e = extraire(&v, TypeDocument::FactureAchat);
+        let r = lancer(&e, Some("10"));
+        assert_eq!(issue(&r, CodeControle::Devise), Issue::NonApplicable);
     }
 
     #[test]

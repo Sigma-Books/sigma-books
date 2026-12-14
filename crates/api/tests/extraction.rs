@@ -218,6 +218,7 @@ struct Banc {
     cabinet: commun::CabinetTest,
     contexte: ContexteTenant,
     piece: Uuid,
+    config: Arc<ConfigurationIa>,
     fictif: Arc<FournisseurFictif>,
     derives: Arc<Memoire>,
     pipeline: Pipeline<Partage>,
@@ -245,6 +246,69 @@ async fn pool_ia_lecture_seule() -> PgPool {
         .connect(&std::env::var("SIGMA_TEST_ADMIN_URL").unwrap())
         .await
         .unwrap()
+}
+
+/// Assemble un pipeline sur le fournisseur fictif et le stockage du banc. `lecture_seule` : le
+/// rôle de l'IA ne peut rien écrire.
+async fn assembler(
+    env: &commun::Env,
+    config: &Arc<ConfigurationIa>,
+    fictif: &Arc<FournisseurFictif>,
+    derives: &Arc<Memoire>,
+    lecture_seule: bool,
+    tentatives_max: i32,
+) -> Pipeline<Partage> {
+    let config = Arc::clone(config);
+    let f = &config.fournisseurs[&nom("modele_ouvert")];
+    let mut voies = BTreeMap::new();
+    voies.insert(
+        (nom("modele_ouvert"), nom("interne")),
+        Voie {
+            fournisseur: Partage(Arc::clone(fictif)),
+            modele: f.technique.modele.clone(),
+            tarif: f.technique.tarif,
+        },
+    );
+    let horloge: Arc<dyn Horloge> = Arc::new(HorlogeSysteme);
+    let pool_ia = pool_sous_role(ROLE_IA).await;
+    let service = ServiceIa::new(
+        Arc::clone(&config),
+        pool_ia.clone(),
+        Arc::new(RegistreProtection::officiel().unwrap()),
+        Arc::clone(&horloge),
+        voies,
+    );
+    let agent = utilisateur_technique(&env.application, FonctionTechnique::Ia)
+        .await
+        .unwrap()
+        .expect("utilisateur technique de l'IA");
+    let referentiel = syscohada::Referentiel::officiel().unwrap();
+    let pool_ia = if lecture_seule {
+        pool_ia_lecture_seule().await
+    } else {
+        pool_ia
+    };
+    Pipeline::new(Composants {
+        pool: env.application.clone(),
+        pool_ia,
+        autorisation: Arc::new(Autorisation::charger().unwrap()),
+        agent,
+        service,
+        config_ia: config,
+        derives: Arc::clone(derives) as Arc<dyn StockageDerives>,
+        registre: Arc::new(fiscal::Registre::officiel().unwrap()),
+        tolerance: tolerance_du_pack(&referentiel.parametres_ia().unwrap()),
+        limites: limites(),
+        horloge,
+        reglages: Reglages {
+            periode: Duration::from_secs(1),
+            lot: 5,
+            tentatives_max,
+            bail: time::Duration::minutes(10),
+            relance: Duration::from_secs(1),
+            delai_page: Duration::from_secs(5),
+        },
+    })
 }
 
 #[allow(clippy::too_many_lines)] // Montage d'un banc : une ligne par dépendance.
@@ -312,63 +376,23 @@ async fn banc_avec(
         fictif = fictif.avec(p);
     }
     let fictif = Arc::new(fictif);
-    let f = &config.fournisseurs[&nom("modele_ouvert")];
-    let mut voies = BTreeMap::new();
-    voies.insert(
-        (nom("modele_ouvert"), nom("interne")),
-        Voie {
-            fournisseur: Partage(Arc::clone(&fictif)),
-            modele: f.technique.modele.clone(),
-            tarif: f.technique.tarif,
-        },
-    );
-    let horloge: Arc<dyn Horloge> = Arc::new(HorlogeSysteme);
-    let pool_ia = pool_sous_role(ROLE_IA).await;
-    let service = ServiceIa::new(
-        Arc::clone(&config),
-        pool_ia.clone(),
-        Arc::new(RegistreProtection::officiel().unwrap()),
-        Arc::clone(&horloge),
-        voies,
-    );
-    let agent = utilisateur_technique(&env.application, FonctionTechnique::Ia)
-        .await
-        .unwrap()
-        .expect("utilisateur technique de l'IA");
     let derives = Arc::new(Memoire::default());
-    let referentiel = syscohada::Referentiel::officiel().unwrap();
-    let pool_ia = if lecture_seule {
-        pool_ia_lecture_seule().await
-    } else {
-        pool_ia
-    };
-    let pipeline = Pipeline::new(Composants {
-        pool: env.application.clone(),
-        pool_ia,
-        autorisation: Arc::new(Autorisation::charger().unwrap()),
-        agent,
-        service,
-        config_ia: config,
-        derives: Arc::clone(&derives) as Arc<dyn StockageDerives>,
-        registre: Arc::new(fiscal::Registre::officiel().unwrap()),
-        tolerance: tolerance_du_pack(&referentiel.parametres_ia().unwrap()),
-        limites: limites(),
-        horloge,
-        reglages: Reglages {
-            periode: Duration::from_secs(1),
-            lot: 5,
-            tentatives_max: if lecture_seule { 1 } else { 3 },
-            bail: time::Duration::minutes(10),
-            relance: Duration::from_secs(1),
-            delai_page: Duration::from_secs(5),
-        },
-    });
+    let pipeline = assembler(
+        &env,
+        &config,
+        &fictif,
+        &derives,
+        lecture_seule,
+        if lecture_seule { 1 } else { 3 },
+    )
+    .await;
     Banc {
         _serie: serie,
         env,
         cabinet,
         contexte,
         piece,
+        config,
         fictif,
         derives,
         pipeline,
@@ -693,6 +717,233 @@ async fn une_incoherence_arithmetique_bloque_apres_l_extraction() {
     );
 }
 
+/// Appels du modèle comptabilisés pour la pièce du banc : `(réservations, résultats)`.
+async fn appels_comptabilises(b: &Banc) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE genre = 'reservation'), \
+                count(*) FILTER (WHERE genre = 'resultat') \
+         FROM appel_ia WHERE piece_id = $1",
+    )
+    .bind(b.piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap()
+}
+
+/// Une facture dans une devise autre que celle de tenue : conservée telle quelle dans
+/// l'extraction (jamais effacée), contrôle de devise en échec, repli manuel explicite.
+async fn devise_etrangere_bloque(pays: &str, devise: &str) {
+    let json = facture("18", "18000", "118000")
+        .replace(r#""devise":"XOF""#, &format!(r#""devise":"{devise}""#));
+    let b = banc(
+        pays,
+        &[pays],
+        true,
+        vec![reponse(CLASSIFICATION), reponse(&json)],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await[2..].to_vec(),
+        vec![
+            etat("classee", None),
+            etat("extraite", None),
+            etat("manuelle", Some("controle_bloquant")),
+        ],
+        "{pays} {devise}"
+    );
+    let (lue, controles, donnees): (Option<String>, Vec<String>, String) = sqlx::query_as(
+        "SELECT devise, controles, donnees::text FROM extraction \
+         WHERE piece_id = $1 AND etape = 'extraction'",
+    )
+    .bind(b.piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        lue.as_deref(),
+        Some(devise),
+        "devise conservée, jamais effacée"
+    );
+    assert!(donnees.contains(devise), "{donnees}");
+    assert!(
+        controles.contains(&"devise:echec".to_owned()),
+        "{controles:?}"
+    );
+    // Pas de proposition : aucune tâche d'étape suivante.
+    assert_eq!(b.nombre("brouillon").await, 0);
+}
+
+#[tokio::test]
+async fn une_devise_etrangere_bloque_la_piece_sn() {
+    devise_etrangere_bloque("SN", "EUR").await;
+}
+
+#[tokio::test]
+async fn une_devise_etrangere_bloque_la_piece_zz() {
+    devise_etrangere_bloque("ZZ", "ZZE").await;
+}
+
+#[tokio::test]
+async fn une_devise_illisible_bloque_aussi_la_piece() {
+    // Une devise présente mais illisible n'est jamais traitée comme celle de tenue.
+    let json = facture("18", "18000", "118000").replace(r#""devise":"XOF""#, r#""devise":"xof""#);
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![reponse(CLASSIFICATION), reponse(&json)],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("controle_bloquant"))
+    );
+    let controles: Vec<String> = sqlx::query_scalar(
+        "SELECT controles FROM extraction WHERE piece_id = $1 AND etape = 'extraction'",
+    )
+    .bind(b.piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert!(
+        controles.contains(&"devise:echec".to_owned()),
+        "{controles:?}"
+    );
+}
+
+#[tokio::test]
+async fn la_sortie_stockee_est_la_sortie_validee_reecrite() {
+    // Une date impossible est vidée par la validation : le JSON stocké ne la contient plus, il
+    // n'est jamais la réponse brute du modèle.
+    let json = facture("18", "18000", "118000").replace("2026-12-01", "2026-02-30");
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![reponse(CLASSIFICATION), reponse(&json)],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let (donnees, alertes): (String, Vec<String>) = sqlx::query_as(
+        "SELECT donnees::text, alertes FROM extraction \
+         WHERE piece_id = $1 AND etape = 'extraction'",
+    )
+    .bind(b.piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert!(!donnees.contains("2026-02-30"), "{donnees}");
+    assert!(
+        alertes.contains(&"champ_illisible:date".to_owned()),
+        "{alertes:?}"
+    );
+    assert!(donnees.contains("118000"), "{donnees}");
+}
+
+#[tokio::test]
+async fn la_reprise_apres_extraite_ne_rappelle_pas_le_modele() {
+    // Arrêt après l'écriture de l'extraction (état `extraite`) mais avant la planification de la
+    // proposition et la clôture de la tâche : la tâche revient, relit l'état, planifie la suite,
+    // sans second appel ni second coût.
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+        ],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.pipeline.passer().await.unwrap(); // classification
+    b.pipeline.passer().await.unwrap(); // extraction
+    assert_eq!(b.etats().await.last().unwrap(), &etat("extraite", None));
+    assert_eq!(b.fictif.nombre_appels(), 2);
+    let comptes = appels_comptabilises(&b).await;
+    assert_eq!(comptes, (2, 2));
+    // Simulation de l'arrêt : suite non planifiée, tâche d'extraction reprise puis abandonnée à
+    // son sort (bail expiré).
+    sqlx::query("DELETE FROM tache WHERE nature = 'proposition' AND objet = $1")
+        .bind(b.piece)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE tache SET etat = 'en_cours', prise = gen_random_uuid(), termine_le = NULL, \
+                          derniere_issue = NULL, reserve_jusqua = now() - interval '1 minute' \
+         WHERE nature = 'extraction' AND objet = $1",
+    )
+    .bind(b.piece)
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    b.tout_passer().await;
+    assert_eq!(b.fictif.nombre_appels(), 2, "aucun appel de plus");
+    assert_eq!(
+        appels_comptabilises(&b).await,
+        comptes,
+        "aucun coût de plus"
+    );
+    assert_eq!(b.nombre("extraction").await, 2, "une ligne par étape");
+    assert_eq!(
+        b.etats().await[2..].to_vec(),
+        vec![
+            etat("classee", None),
+            etat("extraite", None),
+            etat("manuelle", Some("imputation_absente")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn deux_passages_simultanes_ne_traitent_pas_deux_fois_la_meme_piece() {
+    // Deux travailleurs (deux pipelines) sur la même file : chaque étape de la pièce n'est prise
+    // et jouée qu'une fois (un seul appel du modèle par étape, une seule ligne d'état).
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+            reponse(&facture("18", "18000", "118000")),
+        ],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    let autre = assembler(&b.env, &b.config, &b.fictif, &b.derives, false, 3).await;
+    let mut prises = 0;
+    for _ in 0..8 {
+        let (x, y) = tokio::join!(b.pipeline.passer(), autre.passer());
+        let n = x.unwrap().prises + y.unwrap().prises;
+        prises += n;
+        if n == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        prises, 3,
+        "classification, extraction, proposition : une prise chacune"
+    );
+    assert_eq!(b.fictif.nombre_appels(), 2);
+    assert_eq!(appels_comptabilises(&b).await, (2, 2));
+    assert_eq!(b.nombre("extraction").await, 2);
+    assert_eq!(
+        b.etats().await[2..].to_vec(),
+        vec![
+            etat("classee", None),
+            etat("extraite", None),
+            etat("manuelle", Some("imputation_absente")),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn une_page_alteree_dans_le_compartiment_n_est_jamais_envoyee() {
     let b = banc("SN", &["SN"], true, vec![reponse(CLASSIFICATION)]).await;
@@ -866,30 +1117,168 @@ async fn l_extraction_d_un_cabinet_est_invisible_d_un_autre() {
     let _ = tx.annuler().await;
 }
 
+/// État et issue de la tâche de l'étape de la pièce du banc.
+async fn tache_de(b: &Banc, nature: &str) -> (String, Option<String>) {
+    sqlx::query_as("SELECT etat, derniere_issue FROM tache WHERE nature = $1 AND objet = $2")
+        .bind(nature)
+        .bind(b.piece)
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap()
+}
+
+/// Fait expirer les baux des tâches d'étape de la pièce (le travailleur qui les tenait est mort).
+async fn expirer_les_baux(b: &Banc) {
+    sqlx::query(
+        "UPDATE tache SET reserve_jusqua = now() - interval '1 minute' \
+         WHERE objet = $1 AND etat = 'en_cours'",
+    )
+    .bind(b.piece)
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
-async fn une_ecriture_qui_echoue_n_ecrit_rien_et_la_tache_est_abandonnee_au_plafond() {
+async fn un_rangement_impossible_laisse_la_tache_ouverte_et_la_reprise_ne_perd_pas_la_piece() {
     // Écritures impossibles (base en lecture seule pour le rôle de l'IA) : rien n'est inscrit
-    // (ni état, ni extraction, ni audit), la tâche n'est pas rejouée sans fin.
-    let b = banc_avec("SN", &["SN"], true, vec![reponse(CLASSIFICATION)], true).await;
+    // (ni état, ni extraction, ni audit). La tâche n'est PAS terminée tant que la pièce n'est pas
+    // rangée : sinon la pièce resterait `analysee` sans tâche, sans issue (le retraitement exige
+    // `manuelle`). Une fois la base rétablie, la tâche revient (bail expiré) et la pièce avance.
+    let b = banc_avec(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+        ],
+        true,
+    )
+    .await;
     b.analysee(&Banc::png(), false).await;
     let audit_avant = b.audit().await;
     let bilan = b.pipeline.passer().await.unwrap();
-    assert_eq!((bilan.prises, bilan.erreurs, bilan.abandonnees), (1, 1, 1));
+    assert_eq!((bilan.prises, bilan.erreurs, bilan.abandonnees), (1, 1, 0));
     assert_eq!(b.etats().await.len(), 2, "aucun état ajouté");
     assert_eq!(b.nombre("extraction").await, 0);
     assert_eq!(b.audit().await, audit_avant);
-    let (etat, issue): (String, Option<String>) = sqlx::query_as(
-        "SELECT etat, derniere_issue FROM tache WHERE nature = 'classification' AND objet = $1",
-    )
-    .bind(b.piece)
-    .fetch_one(&b.env.admin)
+    let (etat_tache, _) = tache_de(&b, "classification").await;
+    assert_eq!(etat_tache, "en_cours", "la tâche reste ouverte");
+
+    expirer_les_baux(&b).await;
+    let sain = assembler(&b.env, &b.config, &b.fictif, &b.derives, false, 3).await;
+    for _ in 0..6 {
+        if sain.passer().await.unwrap().prises == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("imputation_absente"))
+    );
+    assert_eq!(
+        tache_de(&b, "classification").await,
+        ("terminee".to_owned(), Some("avancee".to_owned()))
+    );
+}
+
+/// Installe un déclencheur de test qui refuse l'état `classee` de la seule pièce du banc.
+async fn refuser_l_etat_classee(b: &Banc) -> String {
+    let id = b.piece.simple().to_string();
+    let nom = format!("echec_test_{id}");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {nom}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF NEW.etat = 'classee' THEN RAISE EXCEPTION 'echec injecte'; END IF; \
+         RETURN NEW; END $$"
+    )))
+    .execute(&b.env.admin)
     .await
     .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER {nom} BEFORE INSERT ON traitement_piece FOR EACH ROW \
+         WHEN (NEW.piece_id = '{}') EXECUTE FUNCTION {nom}()",
+        b.piece
+    )))
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    nom
+}
+
+async fn retirer_le_declencheur(b: &Banc, nom: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {nom} ON traitement_piece"
+    )))
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP FUNCTION {nom}()")))
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn une_etape_epuisee_range_la_piece_en_manuelle_puis_termine_la_tache() {
+    // L'écriture de l'étape échoue (déclencheur de test) jusqu'au plafond : la pièce est rangée en
+    // `manuelle` (`indisponible`) AVANT la clôture de la tâche ; aucune pièce n'est orpheline.
+    let b = banc("SN", &["SN"], true, vec![reponse(CLASSIFICATION)]).await;
+    b.analysee(&Banc::png(), false).await;
+    let declencheur = refuser_l_etat_classee(&b).await;
+    let epuisant = assembler(&b.env, &b.config, &b.fictif, &b.derives, false, 1).await;
+    let bilan = epuisant.passer().await.unwrap();
+    retirer_le_declencheur(&b, &declencheur).await;
+    assert_eq!((bilan.prises, bilan.erreurs, bilan.abandonnees), (1, 1, 1));
     assert_eq!(
-        (etat.as_str(), issue.as_deref()),
-        ("terminee", Some("abandon"))
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("indisponible"))
     );
-    assert_eq!(b.pipeline.passer().await.unwrap().prises, 0);
+    assert_eq!(b.nombre("extraction").await, 0);
+    assert_eq!(
+        tache_de(&b, "classification").await,
+        ("terminee".to_owned(), Some("abandon".to_owned()))
+    );
+    assert_eq!(epuisant.passer().await.unwrap().prises, 0);
+}
+
+#[tokio::test]
+async fn un_arret_entre_le_rangement_et_la_cloture_laisse_une_tache_sans_objet() {
+    // Arrêt après le rangement en `manuelle` mais avant la clôture : la tâche revient (bail
+    // expiré), trouve la pièce rangée, ne rappelle pas le modèle et se clôt sans objet.
+    let b = banc("SN", &["SN"], true, vec![reponse(CLASSIFICATION)]).await;
+    b.analysee(&Banc::png(), false).await;
+    let mut tx = ouvrir_transaction(&b.env.application, b.contexte)
+        .await
+        .unwrap();
+    ajouter_etat(
+        &mut tx,
+        b.piece,
+        EtatTraitement::Manuelle,
+        Some("indisponible"),
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    tx.confirmer().await.unwrap();
+    // La tâche est prise par un travailleur qui meurt : bail posé puis expiré.
+    sqlx::query(
+        "UPDATE tache SET etat = 'en_cours', prise = gen_random_uuid(), \
+                          reserve_jusqua = now() - interval '1 minute' \
+         WHERE objet = $1 AND nature = 'classification'",
+    )
+    .bind(b.piece)
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    let bilan = b.pipeline.passer().await.unwrap();
+    assert_eq!((bilan.prises, bilan.sans_objet), (1, 1));
+    assert_eq!(b.fictif.nombre_appels(), 0);
+    assert_eq!(
+        tache_de(&b, "classification").await,
+        ("terminee".to_owned(), Some("sans_objet".to_owned()))
+    );
 }
 
 #[tokio::test]
