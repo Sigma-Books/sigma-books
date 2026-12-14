@@ -1,0 +1,114 @@
+# Catalogue « portail client » (ADR 0042 ; L4 PR 13a) : tables du portail en ajout seul et droits du
+# rôle PostgreSQL `sigma_portail` (ADR 0011 ; crates/api/tests/catalogue.rs). Chaque entrée est
+# justifiée ; toute modification passe par la revue de l'équipe core.
+#
+# `[[droit_portail]]` : liste **exacte** des droits de `sigma_portail` sur les tables et vues de
+# `public`. Le test lit les droits réels et échoue sur tout droit non listé (donc tout DELETE, tout
+# UPDATE hors colonnes listées, tout droit sur `piece` en lecture, les écritures, les brouillons, les
+# tiers, les sessions, les utilisateurs) comme sur un droit listé et absent. Le client ne lit pas
+# `piece` : « ses pièces » sont les lignes de `depot_portail` (registre qui lui est propre).
+#
+# Pas de politique restrictive ni de politique `TO sigma_portail` (interdites par ce test) : les
+# bornes propres au rôle (seule une pièce de source `portail`, une première ligne de traitement
+# `recue`, une tâche `analyse`) sont des déclencheurs (`0663`), qui lisent `current_user`.
+
+[[ajout_seul]]
+nom = "depot_portail"
+justification = """
+Registre des pièces déposées par un client (clé d'idempotence, empreinte, métadonnées) : INSERT et \
+SELECT seuls pour le rôle du portail, aucun droit pour le rôle applicatif. Une ligne n'est jamais \
+modifiée ni supprimée : la clé d'une pièce déposée ne sert plus pour une autre (menace F1.27)."""
+
+[[ajout_seul]]
+nom = "suivi_piece_portail"
+justification = """
+Sort d'une pièce du portail vu du client (acceptée, refusée avec un motif destiné au client) : \
+INSERT et SELECT seuls pour le rôle applicatif, SELECT pour le rôle du portail. Une décision par \
+pièce, jamais modifiée ni supprimée."""
+
+[[droit_portail]]
+nom = "appartenance"
+select = true
+justification = """
+Le pipeline relit l'appartenance du client (rôle, actif) à chaque requête (même lecture que celle du \
+cabinet, sous la RLS du cabinet)."""
+
+[[droit_portail]]
+nom = "cabinet"
+select = true
+justification = """
+Le pipeline relit le cabinet du chemin (même lecture que celle du cabinet, sous la RLS)."""
+
+[[droit_portail]]
+nom = "dossier"
+select = true
+justification = """
+Le dossier du chemin (pays, devise, fuseau : rétention du paquet du pays) ; sous la RLS du cabinet et \
+du dossier."""
+
+[[droit_portail]]
+nom = "acces_client"
+select = true
+justification = """
+Affectation du client au dossier, relue à chaque requête (une affectation retirée refuse la requête \
+suivante, F1.29). Écrite par le cabinet seul."""
+
+[[droit_portail]]
+nom = "parametres_fiscaux_dossier"
+select = true
+justification = """
+Rétention des pièces du paquet du pays du dossier (ADR 0030), nécessaire à l'écriture de l'objet \
+sous verrou ; lecture seule."""
+
+[[droit_portail]]
+nom = "depot_portail"
+select = true
+insert = true
+justification = """
+Dépôt idempotent du client et lecture de ses seuls dépôts (filtre par client dans chaque requête) ; \
+ajout seul."""
+
+[[droit_portail]]
+nom = "suivi_piece_portail"
+select = true
+justification = """
+Sort de ses pièces : le client lit « en cours, acceptée, refusée » et le motif qui lui est destiné, \
+jamais le lien vers une écriture ni le motif interne de l'écart."""
+
+[[droit_portail]]
+nom = "piece"
+insert = true
+justification = """
+Inscription de la pièce déposée (source `portail` seule, par déclencheur) ; AUCUNE lecture : le \
+client ne voit ni les pièces du cabinet ni celles du courriel."""
+
+[[droit_portail]]
+nom = "traitement_piece"
+select = true
+insert = true
+justification = """
+Première ligne `recue` de la pièce déposée (ADR 0039 point 1), par déclencheur seule admise pour ce \
+rôle ; SELECT exigé par la clé étrangère composite de la table."""
+
+[[droit_portail]]
+nom = "tache"
+insert = true
+justification = """
+Tâche `analyse` de la pièce déposée, dans la transaction du dépôt (nature et sujet bornés par \
+déclencheur) ; aucune lecture de la file."""
+
+[[droit_portail]]
+nom = "audit_dossier"
+insert = true
+justification = """
+Le dépôt du client écrit l'entrée de sa propre action dans la transaction de l'action (ADR 0014) : \
+INSERT seul, portée dossier seulement ; aucune lecture de l'audit."""
+
+[[droit_portail]]
+nom = "audit_tete_dossier"
+select = true
+insert = true
+update_colonnes = ["rang", "empreinte"]
+justification = """
+Tête de la chaîne d'audit du dossier, verrouillée à chaque action : SELECT, INSERT (première entrée) \
+et UPDATE des seules colonnes de tête, comme le rôle applicatif et l'acteur IA (`0003`)."""
