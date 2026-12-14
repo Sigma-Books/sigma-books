@@ -267,6 +267,10 @@ pub fn application_du_binaire(pool: PgPool) -> Etat {
     )
 }
 
+/// Instant fixe de [`HorlogeTest::alignee_sur_un_pas`] : 2026-10-15 12:00:15 UTC, au milieu d'un
+/// pas TOTP de 30 s (`1_792_065_615 = 30 × 59_735_520 + 15`), antérieur à toute exécution.
+const INSTANT_ALIGNE: i64 = 1_792_065_615;
+
 /// Horloge de test : l'instant du système, ou un instant **fixe** ([`HorlogeTest::fixer`]),
 /// décalé d'un nombre de secondes réglable.
 #[derive(Debug, Clone, Default)]
@@ -276,19 +280,24 @@ pub struct HorlogeTest {
 }
 
 impl HorlogeTest {
-    /// Horloge **figée** au milieu d'un pas TOTP de 30 secondes, près de l'instant du système.
+    /// Horloge **figée** au milieu d'un pas TOTP de 30 secondes, à un instant **fixe** du passé
+    /// ([`INSTANT_ALIGNE`], 2026-10-15 12:00:15 UTC).
     ///
     /// Pour tout test qui calcule un code TOTP à `maintenant()` puis le fait vérifier plus tard :
     /// avec l'instant du système, le test peut chevaucher deux pas (un code calculé avant la
     /// frontière, vérifié après ; deux codes « du même pas » en réalité de pas voisins), d'où
     /// des échecs rares et non reproductibles. Figée, l'horloge ne change qu'avec
     /// [`HorlogeTest::avancer`], dont les multiples de 30 s gardent le milieu du pas.
+    ///
+    /// L'instant est fixe et non celui du système : une horloge proche de l'heure réelle rend le
+    /// test dépendant de l'heure du jour. Les échéances posées par l'horloge **de la base**
+    /// (`now()`, p. ex. le jeton d'horodatage quotidien, dû à minuit UTC) deviennent échues pour
+    /// l'horloge de l'application quand un `avancer` la fait passer minuit : le test de
+    /// démonstration échouait pour toute exécution dans les minutes précédant minuit UTC. Fixée
+    /// dans le passé, l'horloge ne rattrape jamais l'horloge de la base.
     pub fn alignee_sur_un_pas() -> Self {
         let horloge = Self::default();
-        let pas = api::facteurs::totp::PAS_SECONDES;
-        let maintenant = OffsetDateTime::now_utc().unix_timestamp();
-        let milieu = maintenant - maintenant.rem_euclid(pas) + pas / 2;
-        horloge.fixer(OffsetDateTime::from_unix_timestamp(milieu).expect("instant valide"));
+        horloge.fixer(OffsetDateTime::from_unix_timestamp(INSTANT_ALIGNE).expect("instant valide"));
         horloge
     }
 

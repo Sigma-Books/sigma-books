@@ -1323,6 +1323,25 @@ async fn scenario(m: Monde) {
         ],
         "la validation planifie le jeton quotidien, le verrouillage le jeton immédiat"
     );
+    // Les échéances suivent l'horloge de l'application (figée), non celle de la base : le jeton
+    // quotidien est dû au début du jour suivant de l'horloge, quelle que soit l'heure réelle.
+    let lendemain = m
+        .horloge
+        .maintenant()
+        .date()
+        .next_day()
+        .unwrap()
+        .midnight()
+        .assume_utc();
+    let echeance: time::OffsetDateTime = sqlx::query_scalar(
+        "SELECT prochaine_tentative FROM tache \
+         WHERE dossier_cible = $1 AND nature = 'horodatage' AND sujet = 'quotidien'",
+    )
+    .bind(dossier)
+    .fetch_one(&m.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(echeance, lendemain, "échéance du jeton quotidien");
     // La démonstration a SA base : la file `tache` n'a que nos tâches, aucun travailleur d'un
     // autre test ne peut en prendre une, et nous n'en prenons aucune d'autrui.
     let autorite = Arc::new(autorite::AutoriteLocale::nouvelle(Arc::new(
