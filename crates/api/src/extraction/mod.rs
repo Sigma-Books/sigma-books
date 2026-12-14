@@ -894,7 +894,9 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             lignes: vec![Ligne::Extraction(Box::new(NouvelleExtraction {
                 piece: tache.piece,
                 tentative: t,
-                type_document: type_document.code(),
+                // Le type de la sortie **validée** : une « facture » à total négatif est lue comme
+                // un avoir (alerte `total_negatif`), jamais convertie sans trace.
+                type_document: extraction.type_document().code(),
                 donnees: texte,
                 total_ttc,
                 devise,
@@ -1143,6 +1145,8 @@ fn type_depuis_code(code: &str) -> Option<TypeDocument> {
     [
         TypeDocument::FactureAchat,
         TypeDocument::FactureVente,
+        TypeDocument::AvoirAchat,
+        TypeDocument::AvoirVente,
         TypeDocument::Recu,
         TypeDocument::ReleveBancaire,
         TypeDocument::ReleveMobileMoney,

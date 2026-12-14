@@ -341,6 +341,8 @@ pub struct NouvelleProposition {
     /// Fournisseur, modèle, consigne et version, **si et seulement si** l'imputation vient du
     /// modèle.
     pub modele: Option<ProvenanceModele>,
+    /// Pièce de la facture d'origine **proposée** pour un avoir (décision D4 : facultative).
+    pub facture_origine: Option<Uuid>,
     /// Instant.
     pub instant: OffsetDateTime,
 }
@@ -438,8 +440,8 @@ pub async fn inserer_proposition(
         "INSERT INTO proposition_ia (cabinet_id, dossier_id, piece_id, tentative, brouillon_id, \
                                      tiers_id, niveau, raisons, alertes, origine_imputation, \
                                      ecriture_type, fournisseur, modele, prompt_nom, \
-                                     prompt_version, cree_le) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+                                     prompt_version, cree_le, facture_origine_piece_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
         cabinet.uuid(),
         dossier.uuid(),
         p.piece,
@@ -456,8 +458,51 @@ pub async fn inserer_proposition(
         p.modele.as_ref().map(|m| m.prompt_nom.as_str()),
         version,
         p.instant,
+        p.facture_origine,
     )
     .execute(tx.connexion())
     .await?;
     Ok(())
+}
+
+/// Factures **déjà traitées** d'un tiers pour l'opération d'un avoir : pièce et numéro lu, la plus
+/// récente tentative de chaque pièce, hors la pièce de l'avoir (le type est celui de la facture,
+/// `facture_achat` ou `facture_vente`). Sert à **proposer** le lien d'origine (décision D4), jamais
+/// à l'imposer. Au plus `limite` pièces, les plus récentes d'abord.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn factures_du_tiers(
+    tx: &mut TransactionTenant,
+    tiers: Uuid,
+    type_facture: &str,
+    hors_piece: Uuid,
+    limite: i64,
+) -> Result<Vec<(Uuid, Option<String>)>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let lignes = sqlx::query!(
+        r#"SELECT piece_id AS "piece_id!", numero FROM (
+               SELECT DISTINCT ON (p.piece_id) p.piece_id, e.donnees ->> 'numero' AS numero,
+                      p.cree_le
+               FROM proposition_ia p
+               JOIN extraction e
+                 ON e.cabinet_id = p.cabinet_id AND e.dossier_id = p.dossier_id
+                AND e.piece_id = p.piece_id AND e.tentative = p.tentative
+                AND e.etape = p.etape
+               WHERE p.cabinet_id = $1 AND p.dossier_id = $2 AND p.tiers_id = $3
+                 AND e.type_document = $4 AND p.piece_id <> $5
+               ORDER BY p.piece_id, p.tentative DESC
+           ) t
+           ORDER BY cree_le DESC
+           LIMIT $6"#,
+        cabinet.uuid(),
+        dossier.uuid(),
+        tiers,
+        type_facture,
+        hors_piece,
+        limite,
+    )
+    .fetch_all(tx.connexion())
+    .await?;
+    Ok(lignes.into_iter().map(|l| (l.piece_id, l.numero)).collect())
 }
