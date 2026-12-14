@@ -12,10 +12,22 @@
 -- connexion (ADR 0042 point 5), donc une autre session. Vie bornée par `expire_le` : passé ce
 -- délai (réglage d'instance), la clé est refusée, jamais réutilisée pour une autre pièce.
 -- Ajout seul : ni UPDATE ni DELETE.
+--
+-- Liens figés par la base (et non par le seul code) : le déposant est un **client** (clé étrangère
+-- composite vers l'appartenance, rôle `client` fixé, `0660`) ; la pièce est **de source `portail`
+-- et déposée par ce même client** (clé étrangère composite vers `piece`, qui porte aussi la
+-- source et le déposant). Un client ne peut donc ni inscrire au registre la pièce du cabinet ou
+-- d'un autre client, ni se faire passer pour un autre : l'isolation entre deux clients d'un même
+-- dossier ne repose pas que sur le filtre des requêtes.
+ALTER TABLE piece ADD CONSTRAINT piece_source_deposant_unique
+    UNIQUE (cabinet_id, dossier_id, id, source, deposee_par);
+
 CREATE TABLE depot_portail (
     cabinet_id uuid NOT NULL,
     dossier_id uuid NOT NULL,
     utilisateur_id uuid NOT NULL,
+    role text NOT NULL DEFAULT 'client' CHECK (role = 'client'),
+    source text NOT NULL DEFAULT 'portail' CHECK (source = 'portail'),
     cle uuid NOT NULL,
     piece_id uuid NOT NULL,
     empreinte bytea NOT NULL CHECK (octet_length(empreinte) = 32),
@@ -31,8 +43,10 @@ CREATE TABLE depot_portail (
     PRIMARY KEY (cabinet_id, dossier_id, utilisateur_id, cle),
     UNIQUE (cabinet_id, dossier_id, piece_id),
     FOREIGN KEY (cabinet_id, dossier_id) REFERENCES dossier (cabinet_id, id),
-    FOREIGN KEY (cabinet_id, dossier_id, piece_id) REFERENCES piece (cabinet_id, dossier_id, id),
-    FOREIGN KEY (cabinet_id, utilisateur_id) REFERENCES appartenance (cabinet_id, utilisateur_id),
+    FOREIGN KEY (cabinet_id, dossier_id, piece_id, source, utilisateur_id)
+        REFERENCES piece (cabinet_id, dossier_id, id, source, deposee_par),
+    FOREIGN KEY (cabinet_id, utilisateur_id, role)
+        REFERENCES appartenance (cabinet_id, utilisateur_id, role),
     CHECK (expire_le > deposee_le)
 );
 CREATE INDEX depot_portail_liste ON depot_portail (cabinet_id, dossier_id, deposee_le DESC, piece_id DESC);
@@ -93,6 +107,39 @@ CREATE POLICY suivi_piece_portail_tenant ON suivi_piece_portail
 -- Le cabinet écrit la décision (écart, validation) ; ajout seul (`catalogue/portail.toml`).
 GRANT SELECT, INSERT ON suivi_piece_portail TO sigma_application;
 
+-- Le statut dit toujours le vrai état de la pièce, quel que soit l'auteur de l'insertion (le rôle
+-- applicatif a `INSERT` : sans ce garde, le cabinet pourrait écrire `acceptee` sans écriture
+-- validée liée, ou `refusee` sur une pièce non écartée, et `ON CONFLICT DO NOTHING` du
+-- déclencheur d'acceptation garderait la ligne contradictoire). `acceptee` : la pièce est liée à
+-- une écriture validée et n'est pas écartée ; `refusee` : la pièce est écartée et n'est liée à
+-- aucune écriture validée (`0352` interdit déjà d'écarter une pièce liée).
+CREATE FUNCTION suivi_piece_portail_coherent() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    ecartee boolean;
+    liee boolean;
+BEGIN
+    SELECT p.ecartee_le IS NOT NULL INTO ecartee FROM public.piece p
+     WHERE p.cabinet_id = NEW.cabinet_id AND p.dossier_id = NEW.dossier_id
+       AND p.id = NEW.piece_id AND p.source = 'portail';
+    liee := EXISTS (SELECT 1 FROM public.ecriture_validee_piece l
+                     WHERE l.cabinet_id = NEW.cabinet_id AND l.dossier_id = NEW.dossier_id
+                       AND l.piece_id = NEW.piece_id);
+    IF ecartee IS NULL
+       OR (NEW.statut = 'acceptee' AND (ecartee OR NOT liee))
+       OR (NEW.statut = 'refusee' AND (NOT ecartee OR liee)) THEN
+        RAISE EXCEPTION 'le suivi ne dit pas l''état réel de la pièce' USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+REVOKE EXECUTE ON FUNCTION suivi_piece_portail_coherent() FROM PUBLIC;
+CREATE TRIGGER suivi_piece_portail_coherent
+    BEFORE INSERT ON suivi_piece_portail
+    FOR EACH ROW EXECUTE FUNCTION suivi_piece_portail_coherent();
+
 -- « Acceptée » = liée à une écriture **validée** : le lien est copié à la validation
 -- (`ecriture_validee_piece`, `0351`) et ne s'écarte plus (`0352`). Un déclencheur ordinaire écrit
 -- la décision dans la transaction de la validation, sous les droits de l'appelant : pas de tâche
@@ -106,7 +153,8 @@ AS $$
 BEGIN
     IF EXISTS (SELECT 1 FROM public.piece p
                 WHERE p.cabinet_id = NEW.cabinet_id AND p.dossier_id = NEW.dossier_id
-                  AND p.id = NEW.piece_id AND p.source = 'portail') THEN
+                  AND p.id = NEW.piece_id AND p.source = 'portail'
+                  AND p.ecartee_le IS NULL) THEN
         INSERT INTO public.suivi_piece_portail (cabinet_id, dossier_id, piece_id, statut, cree_le)
         VALUES (NEW.cabinet_id, NEW.dossier_id, NEW.piece_id, 'acceptee', now())
         ON CONFLICT DO NOTHING;

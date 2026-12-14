@@ -28,7 +28,7 @@ GRANT SELECT ON suivi_piece_portail TO sigma_portail;
 
 -- Dépôt : la pièce (INSERT seul, source `portail` imposée par `0663`), sa réception (première
 -- ligne `recue`, SELECT parce que le déclencheur de transition de `0607` relit la dernière
--- ligne) et la tâche d'analyse (INSERT seul).
+-- ligne de la pièce : états et codes du dossier du contexte, jamais un contenu) et la tâche d'analyse (INSERT seul).
 GRANT INSERT ON piece TO sigma_portail;
 GRANT SELECT, INSERT ON traitement_piece TO sigma_portail;
 GRANT INSERT ON tache TO sigma_portail;
