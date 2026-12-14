@@ -322,6 +322,15 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                 }
                 for tache in prises {
                     bilan.prises += 1;
+                    // Une tâche reprise après `tentatives_max` prises sans jamais se terminer
+                    // (arrêts répétés avant ou pendant l'étape) est abandonnée sans être
+                    // rejouée : la reprise sur bail expiré est ainsi bornée, sans nouveau coût.
+                    if tache.tentatives >= i.reglages.tentatives_max {
+                        if self.abandonner(&tache, nature).await {
+                            bilan.abandonnees += 1;
+                        }
+                        continue;
+                    }
                     match self.traiter(nature, &tache).await {
                         Ok(Fin::Avancee) => bilan.avancees += 1,
                         Ok(Fin::Manuelle) => bilan.manuelles += 1,
@@ -399,9 +408,12 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             epuisee,
             "étape d'une pièce en erreur"
         );
-        if !epuisee {
-            return false;
-        }
+        epuisee && self.abandonner(tache, nature).await
+    }
+
+    /// Abandonne une étape épuisée : range la pièce puis termine la tâche (`abandon`).
+    async fn abandonner(&self, tache: &AnalysePrise, nature: NatureEtape) -> bool {
+        let i = &self.0;
         // Ordre : la pièce d'abord, la tâche ensuite. Les deux écritures passent par deux pools
         // (rôle `sigma_ia` / rôle d'application) et ne peuvent partager une transaction ; dans cet
         // ordre, aucune panne intermédiaire ne laisse une pièce sans tâche : si le rangement échoue,
@@ -432,25 +444,62 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
     }
 
     /// Range en `manuelle` (`indisponible`) la pièce d'une étape abandonnée, si elle en est encore
-    /// à l'état qui précède cette étape.
+    /// à l'état qui précède cette étape **ou** à celui qu'elle vient d'écrire.
+    ///
+    /// Second cas : l'étape a écrit son état, mais la planification de la suivante (autre
+    /// transaction) a échoué jusqu'au plafond. On retente alors la planification ; si elle échoue
+    /// encore, la pièce est rangée en `manuelle` depuis l'état « déjà fait » : sans cela elle
+    /// resterait en `classee` ou `extraite` sans tâche (le retraitement exige `manuelle`).
     async fn ranger_apres_abandon(
         &self,
         tache: &AnalysePrise,
         nature: NatureEtape,
     ) -> Result<(), ErreurBase> {
         let i = &self.0;
-        let attendu = match nature {
-            NatureEtape::Classification => EtatTraitement::Analysee,
-            NatureEtape::Extraction => EtatTraitement::Classee,
-            NatureEtape::Proposition => EtatTraitement::Extraite,
+        let (avant, apres, suite) = match nature {
+            NatureEtape::Classification => (
+                EtatTraitement::Analysee,
+                Some(EtatTraitement::Classee),
+                Some(NatureEtape::Extraction),
+            ),
+            NatureEtape::Extraction => (
+                EtatTraitement::Classee,
+                Some(EtatTraitement::Extraite),
+                Some(NatureEtape::Proposition),
+            ),
+            NatureEtape::Proposition => (EtatTraitement::Extraite, None, None),
         };
         let mut tx = ouvrir_transaction(&i.pool_ia, Self::contexte(tache, i.agent)).await?;
         let courant = etat_courant(&mut tx, tache.piece).await;
         tx.annuler().await?;
-        let Some(courant) = courant?.filter(|c| c.etat == attendu) else {
+        let Some(courant) = courant? else {
             return Ok(());
         };
-        let ecriture = Ecriture::manuelle(attendu, courant.tentative, nature.nom(), "indisponible");
+        if Some(courant.etat) == apres {
+            if let Some(suite) = suite {
+                let ctx = ContexteTenant::systeme(
+                    IdCabinet::depuis_uuid(tache.cabinet),
+                    IdDossier::depuis_uuid(tache.dossier),
+                );
+                let planifiee = async {
+                    let mut tx = ouvrir_transaction(&i.pool, ctx).await?;
+                    planifier_etape(&mut tx, suite, tache.piece).await?;
+                    tx.confirmer().await
+                }
+                .await;
+                if planifiee.is_ok() {
+                    return Ok(());
+                }
+            }
+        } else if courant.etat != avant {
+            return Ok(());
+        }
+        let ecriture = Ecriture::manuelle(
+            courant.etat,
+            courant.tentative,
+            nature.nom(),
+            "indisponible",
+        );
         self.enregistrer(tache, &ecriture).await.map(|_| ())
     }
 

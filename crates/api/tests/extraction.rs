@@ -1244,6 +1244,85 @@ async fn une_etape_epuisee_range_la_piece_en_manuelle_puis_termine_la_tache() {
 }
 
 #[tokio::test]
+async fn une_planification_qui_echoue_au_plafond_range_la_piece_deja_classee() {
+    // L'état `classee` est écrit et confirmé, mais la planification de l'extraction (autre
+    // transaction) échoue jusqu'à la dernière tentative : la pièce ne reste pas en `classee` sans
+    // tâche, elle est rangée en `manuelle` (`indisponible`) depuis l'état « déjà fait ».
+    let b = banc("SN", &["SN"], true, vec![reponse(CLASSIFICATION)]).await;
+    b.analysee(&Banc::png(), false).await;
+    let nom = format!("echec_plan_{}", b.piece.simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {nom}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'echec injecte'; END $$"
+    )))
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER {nom} BEFORE INSERT ON tache FOR EACH ROW \
+         WHEN (NEW.nature = 'extraction' AND NEW.objet = '{}') EXECUTE FUNCTION {nom}()",
+        b.piece
+    )))
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    let epuisant = assembler(&b.env, &b.config, &b.fictif, &b.derives, false, 1).await;
+    let bilan = epuisant.passer().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {nom} ON tache")))
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP FUNCTION {nom}()")))
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    assert_eq!((bilan.prises, bilan.erreurs, bilan.abandonnees), (1, 1, 1));
+    assert_eq!(
+        b.etats().await[2..].to_vec(),
+        vec![
+            etat("classee", None),
+            etat("manuelle", Some("indisponible")),
+        ]
+    );
+    assert_eq!(
+        tache_de(&b, "classification").await,
+        ("terminee".to_owned(), Some("abandon".to_owned()))
+    );
+    let suivantes: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tache WHERE nature = 'extraction' AND objet = $1")
+            .bind(b.piece)
+            .fetch_one(&b.env.admin)
+            .await
+            .unwrap();
+    assert_eq!(suivantes, 0);
+}
+
+#[tokio::test]
+async fn une_tache_reprise_trop_souvent_sans_aboutir_est_abandonnee_sans_appel() {
+    // Arrêts répétés avant l'appel : chaque prise incrémente les tentatives sans jamais se
+    // terminer. Au-delà de `tentatives_max` (3 ici), la tâche n'est plus rejouée : la pièce est
+    // rangée en `manuelle`, la tâche abandonnée, aucun appel du modèle.
+    let b = banc("SN", &["SN"], true, vec![reponse(CLASSIFICATION)]).await;
+    b.analysee(&Banc::png(), false).await;
+    sqlx::query("UPDATE tache SET tentatives = 3 WHERE objet = $1 AND nature = 'classification'")
+        .bind(b.piece)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    let bilan = b.pipeline.passer().await.unwrap();
+    assert_eq!((bilan.prises, bilan.abandonnees), (1, 1));
+    assert_eq!(b.fictif.nombre_appels(), 0);
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("indisponible"))
+    );
+    assert_eq!(
+        tache_de(&b, "classification").await,
+        ("terminee".to_owned(), Some("abandon".to_owned()))
+    );
+}
+
+#[tokio::test]
 async fn un_arret_entre_le_rangement_et_la_cloture_laisse_une_tache_sans_objet() {
     // Arrêt après le rangement en `manuelle` mais avant la clôture : la tâche revient (bail
     // expiré), trouve la pièce rangée, ne rappelle pas le modèle et se clôt sans objet.
