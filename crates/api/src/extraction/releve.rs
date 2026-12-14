@@ -19,7 +19,7 @@
 //! Rien n'est écrit dans le journal : le résultat va dans `releve_extrait*` (donnée dérivée) et
 //! l'import dans le compte de trésorerie est un acte humain par la voie de L3 (règle absolue 6).
 
-use compta_core::controles_piece::{CodeControle, Issue, ResultatControle};
+use compta_core::controles_piece::{Issue, controler_releve};
 use ia::schema::{Mouvement, Releve, Sens};
 use ia::valeurs::{AvecDecimal, DateIso};
 use rust_decimal::Decimal;
@@ -72,27 +72,46 @@ fn ligne(m: &Mouvement) -> NouvelleLigneReleve {
     }
 }
 
-/// Écart du solde : solde final lu moins (solde initial lu + mouvements lus), en décimal exact.
-/// `None` si un solde ou un montant manque (le contrôle n'est alors pas applicable) ou si l'écart
-/// est nul.
-fn ecart(
+/// Contrôle du solde d'un relevé, **recalculé par le code** (jamais repris d'une valeur déclarée) :
+/// solde initial + somme des mouvements signés = solde final, en `Decimal`, par
+/// `compta_core::controles_piece::controler_releve`. Rend le code stocké (`reussi`, `echec`,
+/// `non_applicable`) et l'écart (solde final lu moins solde initial lu moins mouvements lus) en cas
+/// d'échec. `non_applicable` si un solde ou un montant manque (ADR 0034 point 7), ou si l'écart ne
+/// se calcule pas (dépassement de capacité : aucun écart faux n'est inscrit). Sert la lecture
+/// (étape `proposition`) comme la revue (corrections).
+#[must_use]
+pub fn controler_solde(
     initial: Option<Decimal>,
     final_: Option<Decimal>,
-    montants: impl Iterator<Item = Option<Decimal>>,
-) -> Option<Decimal> {
-    let somme = montants.sum::<Option<Decimal>>()?;
-    let ecart = final_? - (initial? + somme);
-    (!ecart.is_zero()).then_some(ecart)
+    montants: &[Option<Decimal>],
+) -> (&'static str, Option<Decimal>) {
+    let (Some(initial), Some(final_)) = (initial, final_) else {
+        return ("non_applicable", None);
+    };
+    let Some(mouvements) = montants.iter().copied().collect::<Option<Vec<Decimal>>>() else {
+        return ("non_applicable", None);
+    };
+    match controler_releve(initial, &mouvements, final_).issue {
+        Issue::Reussi => ("reussi", None),
+        Issue::NonApplicable => ("non_applicable", None),
+        Issue::Echec => {
+            let attendu = mouvements
+                .iter()
+                .try_fold(initial, |somme, m| somme.checked_add(*m));
+            match attendu.and_then(|a| final_.checked_sub(a)) {
+                Some(ecart) if !ecart.is_zero() => ("echec", Some(ecart)),
+                _ => ("non_applicable", None),
+            }
+        }
+    }
 }
 
-/// Relevé à proposer à la revue, tiré de l'extraction **revalidée**. `controles` : résultats de
-/// `extraction::controles::controler` pour cette même extraction.
+/// Relevé à proposer à la revue, tiré de l'extraction **revalidée**.
 ///
 /// # Errors
 /// [`RefusReleve`] : pas de mouvement ou type inattendu.
 pub fn construire(
     r: &Releve,
-    controles: &[ResultatControle],
     piece: Uuid,
     tentative: i32,
     instant: OffsetDateTime,
@@ -105,21 +124,11 @@ pub fn construire(
     if r.mouvements.is_empty() {
         return Err(RefusReleve::SansMouvement);
     }
-    let solde = controles
-        .iter()
-        .find(|c| c.controle == CodeControle::Releve)
-        .map_or(Issue::NonApplicable, |c| c.issue);
     let lignes: Vec<NouvelleLigneReleve> = r.mouvements.iter().map(ligne).collect();
     let initial = r.solde_initial.valeur().map(AvecDecimal::decimal);
     let final_ = r.solde_final.valeur().map(AvecDecimal::decimal);
-    let (controle_solde, ecart_solde) = match solde {
-        Issue::Reussi => ("reussi", None),
-        Issue::NonApplicable => ("non_applicable", None),
-        Issue::Echec => (
-            "echec",
-            ecart(initial, final_, lignes.iter().map(|l| l.montant)),
-        ),
-    };
+    let montants: Vec<Option<Decimal>> = lignes.iter().map(|l| l.montant).collect();
+    let (controle_solde, ecart_solde) = controler_solde(initial, final_, &montants);
     Ok(NouveauReleveExtrait {
         piece,
         tentative,
@@ -154,13 +163,6 @@ mod tests {
         Decimal::from_str(t).unwrap()
     }
 
-    fn reussi() -> Vec<ResultatControle> {
-        vec![ResultatControle {
-            controle: CodeControle::Releve,
-            issue: Issue::Reussi,
-        }]
-    }
-
     fn instant() -> OffsetDateTime {
         OffsetDateTime::UNIX_EPOCH
     }
@@ -172,7 +174,7 @@ mod tests {
             {"date":"2026-12-01","libelle":"A","montant":"100","sens":"credit"},
             {"date":"2026-12-02","libelle":"B","montant":"29.50","sens":"debit","solde":"1070.50"}]"#,
         );
-        let x = construire(&r, &reussi(), Uuid::nil(), 1, instant()).unwrap();
+        let x = construire(&r, Uuid::nil(), 1, instant()).unwrap();
         assert_eq!(x.controle_solde, "reussi");
         assert_eq!(x.lignes[0].montant, Some(dec("100")));
         assert_eq!(x.lignes[1].montant, Some(dec("-29.50")));
@@ -190,7 +192,7 @@ mod tests {
             {"date":"2026-12-02","montant":"dix","sens":"debit"},
             {"date":"2026-12-03","montant":"5"}]"#,
         );
-        let x = construire(&r, &[], Uuid::nil(), 1, instant()).unwrap();
+        let x = construire(&r, Uuid::nil(), 1, instant()).unwrap();
         assert_eq!(x.controle_solde, "non_applicable");
         assert_eq!(x.lignes[0].alertes, vec!["date_manquante"]);
         assert_eq!(x.lignes[0].montant, Some(dec("10")));
@@ -207,22 +209,37 @@ mod tests {
             {"date":"2026-12-01","montant":"100","sens":"credit"},
             {"date":"2026-12-02","montant":"29.50","sens":"debit"}]"#,
         );
-        let echec = vec![ResultatControle {
-            controle: CodeControle::Releve,
-            issue: Issue::Echec,
-        }];
-        let x = construire(&r, &echec, Uuid::nil(), 1, instant()).unwrap();
+        let x = construire(&r, Uuid::nil(), 1, instant()).unwrap();
         assert_eq!(x.controle_solde, "echec");
         assert_eq!(x.ecart_solde, Some(dec("-0.25")));
         assert_eq!(x.lignes.len(), 2);
-        let ok = construire(&r, &reussi(), Uuid::nil(), 1, instant()).unwrap();
-        assert_eq!(ok.ecart_solde, None);
+        // Corrigé à 1070.50 : le contrôle réussit, sans écart.
+        let (c, e) = controler_solde(
+            Some(dec("1000")),
+            Some(dec("1070.50")),
+            &[Some(dec("100")), Some(dec("-29.50"))],
+        );
+        assert_eq!((c, e), ("reussi", None));
+        // Un montant ou un solde manquant : non applicable.
+        assert_eq!(
+            controler_solde(Some(dec("1")), None, &[Some(dec("1"))]),
+            ("non_applicable", None)
+        );
+        assert_eq!(
+            controler_solde(Some(dec("1")), Some(dec("2")), &[None]),
+            ("non_applicable", None)
+        );
+        // Dépassement de capacité : aucun écart faux, jamais de panique.
+        assert_eq!(
+            controler_solde(Some(Decimal::MAX), Some(dec("1")), &[Some(Decimal::MAX)]),
+            ("non_applicable", None)
+        );
     }
 
     #[test]
     fn un_releve_vide_est_refuse() {
         let vide = releve(r#""mouvements":[]"#);
-        let e = construire(&vide, &[], Uuid::nil(), 1, instant()).unwrap_err();
+        let e = construire(&vide, Uuid::nil(), 1, instant()).unwrap_err();
         assert_eq!(e, RefusReleve::SansMouvement);
         assert_eq!(e.code(), "donnees_incompletes");
     }
@@ -239,7 +256,7 @@ mod tests {
         let mut r = releve(r#""mouvements":[{"date":"2026-12-01","montant":"1","sens":"credit"}]"#);
         r.type_document = ia::TypeDocument::Recu;
         assert_eq!(
-            construire(&r, &[], Uuid::nil(), 1, instant()),
+            construire(&r, Uuid::nil(), 1, instant()),
             Err(RefusReleve::TypeInattendu)
         );
     }

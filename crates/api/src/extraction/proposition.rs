@@ -200,13 +200,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         if bloquant_en_echec(&controles) {
             return manuel("controle_bloquant");
         }
-        let nouveau = match construire_releve(
-            releve,
-            &controles,
-            tache.piece,
-            t,
-            self.0.horloge.maintenant(),
-        ) {
+        let nouveau = match construire_releve(releve, tache.piece, t, self.0.horloge.maintenant()) {
             Ok(n) => n,
             Err(refus) => return manuel(refus.code()),
         };
