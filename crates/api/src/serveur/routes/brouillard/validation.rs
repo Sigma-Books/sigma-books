@@ -857,7 +857,7 @@ pub(super) async fn valider(
     )?;
     base::inserer(tx, &inscription).await?;
     base::supprimer_brouillon(tx, id).await?;
-    base::mettre_a_jour_tete(tx, decision.rang, &decision.empreinte).await?;
+    base::mettre_a_jour_tete(tx, decision.rang, &decision.empreinte, instant).await?;
     base::mettre_a_jour_compteur(
         tx,
         journal_id,

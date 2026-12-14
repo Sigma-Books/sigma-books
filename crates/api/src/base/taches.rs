@@ -189,31 +189,45 @@ impl SujetNotification {
 /// Une tâche non terminée du même sujet existe déjà : rien n'est ajouté (`false`).
 ///
 /// Quotidien : échéance au début du jour suivant (UTC) ; verrouillage et clôture : tout de suite.
+/// Les échéances se calculent sur `maintenant`, l'horloge **de l'application** (injectable), la
+/// même que celle avec laquelle le travailleur prend les tâches échues
+/// ([`TransactionTravailleur::prendre_echues`]) : l'horloge de la base (`now()`) donnerait des
+/// échéances sur un autre axe du temps (un test à horloge figée voyait le jeton quotidien échu
+/// dès que l'horloge de l'application dépassait minuit UTC avant celle de la base).
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
 pub async fn planifier_horodatage(
     tx: &mut TransactionTenant,
     sujet: SujetHorodatage,
+    maintenant: OffsetDateTime,
 ) -> Result<bool, ErreurBase> {
     let dossier = tx
         .contexte()
         .id_dossier()
         .ok_or(ErreurBase::Donnee("tâche d'horodatage hors d'un dossier"))?;
     let cabinet = tx.contexte().id_cabinet();
-    let quotidien = sujet == SujetHorodatage::Quotidien;
+    let echeance = if sujet == SujetHorodatage::Quotidien {
+        maintenant
+            .to_offset(time::UtcOffset::UTC)
+            .date()
+            .next_day()
+            .ok_or(ErreurBase::Donnee("échéance quotidienne hors plage"))?
+            .midnight()
+            .assume_utc()
+    } else {
+        maintenant
+    };
     let n = sqlx::query!(
         "INSERT INTO tache (id, nature, sujet, cabinet_cible, dossier_cible, etat, cree_le, \
                             prochaine_tentative) \
-         VALUES ($1, 'horodatage', $2, $3, $4, 'en_attente', now(), \
-                 CASE WHEN $5 THEN ((now() AT TIME ZONE 'UTC')::date + 1)::timestamp \
-                                   AT TIME ZONE 'UTC' ELSE now() END) \
+         VALUES ($1, 'horodatage', $2, $3, $4, 'en_attente', now(), $5) \
          ON CONFLICT DO NOTHING",
         Uuid::new_v4(),
         sujet.nom(),
         cabinet.uuid(),
         dossier.uuid(),
-        quotidien,
+        echeance,
     )
     .execute(tx.connexion())
     .await?

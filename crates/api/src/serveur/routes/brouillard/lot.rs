@@ -398,7 +398,7 @@ pub(super) async fn valider_par_lot(
             avertissements: vues_avertissements(d.validation.avertissements()),
         });
     }
-    base::mettre_a_jour_tete(tx, courante.rang, &courante.empreinte).await?;
+    base::mettre_a_jour_tete(tx, courante.rang, &courante.empreinte, instant).await?;
     for ((journal, exercice), dernier) in compteurs {
         base::mettre_a_jour_compteur(tx, journal, exercice, dernier).await?;
     }

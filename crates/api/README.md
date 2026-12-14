@@ -150,7 +150,11 @@ de test.
 **Tests déterministes sous charge.** Un test ne compare jamais une durée mesurée à une tolérance et
 ne dépend jamais de l'instant du système pour un code TOTP :
 - tout test qui calcule un code TOTP prend `HorlogeTest::alignee_sur_un_pas()` (horloge figée au
-  milieu d'un pas de 30 s ; `avancer` par multiples de 30 s) : sinon il peut chevaucher deux pas ;
+  milieu d'un pas de 30 s, à un instant **fixe** de 2026 ; `avancer` par multiples de 30 s) : sinon
+  il peut chevaucher deux pas, et dépendre de l'heure du jour ;
+- les échéances des tâches d'horodatage (`planifier_horodatage`) se calculent sur l'horloge de
+  l'application injectée, jamais sur `now()` : un test à horloge figée ne dépend pas de l'heure
+  réelle (le jeton quotidien est dû à minuit UTC de l'horloge, pas de la base) ;
 - la durée plancher des échecs de connexion (`ReglagesFacteurs::attente_plancher`) s'injecte : les
   tests de structure enregistrent l'attente demandée (une par chemin d'échec, même durée) sans
   mesurer de temps, et le test en attente réelle n'affirme qu'une borne basse (jamais « au plus »).
