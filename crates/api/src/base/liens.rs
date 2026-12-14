@@ -434,10 +434,12 @@ impl TransactionLien {
                 // Courriel déjà pris (compte d'un autre cabinet, invisible sous RLS) : l'index
                 // unique le dit ; la transaction est abandonnée, le lien reste vivant.
                 let cree = sqlx::query!(
-                    "INSERT INTO utilisateur (id, courriel, nom) VALUES ($1, $2, $3)",
+                    "INSERT INTO utilisateur (id, courriel, nom, portail) VALUES ($1, $2, $3, $4)",
                     nouveau.uuid(),
                     i.courriel,
                     i.nom,
+                    // Compte de portail dès sa création, jamais modifié (`0660`).
+                    i.role == "client",
                 )
                 .execute(&mut *self.tx)
                 .await;
@@ -552,7 +554,7 @@ impl TransactionLien {
         self.consommer(&lien, instant).await?;
         self.poser_utilisateur(utilisateur).await?;
         let moi = sqlx::query!(
-            "SELECT courriel FROM utilisateur WHERE id = $1",
+            "SELECT courriel, portail FROM utilisateur WHERE id = $1",
             utilisateur.uuid()
         )
         .fetch_optional(&mut *self.tx)
@@ -568,6 +570,11 @@ impl TransactionLien {
         .await?
         .ok_or(ErreurLien::Invalide)?;
         if i.courriel.to_lowercase() != moi.courriel.to_lowercase() {
+            return Err(ErreurLien::Invalide);
+        }
+        // Un compte de portail ne rejoint pas le cabinet, un membre ne devient pas client : même
+        // issue qu'un lien inconnu (`0660`).
+        if moi.portail != (i.role == "client") {
             return Err(ErreurLien::Invalide);
         }
         let n = sqlx::query!(

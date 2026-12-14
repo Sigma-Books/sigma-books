@@ -125,6 +125,9 @@ pub struct Reglages {
     /// Rapprochement bancaire (L3-23, ADR 0034 point 9) : bornes des requêtes et critères des
     /// suggestions (spec §9.4), réglables par l'instance.
     pub rapprochement: routes::rapprochement::ReglagesRapprochement,
+    /// Portail client (L4 PR 13a, ADR 0042) : taille, vie des clés d'idempotence, débits des
+    /// dépôts.
+    pub portail: routes::portail::ReglagesPortail,
 }
 
 impl Reglages {
@@ -156,6 +159,7 @@ impl Reglages {
             releves: routes::releves::ReglagesReleves::default(),
             lettrage: routes::lettrage::ReglagesLettrage::default(),
             rapprochement: routes::rapprochement::ReglagesRapprochement::default(),
+            portail: routes::portail::ReglagesPortail::default(),
         }
     }
 }
@@ -184,6 +188,9 @@ pub struct Application {
     //
     // Voie pièces (PR 12) : stockage objet des pièces ([`Application::brancher_pieces`]).
     pieces: OnceLock<Pieces>,
+    /// Voie portail (L4 PR 13a) : pool du rôle `sigma_portail`, distinct ([`Application::brancher_portail`]).
+    /// Sans lui, les routes du portail répondent 404.
+    pool_portail: OnceLock<PgPool>,
     /// Paramètres fiscaux par pays (ADR 0030) : le registre officiel, chargé et validé à la
     /// construction. Une erreur n'est pas avalée : elle est conservée
     /// ([`Application::erreur_registre_fiscal`]) et chaque requête qui en a besoin répond 500 ;
@@ -256,6 +263,7 @@ impl Application {
             facteurs: facteurs::EtatFacteurs::new(&reglages.facteurs, &reglages.origine),
             reglages,
             pieces: OnceLock::new(),
+            pool_portail: OnceLock::new(),
             fiscal_officiel: fiscal::Registre::officiel(),
             #[cfg(any(test, feature = "tests-postgres"))]
             fiscal_remplace: OnceLock::new(),
@@ -306,6 +314,21 @@ impl Application {
         self.pieces.get()
     }
 
+    /// Branche le pool du rôle `sigma_portail` (ADR 0042), une seule fois, avant de servir. Le
+    /// rôle doit avoir été contrôlé à l'ouverture ([`crate::base::portail::ouvrir_pool_portail`]).
+    ///
+    /// # Errors
+    /// Le pool rendu s'il était déjà branché.
+    pub fn brancher_portail(&self, pool: PgPool) -> Result<(), PgPool> {
+        self.pool_portail.set(pool)
+    }
+
+    /// Le pool du portail, s'il est branché.
+    #[must_use]
+    pub fn pool_portail(&self) -> Option<&PgPool> {
+        self.pool_portail.get()
+    }
+
     /// Taille maximale du corps et délai de traitement de la route : ceux des [`Reglages`],
     /// sauf exigence propre de la route.
     #[must_use]
@@ -319,6 +342,12 @@ impl Application {
             // Lot L3, PR 12a : le dépôt d'un relevé (5 Mio, ADR 0034 point 4).
             routes::CasUsage::Releves(cas) => {
                 routes::releves::limites(cas, &self.reglages.releves).unwrap_or(defaut)
+            }
+            // Lot L4, PR 13a : le dépôt du client (taille propre du portail, au plus celle des
+            // pièces).
+            routes::CasUsage::Portail(cas) => {
+                routes::portail::limites(cas, self.pieces(), &self.reglages.portail)
+                    .unwrap_or(defaut)
             }
             _ => defaut,
         }

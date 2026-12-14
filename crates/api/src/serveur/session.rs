@@ -271,11 +271,11 @@ pub async fn ouvrir_session_dans(
 ) -> Result<SessionOuverte, ErreurOuverture> {
     let jeton = JetonSession::tirer()?;
     let id = IdSession::nouveau();
-    session::creer(tx, id, nouvelle, &jeton.empreinte(), durees).await?;
+    let portail = session::creer(tx, id, nouvelle, &jeton.empreinte(), durees).await?;
     Ok(SessionOuverte {
         id,
         jeton,
-        fin_absolue: nouvelle.instant + durees.duree_max_de(nouvelle.nature),
+        fin_absolue: nouvelle.instant + durees.duree_max_de(nouvelle.nature, portail),
     })
 }
 
@@ -385,6 +385,28 @@ pub fn configurer(
                 "SIGMA_CONSERVATION_SESSIONS_JOURS",
             ))?;
         durees.conservation = Duration::days(jours);
+    }
+    // Session d'un client du portail (ADR 0042 point 1) : plus courte que celle du cabinet,
+    // jamais plus longue (`DureesSession::raccourcies`, appliquée à la construction).
+    for (nom, cible) in [
+        (
+            "SIGMA_PORTAIL_SESSION_INACTIVITE_SECONDES",
+            &mut durees.inactivite_portail,
+        ),
+        (
+            "SIGMA_PORTAIL_SESSION_DUREE_MAX_SECONDES",
+            &mut durees.duree_max_portail,
+        ),
+    ] {
+        if let Some(secondes) = env.facultative(nom) {
+            let secondes: i64 = secondes
+                .trim()
+                .parse()
+                .ok()
+                .filter(|s| (60..=86_400).contains(s))
+                .ok_or(ErreurConfiguration::Invalide(nom))?;
+            *cible = Duration::seconds(secondes);
+        }
     }
     Ok(())
 }

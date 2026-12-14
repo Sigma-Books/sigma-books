@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, utilisateur_id, nature, methode, cree_le, derniere_activite,\n               derniere_verification, revoquee_le, appareil, host(adresse) AS adresse\n        FROM session WHERE utilisateur_id = $1\n        ORDER BY cree_le DESC, id\n        ",
+  "query": "\n        SELECT id, utilisateur_id, nature, methode, cree_le, derniere_activite,\n               derniere_verification, revoquee_le, appareil, host(adresse) AS adresse, portail\n        FROM session WHERE jeton_hache = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -107,11 +107,22 @@
         "name": "adresse",
         "type_info": "Text",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "portail",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "session",
+            "name": "portail"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Bytea"
       ]
     },
     "nullable": [
@@ -124,8 +135,9 @@
       false,
       true,
       true,
-      null
+      null,
+      false
     ]
   },
-  "hash": "5b9c2daaa5c83aa8592bb9b815a8336c0b475c200c8d873bd5291498138c0929"
+  "hash": "12034626d0cac6e874357fe7c7455750a9a39d43f28de521af9a824d7ffccece"
 }

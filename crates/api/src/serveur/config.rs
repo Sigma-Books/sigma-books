@@ -126,6 +126,10 @@ pub struct Configuration {
     /// Pipeline d'extraction (PR 8) : URL du rôle `sigma_ia`, bornes de la sortie du modèle ;
     /// `None` tant que l'IA est inactive ou que `SIGMA_URL_BASE_IA` manque.
     pub extraction: Option<crate::extraction::config::ConfigurationExtraction>,
+    // Voie L4, portail client (PR 13a).
+    /// URL du rôle `sigma_portail` (`SIGMA_URL_BASE_PORTAIL`) ; `None` : portail inactif, ses
+    /// routes répondent 404.
+    pub url_portail: Option<super::routes::portail::UrlBasePortail>,
 }
 
 impl Configuration {
@@ -178,6 +182,8 @@ impl Configuration {
         let ia = crate::ia::config::configurer(&env)?;
         // Voie L4, pipeline d'extraction (PR 8) : bornes de la sortie du modèle, jamais de défaut.
         let extraction = crate::extraction::config::configurer(&env, ia.as_ref())?;
+        // Voie L4, portail client (PR 13a) : limites des dépôts et URL du rôle `sigma_portail`.
+        let url_portail = super::routes::portail::configurer(&env, &mut reglages.portail)?;
         let mut lettrage_evenements =
             crate::serveur::routes::lettrage::evenements::configurer(&env)?;
         lettrage_evenements.calcul = reglages.lettrage;
@@ -193,6 +199,7 @@ impl Configuration {
             analyse,
             ia,
             extraction,
+            url_portail,
         })
     }
 }

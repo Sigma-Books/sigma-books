@@ -333,6 +333,23 @@ async fn demarrer() -> Result<(), String> {
     if application.brancher_pieces(pieces).is_err() {
         return Err("pièces : service déjà branché".to_owned());
     }
+    // Portail client (L4 PR 13a, ADR 0042) : pool du rôle `sigma_portail`, distinct, contrôlé à
+    // l'ouverture. Configuré mais refusé : le serveur ne démarre pas (échec fermé). Non
+    // configuré : portail inactif.
+    if let Some(url) = &config.url_portail {
+        let pool_portail =
+            api::base::portail::ouvrir_pool_portail(url.as_str(), ReglagesPool::default())
+                .await
+                .map_err(|e| format!("base de données (portail) : {e}"))?;
+        if application.brancher_portail(pool_portail).is_err() {
+            return Err("portail : pool déjà branché".to_owned());
+        }
+    } else {
+        tracing::warn!(
+            target: journal::CIBLE,
+            "portail client désactivé (SIGMA_URL_BASE_PORTAIL absente)"
+        );
+    }
     let routeur = routeur(&application);
     let ecouteur = TcpListener::bind(config.adresse_ecoute)
         .await

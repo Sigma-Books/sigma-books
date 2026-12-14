@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO suivi_piece_portail (cabinet_id, dossier_id, piece_id, statut, motif_code, motif_texte, cree_le) VALUES ($1, $2, $3, 'refusee', $4, $5, $6)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f3cb87cff0233e8720c82b1d604b3628ec8120c2304dd0d751e4c0cbeeb1e266"
+}

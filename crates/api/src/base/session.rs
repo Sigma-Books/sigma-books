@@ -128,6 +128,13 @@ pub struct DureesSession {
     /// Durée maximale d'une session restreinte ou d'enrôlement (15 minutes, choix technique :
     /// elle ne sert qu'à enrôler une passkey).
     pub duree_max_enrolement: Duration,
+    /// Inactivité maximale d'une session de **portail** (client, ADR 0042 point 1) : 15 minutes,
+    /// choix Sigma (Tryton garde 30 jours par défaut, `modules/web_user/user.py:373-440`, écarté).
+    /// Jamais supérieure à [`DureesSession::inactivite`].
+    pub inactivite_portail: Duration,
+    /// Durée maximale d'une session de portail : 4 heures, jamais supérieure à
+    /// [`DureesSession::duree_max`].
+    pub duree_max_portail: Duration,
     /// Intervalle minimal entre deux écritures de `derniere_activite` (60 secondes) : une
     /// requête sur deux ne réécrit pas la ligne.
     pub pas_activite: Duration,
@@ -142,6 +149,8 @@ impl Default for DureesSession {
             inactivite: Duration::minutes(30),
             duree_max: Duration::hours(12),
             duree_max_enrolement: Duration::minutes(15),
+            inactivite_portail: Duration::minutes(15),
+            duree_max_portail: Duration::hours(4),
             pas_activite: Duration::seconds(60),
             conservation: Duration::days(30),
         }
@@ -154,10 +163,16 @@ impl DureesSession {
     #[must_use]
     pub fn raccourcies(self) -> Self {
         let adr = Self::default();
+        let inactivite = self.inactivite.min(adr.inactivite);
+        let duree_max = self.duree_max.min(adr.duree_max);
         Self {
-            inactivite: self.inactivite.min(adr.inactivite),
-            duree_max: self.duree_max.min(adr.duree_max),
+            inactivite,
+            duree_max,
             duree_max_enrolement: self.duree_max_enrolement.min(adr.duree_max_enrolement),
+            // Le portail est plus court que le cabinet, jamais plus long (même une fois le
+            // cabinet raccourci).
+            inactivite_portail: self.inactivite_portail.min(inactivite),
+            duree_max_portail: self.duree_max_portail.min(duree_max),
             pas_activite: self.pas_activite.min(adr.pas_activite),
             conservation: self.conservation,
         }
@@ -165,10 +180,26 @@ impl DureesSession {
 
     /// Durée maximale d'une session de cette nature.
     #[must_use]
-    pub fn duree_max_de(&self, nature: NatureSession) -> Duration {
+    pub fn duree_max_de(&self, nature: NatureSession, portail: bool) -> Duration {
         match nature {
+            NatureSession::Complete if portail => self.duree_max_portail,
             NatureSession::Complete => self.duree_max,
+            // Une session d'enrôlement est courte pour tous (15 minutes) ; celle d'un compte de
+            // portail ne dépasse pas non plus la durée de portail.
+            NatureSession::Restreinte | NatureSession::Enrolement if portail => {
+                self.duree_max_enrolement.min(self.duree_max_portail)
+            }
             NatureSession::Restreinte | NatureSession::Enrolement => self.duree_max_enrolement,
+        }
+    }
+
+    /// Inactivité maximale d'une session, selon qu'elle est celle d'un compte de portail.
+    #[must_use]
+    pub fn inactivite_de(&self, portail: bool) -> Duration {
+        if portail {
+            self.inactivite_portail
+        } else {
+            self.inactivite
         }
     }
 }
@@ -219,19 +250,22 @@ pub struct Session {
     pub appareil: Option<String>,
     /// Adresse du client à l'ouverture.
     pub adresse: Option<String>,
+    /// Session d'un compte de portail (client) : durées plus courtes. Posée par la base à
+    /// l'ouverture d'après le compte (`0660`).
+    pub portail: bool,
 }
 
 impl Session {
     /// Fin absolue : ouverture plus la durée maximale de sa nature.
     #[must_use]
     pub fn fin_absolue(&self, durees: &DureesSession) -> OffsetDateTime {
-        self.cree_le + durees.duree_max_de(self.nature)
+        self.cree_le + durees.duree_max_de(self.nature, self.portail)
     }
 
     /// Fin par inactivité : dernière activité plus l'inactivité maximale.
     #[must_use]
     pub fn fin_inactivite(&self, durees: &DureesSession) -> OffsetDateTime {
-        self.derniere_activite + durees.inactivite
+        self.derniere_activite + durees.inactivite_de(self.portail)
     }
 
     /// Échéance : la plus proche des deux fins.
@@ -287,6 +321,7 @@ macro_rules! session_lue {
             revoquee_le: l.revoquee_le,
             appareil: l.appareil,
             adresse: l.adresse,
+            portail: l.portail,
         })
     }};
 }
@@ -306,7 +341,7 @@ pub async fn lire_par_empreinte(
     let ligne = sqlx::query!(
         r#"
         SELECT id, utilisateur_id, nature, methode, cree_le, derniere_activite,
-               derniere_verification, revoquee_le, appareil, host(adresse) AS adresse
+               derniere_verification, revoquee_le, appareil, host(adresse) AS adresse, portail
         FROM session WHERE jeton_hache = $1
         "#,
         empreinte.octets(),
@@ -349,7 +384,7 @@ pub async fn creer(
     nouvelle: &NouvelleSession,
     empreinte: &EmpreinteJeton,
     durees: &DureesSession,
-) -> Result<(), ErreurBase> {
+) -> Result<bool, ErreurBase> {
     let utilisateur = tx.utilisateur();
     if nouvelle.utilisateur != utilisateur {
         return Err(ErreurBase::Donnee("titulaire de la session"));
@@ -359,10 +394,10 @@ pub async fn creer(
         .as_ref()
         .map(|a| a.chars().take(APPAREIL_MAX).collect::<String>());
     let adresse = nouvelle.adresse.map(|a| a.to_string());
-    sqlx::query!(
+    let portail = sqlx::query_scalar!(
         "INSERT INTO session (id, utilisateur_id, jeton_hache, nature, methode, cree_le, \
                               derniere_activite, derniere_verification, appareil, adresse) \
-         VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, ($8::text)::inet)",
+         VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, ($8::text)::inet) RETURNING portail",
         id.uuid(),
         utilisateur.uuid(),
         empreinte.octets(),
@@ -372,9 +407,10 @@ pub async fn creer(
         appareil,
         adresse,
     )
-    .execute(tx.connexion())
+    .fetch_one(tx.connexion())
     .await?;
-    purger(tx, nouvelle.instant, durees).await
+    purger(tx, nouvelle.instant, durees).await?;
+    Ok(portail)
 }
 
 /// Supprime les sessions de l'utilisateur du contexte closes depuis plus de
@@ -411,7 +447,7 @@ pub async fn lister(tx: &mut TransactionUtilisateur) -> Result<Vec<Session>, Err
     let lignes = sqlx::query!(
         r#"
         SELECT id, utilisateur_id, nature, methode, cree_le, derniere_activite,
-               derniere_verification, revoquee_le, appareil, host(adresse) AS adresse
+               derniere_verification, revoquee_le, appareil, host(adresse) AS adresse, portail
         FROM session WHERE utilisateur_id = $1
         ORDER BY cree_le DESC, id
         "#,
@@ -434,7 +470,7 @@ pub async fn lire(
     let ligne = sqlx::query!(
         r#"
         SELECT id, utilisateur_id, nature, methode, cree_le, derniere_activite,
-               derniere_verification, revoquee_le, appareil, host(adresse) AS adresse
+               derniere_verification, revoquee_le, appareil, host(adresse) AS adresse, portail
         FROM session WHERE id = $1 AND utilisateur_id = $2
         "#,
         id.uuid(),
@@ -593,6 +629,7 @@ mod tests {
             revoquee_le: None,
             appareil: None,
             adresse: None,
+            portail: false,
         }
     }
 
@@ -622,11 +659,29 @@ mod tests {
     }
 
     #[test]
+    fn la_session_d_un_client_est_plus_courte() {
+        let d = DureesSession::default();
+        let t0 = OffsetDateTime::UNIX_EPOCH;
+        let mut s = session(NatureSession::Complete);
+        s.portail = true;
+        assert!(s.est_valide(t0 + Duration::minutes(14), &d));
+        assert!(!s.est_valide(t0 + Duration::minutes(15), &d));
+        // Active, mais au-delà de 4 heures.
+        s.derniere_activite = t0 + Duration::hours(4) - Duration::minutes(1);
+        assert!(s.est_valide(t0 + Duration::hours(4) - Duration::seconds(1), &d));
+        assert!(!s.est_valide(t0 + Duration::hours(4), &d));
+        // Plus court que le cabinet, même par défaut.
+        assert!(d.inactivite_portail < d.inactivite && d.duree_max_portail < d.duree_max);
+    }
+
+    #[test]
     fn la_configuration_ne_fait_que_raccourcir() {
         let longues = DureesSession {
             inactivite: Duration::hours(2),
             duree_max: Duration::days(2),
             duree_max_enrolement: Duration::hours(1),
+            inactivite_portail: Duration::hours(3),
+            duree_max_portail: Duration::days(1),
             pas_activite: Duration::minutes(10),
             conservation: Duration::days(90),
         }
@@ -635,6 +690,9 @@ mod tests {
         assert_eq!(longues.inactivite, adr.inactivite);
         assert_eq!(longues.duree_max, adr.duree_max);
         assert_eq!(longues.duree_max_enrolement, adr.duree_max_enrolement);
+        // Le portail ne dépasse jamais le cabinet : ni l'ADR, ni les durées une fois raccourcies.
+        assert_eq!(longues.inactivite_portail, adr.inactivite);
+        assert_eq!(longues.duree_max_portail, adr.duree_max);
         assert_eq!(longues.pas_activite, adr.pas_activite);
         assert_eq!(longues.conservation, Duration::days(90));
         let courtes = DureesSession {

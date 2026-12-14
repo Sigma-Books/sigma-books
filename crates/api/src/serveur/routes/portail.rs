@@ -1,0 +1,615 @@
+//! Routes du portail client (L4, PR 13a ; ADR 0042 ; spec §19 et §20) : dépôt idempotent d'une
+//! pièce par le client, liste de **ses** pièces avec leur suivi.
+//!
+//! Ce que le client ne voit jamais : une écriture, un brouillon, une pièce du cabinet ou du
+//! courriel, le dossier d'un autre client, le motif interne d'un écart. Ses routes
+//! s'exécutent sur le pool du rôle `sigma_portail` ([`crate::base::portail`]), qui n'a aucun droit
+//! de lecture sur ces tables ; la décision (rôle `client`, affectation relue à chaque requête,
+//! action Cedar) est prise par le pipeline ([`Portee::Portail`]) et tout refus est un 404
+//! uniforme.
+//!
+//! Le dépôt passe par le même chemin que celui du cabinet jusqu'au stockage (signature du
+//! contenu, empreinte recalculée, objet WORM sous rétention du paquet du pays), puis par le même
+//! bac à sable (tâche `analyse`, ADR 0035) : le client ne choisit ni le type ni l'analyse.
+//! Seuls les formats analysables (PDF, JPEG, PNG) sont admis ici ; le dépôt d'un fichier de
+//! données (CSV) est le cas d'usage `DeposerFichierDonnees` (PR 13b).
+//!
+//! # Idempotence
+//! Le client tire une clé (UUID) par fichier (`cle=`) et la rejoue jusqu'au succès : la même
+//! clé, pour le même contenu, rend la même pièce sans rien écrire de plus (menace F1.27). Une clé
+//! est liée au client et au dossier, pas à la session (la file d'envoi hors ligne reprend après
+//! une nouvelle connexion) ; elle expire après la vie réglée par l'instance
+//! (`SIGMA_PORTAIL_CLE_VIE_JOURS`) ; un autre contenu sous la même clé est refusé (409).
+//!
+//! Limites : taille de la pièce (celle du portail, au plus celle des pièces), nombre de dépôts
+//! par client et par heure, par dossier et par jour (réglages d'instance, 429 au-delà).
+
+use std::time::Duration;
+
+use authz::Action;
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use integrite::Empreinte;
+use serde::Serialize;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::pieces::{maintenant, nom_origine, parametres, stocker_objet, valeur};
+use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, Route};
+use crate::base::TransactionTenant;
+use crate::base::audit::PorteeAudit;
+use crate::base::organisation::lire_dossier;
+use crate::base::portail::{
+    Depot, NouveauDepot, PieceSuivie, compter_depots, depot_par_cle, depots_de_meme_empreinte,
+    inserer_depot, lister_depots, recevoir_piece, verrouiller_depots,
+};
+use crate::pieces::base::{NouvellePiece, inserer_piece};
+use crate::pieces::interne;
+use crate::pieces::{Nature, Pieces, SourcePiece, TypePiece};
+use crate::serveur::audit::Trace;
+use crate::serveur::config::{Environnement, ErreurConfiguration};
+use crate::serveur::erreur::{CategorieErreur, ErreurApi, MotifConflit};
+use crate::serveur::pipeline::{DossierAutorise, Garde};
+
+/// Cas d'usage du module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cas {
+    /// Dépôt d'une pièce par le client (corps : le fichier).
+    Deposer,
+    /// Ses pièces et leur suivi, paginées.
+    Lister,
+}
+
+/// Tranche du module (aucun champ de journal propre).
+pub const MODULE: Module = Module {
+    nom: "portail",
+    routes: ROUTES,
+    champs_journal: &[],
+};
+
+/// Routes du module. Les deux sont décidées sur le dossier du chemin par une action du client
+/// (`roles/portail.cedar`) ; le cabinet n'a aucune de ces actions.
+pub const ROUTES: &[Route] = &[
+    Route {
+        methode: Methode::Post,
+        chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/portail/pieces",
+        action: ActionRoute::Cabinet(Action::DeposerPiece),
+        portee: Portee::Portail,
+        cas_usage: CasUsage::Portail(Cas::Deposer),
+    },
+    Route {
+        methode: Methode::Get,
+        chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/portail/pieces",
+        action: ActionRoute::Cabinet(Action::ConsulterSesPieces),
+        portee: Portee::Portail,
+        cas_usage: CasUsage::Portail(Cas::Lister),
+    },
+];
+
+// --- Réglages d'instance -----------------------------------------------------------------------
+
+/// Réglages du portail (jamais propres à un pays).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReglagesPortail {
+    /// Taille maximale d'une pièce déposée par un client, en octets (au plus celle des pièces).
+    pub taille_max: usize,
+    /// Vie d'une clé d'idempotence.
+    pub cle_vie: Duration,
+    /// Dépôts par client et par heure.
+    pub depots_heure_max: i64,
+    /// Dépôts par dossier et par jour (tous clients du dossier).
+    pub depots_dossier_jour_max: i64,
+}
+
+impl Default for ReglagesPortail {
+    /// Valeurs d'amorçage de l'ADR 0042 : 10 Mio, clé valable 7 jours, 60 dépôts par heure et par
+    /// client, 500 par jour et par dossier. Choix Sigma, ajustables par l'instance.
+    fn default() -> Self {
+        Self {
+            taille_max: 10 * 1024 * 1024,
+            cle_vie: Duration::from_hours(168),
+            depots_heure_max: 60,
+            depots_dossier_jour_max: 500,
+        }
+    }
+}
+
+/// URL de la base du rôle `sigma_portail` : contient un mot de passe, jamais affichée.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UrlBasePortail(String);
+
+impl UrlBasePortail {
+    /// L'URL, pour ouvrir le pool.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for UrlBasePortail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UrlBasePortail(..)")
+    }
+}
+
+/// Lit les réglages du portail et l'URL du rôle `sigma_portail`. Variables facultatives :
+/// `SIGMA_URL_BASE_PORTAIL` (absente : portail inactif, ses routes répondent 404),
+/// `SIGMA_PORTAIL_TAILLE_MAX_OCTETS` (1 à 104 857 600), `SIGMA_PORTAIL_CLE_VIE_JOURS` (1 à 90),
+/// `SIGMA_PORTAIL_DEPOTS_HEURE_MAX` (1 à 10 000), `SIGMA_PORTAIL_DEPOTS_DOSSIER_JOUR_MAX`
+/// (1 à 100 000). Les durées de session sont lues avec celles du cabinet
+/// ([`crate::serveur::session::configurer`]).
+///
+/// # Errors
+/// [`ErreurConfiguration::Invalide`] si une valeur est hors bornes ou illisible.
+pub fn configurer(
+    env: &Environnement<'_>,
+    r: &mut ReglagesPortail,
+) -> Result<Option<UrlBasePortail>, ErreurConfiguration> {
+    fn entier(
+        env: &Environnement<'_>,
+        nom: &'static str,
+        bornes: std::ops::RangeInclusive<i64>,
+    ) -> Result<Option<i64>, ErreurConfiguration> {
+        env.facultative(nom)
+            .map(|v| {
+                v.trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| bornes.contains(n))
+                    .ok_or(ErreurConfiguration::Invalide(nom))
+            })
+            .transpose()
+    }
+    const TAILLE: &str = "SIGMA_PORTAIL_TAILLE_MAX_OCTETS";
+    if let Some(n) = entier(env, TAILLE, 1..=104_857_600)? {
+        r.taille_max = usize::try_from(n).map_err(|_| ErreurConfiguration::Invalide(TAILLE))?;
+    }
+    if let Some(n) = entier(env, "SIGMA_PORTAIL_CLE_VIE_JOURS", 1..=90)? {
+        r.cle_vie = Duration::from_hours(u64::try_from(n).unwrap_or(1) * 24);
+    }
+    if let Some(n) = entier(env, "SIGMA_PORTAIL_DEPOTS_HEURE_MAX", 1..=10_000)? {
+        r.depots_heure_max = n;
+    }
+    if let Some(n) = entier(env, "SIGMA_PORTAIL_DEPOTS_DOSSIER_JOUR_MAX", 1..=100_000)? {
+        r.depots_dossier_jour_max = n;
+    }
+    Ok(env
+        .facultative("SIGMA_URL_BASE_PORTAIL")
+        .map(|u| UrlBasePortail(u.trim().to_owned())))
+}
+
+/// Limites propres d'une route : le dépôt reçoit une pièce entière, bornée pendant la réception
+/// du flux par la taille du portail (au plus celle des pièces).
+#[must_use]
+pub(crate) fn limites(
+    cas: Cas,
+    pieces: Option<&Pieces>,
+    reglages: &ReglagesPortail,
+) -> Option<(usize, Duration)> {
+    match (cas, pieces) {
+        (Cas::Deposer, Some(p)) => Some((
+            reglages.taille_max.min(p.reglages().taille_max),
+            p.reglages().delai_depot,
+        )),
+        _ => None,
+    }
+}
+
+// --- Exécution ---------------------------------------------------------------------------------
+
+/// Exécute un cas d'usage du module dans la transaction du pipeline (pool du portail).
+pub(crate) async fn executer(
+    cas: Cas,
+    tx: &mut TransactionTenant,
+    garde: &Garde,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    let dossier = dossier_du_chemin(tx, garde).await?;
+    match cas {
+        Cas::Deposer => deposer(tx, &dossier, requete).await,
+        Cas::Lister => lister(tx, requete).await,
+    }
+}
+
+/// Le dossier du chemin, relu : le pipeline a déjà décidé (client affecté, action autorisée).
+async fn dossier_du_chemin(
+    tx: &mut TransactionTenant,
+    garde: &Garde,
+) -> Result<DossierAutorise, ErreurApi> {
+    let id = tx.contexte().id_dossier().ok_or(ErreurApi::Introuvable)?;
+    let dossier = lire_dossier(tx, id).await?.ok_or(ErreurApi::Introuvable)?;
+    garde.dossier_du_chemin(dossier)
+}
+
+// --- Vues --------------------------------------------------------------------------------------
+
+/// Motif d'un refus tel que le client le voit : code (liste fermée) et texte court.
+#[derive(Debug, Serialize)]
+struct VueMotif {
+    code: String,
+    texte: Option<String>,
+}
+
+/// Une pièce du client et son sort : `en_cours`, `acceptee` ou `refusee`. Aucun lien vers une
+/// écriture, aucun motif interne.
+#[derive(Debug, Serialize)]
+struct VueDepot {
+    id: String,
+    cle: String,
+    #[serde(rename = "type")]
+    type_contenu: String,
+    taille: i64,
+    empreinte: String,
+    nom: Option<String>,
+    deposee_le: String,
+    statut: &'static str,
+    motif: Option<VueMotif>,
+}
+
+fn hex(octets: &[u8]) -> String {
+    use std::fmt::Write as _;
+    octets.iter().fold(String::new(), |mut s, o| {
+        let _ = write!(s, "{o:02x}");
+        s
+    })
+}
+
+impl VueDepot {
+    fn new(depot: &Depot, statut: Option<&str>, motif: Option<VueMotif>) -> Self {
+        Self {
+            id: depot.piece.to_string(),
+            cle: depot.cle.to_string(),
+            type_contenu: depot.type_contenu.clone(),
+            taille: depot.taille,
+            empreinte: hex(&depot.empreinte),
+            nom: depot.nom_origine.clone(),
+            deposee_le: interne::instant(depot.deposee_le),
+            statut: match statut {
+                Some("acceptee") => "acceptee",
+                Some("refusee") => "refusee",
+                _ => "en_cours",
+            },
+            motif,
+        }
+    }
+
+    fn suivie(p: &PieceSuivie) -> Self {
+        let motif = p.motif_code.as_ref().map(|code| VueMotif {
+            code: code.clone(),
+            texte: p.motif_texte.clone(),
+        });
+        Self::new(&p.depot, p.statut.as_deref(), motif)
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct VuePage {
+    pieces: Vec<VueDepot>,
+    /// Curseur de la page suivante (`apres=`), absent à la dernière page.
+    suivant: Option<String>,
+}
+
+// --- Dépôt -------------------------------------------------------------------------------------
+
+/// Pièce de la liste : taille d'une page par défaut et maximale.
+const PAGE_PAR_DEFAUT: i64 = 50;
+const PAGE_MAX: i64 = 100;
+
+/// Dépôt idempotent. Paramètres : `cle` (UUID, obligatoire), `nom` (nom d'origine),
+/// `empreinte` (SHA-256 hexadécimale annoncée, refus si elle diffère), `doublon=confirme`.
+async fn deposer(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    let pieces = requete
+        .pieces
+        .ok_or(ErreurApi::Interne(CategorieErreur::Stockage))?;
+    let reglages = requete.portail;
+    let lus = parametres(requete.parametres, &["cle", "nom", "empreinte", "doublon"])?;
+    let cle = valeur(&lus, "cle")
+        .and_then(|v| Uuid::try_parse(v).ok())
+        .filter(|c| !c.is_nil())
+        .ok_or(ErreurApi::RequeteInvalide)?;
+    let nom = valeur(&lus, "nom").map(nom_origine).transpose()?;
+    let confirme = match valeur(&lus, "doublon") {
+        None => false,
+        Some("confirme") => true,
+        Some(_) => return Err(ErreurApi::RequeteInvalide),
+    };
+    let octets = requete.corps;
+    if octets.is_empty() {
+        return Err(ErreurApi::RequeteInvalide);
+    }
+    if octets.len() > reglages.taille_max.min(pieces.reglages().taille_max) {
+        return Err(ErreurApi::CorpsTropGrand);
+    }
+    // Signature seule (ni l'extension du nom, ni le type annoncé) ; formats analysables.
+    let type_piece = TypePiece::reconnaitre(octets)
+        .filter(|t| matches!(t, TypePiece::Pdf | TypePiece::Jpeg | TypePiece::Png))
+        .ok_or(ErreurApi::TypeNonAdmis)?;
+    let empreinte = Empreinte::calculer(octets);
+    if let Some(annoncee) = valeur(&lus, "empreinte") {
+        let annoncee = Empreinte::parse(&annoncee.to_ascii_lowercase())
+            .map_err(|_| ErreurApi::RequeteInvalide)?;
+        if annoncee != empreinte {
+            return Err(ErreurApi::RequeteInvalide);
+        }
+    }
+
+    let depot = DepotRecu {
+        cle,
+        nom,
+        confirme,
+        octets,
+        type_piece,
+        empreinte,
+    };
+    inscrire_depot(tx, dossier, requete, pieces, depot).await
+}
+
+/// Dépôt contrôlé (paramètres, taille, signature, empreinte), prêt à être inscrit.
+struct DepotRecu<'a> {
+    cle: Uuid,
+    nom: Option<String>,
+    confirme: bool,
+    octets: &'a [u8],
+    type_piece: TypePiece,
+    empreinte: Empreinte,
+}
+
+/// Rejeu, débits, doublon, puis écriture de l'objet, de la pièce, du registre et de la tâche.
+async fn inscrire_depot(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+    pieces: &Pieces,
+    depot_recu: DepotRecu<'_>,
+) -> Result<Resultat, ErreurApi> {
+    let DepotRecu {
+        cle,
+        nom,
+        confirme,
+        octets,
+        type_piece,
+        empreinte,
+    } = depot_recu;
+    let reglages = requete.portail;
+    // Les dépôts d'un même dossier se sérialisent : rejeu, doublon et débit se lisent sur un état
+    // stable.
+    verrouiller_depots(tx).await?;
+    let instant = maintenant();
+    if let Some(existant) = depot_par_cle(tx, cle).await? {
+        // Même clé : même pièce si le contenu est le même et la clé vit encore (F1.27).
+        if existant.expire_le <= instant {
+            return Err(conflit(MotifConflit::CleDepotExpiree));
+        }
+        if existant.empreinte != empreinte.octets().as_slice() {
+            return Err(conflit(MotifConflit::CleDepotAutreContenu));
+        }
+        let mut trace = trace(dossier, existant.piece);
+        trace.donnees.push(("issue", "rejeu".to_owned()));
+        return Ok(Resultat {
+            reponse: (
+                StatusCode::OK,
+                Json(VueDepot::new(&existant, suivi_en_cours(), None)),
+            )
+                .into_response(),
+            traces: vec![trace],
+        });
+    }
+    limiter_debits(tx, reglages, instant).await?;
+    let doublons = depots_de_meme_empreinte(tx, empreinte.octets().as_slice()).await?;
+    if !doublons.is_empty() && !confirme {
+        return Err(conflit(MotifConflit::DoublonPortail));
+    }
+
+    let registre = requete.registre_fiscal()?;
+    let stocke =
+        stocker_objet(tx, dossier, pieces, registre, octets, empreinte, type_piece).await?;
+    let taille = u64::try_from(octets.len()).map_err(|_| ErreurApi::CorpsTropGrand)?;
+    let id = Uuid::new_v4();
+    let nouvelle = NouvellePiece {
+        id,
+        nature: Nature::Externe,
+        type_piece,
+        taille,
+        empreinte,
+        nom_origine: nom.clone(),
+        cle: stocke.cle,
+        version: stocke.version,
+        retenue_jusqu_au: stocke.retenue,
+        deposee_le: stocke.instant,
+        source: SourcePiece::Portail,
+    };
+    inserer_piece(tx, &nouvelle).await?;
+    let duree = time::Duration::try_from(reglages.cle_vie)
+        .map_err(|_| ErreurApi::Interne(CategorieErreur::Donnee))?;
+    let expire_le = stocke.instant + duree;
+    let depot = NouveauDepot {
+        piece: id,
+        cle,
+        empreinte: empreinte.octets().as_slice(),
+        type_contenu: type_piece.mime(),
+        taille: i64::try_from(taille).map_err(|_| ErreurApi::CorpsTropGrand)?,
+        nom_origine: nom.as_deref(),
+        deposee_le: stocke.instant,
+        expire_le,
+    };
+    inserer_depot(tx, &depot).await?;
+    if pieces.analyse_active() {
+        recevoir_piece(tx, id, stocke.instant).await?;
+    }
+
+    let trace = trace_du_depot(dossier, id, type_piece, taille, empreinte, &doublons);
+    let vue = Depot {
+        piece: id,
+        cle,
+        empreinte: empreinte.octets().to_vec(),
+        type_contenu: type_piece.mime().to_owned(),
+        taille: i64::try_from(taille).map_err(|_| ErreurApi::CorpsTropGrand)?,
+        nom_origine: nom,
+        deposee_le: stocke.instant,
+        expire_le,
+    };
+    Ok(Resultat {
+        reponse: (
+            StatusCode::CREATED,
+            Json(VueDepot::new(&vue, suivi_en_cours(), None)),
+        )
+            .into_response(),
+        traces: vec![trace],
+    })
+}
+
+/// Trace d'audit d'un dépôt effectif : type, taille et empreinte (ni nom de fichier ni contenu), et
+/// les pièces dont le client a confirmé le doublon.
+fn trace_du_depot(
+    dossier: &DossierAutorise,
+    id: Uuid,
+    type_piece: TypePiece,
+    taille: u64,
+    empreinte: Empreinte,
+    doublons: &[Depot],
+) -> Trace {
+    let mut trace = trace(dossier, id);
+    trace
+        .champs
+        .push(("type", None, Some(type_piece.mime().to_owned())));
+    trace
+        .champs
+        .push(("taille", None, Some(taille.to_string())));
+    trace
+        .champs
+        .push(("empreinte", None, Some(empreinte.to_string())));
+    trace.donnees.push(("source", "portail".to_owned()));
+    if !doublons.is_empty() {
+        trace.donnees.push((
+            "doublon_confirme_de",
+            doublons
+                .iter()
+                .map(|d| d.piece.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        ));
+    }
+    trace
+}
+
+fn suivi_en_cours() -> Option<&'static str> {
+    None
+}
+
+fn trace(dossier: &DossierAutorise, piece: Uuid) -> Trace {
+    Trace::new(PorteeAudit::Dossier(dossier.id()), "piece", piece)
+}
+
+fn conflit(motif: MotifConflit) -> ErreurApi {
+    ErreurApi::Conflit {
+        motif,
+        nombre: None,
+    }
+}
+
+/// Débits du dépôt : par client et par heure, par dossier et par jour (menace F1.27, R28). Au-delà :
+/// 429 avec le délai conseillé (l'appareil attend, sa file hors ligne reprend).
+async fn limiter_debits(
+    tx: &mut TransactionTenant,
+    reglages: &ReglagesPortail,
+    instant: OffsetDateTime,
+) -> Result<(), ErreurApi> {
+    let (client, dossier) = compter_depots(
+        tx,
+        instant - time::Duration::hours(1),
+        instant - time::Duration::days(1),
+    )
+    .await?;
+    if client >= reglages.depots_heure_max {
+        return Err(ErreurApi::TropDeRequetes {
+            reessayer_dans: 3600,
+        });
+    }
+    if dossier >= reglages.depots_dossier_jour_max {
+        return Err(ErreurApi::TropDeRequetes {
+            reessayer_dans: 3600,
+        });
+    }
+    Ok(())
+}
+
+// --- Liste -------------------------------------------------------------------------------------
+
+/// Ses pièces et leur suivi, plus récentes d'abord. Paramètres : `apres` (dernière pièce vue),
+/// `limite` (1 à 100).
+async fn lister(tx: &mut TransactionTenant, requete: &Requete<'_>) -> Result<Resultat, ErreurApi> {
+    let lus = parametres(requete.parametres, &["apres", "limite"])?;
+    let apres = valeur(&lus, "apres")
+        .map(|v| Uuid::try_parse(v).map_err(|_| ErreurApi::RequeteInvalide))
+        .transpose()?;
+    let limite = match valeur(&lus, "limite") {
+        None => PAGE_PAR_DEFAUT,
+        Some(v) if !v.is_empty() && v.bytes().all(|o| o.is_ascii_digit()) => v
+            .parse::<i64>()
+            .ok()
+            .filter(|l| (1..=PAGE_MAX).contains(l))
+            .ok_or(ErreurApi::RequeteInvalide)?,
+        Some(_) => return Err(ErreurApi::RequeteInvalide),
+    };
+    let page = lister_depots(tx, apres, limite).await?;
+    let suivant = (i64::try_from(page.len()).is_ok_and(|n| n == limite))
+        .then(|| page.last().map(|p| p.depot.piece.to_string()))
+        .flatten();
+    let vue = VuePage {
+        pieces: page.iter().map(VueDepot::suivie).collect(),
+        suivant,
+    };
+    Ok(Resultat::lecture(Json(vue).into_response()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn les_valeurs_par_defaut_sont_celles_de_l_adr() {
+        let r = ReglagesPortail::default();
+        assert_eq!(r.taille_max, 10 * 1024 * 1024);
+        assert_eq!(r.cle_vie, Duration::from_hours(168));
+        assert_eq!(r.depots_heure_max, 60);
+        assert_eq!(r.depots_dossier_jour_max, 500);
+    }
+
+    #[test]
+    fn l_url_du_role_n_apparait_jamais() {
+        let url = UrlBasePortail("postgres://sigma_portail:secret-factice@hote/base".to_owned());
+        assert!(!format!("{url:?}").contains("secret-factice"));
+    }
+
+    #[test]
+    fn la_configuration_borne_chaque_valeur() {
+        let lire = |nom: &str| match nom {
+            "SIGMA_PORTAIL_DEPOTS_HEURE_MAX" => Some("0".to_owned()),
+            _ => None,
+        };
+        let env = Environnement::new(&lire);
+        assert!(configurer(&env, &mut ReglagesPortail::default()).is_err());
+        let lire = |nom: &str| match nom {
+            "SIGMA_PORTAIL_TAILLE_MAX_OCTETS" => Some("1024".to_owned()),
+            "SIGMA_URL_BASE_PORTAIL" => Some("postgres://u:p@h/b".to_owned()),
+            _ => None,
+        };
+        let env = Environnement::new(&lire);
+        let mut r = ReglagesPortail::default();
+        assert!(configurer(&env, &mut r).unwrap().is_some());
+        assert_eq!(r.taille_max, 1024);
+        // Absente : portail inactif.
+        let vide = |_: &str| None;
+        let env = Environnement::new(&vide);
+        assert!(
+            configurer(&env, &mut ReglagesPortail::default())
+                .unwrap()
+                .is_none()
+        );
+    }
+}
