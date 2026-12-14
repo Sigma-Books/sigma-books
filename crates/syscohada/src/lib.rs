@@ -45,7 +45,9 @@ mod roles;
 mod tresorerie;
 mod tva;
 
-pub use ecritures_types::{CategorieLigne, DocumentIa, EcritureType, EcrituresTypes, LigneType};
+pub use ecritures_types::{
+    CategorieLigne, DocumentIa, EcritureType, EcrituresTypes, LigneType, Operation,
+};
 pub use journaux::CompteDeJournal;
 pub use parametres_ia::{ParametreIa, ParametresIa};
 pub use pays::{

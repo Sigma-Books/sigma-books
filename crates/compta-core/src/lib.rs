@@ -84,7 +84,7 @@ pub use montant::{Cours, Devise, DeviseTenue, ErreurMontant, Montant};
 pub use numerotation::{Compteur, ErreurNumerotation, NumeroEcriture};
 pub use plan::{Compte, CompteReference, ErreurPlan, GenreCompte, PlanComptes, SensNormal, Usage};
 pub use proposition::{
-    CompteTaxe, EntreeProposition, ErreurProposition, LigneImputee, NatureDocument,
+    CompteTaxe, EntreeProposition, ErreurProposition, LigneImputee, NatureDocument, NaturePiece,
     PropositionEcriture, TotauxRecalcules, construire,
 };
 pub use texte::{ErreurTexte, TexteCourt};

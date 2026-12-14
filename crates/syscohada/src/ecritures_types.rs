@@ -8,6 +8,11 @@
 //! virement interne). Un type qui porte un code de prélèvement générique du socle fiscal ne vaut
 //! que pour un pays dont le paquet fiscal le publie ([`EcrituresTypes::applicables`]).
 //!
+//! Un **avoir** (L4-40) est la contre-passation de la facture : un type dont toutes les pièces
+//! sont des pièces d'avoir (`avoir = true` sur `[[document]]`) reprend les troncs de la facture
+//! avec le **sens inversé** (charge et TVA récupérable au crédit, tiers au débit, et
+//! réciproquement pour la vente) ; le chargeur contrôle ce sens inversé.
+//!
 //! Les types sont des **défauts proposés à l'imputation**, jamais appliqués d'office : le tableau
 //! de la spec §8.6 reste « à valider » (spec §26) et chaque type dit qui doit le confirmer.
 
@@ -91,6 +96,29 @@ pub struct DocumentIa {
     code: String,
     intitule: String,
     source: String,
+    avoir: bool,
+    operation: Option<Operation>,
+}
+
+/// Sens commercial d'une pièce de facturation : ce que le dossier achète ou vend. Il fixe le côté
+/// du compte de tiers (fournisseur au crédit d'une facture d'achat, client au débit d'une facture
+/// de vente ; l'inverse pour un avoir) : le chargeur le contrôle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    /// Achat : le tiers est un fournisseur.
+    Achat,
+    /// Vente : le tiers est un client.
+    Vente,
+}
+
+impl Operation {
+    /// Côté du compte de tiers sur une **facture** de cette opération (l'avoir l'inverse).
+    fn sens_tiers_facture(self) -> Sens {
+        match self {
+            Self::Achat => Sens::Credit,
+            Self::Vente => Sens::Debit,
+        }
+    }
 }
 
 impl DocumentIa {
@@ -110,6 +138,19 @@ impl DocumentIa {
     #[must_use]
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    /// Vrai pour un avoir (contre-passation d'une facture : sens des lignes inversé).
+    #[must_use]
+    pub fn est_avoir(&self) -> bool {
+        self.avoir
+    }
+
+    /// Opération commerciale (achat ou vente) d'une pièce de facturation ; `None` pour une pièce
+    /// de trésorerie.
+    #[must_use]
+    pub fn operation(&self) -> Option<Operation> {
+        self.operation
     }
 }
 
@@ -187,6 +228,7 @@ pub struct EcritureType {
     complete: bool,
     a_confirmer_par: Confirmation,
     prelevement: Option<String>,
+    avoir: bool,
     lignes: Vec<LigneType>,
 }
 
@@ -238,6 +280,13 @@ impl EcritureType {
     #[must_use]
     pub fn prelevement(&self) -> Option<&str> {
         self.prelevement.as_deref()
+    }
+
+    /// Vrai si le type s'applique à des avoirs : ses lignes sont celles de la facture, **sens
+    /// inversé**.
+    #[must_use]
+    pub fn est_avoir(&self) -> bool {
+        self.avoir
     }
 
     /// Lignes, dans l'ordre des données.
@@ -327,6 +376,9 @@ struct DocumentBrut {
     code: String,
     intitule: String,
     source: String,
+    #[serde(default)]
+    avoir: bool,
+    operation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -449,10 +501,21 @@ impl Referentiel {
             if !texte_valide(&d.intitule) || !texte_valide(&d.source) {
                 return Err(invalide(&d.code, "intitulé ou source invalide"));
             }
+            let operation = match d.operation.as_deref() {
+                None => None,
+                Some("achat") => Some(Operation::Achat),
+                Some("vente") => Some(Operation::Vente),
+                Some(_) => return Err(invalide(&d.code, "opération inconnue")),
+            };
+            if d.avoir && operation.is_none() {
+                return Err(invalide(&d.code, "un avoir déclare son opération"));
+            }
             documents.push(DocumentIa {
                 code: d.code,
                 intitule: d.intitule,
                 source: d.source,
+                avoir: d.avoir,
+                operation,
             });
         }
         let mut types: Vec<EcritureType> = Vec::new();
@@ -511,9 +574,44 @@ impl Referentiel {
         {
             return Err(invalide(&sujet, "code de prélèvement mal formé"));
         }
+        // Un type d'avoir ne mélange pas les pièces d'avoir et de facture : le sens de ses lignes
+        // est inversé pour toutes ou pour aucune.
+        let avoir = documents
+            .iter()
+            .filter(|d| t.documents.contains(&d.code))
+            .map(|d| d.avoir)
+            .collect::<Vec<_>>();
+        let avoir_du_type = avoir.first().copied().unwrap_or(false);
+        if avoir.iter().any(|a| *a != avoir_du_type) {
+            return Err(invalide(&sujet, "pièces d'avoir et de facture mélangées"));
+        }
+        // Pièces de facturation : une seule opération par type, et le compte de tiers du côté que
+        // fixent l'opération et la nature de pièce (facture ou avoir).
+        let operations: Vec<Option<Operation>> = documents
+            .iter()
+            .filter(|d| t.documents.contains(&d.code))
+            .map(|d| d.operation)
+            .collect();
+        let operation = operations.first().copied().flatten();
+        if operations.iter().any(|o| *o != operation) {
+            return Err(invalide(&sujet, "opérations différentes ou mélangées"));
+        }
         let mut lignes = Vec::new();
         for l in t.ligne {
-            lignes.push(self.ligne_valide(&sujet, l)?);
+            lignes.push(self.ligne_valide(&sujet, avoir_du_type, l)?);
+        }
+        if let Some(operation) = operation {
+            let sens_attendu = if avoir_du_type {
+                operation.sens_tiers_facture().inverse()
+            } else {
+                operation.sens_tiers_facture()
+            };
+            if lignes
+                .iter()
+                .any(|l| l.categorie == CategorieLigne::Tiers && l.sens != sens_attendu)
+            {
+                return Err(invalide(&sujet, "compte de tiers du mauvais côté"));
+            }
         }
         if lignes.is_empty() {
             return Err(invalide(&sujet, "aucune ligne"));
@@ -536,12 +634,18 @@ impl Referentiel {
             complete: t.complete,
             a_confirmer_par,
             prelevement: t.prelevement,
+            avoir: avoir_du_type,
             lignes,
         })
     }
 
     #[allow(clippy::too_many_lines)]
-    fn ligne_valide(&self, type_code: &str, l: LigneBrute) -> Result<LigneType, ErreurReferentiel> {
+    fn ligne_valide(
+        &self,
+        type_code: &str,
+        avoir: bool,
+        l: LigneBrute,
+    ) -> Result<LigneType, ErreurReferentiel> {
         let sujet = format!("{type_code} (ligne {})", l.categorie);
         let sens = match l.sens.as_str() {
             "debit" => Sens::Debit,
@@ -604,6 +708,14 @@ impl Referentiel {
             return Err(invalide(&sujet, "aucun compte marqué virement interne"));
         }
         let comptes_tva = self.comptes_de_tva()?;
+        // Sens attendu : celui de la facture, inversé pour un avoir (contre-passation).
+        let attendu = |sens_facture: Sens| {
+            if avoir {
+                sens_facture.inverse()
+            } else {
+                sens_facture
+            }
+        };
         let mut troncs: Vec<NumeroCompte> = Vec::new();
         for numero in &l.troncs {
             let tronc =
@@ -621,12 +733,12 @@ impl Referentiel {
             let (nature_ok, sens_ok, collectif_ok) = match categorie {
                 CategorieLigne::Charge => (
                     officiel.nature() == Nature::Charge,
-                    sens == Sens::Debit,
+                    sens == attendu(Sens::Debit),
                     !collectif,
                 ),
                 CategorieLigne::Produit => (
                     officiel.nature() == Nature::Produit,
-                    sens == Sens::Credit,
+                    sens == attendu(Sens::Credit),
                     !collectif,
                 ),
                 CategorieLigne::Immobilisation => (
@@ -634,7 +746,7 @@ impl Referentiel {
                         && officiel.classe() == 2
                         && !numero.starts_with("28")
                         && !numero.starts_with("29"),
-                    sens == Sens::Debit,
+                    sens == attendu(Sens::Debit),
                     !collectif,
                 ),
                 CategorieLigne::Tiers => (officiel.nature() == Nature::Bilan, true, collectif),
@@ -642,17 +754,17 @@ impl Referentiel {
                     let role = comptes_tva.role(&tronc);
                     (
                         role.is_some() && role == role_tva,
-                        sens == if role_tva == Some(RoleCompteTva::Facturee) {
+                        sens == attendu(if role_tva == Some(RoleCompteTva::Facturee) {
                             Sens::Credit
                         } else {
                             Sens::Debit
-                        },
+                        }),
                         !collectif,
                     )
                 }
                 CategorieLigne::Retenue => (
                     officiel.nature() == Nature::Bilan,
-                    sens == Sens::Credit,
+                    sens == attendu(Sens::Credit),
                     !collectif,
                 ),
                 _ => (false, false, false),

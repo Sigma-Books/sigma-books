@@ -1,7 +1,8 @@
 //! Règle d'unicité du doublon logique (ADR 0040 point 2 ; spec §8.4, §9.3).
 //!
-//! Deux factures sont un doublon logique quand elles ont le **même émetteur**, le **même numéro**
-//! et le **même montant** (TTC, à l'échelle de la devise), dans la **même devise**. Le module est
+//! Deux pièces sont un doublon logique quand elles ont la **même nature** (facture ou avoir, achat
+//! ou vente), le **même émetteur**, le **même numéro** et le **même montant** (TTC, à l'échelle de
+//! la devise), dans la **même devise**. Une facture et son avoir ne le sont jamais. Le module est
 //! pur : il compare deux clés déjà construites. Le **cloisonnement par dossier** (aucune
 //! comparaison entre dossiers, ADR 0040 point 4) est l'affaire de l'appelant, qui ne charge que
 //! les clés du dossier ; aucune empreinte comparable entre dossiers n'existe ici (pas de hachage).
@@ -13,6 +14,12 @@
 //! - Odoo `addons/account/models/account_move.py:2160-2176` et `:2187-2191` : même société, même
 //!   type, même devise, même tiers (un brouillon sans tiers se compare aux brouillons), puis même
 //!   référence (et même année ou date absente) **ou** même tiers, même montant non nul et même date ;
+//! - **avoirs** (L4-40, D5 ; ouvert le 2026-12-14) : Odoo exige le **même `move_type`** (`:2187`),
+//!   et `in_refund` n'est pas `in_invoice` (`:59-67`) ; OCA filtre sur `("move_type", "=", type)`
+//!   (`edi/account_invoice_import/wizard/account_invoice_import.py:769`) avec `in_refund` pour un
+//!   avoir (`:678`) : facture et avoir ne sont jamais comparés. Tryton ne le peut pas : l'avoir y a
+//!   le **même** `type` que la facture (`:2237`, `_credit` copie `type`, `:1956-1966`), donc seul
+//!   Odoo et OCA convergent ; Sigma suit leur effet (la nature de pièce est dans la clé) ;
 //! - convergence des deux : le tiers doit être le même quand il est connu ; **choix Sigma** :
 //!   le montant est comparé (plus étroit que Tryton), le numéro est exigé (plus étroit qu'Odoo),
 //!   la fenêtre de dates est facultative (paramètre du dossier, absente par défaut).
@@ -24,7 +31,7 @@ use time::Date;
 
 use crate::ecriture::IdTiers;
 use crate::montant::{Devise, DeviseTenue};
-use crate::proposition::NatureDocument;
+use crate::proposition::{NatureDocument, NaturePiece};
 
 /// Force d'un doublon logique.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,6 +129,7 @@ pub struct EmetteurLu<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleLogique {
     nature: NatureDocument,
+    nature_piece: NaturePiece,
     tiers: Option<IdTiers>,
     emetteur: Emetteur,
     numero: String,
@@ -132,20 +140,19 @@ pub struct CleLogique {
 
 impl CleLogique {
     /// Construit la clé. `nature` : achat ou vente, **même type exigé** (Tryton `:2237`, Odoo
-    /// `:2187`) : une facture d'achat et une facture de vente ne sont jamais des doublons. Sans
-    /// identifiant légal, le nom sert. Le montant est le **TTC**, arrondi à l'échelle de la devise
+    /// `:2187`) : une facture d'achat et une facture de vente ne sont jamais des doublons.
+    /// `nature_piece` : facture ou avoir, **même nature exigée** (Odoo `:2187`, OCA `:769`) : une
+    /// facture et son avoir de mêmes émetteur, numéro et montant ne sont pas des doublons (deux
+    /// avoirs identiques le restent). Sans identifiant légal, le nom sert. Le montant est le
+    /// **TTC**, **positif** pour un avoir comme pour une facture, arrondi à l'échelle de la devise
     /// du document (`echelle`).
-    ///
-    /// **Avoirs : hors périmètre.** La clé ne distingue pas facture et avoir (Tryton `:2237` et
-    /// Odoo `:2187` ont un type distinct pour l'avoir) ; le constructeur de proposition refuse
-    /// d'ailleurs toute base négative. **Aucune PR du plan L4 ne traite les avoirs** (aucune
-    /// mention dans `docs/lots/L4.md`) : à planifier, signalé dans la description de la PR.
     ///
     /// Retourne `None` si le numéro est vide après normalisation : **sans numéro lisible, pas de
     /// doublon logique** (Tryton `:2229` ; ADR 0040), seulement la couche 3 de l'ADR.
     #[must_use]
     pub fn nouvelle(
         nature: NatureDocument,
+        nature_piece: NaturePiece,
         emetteur: EmetteurLu<'_>,
         numero: &str,
         montant_ttc: Decimal,
@@ -163,6 +170,7 @@ impl CleLogique {
         };
         Some(Self {
             nature,
+            nature_piece,
             tiers: emetteur.tiers,
             emetteur: emetteur_normalise,
             numero,
@@ -182,7 +190,8 @@ impl CleLogique {
 /// (paramètre du dossier ; aucune valeur par défaut) ; une date absente d'un côté ne limite rien
 /// (Tryton `:2242`).
 ///
-/// - nature (achat ou vente), devise, numéro et montant identiques exigés ;
+/// - nature (achat ou vente), nature de pièce (facture ou avoir), devise, numéro et montant
+///   identiques exigés ;
 /// - deux tiers connus **différents** : pas de doublon (Tryton `:2238`, Odoo `:2190`) ;
 /// - même tiers connu, ou même émetteur normalisé : [`ForceDoublon::Probable`] ;
 /// - sinon : [`ForceDoublon::Possible`] (tiers inconnu d'au moins un côté, Odoo `:2190-2191`).
@@ -195,6 +204,7 @@ pub fn doublon_logique(
     fenetre_jours: Option<u32>,
 ) -> Option<ForceDoublon> {
     if a.nature != b.nature
+        || a.nature_piece != b.nature_piece
         || a.devise != b.devise
         || a.numero != b.numero
         || a.montant != b.montant
@@ -241,6 +251,7 @@ mod tests {
     ) -> Option<CleLogique> {
         CleLogique::nouvelle(
             NatureDocument::Achat,
+            NaturePiece::Facture,
             EmetteurLu {
                 tiers: t,
                 identifiant_legal: None,
@@ -311,6 +322,7 @@ mod tests {
             };
             CleLogique::nouvelle(
                 NatureDocument::Achat,
+                NaturePiece::Facture,
                 emetteur,
                 "N1",
                 dec("10"),
@@ -351,6 +363,7 @@ mod tests {
         };
         let b = CleLogique::nouvelle(
             NatureDocument::Achat,
+            NaturePiece::Facture,
             emetteur,
             "FA-1",
             dec("1000"),
@@ -370,13 +383,66 @@ mod tests {
         };
         let echelle = echelle();
         let nouvelle = |nature| {
-            CleLogique::nouvelle(nature, emetteur(), "FA-1", dec("1000"), &echelle, None).unwrap()
+            CleLogique::nouvelle(
+                nature,
+                NaturePiece::Facture,
+                emetteur(),
+                "FA-1",
+                dec("1000"),
+                &echelle,
+                None,
+            )
+            .unwrap()
         };
         let achat = nouvelle(NatureDocument::Achat);
         let vente = nouvelle(NatureDocument::Vente);
         assert_eq!(doublon_logique(&achat, &vente, None), None);
         assert_eq!(doublon_logique(&vente, &achat, None), None);
         assert!(doublon_logique(&vente, &vente, None).is_some());
+    }
+
+    /// Clé d'une pièce de nature donnée, mêmes émetteur, numéro et montant.
+    fn cle_de_nature(
+        nature: NatureDocument,
+        nature_piece: NaturePiece,
+        montant: &str,
+    ) -> CleLogique {
+        let emetteur = EmetteurLu {
+            tiers: Some(tiers("T1")),
+            identifiant_legal: None,
+            nom: "D",
+        };
+        CleLogique::nouvelle(
+            nature,
+            nature_piece,
+            emetteur,
+            "FA-1",
+            dec(montant),
+            &echelle(),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// L4-40, critère 1 : une facture et un avoir de mêmes émetteur, numéro et montant ne sont
+    /// pas un doublon (achat comme vente) ; deux avoirs identiques le sont.
+    #[test]
+    fn facture_et_avoir_ne_sont_jamais_des_doublons() {
+        for nature in [NatureDocument::Achat, NatureDocument::Vente] {
+            let facture = cle_de_nature(nature, NaturePiece::Facture, "1000");
+            let avoir = cle_de_nature(nature, NaturePiece::Avoir, "1000");
+            assert_eq!(doublon_logique(&facture, &avoir, None), None);
+            assert_eq!(doublon_logique(&avoir, &facture, None), None);
+            assert_eq!(
+                doublon_logique(&avoir, &avoir.clone(), None),
+                Some(ForceDoublon::Probable)
+            );
+            assert!(doublon_logique(&facture, &facture.clone(), None).is_some());
+        }
+        // Un avoir d'achat et un avoir de vente ne sont pas non plus des doublons.
+        let achat = cle_de_nature(NatureDocument::Achat, NaturePiece::Avoir, "1000");
+        let vente = cle_de_nature(NatureDocument::Vente, NaturePiece::Avoir, "1000");
+        assert_eq!(doublon_logique(&achat, &vente, None), None);
     }
 
     #[test]
@@ -419,29 +485,39 @@ mod tests {
             0i64..3,
             prop::option::of(0i64..200),
             any::<bool>(),
+            any::<bool>(),
         )
-            .prop_filter_map("numéro vide", |(t, nom, num, montant, jours, achat)| {
-                let t = t.map(|i| IdTiers::parse(&format!("T{i}")).unwrap());
-                let d = jours.map(|j| date!(2026 - 01 - 01) + time::Duration::days(j));
-                let nature = if achat {
-                    NatureDocument::Achat
-                } else {
-                    NatureDocument::Vente
-                };
-                let emetteur = EmetteurLu {
-                    tiers: t,
-                    identifiant_legal: None,
-                    nom: &nom,
-                };
-                CleLogique::nouvelle(
-                    nature,
-                    emetteur,
-                    &num,
-                    Decimal::from(montant),
-                    &echelle(),
-                    d,
-                )
-            })
+            .prop_filter_map(
+                "numéro vide",
+                |(t, nom, num, montant, jours, achat, avoir)| {
+                    let t = t.map(|i| IdTiers::parse(&format!("T{i}")).unwrap());
+                    let d = jours.map(|j| date!(2026 - 01 - 01) + time::Duration::days(j));
+                    let nature = if achat {
+                        NatureDocument::Achat
+                    } else {
+                        NatureDocument::Vente
+                    };
+                    let nature_piece = if avoir {
+                        NaturePiece::Avoir
+                    } else {
+                        NaturePiece::Facture
+                    };
+                    let emetteur = EmetteurLu {
+                        tiers: t,
+                        identifiant_legal: None,
+                        nom: &nom,
+                    };
+                    CleLogique::nouvelle(
+                        nature,
+                        nature_piece,
+                        emetteur,
+                        &num,
+                        Decimal::from(montant),
+                        &echelle(),
+                        d,
+                    )
+                },
+            )
     }
 
     proptest! {
@@ -463,6 +539,31 @@ mod tests {
             if doublon_logique(&a, &b, Some(f)).is_some() {
                 prop_assert!(doublon_logique(&a, &b, Some(f + 1)).is_some());
                 prop_assert!(doublon_logique(&a, &b, None).is_some());
+            }
+        }
+
+        /// L4-40 : quels que soient émetteur, numéro, montant, devise et date, une facture et un
+        /// avoir de même sens ne sont jamais un doublon, et le résultat ne dépend que de la nature
+        /// de pièce : deux pièces de même nature restent comparées comme avant.
+        #[test]
+        fn facture_et_avoir_jamais_comparables(
+            t in prop::option::of(0u8..3),
+            nom in "[a-cA-C é.-]{0,6}",
+            num in "[a-bA-B0-2 /-]{1,5}",
+            montant in 0i64..100_000,
+            achat in any::<bool>(),
+            f in prop::option::of(0u32..100),
+        ) {
+            let nature = if achat { NatureDocument::Achat } else { NatureDocument::Vente };
+            let t = t.map(|i| IdTiers::parse(&format!("T{i}")).unwrap());
+            let fabrique = |piece| {
+                let emetteur = EmetteurLu { tiers: t.clone(), identifiant_legal: None, nom: &nom };
+                CleLogique::nouvelle(nature, piece, emetteur, &num, Decimal::from(montant), &echelle(), None)
+            };
+            if let (Some(facture), Some(avoir)) = (fabrique(NaturePiece::Facture), fabrique(NaturePiece::Avoir)) {
+                prop_assert_eq!(doublon_logique(&facture, &avoir, f), None);
+                prop_assert_eq!(doublon_logique(&avoir, &facture, f), None);
+                prop_assert!(doublon_logique(&avoir, &avoir, f).is_some());
             }
         }
 

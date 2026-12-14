@@ -36,12 +36,36 @@
 # facturée sur prestations de services ». Les deux sont des candidats, 4432 en premier ; la spec
 # n'est pas modifiée.
 #
+# Avoirs (L4-40, décisions D1 à D8 de `docs/lots/L4.md`, section « Avoirs » ; la spec ne les
+# mentionne pas : elle n'est pas modifiée, l'amendement §8.2, §8.3, §8.6 et §26 est à part). Un avoir
+# (retour, rabais, remise, ristourne facturés par une facture d'avoir) est la CONTRE-PASSATION de la
+# facture : mêmes comptes et mêmes troncs, SENS INVERSÉ, montants positifs, TVA inversée sur le même
+# compte. Le Guide (p. PDF 26 §3.1, p. PDF 28-29 application 6) donne l'effet ; Odoo (type distinct à
+# montants positifs, `account_move.py:59-67`, ligne `refund` de la taxe sur le même compte que
+# `invoice`, `account.tax-sn.csv:4-5` et `:8-9`) et Tryton (`_credit` : bases et montants opposés,
+# même compte, `account_invoice/invoice.py:3494-3503`) convergent sur l'effet. Compte du tiers : 401x
+# ou 411x (Guide p. PDF 28-29 : 4011, 4111), jamais 409 ou 419 (reclassement de présentation à la
+# clôture, p. PDF 15). Points à confirmer (D3) : la contre-passation du compte de la facture est le
+# défaut ; les comptes « non ventilés » (6019 à 6089, 7019) ne sont que des types SECONDS, parce que le
+# Guide (p. PDF 27 : « le SYSCOHADA ne prévoit pas de comptes de R.R.R. accordés ») et la liste
+# officielle (7019 « Rabais, remises, ristournes accordés (non ventilés) », p. PDF 262) se
+# contredisent ; la liste officielle l'emporte (references/README.md), et le Guide lui-même emploie 7029
+# en balance (p. PDF 346 : 702902 « Remise / ventes produits finis »). Non traités : l'escompte de
+# règlement (673 et 773 au règlement, Guide p. PDF 27 §3.3), les avoirs à obtenir ou à accorder de
+# clôture 4098 et 4198 (Guide p. PDF 89, 93 et 94 : L6) et la consigne d'emballages 4094 et 4194
+# (Guide p. PDF 29-30). La retenue à la source n'a pas d'avoir type (aucune source).
+#
 # Ce que ce fichier NE couvre PAS (aucune source ni ligne du tableau §8.6, donc aucune invention) :
 # produits finis et ports facturés (702, 707 : Guide p. PDF 22), classes 64 à 69, reçus et tickets
-# réglés en trésorerie, note de frais et paie (L5, plan L4 C8), avoirs.
+# réglés en trésorerie, note de frais et paie (L5, plan L4 C8).
 #
 # Format.
-# [[document]] : type de pièce traité par l'IA (spec §8.2) ; code, intitulé, source.
+# [[document]] : type de pièce traité par l'IA (spec §8.2) ; code, intitulé, source ; champ `avoir`
+# (booléen facultatif, faux par défaut) vrai pour un avoir : les types qui le visent ont leurs lignes
+# au sens INVERSE de la facture (un type ne mélange jamais pièces d'avoir et de facture) ;
+# `operation` (`achat` ou `vente`, obligatoire pour un avoir, facultatif sinon) : le chargeur
+# contrôle le côté du compte de tiers (fournisseur au crédit d'une facture d'achat, client au débit
+# d'une facture de vente ; l'inverse pour un avoir).
 # [[ecriture_type]] :
 # - code (minuscules, chiffres, `_`), intitule, source (spec, liste officielle, Guide, moteurs) ;
 # - documents : codes de `[[document]]` pour lesquels le type est un candidat ;
@@ -63,11 +87,27 @@
 code = "facture_achat"
 intitule = "Facture d'achat"
 source = "Spécification §8.2 (ligne « Facture d'achat », journal d'achats)"
+operation = "achat"
 
 [[document]]
 code = "facture_vente"
 intitule = "Facture de vente"
 source = "Spécification §8.2 (ligne « Facture de vente », journal de ventes)"
+operation = "vente"
+
+[[document]]
+code = "avoir_achat"
+intitule = "Avoir d'achat (note de crédit fournisseur)"
+source = "Guide d'application du SYSCOHADA révisé (1er mai 2017), p. PDF 26 (§3.1 : retour au fournisseur, facture d'avoir contre-passée) et p. PDF 28-29 (application 6) ; la spécification §8.2 ne le liste pas (amendement proposé dans docs/lots/L4.md, section Avoirs)"
+avoir = true
+operation = "achat"
+
+[[document]]
+code = "avoir_vente"
+intitule = "Avoir de vente (note de crédit client)"
+source = "Guide d'application du SYSCOHADA révisé (1er mai 2017), p. PDF 26 (§3.1 : facture d'avoir émise chez le fournisseur) et p. PDF 28 (application 6) ; la spécification §8.2 ne le liste pas (amendement proposé dans docs/lots/L4.md, section Avoirs)"
+avoir = true
+operation = "vente"
 
 [[document]]
 code = "releve_bancaire"
@@ -495,3 +535,272 @@ sens = "debit"
 categorie = "tresorerie"
 types_tresorerie = ["portefeuille", "banque"]
 source = "Choix Sigma (complément d'équilibre : net reçu) ; marques `type_tresorerie` de comptes.toml : portefeuille 552 (fiche p. PDF 423), banque 521 (fiche p. PDF 416)"
+
+# --- Avoirs d'achat ------------------------------------------------------------------------------
+# Contre-passation de la facture d'achat : tiers (fournisseur) au DÉBIT, charge et TVA récupérable au
+# CRÉDIT. Mêmes troncs que le type de facture correspondant.
+
+[[ecriture_type]]
+code = "avoir_achat_marchandises"
+intitule = "Avoir sur achat de marchandises"
+source = "Contre-passation du type « achat_marchandises » (L4-40, décision D1 : montants positifs, sens inversé) ; Guide, p. PDF 26-29 (§3.1, §3.2, application 6) ; a_confirmer_par : D3 (compte de la ligne d'origine) et tableau §8.6 non validé (spec §26)"
+documents = ["avoir_achat"]
+type_journal = "achats"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "charge"
+troncs = ["601"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 253 (601) ; Guide, p. PDF 26 (§3.1 : la facture d'avoir est contre-passée au crédit des comptes d'achats) et p. PDF 29 (6011 au crédit, application 6)"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tva"
+role_tva = "recuperable"
+troncs = ["4452"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 244 (4452) ; Guide, p. PDF 36 (4452 récupérable sur achats) ; sens inversé de la facture, même compte (Odoo l10n_sn account.tax-sn.csv:8-9 ; Tryton account_invoice/invoice.py:3499-3500) ; le Guide ne fixe pas le sens (comptes-tva.toml:30-31)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tiers"
+tiers = "fournisseur"
+troncs = ["401"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 240 (401) ; Guide, p. PDF 26 (§3.1 : 401 au débit chez le client, retour sur achats) et p. PDF 29 (4011 au débit, facture d'avoir)"
+
+[[ecriture_type]]
+code = "avoir_achat_matieres_fournitures"
+intitule = "Avoir sur achat de matières et fournitures"
+source = "Contre-passation du type « achat_matieres_fournitures » (L4-40, décision D1 : montants positifs, sens inversé) ; Guide, p. PDF 26-29 (§3.1, §3.2, application 6) ; a_confirmer_par : D3 (compte de la ligne d'origine) et tableau §8.6 non validé (spec §26)"
+documents = ["avoir_achat"]
+type_journal = "achats"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "charge"
+troncs = ["602", "604", "605"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 253 (602), p. PDF 254 (604, 605) ; Guide, p. PDF 26 (§3.1 : contre-passation des comptes d'achats) et p. PDF 27 (§3.2 : réductions rattachées au bien, contre-passées comme les retours)"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tva"
+role_tva = "recuperable"
+troncs = ["4452"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 244 (4452) ; Guide, p. PDF 36 ; sens inversé de la facture, même compte (Odoo l10n_sn account.tax-sn.csv:8-9 ; Tryton account_invoice/invoice.py:3499-3500) ; le Guide ne fixe pas le sens (comptes-tva.toml:30-31)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tiers"
+tiers = "fournisseur"
+troncs = ["401"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 240 (401) ; Guide, p. PDF 26 (§3.1 : 401 au débit chez le client, retour sur achats) et p. PDF 29 (4011 au débit, facture d'avoir)"
+
+[[ecriture_type]]
+code = "avoir_transport"
+intitule = "Avoir sur transport"
+source = "Contre-passation du type « transport » (L4-40, décision D1 : montants positifs, sens inversé) ; Guide, p. PDF 26-29 (§3.1, §3.2, application 6) ; a_confirmer_par : D3 (compte de la ligne d'origine) et tableau §8.6 non validé (spec §26)"
+documents = ["avoir_achat"]
+type_journal = "achats"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "charge"
+troncs = ["61"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 255 (61) ; Guide, p. PDF 27 (§3.2 : pas de compte spécifique sur services, réductions inscrites au crédit des comptes 61, 62, 63)"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tva"
+role_tva = "recuperable"
+troncs = ["4453"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 244 (4453) ; Guide, p. PDF 36 (4453 récupérable sur transport) ; sens inversé de la facture, même compte (Odoo l10n_sn account.tax-sn.csv:8-9 ; Tryton account_invoice/invoice.py:3499-3500) ; le Guide ne fixe pas le sens (comptes-tva.toml:30-31)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tiers"
+tiers = "fournisseur"
+troncs = ["401"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 240 (401) ; Guide, p. PDF 26 (§3.1 : 401 au débit chez le client, retour sur achats) et p. PDF 29 (4011 au débit, facture d'avoir)"
+
+[[ecriture_type]]
+code = "avoir_services_exterieurs"
+intitule = "Avoir sur services extérieurs"
+source = "Contre-passation du type « services_exterieurs » (L4-40, décision D1 : montants positifs, sens inversé) ; Guide, p. PDF 26-29 (§3.1, §3.2, application 6) ; a_confirmer_par : D3 (compte de la ligne d'origine) et tableau §8.6 non validé (spec §26)"
+documents = ["avoir_achat"]
+type_journal = "achats"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "charge"
+troncs = ["62", "63"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 255 (62), p. PDF 256 (63) ; Guide, p. PDF 27 (§3.2 : réductions sur services inscrites au crédit des comptes 61, 62, 63)"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tva"
+role_tva = "recuperable"
+troncs = ["4454"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 244 (4454) ; aucun exemple du Guide ; sens inversé de la facture, même compte (Odoo l10n_sn account.tax-sn.csv:8-9 ; Tryton account_invoice/invoice.py:3499-3500) ; le Guide ne fixe pas le sens (comptes-tva.toml:30-31)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tiers"
+tiers = "fournisseur"
+troncs = ["401"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 240 (401) ; Guide, p. PDF 26 (§3.1 : 401 au débit chez le client, retour sur achats) et p. PDF 29 (4011 au débit, facture d'avoir)"
+
+[[ecriture_type]]
+code = "avoir_immobilisation"
+intitule = "Avoir sur acquisition d'immobilisation"
+source = "Contre-passation du type « immobilisation » (L4-40, décision D1 : montants positifs, sens inversé) ; Guide, p. PDF 26-29 (§3.1, §3.2, application 6) ; a_confirmer_par : D3 (compte de la ligne d'origine) et tableau §8.6 non validé (spec §26)"
+documents = ["avoir_achat"]
+type_journal = "achats"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "immobilisation"
+troncs = ["21", "22", "23", "24"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 226 (21), 227 (22), 228 (23), 229 (24) ; Guide, p. PDF 29 (2442 au crédit : avoir sur la caisse enregistreuse, application 6)"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tva"
+role_tva = "recuperable"
+troncs = ["4451"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 244 (4451) ; Guide, p. PDF 36 ; sens inversé de la facture, même compte (Odoo l10n_sn account.tax-sn.csv:8-9 ; Tryton account_invoice/invoice.py:3499-3500) ; le Guide ne fixe pas le sens (comptes-tva.toml:30-31)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tiers"
+tiers = "fournisseur"
+troncs = ["481", "404"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 246 (481), p. PDF 240 (404) ; Guide, p. PDF 29 (4812 au débit, facture d'avoir sur immobilisation)"
+
+[[ecriture_type]]
+code = "avoir_achat_non_ventile"
+intitule = "Avoir d'achat, réduction obtenue non ventilée (second choix)"
+source = "Contre-passation du type « achat_marchandises » avec les comptes à terminaison 9 (L4-40, décision D3, choix Sigma : second candidat, le premier est la contre-passation du compte de la facture) ; Guide, p. PDF 27 (§3.2 : le client peut inscrire les réductions obtenues en 6019 à 6089 quand la ventilation est impossible) ; a_confirmer_par : D3 (expert-comptable)"
+documents = ["avoir_achat"]
+type_journal = "achats"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "charge"
+troncs = ["6019", "6029", "6049", "6059", "6089"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 253 (6019, 6029), p. PDF 254 (6049, 6059, 6089) ; Guide, p. PDF 27 (6019 à 6089 pour les réductions obtenues sur achats de biens 601 à 608) et p. PDF 15 (60x9 « réductions obtenues non ventilables », à l'opposé des autres comptes 60x)"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tva"
+role_tva = "recuperable"
+troncs = ["4452"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 244 (4452) ; sens inversé de la facture, même compte (Odoo l10n_sn account.tax-sn.csv:8-9 ; Tryton account_invoice/invoice.py:3499-3500) ; le Guide ne fixe pas le sens (comptes-tva.toml:30-31)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tiers"
+tiers = "fournisseur"
+troncs = ["401"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 240 (401) ; Guide, p. PDF 26 (§3.1 : 401 au débit chez le client, retour sur achats) et p. PDF 29 (4011 au débit, facture d'avoir)"
+
+# --- Avoirs de vente -----------------------------------------------------------------------------
+# Contre-passation de la facture de vente : produit et TVA facturée au DÉBIT, tiers (client) au
+# CRÉDIT.
+
+[[ecriture_type]]
+code = "avoir_vente_marchandises"
+intitule = "Avoir sur vente de marchandises"
+source = "Contre-passation du type « vente_marchandises » (L4-40, décision D1 : montants positifs, sens inversé) ; Guide, p. PDF 26 (§3.1 : 70.. au débit, 411 au crédit chez le fournisseur) et p. PDF 28 (application 6) ; a_confirmer_par : D3 (compte de la ligne d'origine) et tableau §8.6 non validé (spec §26)"
+documents = ["avoir_vente"]
+type_journal = "ventes"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tiers"
+tiers = "client"
+troncs = ["411"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 241 (411) ; Guide, p. PDF 26 (411 au crédit, facture d'avoir émise) et p. PDF 28 (4111 au crédit)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "produit"
+troncs = ["701"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 262 (701) ; Guide, p. PDF 26 (§3.1 : contre-passation des comptes de ventes) et p. PDF 28 (7011 au débit, application 6)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tva"
+role_tva = "facturee"
+troncs = ["4431"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 243 (4431) ; Guide, p. PDF 36 ; sens inversé de la facture, même compte (Odoo l10n_sn account.tax-sn.csv:4-5 ; Tryton account_invoice/invoice.py:3499-3500) ; le Guide ne fixe pas le sens (comptes-tva.toml:30-31)"
+
+[[ecriture_type]]
+code = "avoir_prestation_services"
+intitule = "Avoir sur prestation de services"
+source = "Contre-passation du type « prestation_services » (L4-40, décision D1 : montants positifs, sens inversé) ; Guide, p. PDF 26 (§3.1 : 70.. au débit, 411 au crédit chez le fournisseur) et p. PDF 28 (application 6) ; a_confirmer_par : D3 (compte de la ligne d'origine) et tableau §8.6 non validé (spec §26)"
+documents = ["avoir_vente"]
+type_journal = "ventes"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tiers"
+tiers = "client"
+troncs = ["411"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 241 (411) ; Guide, p. PDF 26 (411 au crédit, facture d'avoir émise) et p. PDF 28 (4111 au crédit)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "produit"
+troncs = ["706"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 263 (706) ; Guide, p. PDF 27 (§3.2 : la réduction est contre-passée chez le fournisseur, qui connaît l'élément concerné)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tva"
+role_tva = "facturee"
+troncs = ["4432", "4431"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 243 (4432, 4431) ; Guide, p. PDF 36 (4432 facturée sur prestations de services) ; spécification §8.6 (4431) ; sens inversé de la facture, même compte (Odoo l10n_sn account.tax-sn.csv:4-5 ; Tryton account_invoice/invoice.py:3499-3500) ; le Guide ne fixe pas le sens (comptes-tva.toml:30-31)"
+
+[[ecriture_type]]
+code = "avoir_vente_non_ventile"
+intitule = "Avoir de vente, réduction accordée non ventilée (second choix)"
+source = "Contre-passation du type « vente_marchandises » avec le compte 7019 (L4-40, décision D3, choix Sigma : second candidat, le premier est la contre-passation du compte de la facture) ; liste officielle p. PDF 262 (7019 « Rabais, remises, ristournes accordés (non ventilés) ») ; CONTRADICTION : Guide, p. PDF 27 (« le SYSCOHADA ne prévoit pas de comptes de R.R.R. accordés »), mais le Guide emploie 7029 en balance (p. PDF 346) : liste officielle prioritaire (references/README.md) ; a_confirmer_par : D3 (expert-comptable)"
+documents = ["avoir_vente"]
+type_journal = "ventes"
+complete = true
+a_confirmer_par = "expert_comptable"
+
+[[ecriture_type.ligne]]
+sens = "credit"
+categorie = "tiers"
+tiers = "client"
+troncs = ["411"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 241 (411) ; Guide, p. PDF 26 (411 au crédit) et p. PDF 28 (4111 au crédit)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "produit"
+troncs = ["7019"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 262 (7019, sens débiteur) ; Guide, p. PDF 27 (§3.2 : réductions accordées, voir la contradiction ci-dessus) et p. PDF 346 (702902 « Remise / ventes produits finis » en balance)"
+
+[[ecriture_type.ligne]]
+sens = "debit"
+categorie = "tva"
+role_tva = "facturee"
+troncs = ["4431"]
+source = "AUDCIF + SYSCOHADA, JO OHADA 15/02/2017, Titre VII §3, p. PDF 243 (4431) ; sens inversé de la facture, même compte (Odoo l10n_sn account.tax-sn.csv:4-5 ; Tryton account_invoice/invoice.py:3499-3500) ; le Guide ne fixe pas le sens (comptes-tva.toml:30-31)"
