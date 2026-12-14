@@ -22,6 +22,20 @@ pub fn aujourd_hui() -> time::Date {
     time::OffsetDateTime::now_utc().date()
 }
 
+/// Date du brouillon fixe de [`doter`] et des corps d'exemple de [`corps`] : le jour, sauf en janvier, où c'est le 1er février. Les
+/// tests de clôture ferment la **première** période (janvier) du dossier doté, ce que refuse un
+/// brouillon qui s'y trouve (`brouillard_non_valide`) : daté du jour, le brouillon fixe ferait
+/// échouer ces tests tout le mois de janvier.
+pub fn date_du_brouillon_fixe() -> time::Date {
+    let jour = aujourd_hui();
+    if jour.month() == time::Month::January {
+        time::Date::from_calendar_date(jour.year(), time::Month::February, 1)
+            .expect("1er février valide")
+    } else {
+        jour
+    }
+}
+
 /// Texte `AAAA-MM-JJ` d'une date.
 pub fn texte_date(d: time::Date) -> String {
     format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
@@ -48,12 +62,17 @@ pub fn ligne(compte: &str, sens: &str, montant: &str) -> String {
 
 /// Corps d'une saisie équilibrée de 1 000 XOF, libellé donné, à la date du jour.
 pub fn saisie(libelle: &str, version: Option<i32>) -> String {
+    saisie_au(aujourd_hui(), libelle, version)
+}
+
+/// Comme [`saisie`], à la date donnée.
+pub fn saisie_au(date: time::Date, libelle: &str, version: Option<i32>) -> String {
     let c = comptes();
     let v = version.map_or(String::new(), |v| format!(r#""version":{v},"#));
     format!(
         r#"{{{v}"journal":"{}","date":"{}","libelle":"{libelle}","lignes":[{},{}]}}"#,
         journal_de_saisie(),
-        texte_date(aujourd_hui()),
+        texte_date(date),
         ligne(c.caisse.as_str(), "debit", "1000"),
         ligne(c.banque.as_str(), "credit", "1000"),
     )
@@ -87,7 +106,7 @@ pub async fn doter(
     let contenu = ContenuStocke {
         journal_id,
         journal: code,
-        date: aujourd_hui(),
+        date: date_du_brouillon_fixe(),
         date_valeur_comptable: None,
         libelle: "Brouillon fixe".to_owned(),
         lignes: vec![
@@ -111,8 +130,11 @@ pub fn corps(cas: Cas) -> &'static str {
     static CREATION: OnceLock<String> = OnceLock::new();
     static MODIFICATION: OnceLock<String> = OnceLock::new();
     match cas {
-        Cas::Creer => CREATION.get_or_init(|| saisie("Saisie du test", None)),
-        Cas::Modifier => MODIFICATION.get_or_init(|| saisie("Libellé modifié", Some(1))),
+        Cas::Creer => {
+            CREATION.get_or_init(|| saisie_au(date_du_brouillon_fixe(), "Saisie du test", None))
+        }
+        Cas::Modifier => MODIFICATION
+            .get_or_init(|| saisie_au(date_du_brouillon_fixe(), "Libellé modifié", Some(1))),
         Cas::PoserARevoir | Cas::LeverARevoir => "{}",
         Cas::LierPiece => {
             r#"{"piece":"00000000-0000-4000-8000-0000000000aa","role":"principale","version":0}"#

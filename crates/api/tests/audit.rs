@@ -921,7 +921,11 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             let (chemin, corps) = match cas {
                 Cas::Modifier => (
                     chemin,
-                    commun::brouillard::saisie("Libellé modifié", Some(version)),
+                    commun::brouillard::saisie_au(
+                        commun::brouillard::date_du_brouillon_fixe(),
+                        "Libellé modifié",
+                        Some(version),
+                    ),
                 ),
                 Cas::Supprimer => {
                     let second = commun::brouillard::doter(
@@ -1000,7 +1004,7 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                     chemin,
                     format!(
                         r#"{{"date":"{}","libelle":"Contre-passation","motif":"Erreur de saisie"}}"#,
-                        commun::brouillard::texte_date(commun::brouillard::aujourd_hui())
+                        commun::brouillard::texte_date(commun::brouillard::date_du_brouillon_fixe())
                     ),
                 ),
                 _ => (chemin, commun::serveur::corps_de(route).to_owned()),
@@ -1068,7 +1072,7 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 Some(c.administrateur),
                 &format!(
                     r#"{{"date_effet":"{}","motif":"Test d'audit","taux":{{"normal":"19"}}}}"#,
-                    (time::OffsetDateTime::now_utc().date() + time::Duration::days(30))
+                    (commun::brouillard::date_du_brouillon_fixe() + time::Duration::days(30))
                 ),
                 None,
             )
