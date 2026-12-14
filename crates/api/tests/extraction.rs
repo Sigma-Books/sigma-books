@@ -1,0 +1,1110 @@
+//! Pipeline d'extraction (L4, PR 8 ; ADR 0022, 0037, 0038, 0039) : classification, extraction,
+//! contrôles déterministes, repli manuel, reprise idempotente, ajout seul, isolation, règle 6.
+//! Fournisseur fictif : **aucun appel réseau**. Les étapes tournent sous le rôle `sigma_ia`
+//! (`SET ROLE` depuis le super-utilisateur de test).
+#![cfg(feature = "tests-postgres")]
+// Fichier de test : les `expect`/`unwrap` y sont voulus.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+mod commun;
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use api::base::acteur_ia::{FonctionTechnique, utilisateur_technique};
+use api::base::appel_ia::{ParametreIaDossier, ecrire_parametre};
+use api::base::extraction::{lire_classification, lire_extraction};
+use api::base::taches::{NatureEtape, planifier_etape};
+use api::base::traitement::{EtatTraitement, NouveauDerive, ajouter_etat, inserer_derive};
+use api::base::{ContexteTenant, ouvrir_transaction};
+use api::extraction::{Composants, Pipeline, Reglages, tolerance_du_pack};
+use api::ia::config::{ConfigurationIa, FournisseurConfigure};
+use api::ia::declarations::Declarations;
+use api::ia::service::{ServiceIa, Voie};
+use api::pieces::stockage::Futur;
+use api::pieces::{CleDerive, ErreurStockage, StockageDerives};
+use api::serveur::session::{Horloge, HorlogeSysteme};
+use authz::Autorisation;
+use commun::{ROLE_IA, creer_cabinet, env, pool_sous_role};
+use fiscal::RegistreProtection;
+use ia::{
+    ErreurFournisseur, FournisseurFictif, FournisseurModele, LimitesSortie, NomLogique, Plafonds,
+    PlafondsMois, PlafondsPiece, Programme, ReponseBrute, RequeteModele,
+};
+use rust_decimal::Decimal;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// Stockage des dérivés en mémoire.
+#[derive(Default)]
+struct Memoire(Mutex<BTreeMap<String, Vec<u8>>>);
+
+impl StockageDerives for Memoire {
+    fn deposer<'a>(
+        &'a self,
+        cle: &'a CleDerive,
+        png: &'a [u8],
+    ) -> Futur<'a, Result<(), ErreurStockage>> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(cle.as_str().to_owned(), png.to_vec());
+            Ok(())
+        })
+    }
+    fn lire<'a>(
+        &'a self,
+        cle: &'a CleDerive,
+        _t: usize,
+    ) -> Futur<'a, Result<Vec<u8>, ErreurStockage>> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap()
+                .get(cle.as_str())
+                .cloned()
+                .ok_or(ErreurStockage::Absent)
+        })
+    }
+    fn supprimer<'a>(&'a self, _c: &'a CleDerive) -> Futur<'a, Result<(), ErreurStockage>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn verifier(&self) -> Futur<'_, Result<(), ErreurStockage>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct Partage(Arc<FournisseurFictif>);
+
+impl FournisseurModele for Partage {
+    fn appeler(
+        &self,
+        requete: &RequeteModele,
+    ) -> impl std::future::Future<Output = Result<ReponseBrute, ErreurFournisseur>> + Send {
+        self.0.appeler(requete)
+    }
+}
+
+fn nom(t: &str) -> NomLogique {
+    NomLogique::new(t).unwrap()
+}
+
+/// Déclarations : une voie interne pour chaque pays listé (aucun pays en dur dans le pipeline).
+fn fichier(pays_autorises: &[&str]) -> String {
+    // Pays de la région interne : celui du premier pays autorisé (une voie ne sort pas du pays).
+    let pays_region = pays_autorises.first().copied().unwrap_or("SN");
+    let toutes = r#"["classification", "extraction", "imputation"]"#;
+    let mut t = format!(
+        r#"
+[[fournisseur]]
+nom = "modele_ouvert"
+protocole = "chat_completions"
+modele = "modele_ouvert_v1"
+modele_distant = "identifiant"
+authentification = "porteur"
+etapes = {toutes}
+classes = ["images_piece", "champs_extraits", "contexte_imputation"]
+[fournisseur.engagements]
+aucune_retention = true
+aucun_entrainement = true
+reference_contrat = "contrat-essai"
+[fournisseur.tarif]
+entree_par_million = "1.50"
+sortie_par_million = "6.00"
+jetons_par_page_max = 1600
+[[fournisseur.region]]
+nom = "interne"
+pays = "{pays_region}"
+mode = "instance"
+hote = "modele.interne.example"
+chemin = "/v1/chat"
+"#
+    );
+    for p in pays_autorises {
+        write!(
+            t,
+            "[[autorisation]]\npays_dossier = \"{p}\"\nfournisseur = \"modele_ouvert\"\nregion = \"interne\"\netapes = {toutes}\n"
+        )
+        .unwrap();
+    }
+    t
+}
+
+fn config(pays_autorises: &[&str]) -> Arc<ConfigurationIa> {
+    let d = Declarations::depuis_texte(&fichier(pays_autorises)).unwrap();
+    let mut politique = d.politique;
+    politique.activee = true;
+    Arc::new(ConfigurationIa {
+        politique,
+        fournisseurs: d
+            .fournisseurs
+            .into_iter()
+            .map(|(n, technique)| {
+                (
+                    n,
+                    FournisseurConfigure {
+                        technique,
+                        cle: None,
+                    },
+                )
+            })
+            .collect(),
+        attestations: d.attestations,
+        plafonds: Some(Plafonds {
+            piece: PlafondsPiece {
+                pages_max: 4,
+                appels_max: 4,
+                cout_max: Decimal::ONE,
+            },
+            cabinet: PlafondsMois {
+                cout_max: Decimal::from(100),
+                pieces_max: 100,
+            },
+            dossier: PlafondsMois {
+                cout_max: Decimal::from(10),
+                pieces_max: 10,
+            },
+        }),
+        devise: "ZZD".to_owned(),
+        fuseau: "Etc/UTC".to_owned(),
+        jetons_sortie_max: 2_000,
+        delai: Duration::from_secs(30),
+        reponse_max: 65_536,
+        tentatives_max: 1,
+        attente_reprise: Duration::ZERO,
+    })
+}
+
+fn limites() -> LimitesSortie {
+    LimitesSortie {
+        taille_max_octets: 64 * 1024,
+        profondeur_max: 8,
+        lignes_max: 20,
+        mouvements_max: 50,
+        lignes_tva_max: 5,
+        retenues_max: 5,
+        coordonnees_max: 3,
+        alertes_max: 7,
+        texte_max: 80,
+        justification_max: 200,
+    }
+}
+
+const CLASSIFICATION: &str = r#"{"version":1,"type_document":"facture_achat","qualite":"lisible"}"#;
+
+/// Facture cohérente (devise de tenue par défaut XOF, sans décimale ; taux fictif de ZZ).
+fn facture(taux: &str, tva: &str, ttc: &str) -> String {
+    format!(
+        r#"{{"version":1,"type_document":"facture_achat",
+        "emetteur":{{"nom":"Societe Secrete Exemple","identifiant_fiscal":"ID-0001"}},
+        "numero":"F-001","date":"2026-12-01",
+        "lignes":[{{"designation":"Fournitures","quantite":"1","prix_unitaire":"100000",
+                    "montant_ht":"100000","taux_tva":"{taux}"}}],
+        "total_ht":"100000","tva":[{{"taux":"{taux}","montant":"{tva}"}}],"total_ttc":"{ttc}",
+        "retenues":[],"devise":"XOF"}}"#
+    )
+}
+
+/// Une seule instance du pipeline à la fois : la file de tâches est globale à la base, un autre
+/// banc de ce fichier prendrait les tâches de celui-ci (en production, un seul pipeline tourne).
+static SERIE: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>> = std::sync::OnceLock::new();
+
+struct Banc {
+    _serie: tokio::sync::OwnedMutexGuard<()>,
+    env: commun::Env,
+    cabinet: commun::CabinetTest,
+    contexte: ContexteTenant,
+    piece: Uuid,
+    fictif: Arc<FournisseurFictif>,
+    derives: Arc<Memoire>,
+    pipeline: Pipeline<Partage>,
+}
+
+async fn banc(pays: &str, autorises: &[&str], actif: bool, programmes: Vec<Programme>) -> Banc {
+    banc_avec(pays, autorises, actif, programmes, false).await
+}
+
+/// Pool du pipeline sous `sigma_ia`, en **lecture seule** : toute écriture d'étape échoue.
+async fn pool_ia_lecture_seule() -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(|connexion, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE sigma_ia")
+                    .execute(&mut *connexion)
+                    .await?;
+                sqlx::query("SET default_transaction_read_only = on")
+                    .execute(connexion)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&std::env::var("SIGMA_TEST_ADMIN_URL").unwrap())
+        .await
+        .unwrap()
+}
+
+#[allow(clippy::too_many_lines)] // Montage d'un banc : une ligne par dépendance.
+async fn banc_avec(
+    pays: &str,
+    autorises: &[&str],
+    actif: bool,
+    programmes: Vec<Programme>,
+    lecture_seule: bool,
+) -> Banc {
+    let serie = Arc::clone(SERIE.get_or_init(|| Arc::new(tokio::sync::Mutex::new(()))))
+        .lock_owned()
+        .await;
+    let env = env().await;
+    // Tâches d'étape laissées par un essai précédent (base partagée entre les essais).
+    sqlx::query(
+        "DELETE FROM tache WHERE nature IN ('classification', 'extraction', 'proposition')",
+    )
+    .execute(&env.admin)
+    .await
+    .unwrap();
+    let cabinet = creer_cabinet(&env.admin, "Cabinet extraction").await;
+    let mut tx = env.admin.begin().await.unwrap();
+    sqlx::query("SELECT set_config('sigma.dossier', $1, true)")
+        .bind(cabinet.dossier.uuid().to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE dossier SET pays = $3 WHERE cabinet_id = $1 AND id = $2")
+        .bind(cabinet.cabinet.uuid())
+        .bind(cabinet.dossier.uuid())
+        .bind(pays)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let piece = commun::pieces::doter(
+        &env.admin,
+        cabinet.cabinet,
+        cabinet.dossier,
+        cabinet.administrateur,
+    )
+    .await;
+    let contexte =
+        ContexteTenant::dossier(cabinet.cabinet, cabinet.dossier, cabinet.administrateur);
+    if actif {
+        let mut tx = ouvrir_transaction(&env.application, contexte)
+            .await
+            .unwrap();
+        ecrire_parametre(
+            &mut tx,
+            &ParametreIaDossier {
+                ia_active: true,
+                ..ParametreIaDossier::default()
+            },
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+        tx.confirmer().await.unwrap();
+    }
+    let config = config(autorises);
+    let mut fictif = FournisseurFictif::new();
+    for p in programmes {
+        fictif = fictif.avec(p);
+    }
+    let fictif = Arc::new(fictif);
+    let f = &config.fournisseurs[&nom("modele_ouvert")];
+    let mut voies = BTreeMap::new();
+    voies.insert(
+        (nom("modele_ouvert"), nom("interne")),
+        Voie {
+            fournisseur: Partage(Arc::clone(&fictif)),
+            modele: f.technique.modele.clone(),
+            tarif: f.technique.tarif,
+        },
+    );
+    let horloge: Arc<dyn Horloge> = Arc::new(HorlogeSysteme);
+    let pool_ia = pool_sous_role(ROLE_IA).await;
+    let service = ServiceIa::new(
+        Arc::clone(&config),
+        pool_ia.clone(),
+        Arc::new(RegistreProtection::officiel().unwrap()),
+        Arc::clone(&horloge),
+        voies,
+    );
+    let agent = utilisateur_technique(&env.application, FonctionTechnique::Ia)
+        .await
+        .unwrap()
+        .expect("utilisateur technique de l'IA");
+    let derives = Arc::new(Memoire::default());
+    let referentiel = syscohada::Referentiel::officiel().unwrap();
+    let pool_ia = if lecture_seule {
+        pool_ia_lecture_seule().await
+    } else {
+        pool_ia
+    };
+    let pipeline = Pipeline::new(Composants {
+        pool: env.application.clone(),
+        pool_ia,
+        autorisation: Arc::new(Autorisation::charger().unwrap()),
+        agent,
+        service,
+        config_ia: config,
+        derives: Arc::clone(&derives) as Arc<dyn StockageDerives>,
+        registre: Arc::new(fiscal::Registre::officiel().unwrap()),
+        tolerance: tolerance_du_pack(&referentiel.parametres_ia().unwrap()),
+        limites: limites(),
+        horloge,
+        reglages: Reglages {
+            periode: Duration::from_secs(1),
+            lot: 5,
+            tentatives_max: if lecture_seule { 1 } else { 3 },
+            bail: time::Duration::minutes(10),
+            relance: Duration::from_secs(1),
+            delai_page: Duration::from_secs(5),
+        },
+    });
+    Banc {
+        _serie: serie,
+        env,
+        cabinet,
+        contexte,
+        piece,
+        fictif,
+        derives,
+        pipeline,
+    }
+}
+
+fn reponse(texte: &str) -> Programme {
+    Programme::texte(texte)
+}
+
+impl Banc {
+    /// Pièce `recue` puis `analysee`, une page, tâche de classification planifiée.
+    async fn analysee(&self, png: &[u8], empreinte_alteree: bool) {
+        let cle = CleDerive::nouvelle(self.cabinet.cabinet, self.cabinet.dossier);
+        self.derives.deposer(&cle, png).await.unwrap();
+        let mut stocke = integrite::Empreinte::calculer(png);
+        if empreinte_alteree {
+            stocke = integrite::Empreinte::calculer(b"autre contenu");
+        }
+        let mut tx = ouvrir_transaction(&self.env.application, self.contexte)
+            .await
+            .unwrap();
+        let t = time::OffsetDateTime::now_utc();
+        ajouter_etat(&mut tx, self.piece, EtatTraitement::Recue, None, t)
+            .await
+            .unwrap();
+        ajouter_etat(&mut tx, self.piece, EtatTraitement::Analysee, None, t)
+            .await
+            .unwrap();
+        inserer_derive(
+            &mut tx,
+            &NouveauDerive {
+                piece: self.piece,
+                tentative: 1,
+                page: 1,
+                cle: cle.as_str().to_owned(),
+                taille: png.len(),
+                empreinte: stocke,
+                largeur: 10,
+                hauteur: 10,
+                cree_le: t,
+            },
+        )
+        .await
+        .unwrap();
+        planifier_etape(&mut tx, NatureEtape::Classification, self.piece)
+            .await
+            .unwrap();
+        tx.confirmer().await.unwrap();
+    }
+
+    fn png() -> Vec<u8> {
+        let mut o = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        o.extend_from_slice(b"page-un");
+        o
+    }
+
+    /// Passages jusqu'à ce que plus rien ne soit pris (au plus 6).
+    async fn tout_passer(&self) {
+        for _ in 0..6 {
+            if self.pipeline.passer().await.unwrap().prises == 0 {
+                return;
+            }
+        }
+    }
+
+    async fn etats(&self) -> Vec<(String, Option<String>)> {
+        sqlx::query_as("SELECT etat, code FROM traitement_piece WHERE piece_id = $1 ORDER BY rang")
+            .bind(self.piece)
+            .fetch_all(&self.env.admin)
+            .await
+            .unwrap()
+    }
+
+    async fn audit(&self) -> Vec<String> {
+        sqlx::query_scalar("SELECT contenu FROM audit_dossier WHERE dossier_id = $1 ORDER BY rang")
+            .bind(self.cabinet.dossier.uuid())
+            .fetch_all(&self.env.admin)
+            .await
+            .unwrap()
+    }
+
+    async fn nombre(&self, table: &str) -> i64 {
+        let sql = match table {
+            "brouillon" => "SELECT count(*) FROM brouillon WHERE cabinet_id = $1",
+            "ecriture_validee" => "SELECT count(*) FROM ecriture_validee WHERE cabinet_id = $1",
+            "lettrage" => "SELECT count(*) FROM lettrage WHERE cabinet_id = $1",
+            "pointage" => "SELECT count(*) FROM pointage WHERE cabinet_id = $1",
+            "extraction" => "SELECT count(*) FROM extraction WHERE cabinet_id = $1",
+            _ => panic!("table non prévue"),
+        };
+        sqlx::query_scalar(sql)
+            .bind(self.cabinet.cabinet.uuid())
+            .fetch_one(&self.env.admin)
+            .await
+            .unwrap()
+    }
+}
+
+fn etat(e: &str, c: Option<&str>) -> (String, Option<String>) {
+    (e.to_owned(), c.map(str::to_owned))
+}
+
+#[tokio::test]
+async fn la_facture_traverse_classification_et_extraction_puis_le_repli_imputation_absente() {
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+        ],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await,
+        vec![
+            etat("recue", None),
+            etat("analysee", None),
+            etat("classee", None),
+            etat("extraite", None),
+            etat("manuelle", Some("imputation_absente")),
+        ]
+    );
+    assert_eq!(b.fictif.nombre_appels(), 2);
+    // Règle 6 : aucun brouillon, aucune écriture validée, aucun lettrage ni pointage.
+    for t in ["brouillon", "ecriture_validee", "lettrage", "pointage"] {
+        assert_eq!(b.nombre(t).await, 0, "{t}");
+    }
+    // Les deux lignes de `extraction`, relues sous `sigma_ia` (reprise) : type, contrôles codés.
+    let pool_ia = pool_sous_role(ROLE_IA).await;
+    let mut tx = ouvrir_transaction(&pool_ia, b.contexte).await.unwrap();
+    let c = lire_classification(&mut tx, b.piece, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.type_document, "facture_achat");
+    let x = lire_extraction(&mut tx, b.piece, 1).await.unwrap().unwrap();
+    assert_eq!(x.type_document, "facture_achat");
+    assert_eq!(x.total_ttc, Some(Decimal::from(118_000)));
+    assert_eq!(x.devise.as_deref(), Some("XOF"));
+    // La sortie validée relue se revalide avant tout emploi (jamais une confiance aveugle).
+    assert!(x.donnees.contains("total_ttc"));
+    tx.annuler().await.unwrap();
+    let (controles, devise, total): (Vec<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT controles, devise, total_ttc::text FROM extraction \
+         WHERE piece_id = $1 AND etape = 'extraction'",
+    )
+    .bind(b.piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert!(
+        controles.contains(&"arithmetique:reussi".to_owned()),
+        "{controles:?}"
+    );
+    assert!(
+        controles.contains(&"taux_tva:reussi".to_owned()),
+        "{controles:?}"
+    );
+    assert_eq!(devise.as_deref(), Some("XOF"));
+    assert!(total.unwrap().starts_with("118000"));
+    // Audit : des codes seulement, jamais un champ lu sur le document (F2.11).
+    let contenus: Vec<String> =
+        sqlx::query_scalar("SELECT contenu FROM audit_dossier WHERE dossier_id = $1")
+            .bind(b.cabinet.dossier.uuid())
+            .fetch_all(&b.env.admin)
+            .await
+            .unwrap();
+    assert!(contenus.len() >= 6, "{}", contenus.len());
+    assert!(
+        contenus
+            .iter()
+            .all(|c| !c.contains("Secrete") && !c.contains("ID-0001"))
+    );
+    // Toutes les tâches d'étape sont terminées.
+    let ouvertes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tache WHERE cabinet_cible = $1 AND etat <> 'terminee'",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(ouvertes, 0);
+}
+
+#[tokio::test]
+async fn l_ia_desactivee_range_la_piece_sans_aucun_appel() {
+    let b = banc("SN", &["SN"], false, vec![reponse(CLASSIFICATION)]).await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(b.fictif.nombre_appels(), 0);
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("ia_desactivee"))
+    );
+    assert_eq!(b.nombre("extraction").await, 0);
+}
+
+#[tokio::test]
+async fn un_pays_sans_voie_autorisee_refuse_la_localisation_sans_appel() {
+    // Paquet fictif ZZ : aucune autorisation de l'exploitant pour ce pays.
+    let b = banc("ZZ", &["SN"], true, vec![reponse(CLASSIFICATION)]).await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(b.fictif.nombre_appels(), 0);
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("localisation_refusee"))
+    );
+}
+
+#[tokio::test]
+async fn le_pays_fictif_zz_autorise_traverse_le_pipeline_sans_valeur_de_pays_en_dur() {
+    let b = banc(
+        "ZZ",
+        &["ZZ"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("7", "7000", "107000")),
+        ],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("imputation_absente"))
+    );
+    // Aucun taux sourcé pour ZZ : le contrôle de taux n'est pas exécuté (jamais « réussi »).
+    let controles: Vec<String> = sqlx::query_scalar(
+        "SELECT controles FROM extraction WHERE piece_id = $1 AND etape = 'extraction'",
+    )
+    .bind(b.piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert!(
+        controles.contains(&"taux_tva:non_applicable".to_owned()),
+        "{controles:?}"
+    );
+}
+
+#[tokio::test]
+async fn une_sortie_hors_schema_est_refusee_en_entier() {
+    for hostile in [
+        "pas du json",
+        r#"{"version":1,"type_document":"facture_achat"}"#,
+        r#"{"version":1,"type_document":"facture_achat","qualite":"lisible","confiance":0.99}"#,
+        r"[1,2,3]",
+    ] {
+        let b = banc("SN", &["SN"], true, vec![reponse(hostile)]).await;
+        b.analysee(&Banc::png(), false).await;
+        b.tout_passer().await;
+        assert_eq!(
+            b.etats().await.last().unwrap(),
+            &etat("manuelle", Some("schema")),
+            "{hostile}"
+        );
+        assert_eq!(b.nombre("extraction").await, 0);
+        assert_eq!(b.nombre("brouillon").await, 0);
+    }
+}
+
+#[tokio::test]
+async fn un_type_non_pris_en_charge_passe_en_traitement_manuel() {
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![reponse(
+            r#"{"version":1,"type_document":"autre","qualite":"lisible"}"#,
+        )],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("type_non_pris_en_charge"))
+    );
+    assert_eq!(b.fictif.nombre_appels(), 1);
+}
+
+#[tokio::test]
+async fn une_incoherence_arithmetique_bloque_apres_l_extraction() {
+    // TTC 150 000 pour HT 100 000 et TVA 18 000 : écart hors tolérance.
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "150000")),
+        ],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await[2..].to_vec(),
+        vec![
+            etat("classee", None),
+            etat("extraite", None),
+            etat("manuelle", Some("controle_bloquant")),
+        ]
+    );
+    let controles: Vec<String> = sqlx::query_scalar(
+        "SELECT controles FROM extraction WHERE piece_id = $1 AND etape = 'extraction'",
+    )
+    .bind(b.piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert!(
+        controles.contains(&"arithmetique:echec".to_owned()),
+        "{controles:?}"
+    );
+}
+
+#[tokio::test]
+async fn une_page_alteree_dans_le_compartiment_n_est_jamais_envoyee() {
+    let b = banc("SN", &["SN"], true, vec![reponse(CLASSIFICATION)]).await;
+    b.analysee(&Banc::png(), true).await;
+    b.tout_passer().await;
+    assert_eq!(b.fictif.nombre_appels(), 0);
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("empreinte"))
+    );
+}
+
+#[tokio::test]
+async fn la_reprise_apres_arret_ne_rejoue_pas_l_etape_deja_ecrite() {
+    // Arrêt entre la transition `classee` et la planification de l'extraction : la tâche de
+    // classification est encore prise ; l'état est relu, la suite planifiée, aucun appel.
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![reponse(&facture("18", "18000", "118000"))],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    let mut tx = ouvrir_transaction(&b.env.application, b.contexte)
+        .await
+        .unwrap();
+    ajouter_etat(
+        &mut tx,
+        b.piece,
+        EtatTraitement::Classee,
+        None,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    tx.confirmer().await.unwrap();
+    sqlx::query(
+        "INSERT INTO extraction (cabinet_id, dossier_id, piece_id, tentative, etape, type_document, \
+         qualite, fournisseur, modele, prompt_nom, prompt_version, schema_version, cree_le) \
+         VALUES ($1, $2, $3, 1, 'classification', 'facture_achat', 'lisible', 'modele_ouvert', \
+         'modele_ouvert_v1', 'classification', 1, 1, now())",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(b.cabinet.dossier.uuid())
+    .bind(b.piece)
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    b.tout_passer().await;
+    // Un seul appel : celui de l'extraction. Une seule ligne de classification.
+    assert_eq!(b.fictif.nombre_appels(), 1);
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM extraction WHERE piece_id = $1 AND etape = 'classification'",
+    )
+    .bind(b.piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("imputation_absente"))
+    );
+}
+
+#[tokio::test]
+async fn un_rejeu_complet_de_la_tache_est_sans_objet() {
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+        ],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let avant = b.etats().await;
+    // Une seconde tâche de classification (hypothèse : doublon après un incident de file).
+    let mut tx = ouvrir_transaction(&b.env.application, b.contexte)
+        .await
+        .unwrap();
+    planifier_etape(&mut tx, NatureEtape::Classification, b.piece)
+        .await
+        .unwrap();
+    tx.confirmer().await.unwrap();
+    b.tout_passer().await;
+    assert_eq!(b.etats().await, avant);
+    assert_eq!(b.fictif.nombre_appels(), 2);
+}
+
+#[tokio::test]
+async fn sigma_ia_n_a_aucun_droit_de_modification_ni_sur_le_journal_valide() {
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+        ],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let pool = pool_sous_role(ROLE_IA).await;
+    let mut tx = ouvrir_transaction(&pool, b.contexte).await.unwrap();
+    for requete in [
+        "UPDATE extraction SET qualite = 'illisible'",
+        "DELETE FROM extraction",
+        "DELETE FROM traitement_piece",
+        "UPDATE traitement_piece SET code = 'x'",
+        "INSERT INTO ecriture_validee (cabinet_id, dossier_id, id) VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid())",
+        "UPDATE exercice SET statut = 'cloture'",
+    ] {
+        let r = sqlx::query(requete).execute(tx.connexion()).await;
+        let e = r.expect_err(requete);
+        let code = e
+            .as_database_error()
+            .and_then(|d| d.code().map(|c| c.to_string()));
+        assert_eq!(code.as_deref(), Some("42501"), "{requete}");
+        // La transaction est avortée par l'erreur : on en rouvre une.
+        tx.annuler().await.unwrap();
+        tx = ouvrir_transaction(&pool, b.contexte).await.unwrap();
+    }
+    tx.annuler().await.unwrap();
+}
+
+#[tokio::test]
+async fn l_extraction_d_un_cabinet_est_invisible_d_un_autre() {
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+        ],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let autre = creer_cabinet(&b.env.admin, "Autre cabinet").await;
+    let pool = pool_sous_role(ROLE_IA).await;
+    // Contexte d'un autre cabinet et d'un autre dossier : aucune ligne.
+    let ctx = ContexteTenant::dossier(autre.cabinet, autre.dossier, autre.administrateur);
+    let mut tx = ouvrir_transaction(&pool, ctx).await.unwrap();
+    assert!(
+        lire_classification(&mut tx, b.piece, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM extraction")
+        .fetch_one(tx.connexion())
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    tx.annuler().await.unwrap();
+    // Le rôle applicatif n'a aucun droit sur `extraction`.
+    let mut tx = ouvrir_transaction(&b.env.application, b.contexte)
+        .await
+        .unwrap();
+    let r = sqlx::query("SELECT 1 FROM extraction")
+        .fetch_all(tx.connexion())
+        .await;
+    assert!(r.is_err());
+    let _ = tx.annuler().await;
+}
+
+#[tokio::test]
+async fn une_ecriture_qui_echoue_n_ecrit_rien_et_la_tache_est_abandonnee_au_plafond() {
+    // Écritures impossibles (base en lecture seule pour le rôle de l'IA) : rien n'est inscrit
+    // (ni état, ni extraction, ni audit), la tâche n'est pas rejouée sans fin.
+    let b = banc_avec("SN", &["SN"], true, vec![reponse(CLASSIFICATION)], true).await;
+    b.analysee(&Banc::png(), false).await;
+    let audit_avant = b.audit().await;
+    let bilan = b.pipeline.passer().await.unwrap();
+    assert_eq!((bilan.prises, bilan.erreurs, bilan.abandonnees), (1, 1, 1));
+    assert_eq!(b.etats().await.len(), 2, "aucun état ajouté");
+    assert_eq!(b.nombre("extraction").await, 0);
+    assert_eq!(b.audit().await, audit_avant);
+    let (etat, issue): (String, Option<String>) = sqlx::query_as(
+        "SELECT etat, derniere_issue FROM tache WHERE nature = 'classification' AND objet = $1",
+    )
+    .bind(b.piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        (etat.as_str(), issue.as_deref()),
+        ("terminee", Some("abandon"))
+    );
+    assert_eq!(b.pipeline.passer().await.unwrap().prises, 0);
+}
+
+#[tokio::test]
+async fn un_octet_nul_dans_la_sortie_est_refuse_avant_l_inscription() {
+    // `\u0000` : refusé par jsonb ; la sortie est refusée en entier, jamais inscrite.
+    let hostile = facture("18", "18000", "118000").replace("F-001", "F\\u0000-001");
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![reponse(CLASSIFICATION), reponse(&hostile)],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("schema"))
+    );
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM extraction WHERE piece_id = $1 AND etape = 'extraction'",
+    )
+    .bind(b.piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(n, 0);
+}
+
+// --- Routes : retraitement et historique des états ---------------------------------------------
+
+use axum::http::StatusCode;
+use commun::serveur::{application_base_analyse_active, envoyer, lire, routeur_de};
+
+async fn piece_en_manuel(
+    admin: &PgPool,
+    c: &commun::CabinetTest,
+    etats: &[(&str, Option<&str>)],
+) -> Uuid {
+    let piece = commun::pieces::doter(admin, c.cabinet, c.dossier, c.administrateur).await;
+    for (i, (e, code)) in etats.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, \
+             etat, code, cree_le) VALUES ($1, $2, $3, $4, 1, $5, $6, now())",
+        )
+        .bind(c.cabinet.uuid())
+        .bind(c.dossier.uuid())
+        .bind(piece)
+        .bind(i32::try_from(i + 1).unwrap())
+        .bind(e)
+        .bind(code)
+        .execute(admin)
+        .await
+        .unwrap();
+    }
+    piece
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Un scénario de bout en bout : états, tâche, refus, historique.
+async fn le_retraitement_ouvre_une_tentative_motivee_et_refuse_le_reste() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet retraitement").await;
+    let routeur = routeur_de(&application_base_analyse_active(
+        &env,
+        api::serveur::Reglages::new(commun::serveur::ORIGINE.to_owned()),
+    ));
+    let chemin = |piece: Uuid, fin: &str| {
+        format!(
+            "/api/cabinets/{}/dossiers/{}/pieces/{piece}/{fin}",
+            c.cabinet, c.dossier
+        )
+    };
+    let corps = r#"{"motif":"Nouvelle tentative"}"#;
+    let manuelle = &[
+        ("recue", None),
+        ("analysee", None),
+        ("manuelle", Some("imputation_absente")),
+    ];
+    let auditeur = commun::ajouter_affecte(&env.admin, &c, "auditeur").await;
+
+    // Un auditeur ne retraite pas ; sans motif, 4xx ; sans effet.
+    let p = piece_en_manuel(&env.admin, &c, manuelle).await;
+    let r = envoyer(
+        &routeur,
+        &chemin(p, "retraitement"),
+        Some(auditeur),
+        corps,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::FORBIDDEN, "{}", r.texte());
+    let r = envoyer(
+        &routeur,
+        &chemin(p, "retraitement"),
+        Some(c.collaborateur),
+        r"{}",
+        None,
+    )
+    .await;
+    assert!(r.statut.is_client_error(), "{}", r.texte());
+
+    // Un déposant retraite : `recue`, tentative 2, une tâche `analyse`.
+    let r = envoyer(
+        &routeur,
+        &chemin(p, "retraitement"),
+        Some(c.collaborateur),
+        corps,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let (etat, tentative): (String, i32) = sqlx::query_as(
+        "SELECT etat, tentative FROM traitement_piece WHERE piece_id = $1 ORDER BY rang DESC LIMIT 1",
+    )
+    .bind(p)
+    .fetch_one(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!((etat.as_str(), tentative), ("recue", 2));
+    let taches: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tache WHERE nature = 'analyse' AND objet = $1 AND etat <> 'terminee'",
+    )
+    .bind(p)
+    .fetch_one(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!(taches, 1);
+    // Déjà en cours (`recue`) : 409, sans nouvelle tentative.
+    let r = envoyer(
+        &routeur,
+        &chemin(p, "retraitement"),
+        Some(c.collaborateur),
+        corps,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CONFLICT);
+    assert_eq!(r.texte(), r#"{"erreur":"piece_non_retraitable"}"#);
+
+    // Une pièce libérée de la quarantaine n'entre jamais dans le pipeline d'IA.
+    let liberee = piece_en_manuel(
+        &env.admin,
+        &c,
+        &[
+            ("recue", None),
+            ("quarantaine", None),
+            ("manuelle", Some("liberee")),
+        ],
+    )
+    .await;
+    let r = envoyer(
+        &routeur,
+        &chemin(liberee, "retraitement"),
+        Some(c.administrateur),
+        corps,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CONFLICT);
+    // Une pièce sans traitement : 409 aussi.
+    let sans = piece_en_manuel(&env.admin, &c, &[]).await;
+    let r = envoyer(
+        &routeur,
+        &chemin(sans, "retraitement"),
+        Some(c.administrateur),
+        corps,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CONFLICT);
+
+    // Historique : ajout seul, du plus ancien au plus récent, codes seulement.
+    let r = lire(&routeur, &chemin(p, "traitement"), Some(auditeur)).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let v = r.json();
+    let etats: Vec<&str> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["etat"].as_str().unwrap())
+        .collect();
+    assert_eq!(etats, ["recue", "analysee", "manuelle", "recue"]);
+    assert_eq!(v[2]["code"], "imputation_absente");
+    assert_eq!(v[3]["tentative"], 2);
+}
+
+#[tokio::test]
+async fn sans_pipeline_d_analyse_actif_le_retraitement_est_refuse() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet sans analyse").await;
+    let routeur = routeur_de(&commun::serveur::application_base(
+        &env,
+        api::serveur::Reglages::new(commun::serveur::ORIGINE.to_owned()),
+    ));
+    let p = piece_en_manuel(
+        &env.admin,
+        &c,
+        &[
+            ("recue", None),
+            ("analysee", None),
+            ("manuelle", Some("ia_desactivee")),
+        ],
+    )
+    .await;
+    let r = envoyer(
+        &routeur,
+        &format!(
+            "/api/cabinets/{}/dossiers/{}/pieces/{p}/retraitement",
+            c.cabinet, c.dossier
+        ),
+        Some(c.administrateur),
+        r#"{"motif":"Essai"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+}

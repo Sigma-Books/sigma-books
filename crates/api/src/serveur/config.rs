@@ -123,6 +123,9 @@ pub struct Configuration {
     /// Fournisseur de modèle, politique de localisation et plafonds ([`crate::ia::config`]) ;
     /// `None` : IA désactivée au niveau de l'instance (défaut), aucun appel sortant.
     pub ia: Option<crate::ia::config::ConfigurationIa>,
+    /// Pipeline d'extraction (PR 8) : URL du rôle `sigma_ia`, bornes de la sortie du modèle ;
+    /// `None` tant que l'IA est inactive ou que `SIGMA_URL_BASE_IA` manque.
+    pub extraction: Option<crate::extraction::config::ConfigurationExtraction>,
 }
 
 impl Configuration {
@@ -173,6 +176,8 @@ impl Configuration {
         )?;
         // Voie L4, fournisseur sortant (PR 7) : désactivé par défaut, aucun plafond ni délai par défaut.
         let ia = crate::ia::config::configurer(&env)?;
+        // Voie L4, pipeline d'extraction (PR 8) : bornes de la sortie du modèle, jamais de défaut.
+        let extraction = crate::extraction::config::configurer(&env, ia.as_ref())?;
         let mut lettrage_evenements =
             crate::serveur::routes::lettrage::evenements::configurer(&env)?;
         lettrage_evenements.calcul = reglages.lettrage;
@@ -187,6 +192,7 @@ impl Configuration {
             lettrage_evenements,
             analyse,
             ia,
+            extraction,
         })
     }
 }

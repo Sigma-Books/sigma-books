@@ -47,6 +47,7 @@ pub mod echeancier;
 pub mod editions;
 pub mod editions_tiers;
 pub mod evenement;
+pub mod extraction;
 pub mod facteurs;
 pub mod integrite;
 pub mod jetons;

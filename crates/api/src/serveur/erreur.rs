@@ -173,6 +173,10 @@ pub enum MotifConflit {
     PieceEnQuarantaine,
     /// Libération demandée pour une pièce qui n'est pas (ou plus) en quarantaine.
     PieceHorsQuarantaine,
+    /// Retraitement demandé pour une pièce qui n'est pas en traitement manuel, qui sort de la
+    /// quarantaine (elle n'entre jamais dans le pipeline d'IA, ADR 0035 point 5) ou dont l'analyse
+    /// est désactivée.
+    PieceNonRetraitable,
     /// Le drapeau « à revoir » ne se lève pas par celui qui l'a posé.
     RevueParLePoseur,
     /// Trop de pièces liées au brouillon.
@@ -324,7 +328,7 @@ pub enum MotifConflit {
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 79] = [
+    pub const TOUS: [Self; 80] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -343,6 +347,7 @@ impl MotifConflit {
         Self::PieceLiee,
         Self::PieceEnQuarantaine,
         Self::PieceHorsQuarantaine,
+        Self::PieceNonRetraitable,
         Self::RevueParLePoseur,
         Self::TropDePieces,
         Self::LotSansEcritureAValider,
@@ -428,6 +433,7 @@ impl MotifConflit {
             Self::PieceLiee => "piece_liee",
             Self::PieceEnQuarantaine => "piece_en_quarantaine",
             Self::PieceHorsQuarantaine => "piece_hors_quarantaine",
+            Self::PieceNonRetraitable => "piece_non_retraitable",
             Self::RevueParLePoseur => "revue_par_le_poseur",
             Self::TropDePieces => "trop_de_pieces",
             Self::LotSansEcritureAValider => "lot_sans_ecriture_a_valider",

@@ -51,7 +51,10 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             attendu(m.multi, b.cabinet, b.dossier, ok()),
             attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
         ],
-        "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/contenu" => vec![
+        // Contenu et historique des états : les rôles qui consultent ; pièce d'un autre dossier
+        // absente.
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/contenu"
+        | "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/traitement" => vec![
             attendu(a.administrateur, a.cabinet, a.dossier, ok()),
             attendu(m.auditeur, a.cabinet, a.dossier, ok()),
             attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
@@ -90,6 +93,20 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
                 absent(),
             ),
             attendu(a.administrateur, a.cabinet, a.dossier, absent()),
+        ],
+        // Retraitement (PR 8) : les rôles qui déposent ; la pièce du monde n'est pas en traitement
+        // manuel (ni analyse active en test) : 409 pour qui a le droit, jamais un effet.
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/retraitement" => vec![
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu_croise(m.multi, b.cabinet, b.dossier, a.dossier, absent()),
+            attendu_croise(
+                a.administrateur,
+                a.cabinet,
+                a.dossier,
+                a.autre_dossier,
+                absent(),
+            ),
         ],
         _ => return None,
     })

@@ -1,0 +1,67 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT page, cle_objet, taille, empreinte FROM derive_piece WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND tentative = $4 AND purgee_le IS NULL ORDER BY page",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "page",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "page"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "cle_objet",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "cle_objet"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "taille",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "taille"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "empreinte",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "empreinte"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "2a0787efea8aac33aaca4ac9466925685bebc862296822fcbfa7570441e608cc"
+}

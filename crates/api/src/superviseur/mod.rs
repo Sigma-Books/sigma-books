@@ -63,7 +63,9 @@ use self::antivirus::{Antivirus, Verdict};
 use self::bac_a_sable::{BacASable, ErreurBac, Issue};
 use crate::alertes::delai_de_rejeu;
 use crate::base::audit::{PorteeAudit, inscrire};
-use crate::base::taches::{AnalysePrise, ouvrir_transaction_travailleur};
+use crate::base::taches::{
+    AnalysePrise, NatureEtape, ouvrir_transaction_travailleur, planifier_etape,
+};
 use crate::base::traitement::{
     CodeManuel, EtatTraitement, IssueBacASable, NouveauDerive, NouvelleAnalyse, ajouter_etat,
     etat_courant, inserer_analyse, inserer_derive, lister_derives, marquer_derive_purge,
@@ -162,6 +164,7 @@ pub async fn demarrer(
         antivirus,
         horloge,
         reglages,
+        suite_ia: false,
     })
 }
 
@@ -204,6 +207,9 @@ pub struct Superviseur {
     antivirus: Arc<dyn Antivirus>,
     horloge: Arc<dyn Horloge>,
     reglages: Reglages,
+    /// Planifie l'étape `classification` du pipeline d'extraction quand la pièce est `analysee`
+    /// (PR 8). Faux : la pièce reste `analysee` (pipeline d'extraction inactif).
+    suite_ia: bool,
 }
 
 impl std::fmt::Debug for Superviseur {
@@ -238,6 +244,14 @@ enum Fin {
 }
 
 impl Superviseur {
+    /// Active la suite du pipeline : une pièce `analysee` planifie sa classification (le
+    /// pipeline d'extraction est démarré par le binaire, voie L4 PR 8).
+    #[must_use]
+    pub const fn avec_suite_ia(mut self, active: bool) -> Self {
+        self.suite_ia = active;
+        self
+    }
+
     /// Un passage : prend les analyses échues, une à la fois (le bail ne couvre que celle qui est
     /// en cours), et les traite.
     ///
@@ -863,6 +877,11 @@ impl Superviseur {
         ajouter_etat(&mut tx, tache.piece, etat, code, instant).await?;
         for d in derives {
             inserer_derive(&mut tx, d).await?;
+        }
+        if self.suite_ia && etat == EtatTraitement::Analysee {
+            // Même transaction : la tâche de classification n'existe que si l'état `analysee` est
+            // écrit, et inversement (reprise idempotente, ADR 0039 point 2).
+            planifier_etape(&mut tx, NatureEtape::Classification, tache.piece).await?;
         }
         if !derives.is_empty() {
             // Les dérivés sont purgés à la fin de leur conservation (tâche `purge`, même

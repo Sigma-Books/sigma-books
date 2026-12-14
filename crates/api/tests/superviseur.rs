@@ -383,6 +383,45 @@ async fn une_piece_saine_est_analysee_par_le_systeme_sans_rien_ecrire_d_autre() 
     assert_eq!(empreinte, Empreinte::calculer(&pdf).octets().to_vec());
 }
 
+/// Natures des tâches d'étape de l'IA (hors analyse et purge) d'une pièce.
+async fn etapes_ia(admin: &PgPool, piece: Uuid) -> Vec<String> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT nature FROM tache WHERE objet = $1 AND nature <> 'analyse' AND nature <> 'purge'",
+    )
+    .bind(piece)
+    .fetch_all(admin)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn la_suite_du_pipeline_planifie_la_classification_dans_la_meme_transaction() {
+    let Some(bac) = bac_reel().await else { return };
+    let m = monde().await;
+    // Suite inactive (défaut) : aucune tâche d'étape.
+    let piece = m.recevoir(&pdf_une_page()).await;
+    let (av, _) = antivirus(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac.clone(), av, 3).await;
+    assert_eq!(sup.passer().await.unwrap().analysees, 1);
+    assert_eq!(etapes_ia(&m.admin, piece).await, Vec::<String>::new());
+    // Suite active : la pièce `analysee` porte sa tâche `classification`, une seule.
+    let piece = m.recevoir(&pdf_une_page()).await;
+    let (av, _) = antivirus(Ok(Verdict::Sain));
+    let sup = m.superviseur(bac.clone(), av, 3).await.avec_suite_ia(true);
+    assert_eq!(sup.passer().await.unwrap().analysees, 1);
+    assert_eq!(
+        etapes_ia(&m.admin, piece).await,
+        vec!["classification".to_owned()]
+    );
+    // Une pièce en quarantaine ou en traitement manuel n'entre pas dans le pipeline d'IA.
+    let piece = m.recevoir(&pdf_une_page()).await;
+    let (av, _) = antivirus(Ok(Verdict::Infecte));
+    let sup = m.superviseur(bac, av, 3).await.avec_suite_ia(true);
+    sup.passer().await.unwrap();
+    assert_eq!(m.etat(piece).await.0, EtatTraitement::Quarantaine);
+    assert_eq!(etapes_ia(&m.admin, piece).await, Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn un_verdict_infecte_ou_indetermine_met_la_piece_en_quarantaine() {
     let Some(bac) = bac_reel().await else { return };
