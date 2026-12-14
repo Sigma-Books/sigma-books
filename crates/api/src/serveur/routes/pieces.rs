@@ -244,7 +244,7 @@ fn service<'a>(requete: &Requete<'a>) -> Result<&'a Pieces, ErreurApi> {
 }
 
 /// Instant de l'horloge, à la microseconde (précision de PostgreSQL et de la forme canonique).
-fn maintenant() -> OffsetDateTime {
+pub(crate) fn maintenant() -> OffsetDateTime {
     let i = OffsetDateTime::now_utc();
     i.replace_nanosecond(i.nanosecond() / 1000 * 1000)
         .unwrap_or(i)
@@ -496,6 +496,54 @@ async fn stocker(
     })
 }
 
+/// Objet écrit au stockage, avec la rétention posée : ce que partagent le dépôt du cabinet et
+/// celui du portail (L4 PR 13a), qui diffèrent par la source de la pièce et par les droits de la
+/// base qui l'inscrit.
+pub(crate) struct ObjetStocke {
+    pub(crate) cle: CleObjet,
+    pub(crate) version: String,
+    pub(crate) retenue: OffsetDateTime,
+    pub(crate) instant: OffsetDateTime,
+}
+
+/// Écrit l'objet au stockage WORM (ADR 0015) avec la rétention du paquet du pays du dossier, lue
+/// **dans le fuseau du dossier** à la date du dépôt (ADR 0027 et 0030), relevée par le réglage
+/// d'instance. L'objet est écrit **avant** la ligne de `piece`.
+pub(crate) async fn stocker_objet(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    pieces: &Pieces,
+    registre: &fiscal::Registre,
+    octets: &[u8],
+    empreinte: Empreinte,
+    type_piece: TypePiece,
+) -> Result<ObjetStocke, ErreurApi> {
+    let cabinet = tx.contexte().id_cabinet();
+    let instant = maintenant();
+    let propres = lire_propres(tx, registre).await?;
+    let fiscal = ParametresDuDossier::nouveau(registre, &dossier.contexte().pays, &propres);
+    let annees = fiscal.retention_des_pieces(dossier.contexte().date_du_jour(instant)?);
+    let retenue = pieces.fin_de_retention(instant, annees);
+    let cle = CleObjet::nouvelle(cabinet, dossier.id());
+    let depot = pieces
+        .stockage()
+        .deposer(ObjetADeposer {
+            cle: &cle,
+            contenu: octets,
+            empreinte,
+            type_contenu: type_piece.mime_servi(),
+            retenir_jusqu_au: retenue,
+        })
+        .await
+        .map_err(|_| ErreurApi::Interne(CategorieErreur::Stockage))?;
+    Ok(ObjetStocke {
+        cle,
+        version: depot.version,
+        retenue,
+        instant,
+    })
+}
+
 /// Dépose l'objet, inscrit la pièce et rend la pièce relue avec sa trace d'audit.
 #[allow(clippy::too_many_arguments)]
 async fn enregistrer(
@@ -507,26 +555,18 @@ async fn enregistrer(
     motif_trace: Option<String>,
     doublon_de: &[String],
 ) -> Result<(Piece, Trace), ErreurApi> {
-    let cabinet = tx.contexte().id_cabinet();
-    let instant = maintenant();
-    // Rétention : paramètre du paquet du pays du dossier à la date du dépôt, **dans le fuseau du
-    // dossier** (ADR 0027 et 0030), relevée par le réglage d'instance.
-    let propres = lire_propres(tx, registre).await?;
-    let fiscal = ParametresDuDossier::nouveau(registre, &dossier.contexte().pays, &propres);
-    let annees = fiscal.retention_des_pieces(dossier.contexte().date_du_jour(instant)?);
-    let retenir = pieces.fin_de_retention(instant, annees);
-    let cle = CleObjet::nouvelle(cabinet, dossier.id());
-    let depot = pieces
-        .stockage()
-        .deposer(ObjetADeposer {
-            cle: &cle,
-            contenu: contenu.octets,
-            empreinte: contenu.empreinte,
-            type_contenu: contenu.type_piece.mime_servi(),
-            retenir_jusqu_au: retenir,
-        })
-        .await
-        .map_err(|_| ErreurApi::Interne(CategorieErreur::Stockage))?;
+    let stocke = stocker_objet(
+        tx,
+        dossier,
+        pieces,
+        registre,
+        contenu.octets,
+        contenu.empreinte,
+        contenu.type_piece,
+    )
+    .await?;
+    let instant = stocke.instant;
+    let retenir = stocke.retenue;
     let taille = u64::try_from(contenu.octets.len()).map_err(|_| ErreurApi::CorpsTropGrand)?;
     let nouvelle = NouvellePiece {
         id: Uuid::new_v4(),
@@ -535,8 +575,8 @@ async fn enregistrer(
         taille,
         empreinte: contenu.empreinte,
         nom_origine: contenu.nom_origine,
-        cle,
-        version: depot.version,
+        cle: stocke.cle,
+        version: stocke.version,
         retenue_jusqu_au: retenir,
         deposee_le: instant,
         source: SourcePiece::Cabinet,
@@ -906,6 +946,42 @@ fn disposition(nom: &str) -> String {
 #[serde(deny_unknown_fields)]
 struct CorpsEcart {
     motif: String,
+    /// Motif destiné au client, **obligatoire** pour une pièce déposée par le portail (le client
+    /// voit son refus), interdit sinon (L4 PR 13a, ADR 0042).
+    #[serde(default)]
+    motif_client: Option<CorpsMotifClient>,
+}
+
+/// Motif d'un refus montré au client : code d'une liste fermée, texte court facultatif.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpsMotifClient {
+    code: String,
+    #[serde(default)]
+    texte: Option<String>,
+}
+
+/// Longueur maximale du texte destiné au client, en octets (contrainte de `0662`).
+const MOTIF_CLIENT_OCTETS_MAX: usize = 500;
+
+impl CorpsMotifClient {
+    /// Code de la liste fermée, texte court sans caractère de contrôle ni de direction : sinon 400.
+    fn valider(&self) -> Result<(&str, Option<&str>), ErreurApi> {
+        if !crate::base::portail::MOTIFS_CLIENT.contains(&self.code.as_str()) {
+            return Err(ErreurApi::RequeteInvalide);
+        }
+        let texte = self
+            .texte
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        if let Some(t) = texte
+            && (t.len() > MOTIF_CLIENT_OCTETS_MAX || !crate::pieces::texte_sur(t))
+        {
+            return Err(ErreurApi::RequeteInvalide);
+        }
+        Ok((&self.code, texte))
+    }
 }
 
 /// Écart d'une pièce déposée par erreur : elle disparaît des listes, reste téléchargeable et
@@ -916,11 +992,19 @@ async fn ecarter(
     requete: &Requete<'_>,
 ) -> Result<Resultat, ErreurApi> {
     parametres(requete.parametres, &[])?;
-    let Json(CorpsEcart { motif: texte }) =
+    let Json(corps) =
         Json::<CorpsEcart>::from_bytes(requete.corps).map_err(|_| ErreurApi::RequeteInvalide)?;
-    let motif = motif(&texte)?;
+    let motif = motif(&corps.motif)?;
     let id = id_chemin(requete.chemin, "piece")?;
-    let piece = match ecarter_piece(tx, id, &motif, maintenant()).await? {
+    // Pièce du portail : le client voit son sort, donc un motif qui lui est destiné (ADR 0042).
+    let du_portail = crate::base::portail::est_piece_du_portail(tx, id).await?;
+    let motif_client = match (&corps.motif_client, du_portail) {
+        (Some(m), true) => Some(m.valider()?),
+        (None, false) => None,
+        _ => return Err(ErreurApi::RequeteInvalide),
+    };
+    let instant = maintenant();
+    let piece = match ecarter_piece(tx, id, &motif, instant).await? {
         IssueEcart::Ecartee(piece) => piece,
         IssueEcart::Absente => return Err(ErreurApi::Introuvable),
         // Pièce liée à un brouillon : elle justifie une saisie en cours.
@@ -931,11 +1015,20 @@ async fn ecarter(
             });
         }
     };
+    if let Some((code, texte)) = motif_client {
+        crate::base::portail::ecrire_refus(tx, piece.id, code, texte, instant).await?;
+    }
     let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "piece", piece.id);
     trace.motif = Some(motif);
     trace
         .champs
         .push(("ecartee", Some("non".to_owned()), Some("oui".to_owned())));
+    if let Some((code, _)) = motif_client {
+        // Le code (liste fermée) seul est audité ; le texte libre reste dans la table (effaçable).
+        trace
+            .champs
+            .push(("motif_client", None, Some(code.to_owned())));
+    }
     Ok(Resultat {
         reponse: Json(VuePiece::new(dossier, &piece)).into_response(),
         traces: vec![trace],
@@ -952,8 +1045,13 @@ async fn liberer(
     requete: &Requete<'_>,
 ) -> Result<Resultat, ErreurApi> {
     parametres(requete.parametres, &[])?;
-    let Json(CorpsEcart { motif: texte }) =
-        Json::<CorpsEcart>::from_bytes(requete.corps).map_err(|_| ErreurApi::RequeteInvalide)?;
+    let Json(CorpsEcart {
+        motif: texte,
+        motif_client,
+    }) = Json::<CorpsEcart>::from_bytes(requete.corps).map_err(|_| ErreurApi::RequeteInvalide)?;
+    if motif_client.is_some() {
+        return Err(ErreurApi::RequeteInvalide);
+    }
     let motif = motif(&texte)?;
     let id = id_chemin(requete.chemin, "piece")?;
     let piece = lire_piece(tx, id).await?.ok_or(ErreurApi::Introuvable)?;
@@ -1000,8 +1098,13 @@ async fn retraiter(
 ) -> Result<Resultat, ErreurApi> {
     let pieces = service(requete)?;
     parametres(requete.parametres, &[])?;
-    let Json(CorpsEcart { motif: texte }) =
-        Json::<CorpsEcart>::from_bytes(requete.corps).map_err(|_| ErreurApi::RequeteInvalide)?;
+    let Json(CorpsEcart {
+        motif: texte,
+        motif_client,
+    }) = Json::<CorpsEcart>::from_bytes(requete.corps).map_err(|_| ErreurApi::RequeteInvalide)?;
+    if motif_client.is_some() {
+        return Err(ErreurApi::RequeteInvalide);
+    }
     let motif = motif(&texte)?;
     let id = id_chemin(requete.chemin, "piece")?;
     let piece = lire_piece(tx, id).await?.ok_or(ErreurApi::Introuvable)?;

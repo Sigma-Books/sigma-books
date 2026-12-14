@@ -47,6 +47,9 @@ pub const ROLE_LECTURE_AUDIT: &str = "sigma_lecture_audit";
 /// Rôle du pipeline IA (approvisionnement, ADR 0037).
 pub const ROLE_IA: &str = "sigma_ia";
 
+/// Rôle du portail client (approvisionnement, ADR 0042).
+pub const ROLE_PORTAIL: &str = "sigma_portail";
+
 /// Rôle de migration, propriétaire des tables (approvisionnement, ADR 0011).
 pub const ROLE_MIGRATION: &str = "sigma_migration";
 
@@ -168,6 +171,7 @@ pub async fn pool_sous_role(role: &'static str) -> PgPool {
                     ROLE_LECTURE_AUDIT => "SET ROLE sigma_lecture_audit",
                     ROLE_MIGRATION => "SET ROLE sigma_migration",
                     ROLE_IA => "SET ROLE sigma_ia",
+                    ROLE_PORTAIL => "SET ROLE sigma_portail",
                     _ => "SELECT 1 / 0",
                 })
                 .execute(connexion)

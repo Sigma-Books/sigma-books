@@ -10,6 +10,11 @@ pub fn corps(cas: api::serveur::routes::administration::Cas) -> &'static str {
         Cas::Inviter => {
             r#"{"courriel":"invite.isolation@cabinet.example","nom":"Invité","role":"auditeur"}"#
         }
+        Cas::InviterClient => {
+            r#"{"courriel":"client.isolation@cabinet.example","nom":"Client d'isolation"}"#
+        }
+        // Client inexistant : l'affectation d'un client réel est testée dans `portail.rs`.
+        Cas::AffecterClient => r#"{"client":"6f1d3c2e-5a47-4b8e-9c10-2d7e8a9b0c12"}"#,
         Cas::Reinitialiser => {
             r#"{"motif_code":"autre","motif":"Vérification par un appel au titulaire","verification_hors_bande":true}"#
         }

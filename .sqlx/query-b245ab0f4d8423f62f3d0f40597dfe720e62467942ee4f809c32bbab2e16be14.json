@@ -1,0 +1,152 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT d.piece_id, d.cle, d.empreinte, d.type_contenu, d.taille, d.nom_origine,\n               d.deposee_le, d.expire_le,\n               s.statut AS \"statut?\", s.motif_code AS \"motif_code?\",\n               s.motif_texte AS \"motif_texte?\"\n        FROM depot_portail d\n        LEFT JOIN suivi_piece_portail s\n               ON s.cabinet_id = d.cabinet_id AND s.dossier_id = d.dossier_id\n              AND s.piece_id = d.piece_id\n        WHERE d.cabinet_id = $1 AND d.dossier_id = $2 AND d.utilisateur_id = $3\n          AND ($4::uuid IS NULL OR (d.deposee_le, d.piece_id) < (\n                SELECT c.deposee_le, c.piece_id FROM depot_portail c\n                WHERE c.cabinet_id = $1 AND c.dossier_id = $2 AND c.utilisateur_id = $3\n                  AND c.piece_id = $4))\n        ORDER BY d.deposee_le DESC, d.piece_id DESC\n        LIMIT $5\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "piece_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "depot_portail",
+            "name": "piece_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "cle",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "depot_portail",
+            "name": "cle"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "empreinte",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "depot_portail",
+            "name": "empreinte"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "type_contenu",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "depot_portail",
+            "name": "type_contenu"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "taille",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "depot_portail",
+            "name": "taille"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "nom_origine",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "depot_portail",
+            "name": "nom_origine"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "deposee_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "depot_portail",
+            "name": "deposee_le"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "expire_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "depot_portail",
+            "name": "expire_le"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "statut?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "suivi_piece_portail",
+            "name": "statut"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "motif_code?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "suivi_piece_portail",
+            "name": "motif_code"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "motif_texte?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "suivi_piece_portail",
+            "name": "motif_texte"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "b245ab0f4d8423f62f3d0f40597dfe720e62467942ee4f809c32bbab2e16be14"
+}

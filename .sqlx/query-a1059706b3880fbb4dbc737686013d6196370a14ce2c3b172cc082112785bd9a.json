@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT count(*) FILTER (WHERE utilisateur_id = $3 AND deposee_le >= $4) AS \"client!\",\n               count(*) FILTER (WHERE deposee_le >= $5) AS \"dossier!\"\n        FROM depot_portail\n        WHERE cabinet_id = $1 AND dossier_id = $2\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "client!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "dossier!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "a1059706b3880fbb4dbc737686013d6196370a14ce2c3b172cc082112785bd9a"
+}

@@ -59,6 +59,7 @@ use crate::base::organisation::{
     AccesDossier, Appartenance, Cabinet, Dossier, DossierVisible, lire_acces_dossier,
     lire_appartenance, lire_cabinet, lire_dossier,
 };
+use crate::base::portail;
 use crate::base::validation;
 use crate::base::{
     ContexteTenant, IdCabinet, IdDossier, IdSession, IdUtilisateur, TransactionTenant,
@@ -286,11 +287,12 @@ fn ressource_chemin(
         (Portee::Cabinet, None) => Ok(RessourceChemin::Cabinet),
         (Portee::DossiersDuCabinet, None) => Ok(RessourceChemin::DossiersDuCabinet),
         // Le brouillon du chemin est lu ensuite (étape 3) : il complète la ressource.
-        (Portee::Dossier | Portee::Brouillon | Portee::EcritureValidee, Some(dossier)) => {
-            Ok(RessourceChemin::Dossier(dossier))
-        }
+        (
+            Portee::Dossier | Portee::Brouillon | Portee::EcritureValidee | Portee::Portail,
+            Some(dossier),
+        ) => Ok(RessourceChemin::Dossier(dossier)),
         (Portee::Cabinet | Portee::DossiersDuCabinet, Some(_))
-        | (Portee::Dossier | Portee::Brouillon | Portee::EcritureValidee, None)
+        | (Portee::Dossier | Portee::Brouillon | Portee::EcritureValidee | Portee::Portail, None)
         | (Portee::Utilisateur | Portee::Session | Portee::Facteurs | Portee::Anonyme, _) => {
             Err(ErreurApi::Interne(CategorieErreur::Donnee))
         }
@@ -653,7 +655,7 @@ async fn traiter_requete(
         | Portee::Session
         | Portee::Facteurs
         | Portee::Anonyme => None,
-        Portee::Dossier | Portee::Brouillon | Portee::EcritureValidee => {
+        Portee::Dossier | Portee::Brouillon | Portee::EcritureValidee | Portee::Portail => {
             Some(IdDossier::depuis_uuid(id_chemin(&parametres, "dossier")?))
         }
     };
@@ -665,14 +667,30 @@ async fn traiter_requete(
         None => ContexteTenant::cabinet(cabinet, identite.utilisateur),
         Some(d) => ContexteTenant::dossier(cabinet, d, identite.utilisateur),
     };
-    // Transaction au contexte du tenant : jusqu'à la décision, lectures seules sous RLS.
-    let mut tx = ouvrir_transaction(&etat.pool, contexte).await?;
+    // Transaction au contexte du tenant : jusqu'à la décision, lectures seules sous RLS. Une
+    // route du portail s'ouvre sur le pool du rôle `sigma_portail` (ADR 0042 point 1) ; sans lui
+    // (portail non configuré), la route n'existe pas : 404.
+    let pool = if route.portee == Portee::Portail {
+        etat.pool_portail().ok_or(ErreurApi::Introuvable)?
+    } else {
+        &etat.pool
+    };
+    let mut tx = ouvrir_transaction(pool, contexte).await?;
 
     let mut garde = etablir(etat, action, &mut tx, &identite, utilisateur).await?;
+    // Un client ne relève que des routes du portail (ADR 0042) : défense en profondeur, même si
+    // Cedar se trompait, il n'atteint aucune autre route d'un cabinet (404 uniforme).
+    if route.portee != Portee::Portail && garde.principal.role == Role::Client {
+        return Err(ErreurApi::Introuvable);
+    }
 
     // 3. Décision Cedar sur la ressource du chemin.
     let mut sous_ressource = None;
     match ressource_chemin {
+        // Client du portail : dossier et affectation relus à chaque requête, refus uniforme.
+        RessourceChemin::Dossier(dossier) if route.portee == Portee::Portail => {
+            decider_portail(&mut garde, &mut tx, dossier).await?;
+        }
         RessourceChemin::Cabinet => {
             let entites = Entites::new().avec(garde.cabinet.clone());
             let ressource = Ressource::Cabinet(garde.cabinet.id);
@@ -709,6 +727,7 @@ async fn traiter_requete(
         releves: &etat.reglages.releves,
         lettrage: &etat.reglages.lettrage,
         rapprochement: &etat.reglages.rapprochement,
+        portail: &etat.reglages.portail,
     };
     let resultat = executer(route.cas_usage, &mut tx, &garde, &requete).await?;
     // Une réponse d'erreur du cas d'usage (409 d'un lot refusé, par exemple) n'écrit rien : la
@@ -726,6 +745,34 @@ async fn traiter_requete(
     // Requête admise et traitée : seule une telle requête prolonge la session.
     etat.authentification.noter_activite(&identite).await;
     Ok(resultat.reponse)
+}
+
+/// Décision d'une route du **portail** (ADR 0042) : le principal est un client actif, affecté au
+/// dossier du chemin (`acces_client` relue à chaque requête, F1.29), et Cedar autorise l'action de
+/// la route. **Tout refus est un 404 uniforme** : le client ne distingue pas un dossier d'autrui,
+/// un dossier non affecté, une affectation retirée ou une action qu'il n'a pas (F1.28, R28). Le
+/// client n'a pas `AccederDossier` (liste blanche de `roles/portail.cedar`) : la visibilité n'est
+/// pas décidée comme pour le cabinet.
+async fn decider_portail(
+    garde: &mut Garde,
+    tx: &mut TransactionTenant,
+    dossier: IdDossier,
+) -> Result<(), ErreurApi> {
+    if garde.principal.role != Role::Client {
+        return Err(ErreurApi::Introuvable);
+    }
+    if lire_dossier(tx, dossier).await?.is_none() {
+        return Err(ErreurApi::Introuvable);
+    }
+    let Some(acces) = portail::lire_acces_client(tx, dossier).await? else {
+        return Err(ErreurApi::Introuvable);
+    };
+    let (ressource, entites, contexte) = garde.entites_dossier(dossier, Some(&acces))?;
+    if garde.decider_route(ressource, &entites, &contexte) {
+        Ok(())
+    } else {
+        Err(ErreurApi::Introuvable)
+    }
 }
 
 /// Décision Cedar d'une route de dossier : visibilité du dossier (`AccederDossier`, 404 sinon),
@@ -1021,8 +1068,9 @@ mod tests {
         // 38 en L2 et à la PR 6 de L3, plus celles de L3 (trésorerie, tiers, relevés, échéancier,
         // lettrage, fusion et anonymisation des tiers, import des relevés, prélèvements, pointage,
         // figement d'un état de rapprochement, libération de la quarantaine d'une pièce,
-        // retraitement d'une pièce).
-        assert_eq!(mutations.len(), 71);
+        // retraitement d'une pièce), et celles du portail (L4 PR 13a : invitation d'un client,
+        // affectation d'un client, dépôt du client).
+        assert_eq!(mutations.len(), 74);
         for route in mutations {
             assert_eq!(
                 exiger_traces(route, &[]),

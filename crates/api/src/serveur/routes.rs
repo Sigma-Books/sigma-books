@@ -27,6 +27,7 @@ pub mod organisation;
 pub mod parametres_fiscaux;
 pub mod passkeys;
 pub mod pieces;
+pub mod portail;
 pub mod referentiel;
 pub mod session;
 
@@ -129,6 +130,10 @@ pub enum Portee {
     /// `SeConnecter` avec le principal anonyme, puis l'ouverture de la session après la
     /// vérification du facteur. Limitation de débit propre (adresse, courriel).
     Anonyme,
+    /// Un dossier **du portail** (`{cabinet}`, `{dossier}` ; L4 PR 13a, ADR 0042) : transaction
+    /// sur le pool du rôle `sigma_portail`, principal de rôle `client` affecté au dossier
+    /// (`acces_client`), action décidée par Cedar sur le dossier ; tout refus est un 404 uniforme.
+    Portail,
 }
 
 impl Portee {
@@ -143,6 +148,7 @@ impl Portee {
                 | Self::Dossier
                 | Self::Brouillon
                 | Self::EcritureValidee
+                | Self::Portail
         )
     }
 
@@ -159,6 +165,7 @@ impl Portee {
             | Self::Dossier
             | Self::Brouillon
             | Self::EcritureValidee
+            | Self::Portail
             | Self::Utilisateur => {
                 matches!(nature, NatureSession::Complete)
             }
@@ -212,6 +219,8 @@ pub enum CasUsage {
     Rapprochement(rapprochement::Cas),
     /// Prélèvements et taxe sur les transferts d'argent (L3, PR 14, [`prelevements`]).
     Prelevements(prelevements::Cas),
+    /// Portail client : dépôt et suivi des pièces du client (L4 PR 13a, [`portail`]).
+    Portail(portail::Cas),
 }
 
 impl CasUsage {
@@ -252,6 +261,7 @@ impl CasUsage {
             Self::Releves(_) => releves::MODULE.nom,
             Self::Rapprochement(_) => rapprochement::MODULE.nom,
             Self::Prelevements(_) => prelevements::MODULE.nom,
+            Self::Portail(_) => portail::MODULE.nom,
         }
     }
 }
@@ -331,6 +341,8 @@ pub const MODULES: &[Module] = &[
     releves::MODULE,
     rapprochement::MODULE,
     prelevements::MODULE,
+    // Lot L4, portail client (PR 13a).
+    portail::MODULE,
 ];
 
 /// Toutes les routes de l'API : les tranches de [`MODULES`], bout à bout.
@@ -403,6 +415,8 @@ pub struct Requete<'a> {
     pub lettrage: &'a lettrage::ReglagesLettrage,
     /// Bornes et critères du rapprochement bancaire (L3-23, réglage d'instance).
     pub rapprochement: &'a rapprochement::ReglagesRapprochement,
+    /// Limites du portail client (L4 PR 13a, réglage d'instance).
+    pub portail: &'a portail::ReglagesPortail,
 }
 
 impl Requete<'_> {
@@ -477,6 +491,7 @@ pub(crate) async fn executer(
         CasUsage::Releves(cas) => releves::executer(cas, tx, garde, requete).await,
         CasUsage::Rapprochement(cas) => rapprochement::executer(cas, tx, garde, requete).await,
         CasUsage::Prelevements(cas) => prelevements::executer(cas, tx, garde, requete).await,
+        CasUsage::Portail(cas) => portail::executer(cas, tx, garde, requete).await,
     }
 }
 
@@ -530,6 +545,7 @@ mod tests {
                 Portee::EcritureValidee,
                 Portee::Utilisateur,
                 Portee::Anonyme,
+                Portee::Portail,
             ] {
                 assert!(!portee.admet(nature));
             }

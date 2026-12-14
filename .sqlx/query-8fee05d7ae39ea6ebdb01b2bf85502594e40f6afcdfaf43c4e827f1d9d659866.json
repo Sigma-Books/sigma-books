@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE acces_client SET retire_le = $4, retire_par = $5 WHERE cabinet_id = $1 AND dossier_id = $2 AND utilisateur_id = $3 AND retire_le IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8fee05d7ae39ea6ebdb01b2bf85502594e40f6afcdfaf43c4e827f1d9d659866"
+}

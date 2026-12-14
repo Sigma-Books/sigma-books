@@ -138,6 +138,12 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
         (Post, "/invitations" | "/membres/{membre}/reinitialisation") => {
             vec![admin_a(Cree), multi_a(conflit())]
         }
+        // Invitation d'un client (L4 PR 13a) : même issue que l'invitation d'un membre.
+        (Post, "/clients/invitations") => vec![admin_a(Cree), multi_a(conflit())],
+        // Affectation d'un client à un dossier : client inexistant, 404 ; liste vide, 200.
+        (Post, "/dossiers/{dossier}/clients")
+        | (Delete, "/dossiers/{dossier}/clients/{client}") => vec![admin_a(absent())],
+        (Get, "/dossiers/{dossier}/clients") => vec![admin_a(ok())],
         _ => return None,
     };
     cas.extend(refus(a));

@@ -22,7 +22,9 @@
 //! - rôle `sigma_ia` (ADR 0037) : droits **exactement** ceux de `catalogue/acteur_ia.toml`, dans
 //!   les deux sens (table et colonne), jamais `DELETE`/`TRUNCATE`, aucun `INSERT`/`UPDATE` sur le
 //!   comptable ; aucune politique ne nomme de rôle (`TO`) ;
-//! - les rôles applicatif et de lecture d'audit ne possèdent rien (même par appartenance), n'ont
+//! - rôle `sigma_portail` (ADR 0042) : droits **exactement** ceux de `catalogue/portail.toml`, dans
+//!   les deux sens, jamais `DELETE`/`TRUNCATE`, aucune lecture de `piece` ni du comptable ;
+//! - les rôles applicatif, de lecture d'audit, de l'IA et du portail ne possèdent rien (même par appartenance), n'ont
 //!   ni `CREATE` sur le schéma ou la base, ni `TEMPORARY`, ni `TRUNCATE`, `TRIGGER`, `MAINTAIN`,
 //!   `REFERENCES` sur une table, ni aucun droit sur une séquence (identifiants UUID : aucune n'est
 //!   nécessaire) ; ni `UPDATE` ni `DELETE` sur une table en ajout seul ;
@@ -83,6 +85,7 @@ struct FichierCatalogue {
     brouillard_exempte: Vec<Entree>,
     brouillard_colonne_non_comptable: Vec<ColonneNonComptable>,
     droit_ia: Vec<DroitIa>,
+    droit_portail: Vec<DroitIa>,
 }
 
 impl FichierCatalogue {
@@ -116,6 +119,7 @@ impl FichierCatalogue {
         self.brouillard_colonne_non_comptable
             .extend(autre.brouillard_colonne_non_comptable);
         self.droit_ia.extend(autre.droit_ia);
+        self.droit_portail.extend(autre.droit_portail);
     }
 }
 
@@ -243,6 +247,46 @@ struct Regles {
     politiques_sans_contexte: Vec<(String, String, String)>,
     /// Droits de `sigma_ia` : table, droits attendus (`SELECT`, `INSERT`, `UPDATE(col,…)`), PR.
     droits_ia: Vec<(String, BTreeSet<String>, Option<String>)>,
+    /// Droits de `sigma_portail` (ADR 0042) : même forme.
+    droits_portail: Vec<(String, BTreeSet<String>, Option<String>)>,
+}
+
+/// Droits d'un rôle d'exécution lus du catalogue : table, droits attendus, PR d'arrivée. Chaque
+/// table est justifiée et listée une seule fois.
+fn lire_droits(
+    liste: &[DroitIa],
+    nom_liste: &str,
+    fichiers: &[String],
+) -> Vec<(String, BTreeSet<String>, Option<String>)> {
+    let mut vus = BTreeSet::new();
+    let mut droits_role = Vec::new();
+    for d in liste {
+        assert!(
+            !d.justification.trim().is_empty(),
+            "{} sans justification",
+            d.nom
+        );
+        assert!(
+            vus.insert(d.nom.clone()),
+            "{} figure deux fois dans {nom_liste} ({fichiers:?})",
+            d.nom
+        );
+        let mut droits = BTreeSet::new();
+        if d.select {
+            droits.insert("SELECT".to_owned());
+        }
+        if d.insert {
+            droits.insert("INSERT".to_owned());
+        }
+        if !d.update_colonnes.is_empty() {
+            let mut colonnes = d.update_colonnes.clone();
+            colonnes.sort();
+            droits.insert(format!("UPDATE({})", colonnes.join(",")));
+        }
+        assert!(!droits.is_empty(), "{} : aucun droit déclaré", d.nom);
+        droits_role.push((d.nom.clone(), droits, d.a_venir.clone()));
+    }
+    droits_role
 }
 
 #[allow(clippy::too_many_lines)] // une lecture par fichier du catalogue, sans logique
@@ -305,34 +349,8 @@ fn regles() -> Regles {
             "{nom} figure deux fois dans la liste {liste} ({fichiers:?})"
         );
     }
-    let mut ia_vus = BTreeSet::new();
-    let mut droits_ia = Vec::new();
-    for d in &f.droit_ia {
-        assert!(
-            !d.justification.trim().is_empty(),
-            "{} sans justification",
-            d.nom
-        );
-        assert!(
-            ia_vus.insert(d.nom.clone()),
-            "{} figure deux fois dans droit_ia ({fichiers:?})",
-            d.nom
-        );
-        let mut droits = BTreeSet::new();
-        if d.select {
-            droits.insert("SELECT".to_owned());
-        }
-        if d.insert {
-            droits.insert("INSERT".to_owned());
-        }
-        if !d.update_colonnes.is_empty() {
-            let mut colonnes = d.update_colonnes.clone();
-            colonnes.sort();
-            droits.insert(format!("UPDATE({})", colonnes.join(",")));
-        }
-        assert!(!droits.is_empty(), "{} : aucun droit déclaré", d.nom);
-        droits_ia.push((d.nom.clone(), droits, d.a_venir.clone()));
-    }
+    let droits_ia = lire_droits(&f.droit_ia, "droit_ia", &fichiers);
+    let droits_portail = lire_droits(&f.droit_portail, "droit_portail", &fichiers);
     for i in &f.instance {
         for p in &i.politiques_sans_contexte {
             assert!(
@@ -383,6 +401,7 @@ fn regles() -> Regles {
             })
             .collect(),
         droits_ia,
+        droits_portail,
     }
 }
 
@@ -399,15 +418,16 @@ macro_rules! schemas {
 /// Rôles d'exécution, qui ne doivent rien posséder.
 macro_rules! roles_app {
     () => {
-        "(VALUES ('sigma_application'), ('sigma_lecture_audit'), ('sigma_ia')) AS r (nom)"
+        "(VALUES ('sigma_application'), ('sigma_lecture_audit'), ('sigma_ia'), ('sigma_portail')) \
+         AS r (nom)"
     };
 }
 
-/// Les quatre rôles de Sigma Books.
+/// Les cinq rôles de Sigma Books.
 macro_rules! roles_tous {
     () => {
-        "(VALUES ('sigma_migration'), ('sigma_application'), ('sigma_lecture_audit'), ('sigma_ia')) \
-         AS r (nom)"
+        "(VALUES ('sigma_migration'), ('sigma_application'), ('sigma_lecture_audit'), ('sigma_ia'), \
+                 ('sigma_portail')) AS r (nom)"
     };
 }
 
@@ -615,7 +635,7 @@ const CONTROLES: &[(Liste, &str)] = &[
                  ('CREATEROLE', g.rolcreaterole), ('CREATEDB', g.rolcreatedb), \
                  ('REPLICATION', g.rolreplication)) AS a (attribut, actif) \
              WHERE g.rolname IN ('sigma_migration', 'sigma_application', 'sigma_lecture_audit', \
-                                 'sigma_ia') \
+                                 'sigma_ia', 'sigma_portail') \
                AND a.actif \
              UNION ALL \
              SELECT format('rôle %s : BYPASSRLS sans être super-utilisateur', g.rolname) \
@@ -1006,7 +1026,8 @@ async fn ecarts(connexion: &mut PgConnection, regles: &Regles) -> Vec<String> {
     );
     ecarts.extend(ecarts_exemptions_brouillard(connexion, regles).await);
     ecarts.extend(ecarts_colonnes_non_comptables(connexion, regles).await);
-    ecarts.extend(ecarts_droits_ia(connexion, regles).await);
+    ecarts.extend(ecarts_droits(connexion, "sigma_ia", &regles.droits_ia).await);
+    ecarts.extend(ecarts_droits(connexion, "sigma_portail", &regles.droits_portail).await);
     ecarts.extend(ecarts_politiques_nommant_un_role(connexion).await);
     ecarts
 }
@@ -1014,7 +1035,10 @@ async fn ecarts(connexion: &mut PgConnection, regles: &Regles) -> Vec<String> {
 /// Droits réels de `sigma_ia` sur les tables et vues du schéma `public` : table, puis droits
 /// (`SELECT`, `INSERT`, `UPDATE(col,…)`, `DELETE`, `TRUNCATE`…), agrégés colonne par colonne
 /// pour ceux qui ne sont pas accordés à la table entière.
-async fn droits_reels_ia(connexion: &mut PgConnection) -> BTreeMap<String, BTreeSet<String>> {
+async fn droits_reels(
+    connexion: &mut PgConnection,
+    role: &str,
+) -> BTreeMap<String, BTreeSet<String>> {
     let mut droits: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let tables: Vec<(String, String)> = sqlx::query_as(
         "SELECT c.relname::text, d.droit FROM pg_class c \
@@ -1022,8 +1046,9 @@ async fn droits_reels_ia(connexion: &mut PgConnection) -> BTreeMap<String, BTree
          CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), \
                             ('REFERENCES'), ('TRIGGER'), ('MAINTAIN')) AS d (droit) \
          WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
-           AND has_table_privilege('sigma_ia', c.oid, d.droit) ORDER BY 1, 2",
+           AND has_table_privilege($1, c.oid, d.droit) ORDER BY 1, 2",
     )
+    .bind(role)
     .fetch_all(&mut *connexion)
     .await
     .unwrap();
@@ -1037,9 +1062,10 @@ async fn droits_reels_ia(connexion: &mut PgConnection) -> BTreeMap<String, BTree
          JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
          CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('REFERENCES')) AS d (droit) \
          WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
-           AND has_column_privilege('sigma_ia', c.oid, a.attnum, d.droit) \
-           AND NOT has_table_privilege('sigma_ia', c.oid, d.droit) ORDER BY 1, 2, 3",
+           AND has_column_privilege($1, c.oid, a.attnum, d.droit) \
+           AND NOT has_table_privilege($1, c.oid, d.droit) ORDER BY 1, 2, 3",
     )
+    .bind(role)
     .fetch_all(&mut *connexion)
     .await
     .unwrap();
@@ -1060,8 +1086,12 @@ async fn droits_reels_ia(connexion: &mut PgConnection) -> BTreeMap<String, BTree
 /// tout droit non listé (donc tout `DELETE`, tout `UPDATE` hors colonnes listées, tout droit sur
 /// les écritures validées, le lettrage, le pointage, le référentiel) est un écart, de même qu'un
 /// droit listé et absent.
-async fn ecarts_droits_ia(connexion: &mut PgConnection, regles: &Regles) -> Vec<String> {
-    let reels = droits_reels_ia(connexion).await;
+async fn ecarts_droits(
+    connexion: &mut PgConnection,
+    role: &str,
+    attendus_du_role: &[(String, BTreeSet<String>, Option<String>)],
+) -> Vec<String> {
+    let reels = droits_reels(connexion, role).await;
     let existantes: BTreeSet<String> = sqlx::query_scalar(
         "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v')",
@@ -1073,28 +1103,28 @@ async fn ecarts_droits_ia(connexion: &mut PgConnection, regles: &Regles) -> Vec<
     .collect();
     let mut ecarts = Vec::new();
     let vide = BTreeSet::new();
-    for (table, attendus, a_venir) in &regles.droits_ia {
+    for (table, attendus, a_venir) in attendus_du_role {
         if !existantes.contains(table) {
             if a_venir.is_none() {
                 ecarts.push(format!(
-                    "sigma_ia : table {table} du catalogue absente du schéma"
+                    "{role} : table {table} du catalogue absente du schéma"
                 ));
             }
             continue;
         }
         let obtenus = reels.get(table).unwrap_or(&vide);
         for droit in obtenus.difference(attendus) {
-            ecarts.push(format!("sigma_ia a {droit} sur {table} hors catalogue"));
+            ecarts.push(format!("{role} a {droit} sur {table} hors catalogue"));
         }
         for droit in attendus.difference(obtenus) {
-            ecarts.push(format!("sigma_ia n'a pas {droit} sur {table} (catalogue)"));
+            ecarts.push(format!("{role} n'a pas {droit} sur {table} (catalogue)"));
         }
     }
-    let listees: BTreeSet<&String> = regles.droits_ia.iter().map(|(t, _, _)| t).collect();
+    let listees: BTreeSet<&String> = attendus_du_role.iter().map(|(t, _, _)| t).collect();
     for (table, obtenus) in &reels {
         if !listees.contains(table) {
             ecarts.push(format!(
-                "sigma_ia a {} sur {table} : table absente du catalogue",
+                "{role} a {} sur {table} : table absente du catalogue",
                 obtenus.iter().cloned().collect::<Vec<_>>().join(", ")
             ));
         }
@@ -1330,7 +1360,8 @@ async fn une_table_oubliee_fait_echouer_le_controle() {
         .execute(
             "REVOKE ALL ON DATABASE sigma_test_catalogue_jetable FROM PUBLIC; \
              GRANT CONNECT ON DATABASE sigma_test_catalogue_jetable \
-                 TO sigma_migration, sigma_application, sigma_lecture_audit, sigma_ia",
+                 TO sigma_migration, sigma_application, sigma_lecture_audit, sigma_ia, \
+                 sigma_portail",
         )
         .await
         .unwrap();

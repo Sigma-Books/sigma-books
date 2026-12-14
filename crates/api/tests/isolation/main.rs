@@ -42,6 +42,7 @@ mod organisation;
 mod parametres_fiscaux;
 mod passkeys;
 mod pieces;
+mod portail;
 mod referentiel;
 mod session;
 
@@ -349,6 +350,7 @@ fn cas_du_module(nom: &str) -> Option<&'static CasModule> {
         "brouillard" => &brouillard::CAS,
         "editions" => &editions::CAS,
         "pieces" => &pieces::CAS,
+        "portail" => &portail::CAS,
         "integrite" => &integrite::CAS,
         "parametres_fiscaux" => &parametres_fiscaux::CAS,
         "tiers" => &tiers::CAS,

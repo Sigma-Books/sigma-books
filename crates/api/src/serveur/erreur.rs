@@ -324,11 +324,19 @@ pub enum MotifConflit {
     /// État de rapprochement : plus de lignes que la borne de lecture (réglage d'instance
     /// `SIGMA_RAPPROCHEMENT_ETAT_LIGNES_MAX`, F2.16 ; PR 13b).
     EtatRapprochementTropVolumineux,
+    /// Clé d'idempotence d'un dépôt du portail expirée : en prendre une nouvelle (L4 PR 13a).
+    CleDepotExpiree,
+    /// Clé d'idempotence d'un dépôt du portail déjà prise pour un autre contenu.
+    CleDepotAutreContenu,
+    /// Dépôt du portail de même empreinte qu'une pièce déjà déposée : confirmer pour déposer.
+    DoublonPortail,
+    /// Le client est déjà affecté au dossier.
+    ClientDejaAffecte,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 80] = [
+    pub const TOUS: [Self; 84] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -409,6 +417,10 @@ impl MotifConflit {
         Self::PointageDejaRompu,
         Self::AucunPointageProposition,
         Self::EtatRapprochementTropVolumineux,
+        Self::CleDepotExpiree,
+        Self::CleDepotAutreContenu,
+        Self::DoublonPortail,
+        Self::ClientDejaAffecte,
     ];
 
     /// Code du corps de la réponse.
@@ -495,6 +507,10 @@ impl MotifConflit {
             Self::PointageDejaRompu => "pointage_deja_rompu",
             Self::AucunPointageProposition => "pointage_aucune_proposition",
             Self::EtatRapprochementTropVolumineux => "etat_rapprochement_trop_volumineux",
+            Self::CleDepotExpiree => "cle_depot_expiree",
+            Self::CleDepotAutreContenu => "cle_depot_autre_contenu",
+            Self::DoublonPortail => "doublon_portail",
+            Self::ClientDejaAffecte => "client_deja_affecte",
         }
     }
 }

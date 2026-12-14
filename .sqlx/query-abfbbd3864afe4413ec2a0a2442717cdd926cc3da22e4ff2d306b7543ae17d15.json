@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, dossier_id FROM acces_client WHERE cabinet_id = $1 AND utilisateur_id = $2 AND dossier_id = $3 AND retire_le IS NULL AND ($4::uuid IS NULL OR dossier_id = $4)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "acces_client",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "dossier_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "acces_client",
+            "name": "dossier_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "abfbbd3864afe4413ec2a0a2442717cdd926cc3da22e4ff2d306b7543ae17d15"
+}

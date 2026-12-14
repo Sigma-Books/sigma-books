@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, utilisateur_id, nature, methode, cree_le, derniere_activite,\n               derniere_verification, revoquee_le, appareil, host(adresse) AS adresse\n        FROM session WHERE id = $1 AND utilisateur_id = $2\n        ",
+  "query": "\n        SELECT id, utilisateur_id, nature, methode, cree_le, derniere_activite,\n               derniere_verification, revoquee_le, appareil, host(adresse) AS adresse, portail\n        FROM session WHERE id = $1 AND utilisateur_id = $2\n        ",
   "describe": {
     "columns": [
       {
@@ -107,6 +107,17 @@
         "name": "adresse",
         "type_info": "Text",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "portail",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "session",
+            "name": "portail"
+          }
+        }
       }
     ],
     "parameters": {
@@ -125,8 +136,9 @@
       false,
       true,
       true,
-      null
+      null,
+      false
     ]
   },
-  "hash": "94ed37874ac29f2a9e7fee61479a9c5a00f7639f7665ceec27639eeb9261f698"
+  "hash": "6b6b894a38ccc5880c79f2b2cf3d166380efdcaed61d480e2eba59648d526844"
 }

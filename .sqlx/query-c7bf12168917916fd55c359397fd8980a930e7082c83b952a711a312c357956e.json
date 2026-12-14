@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, etat, cree_le) VALUES ($1, $2, $3, 1, 1, 'recue', $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c7bf12168917916fd55c359397fd8980a930e7082c83b952a711a312c357956e"
+}

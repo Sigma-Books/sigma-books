@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO session (id, utilisateur_id, jeton_hache, nature, methode, cree_le, derniere_activite, derniere_verification, appareil, adresse) VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, ($8::text)::inet) RETURNING portail",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "portail",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "session",
+            "name": "portail"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "197d665e9f0caa4bec857aff1ac512801c8251197b5fb9d023072898ba2312b4"
+}
