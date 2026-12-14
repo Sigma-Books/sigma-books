@@ -9,7 +9,7 @@
 #
 # Code de sortie : 0 normal, 1 seuil d'alerte dépassé, 2 seuil critique ou espace insuffisant.
 # Variables : SIGMA_BUDGET_GO (défaut 100, plafond visé pour WSL), SIGMA_ALERTE_PCT (70),
-# SIGMA_CRITIQUE_PCT (85).
+# SIGMA_CRITIQUE_PCT (85), SIGMA_TARGET_MAX_GO (12, plafond de chaque emplacement de compilation).
 #
 # Ce script ne lit que le disque de WSL (`/`) et le dépôt. Il ne parcourt jamais /mnt/c ni /mnt/d.
 set -euo pipefail
@@ -51,9 +51,17 @@ principal="$(dirname "$commun")"
 taille() { du -sk "$1" 2>/dev/null | awk '{printf "%.1f", $1/1048576}'; }
 
 echo
-echo "== Compilation partagée"
-partage="$principal/.worktrees/.target"
-[ -d "$partage" ] && echo "  .worktrees/.target : $(taille "$partage") Go" || echo "  (absent : voir .worktrees/.cargo/config.toml)"
+echo "== Compilation partagée (emplacement A par défaut, B facultatif : docs/stockage-developpement.md)"
+max_go="${SIGMA_TARGET_MAX_GO:-12}"
+for e in .target .target-b; do
+  partage="$principal/.worktrees/$e"
+  if [ -d "$partage" ]; then
+    t="$(taille "$partage")"
+    sur=""; awk -v t="$t" -v m="$max_go" 'BEGIN{exit !(t>m)}' && sur=" (au-dessus du plafond de ${max_go} Go)"
+    echo "  .worktrees/$e : ${t} Go${sur}"
+  elif [ "$e" = ".target" ]; then echo "  (absent : voir .worktrees/.cargo/config.toml)"
+  else echo "  .worktrees/$e : absent (emplacement B inutilisé)"; fi
+done
 
 echo
 echo "== Worktrees (git worktree list)"
