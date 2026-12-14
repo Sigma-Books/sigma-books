@@ -58,13 +58,25 @@ fn reglages() -> Reglages {
 }
 
 async fn banc_avec(decideur: Arc<dyn Decideur>, reglages: Reglages, portail: bool) -> Banc {
+    banc_complet(decideur, reglages, portail, true).await
+}
+
+/// `analyse` : l'analyse des pièces (bac à sable) est activée ; sinon, aucun dépôt n'est admis.
+async fn banc_complet(
+    decideur: Arc<dyn Decideur>,
+    reglages: Reglages,
+    portail: bool,
+    analyse: bool,
+) -> Banc {
     let env = env().await;
     let a = creer_cabinet(&env.admin, "Cabinet A").await;
     let b = creer_cabinet(&env.admin, "Cabinet B").await;
     let horloge = HorlogeTest::default();
     let etat = application_sessions_avec(&env, &horloge, decideur, reglages);
     brancher_pieces_memoire(&etat);
-    etat.pieces().unwrap().activer_analyse();
+    if analyse {
+        etat.pieces().unwrap().activer_analyse();
+    }
     if portail {
         assert!(
             etat.brancher_portail(pool_sous_role(ROLE_PORTAIL).await)
@@ -489,6 +501,7 @@ async fn le_client_suit_ses_pieces_en_cours_acceptee_ou_refusee() {
     let s = b.session(client).await;
     let admin = b.session(b.a.administrateur).await;
     let mut pieces = Vec::new();
+    let mut cles = Vec::new();
     for i in 0..3 {
         let r = b
             .deposer(
@@ -501,6 +514,7 @@ async fn le_client_suit_ses_pieces_en_cours_acceptee_ou_refusee() {
             .await;
         assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
         pieces.push(id_de(&r));
+        cles.push(r.json()["cle"].as_str().unwrap().to_owned());
     }
     let liste = b.lister(&s, &b.a, b.a.dossier).await;
     assert_eq!(liste.statut, StatusCode::OK, "{}", liste.texte());
@@ -587,6 +601,21 @@ async fn le_client_suit_ses_pieces_en_cours_acceptee_ou_refusee() {
     );
     assert_eq!(par_id(&pieces[1])["statut"], "acceptee");
     assert_eq!(par_id(&pieces[2])["statut"], "en_cours");
+    // Le rejeu d'un dépôt rend l'état réel de la pièce (jamais « en cours » en dur).
+    for (i, attendu) in [(0, "refusee"), (1, "acceptee"), (2, "en_cours")] {
+        let r = b
+            .deposer(
+                &s,
+                &b.a,
+                b.a.dossier,
+                &format!("cle={}", cles[i]),
+                &format!("%PDF-1.7\n% facture {i}\n"),
+            )
+            .await;
+        assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+        assert_eq!(r.json()["id"], pieces[i]);
+        assert_eq!(r.json()["statut"], attendu);
+    }
     // Ni le motif interne, ni l'écriture, ni le lien : seulement le suivi.
     assert!(!texte.contains("Secret interne") && !texte.contains(&ecriture.to_string()));
     for p in vue["pieces"].as_array().unwrap() {
@@ -703,7 +732,7 @@ async fn une_affectation_retiree_ou_un_client_suspendu_est_refuse_aussitot() {
         .appel(
             "DELETE",
             &format!(
-                "/api/cabinets/{}/dossiers/{}/clients/{client}",
+                "/api/cabinets/{}/clients/{client}/dossiers/{}",
                 b.a.cabinet, b.a.dossier
             ),
             &admin,
@@ -721,24 +750,18 @@ async fn une_affectation_retiree_ou_un_client_suspendu_est_refuse_aussitot() {
     let r = b
         .appel(
             "POST",
-            &format!(
-                "/api/cabinets/{}/dossiers/{}/clients",
-                b.a.cabinet, b.a.dossier
-            ),
+            &format!("/api/cabinets/{}/clients/{client}/dossiers", b.a.cabinet),
             &admin,
-            &json!({ "client": client.to_string() }).to_string(),
+            &json!({ "dossier": b.a.dossier.to_string() }).to_string(),
         )
         .await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
     let encore = b
         .appel(
             "POST",
-            &format!(
-                "/api/cabinets/{}/dossiers/{}/clients",
-                b.a.cabinet, b.a.dossier
-            ),
+            &format!("/api/cabinets/{}/clients/{client}/dossiers", b.a.cabinet),
             &admin,
-            &json!({ "client": client.to_string() }).to_string(),
+            &json!({ "dossier": b.a.dossier.to_string() }).to_string(),
         )
         .await;
     assert_eq!(encore.statut, StatusCode::CONFLICT);
@@ -748,16 +771,14 @@ async fn une_affectation_retiree_ou_un_client_suspendu_est_refuse_aussitot() {
     let r = b
         .appel(
             "GET",
-            &format!(
-                "/api/cabinets/{}/dossiers/{}/clients",
-                b.a.cabinet, b.a.dossier
-            ),
+            &format!("/api/cabinets/{}/clients", b.a.cabinet),
             &admin,
             "",
         )
         .await;
     assert_eq!(r.statut, StatusCode::OK);
     assert_eq!(r.json().as_array().unwrap().len(), 1);
+    assert_eq!(r.json()[0]["dossier"], b.a.dossier.to_string());
     // Suspension du client : ses sessions sont révoquées (401), et son compte refusé.
     let r = b
         .appel(
@@ -991,38 +1012,44 @@ async fn l_invitation_d_un_client_est_a_usage_unique_et_cree_un_compte_de_portai
         );
     }
     // Affectation à un dossier : le client invité (compte accepté) puis un identifiant inconnu.
-    let affecter = format!(
-        "/api/cabinets/{}/dossiers/{}/clients",
-        b.a.cabinet, b.a.dossier
-    );
-    let r = b
-        .appel(
-            "POST",
-            &affecter,
-            &admin,
-            &json!({"client": client.to_string()}).to_string(),
-        )
-        .await;
+    let affecter = format!("/api/cabinets/{}/clients/{client}/dossiers", b.a.cabinet);
+    let corps_dossier = json!({"dossier": b.a.dossier.to_string()}).to_string();
+    let r = b.appel("POST", &affecter, &admin, &corps_dossier).await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
-    let r = b
-        .appel(
-            "POST",
-            &affecter,
-            &admin,
-            &json!({"client": Uuid::new_v4().to_string()}).to_string(),
-        )
-        .await;
+    let inconnu = format!(
+        "/api/cabinets/{}/clients/{}/dossiers",
+        b.a.cabinet,
+        Uuid::new_v4()
+    );
+    let r = b.appel("POST", &inconnu, &admin, &corps_dossier).await;
     assert_eq!(r.statut, StatusCode::NOT_FOUND);
     // Un membre du cabinet n'est pas affectable comme client.
+    let membre = format!(
+        "/api/cabinets/{}/clients/{}/dossiers",
+        b.a.cabinet, b.a.collaborateur
+    );
+    let r = b.appel("POST", &membre, &admin, &corps_dossier).await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND);
+    // Un dossier inconnu du cabinet : 404.
     let r = b
         .appel(
             "POST",
             &affecter,
             &admin,
-            &json!({"client": b.a.collaborateur.to_string()}).to_string(),
+            &json!({"dossier": Uuid::new_v4().to_string()}).to_string(),
         )
         .await;
     assert_eq!(r.statut, StatusCode::NOT_FOUND);
+    // Changement de droits : une alerte aux administrateurs (spec §21, F1.10).
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tache WHERE cabinet_cible = $1 AND nature = 'notification' \
+           AND sujet = 'droits_modifies'",
+    )
+    .bind(b.a.cabinet.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert!(n >= 1, "alerte droits_modifies attendue");
     // Le cabinet est audité sans courriel ni nom.
     let audit: Vec<String> =
         sqlx::query_scalar("SELECT contenu FROM audit_cabinet WHERE cabinet_id = $1")
@@ -1044,7 +1071,7 @@ async fn la_base_separe_les_comptes_de_portail_et_les_membres() {
     let erreur = |r: Result<sqlx::postgres::PgQueryResult, sqlx::Error>, quoi: &str| {
         let e = r.expect_err(quoi);
         assert!(
-            matches!(code_sql(&e).as_deref(), Some("23514" | "P0001" | "23505")),
+            matches!(code_sql(&e).as_deref(), Some("23514" | "P0001")),
             "{quoi} : {e}"
         );
     };
@@ -1170,4 +1197,236 @@ async fn contexte_portail(tx: &mut sqlx::PgConnection, c: &CabinetTest, client: 
 /// Clé d'objet de la forme que la base exige (`cabinet/dossier/uuid` v4).
 fn cle_objet(c: &CabinetTest) -> String {
     format!("{}/{}/{}", c.cabinet, c.dossier, Uuid::new_v4())
+}
+
+// --- Garde-fous du dépôt : analyse, concurrence, quotas, listes blanches --------------------------
+
+#[tokio::test]
+async fn sans_analyse_aucun_depot_n_est_admis() {
+    let b = banc_complet(
+        Arc::new(Autorisation::charger().unwrap()),
+        reglages(),
+        true,
+        false,
+    )
+    .await;
+    let client = b.client(&b.a, &[b.a.dossier]).await;
+    let s = b.session(client).await;
+    let r = b.deposer(&s, &b.a, b.a.dossier, &cle(), PDF).await;
+    assert_eq!(r.statut, StatusCode::SERVICE_UNAVAILABLE, "{}", r.texte());
+    for sql in [
+        "SELECT count(*) FROM piece WHERE cabinet_id = $1",
+        "SELECT count(*) FROM depot_portail WHERE cabinet_id = $1",
+        "SELECT count(*) FROM tache WHERE cabinet_cible = $1 AND nature = 'analyse'",
+    ] {
+        assert_eq!(b.compter(sql, &b.a).await, 0, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn un_depot_en_cours_ne_fait_pas_attendre_les_autres() {
+    let b = banc().await;
+    let client = b.client(&b.a, &[b.a.dossier]).await;
+    let s = b.session(client).await;
+    let k = cle();
+    let r = b.deposer(&s, &b.a, b.a.dossier, &k, PDF).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    // Un autre dépôt tient le verrou du dossier : le nouveau dépôt répond 429 aussitôt (aucune
+    // attente sur le verrou), le rejeu d'un dépôt existant ne le demande pas.
+    let mut tenu = b.env.admin.begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('portail:' || $1::text || ':' || $2::text, 0))",
+    )
+    .bind(b.a.cabinet.uuid().to_string())
+    .bind(b.a.dossier.uuid().to_string())
+    .execute(&mut *tenu)
+    .await
+    .unwrap();
+    let debut = std::time::Instant::now();
+    let r = b
+        .deposer(&s, &b.a, b.a.dossier, &cle(), "%PDF-1.7\n% autre\n")
+        .await;
+    assert_eq!(r.statut, StatusCode::TOO_MANY_REQUESTS, "{}", r.texte());
+    assert!(r.entetes.get("retry-after").is_some());
+    assert!(
+        debut.elapsed() < std::time::Duration::from_secs(3),
+        "attente sur le verrou"
+    );
+    let r = b.deposer(&s, &b.a, b.a.dossier, &k, PDF).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    tenu.rollback().await.unwrap();
+    let r = b
+        .deposer(&s, &b.a, b.a.dossier, &cle(), "%PDF-1.7\n% autre\n")
+        .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+}
+
+#[tokio::test]
+async fn des_depots_concurrents_ne_laissent_que_des_pieces_inscrites() {
+    let b = Arc::new(banc().await);
+    let client = b.client(&b.a, &[b.a.dossier]).await;
+    let s = Arc::new(b.session(client).await);
+    let mut taches = Vec::new();
+    for i in 0..8 {
+        let (b, s) = (b.clone(), s.clone());
+        taches.push(tokio::spawn(async move {
+            b.deposer(
+                &s,
+                &b.a,
+                b.a.dossier,
+                &cle(),
+                &format!("%PDF-1.7\n% concurrent {i}\n"),
+            )
+            .await
+            .statut
+        }));
+    }
+    let mut crees = 0;
+    for t in taches {
+        let statut = t.await.unwrap();
+        assert!(
+            statut == StatusCode::CREATED || statut == StatusCode::TOO_MANY_REQUESTS,
+            "{statut}"
+        );
+        crees += i64::from(statut == StatusCode::CREATED);
+    }
+    assert!(crees >= 1);
+    let depots = b
+        .compter(
+            "SELECT count(*) FROM depot_portail WHERE cabinet_id = $1",
+            &b.a,
+        )
+        .await;
+    let pieces = b
+        .compter(
+            "SELECT count(*) FROM piece WHERE cabinet_id = $1 AND source = 'portail'",
+            &b.a,
+        )
+        .await;
+    assert_eq!((depots, pieces), (crees, crees));
+}
+
+#[tokio::test]
+async fn un_seul_client_n_epuise_pas_le_plafond_du_dossier() {
+    let mut r = reglages();
+    r.portail.depots_heure_max = 100;
+    r.portail.depots_client_jour_max = 2;
+    r.portail.depots_dossier_jour_max = 5;
+    let b = banc_avec(Arc::new(Autorisation::charger().unwrap()), r, true).await;
+    let c1 = b.client(&b.a, &[b.a.dossier]).await;
+    let c2 = b.client(&b.a, &[b.a.dossier]).await;
+    let (s1, s2) = (b.session(c1).await, b.session(c2).await);
+    for i in 0..2 {
+        let r = b
+            .deposer(
+                &s1,
+                &b.a,
+                b.a.dossier,
+                &cle(),
+                &format!("%PDF-1.7\n% un {i}\n"),
+            )
+            .await;
+        assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    }
+    let r = b
+        .deposer(&s1, &b.a, b.a.dossier, &cle(), "%PDF-1.7\n% un 3\n")
+        .await;
+    assert_eq!(r.statut, StatusCode::TOO_MANY_REQUESTS, "{}", r.texte());
+    // Le second client dépose encore : le plafond du dossier n'est pas consommé par le premier.
+    let r = b
+        .deposer(&s2, &b.a, b.a.dossier, &cle(), "%PDF-1.7\n% deux\n")
+        .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+}
+
+#[tokio::test]
+async fn un_client_d_un_autre_cabinet_n_est_pas_affectable() {
+    let b = banc().await;
+    let etranger = b.client(&b.b, &[b.b.dossier]).await;
+    let admin = b.session(b.a.administrateur).await;
+    let r = b
+        .appel(
+            "POST",
+            &format!("/api/cabinets/{}/clients/{etranger}/dossiers", b.a.cabinet),
+            &admin,
+            &json!({"dossier": b.a.dossier.to_string()}).to_string(),
+        )
+        .await;
+    let inconnu = b
+        .appel(
+            "POST",
+            &format!(
+                "/api/cabinets/{}/clients/{}/dossiers",
+                b.a.cabinet,
+                Uuid::new_v4()
+            ),
+            &admin,
+            &json!({"dossier": b.a.dossier.to_string()}).to_string(),
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    assert_eq!(r.corps, inconnu.corps);
+    let n = b
+        .compter(
+            "SELECT count(*) FROM acces_client WHERE cabinet_id = $1",
+            &b.a,
+        )
+        .await;
+    assert_eq!(n, 0);
+    // Retrait d'un client d'un autre cabinet : même 404, sans effet chez lui.
+    let r = b
+        .appel(
+            "DELETE",
+            &format!(
+                "/api/cabinets/{}/clients/{etranger}/dossiers/{}",
+                b.a.cabinet, b.a.dossier
+            ),
+            &admin,
+            "",
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND);
+    assert_eq!(
+        b.compter(
+            "SELECT count(*) FROM acces_client WHERE cabinet_id = $1 AND retire_le IS NULL",
+            &b.b
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn les_routes_du_portail_ne_lisent_que_la_liste_blanche_du_role() {
+    // Le rôle `sigma_portail` n'a de droit que sur la liste du catalogue (test `catalogue`) : une
+    // route du portail qui lirait une autre table échouerait en 500 (« permission denied »).
+    // Chaque route du portail est donc exécutée, dépôt, rejeu, doublon et liste compris.
+    let b = banc().await;
+    let client = b.client(&b.a, &[b.a.dossier]).await;
+    let s = b.session(client).await;
+    let k = cle();
+    let mut vues = 0;
+    for route in ROUTES.iter().filter(|r| r.portee == Portee::Portail) {
+        let chemin = route
+            .chemin
+            .replace("{cabinet}", &b.a.cabinet.to_string())
+            .replace("{dossier}", &b.a.dossier.to_string());
+        let rep = match route.methode.nom() {
+            "POST" => {
+                let r1 = b.appel("POST", &format!("{chemin}?{k}"), &s, PDF).await;
+                let r2 = b.appel("POST", &format!("{chemin}?{k}"), &s, PDF).await;
+                let r3 = b
+                    .appel("POST", &format!("{chemin}?{}", cle()), &s, PDF)
+                    .await;
+                assert!(r1.statut.is_success(), "{}", r1.texte());
+                assert!(r2.statut.is_success(), "{}", r2.texte());
+                assert_eq!(r3.statut, StatusCode::CONFLICT, "{}", r3.texte());
+                r3
+            }
+            _ => b.appel("GET", &chemin, &s, "").await,
+        };
+        assert!(!rep.statut.is_server_error(), "{chemin} : {}", rep.texte());
+        vues += 1;
+    }
+    assert!(vues >= 2);
 }

@@ -839,6 +839,20 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
     let membre = commun::ajouter_affecte(&env.admin, &c, "auditeur")
         .await
         .uuid();
+    // Portail (L4, PR 13a) : `{client}` est un client réel du cabinet (compte de portail,
+    // appartenance `client`), affecté par la route d'affectation puis retiré.
+    let client = api::base::IdUtilisateur::nouveau();
+    {
+        let mut tx = env.admin.begin().await.unwrap();
+        commun::creer_utilisateur(&mut tx, client, "Client").await;
+        sqlx::query("UPDATE utilisateur SET portail = true WHERE id = $1")
+            .bind(client.uuid())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        commun::ajouter_membre(&mut tx, c.cabinet, client, "client").await;
+        tx.commit().await.unwrap();
+    }
     // `{invitation}` : celle que crée la route d'invitation, qui précède celle du renvoi.
     let mut invitation = uuid::Uuid::nil();
     // `{reinitialisation}` : celle que crée la route de demande, contestée ensuite par le membre.
@@ -887,6 +901,7 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 "piece" => piece,
                 "brouillon" => brouillon,
                 "membre" => membre,
+                "client" => client.uuid(),
                 "invitation" => invitation,
                 "reinitialisation" => reinitialisation,
                 "ecriture" => validee,
@@ -1040,18 +1055,8 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
         } else if route.cas_usage
             == CasUsage::Administration(api::serveur::routes::administration::Cas::AffecterClient)
         {
-            // Affectation d'un client réel (compte de portail, appartenance `client`) au dossier.
-            let client = api::base::IdUtilisateur::nouveau();
-            let mut tx = env.admin.begin().await.unwrap();
-            commun::creer_utilisateur(&mut tx, client, "Client").await;
-            sqlx::query("UPDATE utilisateur SET portail = true WHERE id = $1")
-                .bind(client.uuid())
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            commun::ajouter_membre(&mut tx, c.cabinet, client, "client").await;
-            tx.commit().await.unwrap();
-            let corps = format!(r#"{{"client":"{client}"}}"#);
+            // Affectation du client réel du cabinet (créé avant la boucle) à un dossier réel.
+            let corps = format!(r#"{{"dossier":"{}"}}"#, c.autre_dossier);
             commun::serveur::envoyer(&routeur, &chemin, Some(c.administrateur), &corps, None).await
         } else if route.cas_usage
             == CasUsage::ParametresFiscaux(api::serveur::routes::parametres_fiscaux::Cas::Creer)
