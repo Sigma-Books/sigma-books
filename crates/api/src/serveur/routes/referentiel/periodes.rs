@@ -160,7 +160,7 @@ pub(super) async fn executer(
         _ => None,
     };
     if let Some(sujet) = sujet {
-        planifier_horodatage(tx, sujet).await?;
+        planifier_horodatage(tx, sujet, requete.maintenant).await?;
     }
     let interne = ErreurApi::Interne(CategorieErreur::Donnee);
     let exercice = changement
