@@ -2366,8 +2366,9 @@ async fn un_releve_lu_est_propose_a_la_revue_sans_rien_ecrire_au_journal_zz() {
 }
 
 #[tokio::test]
-async fn un_solde_incoherent_est_bloquant_et_aucune_ligne_n_est_proposee() {
-    // 100000 + 50000 = 150000, mais le relevé annonce 130000 : le contrôle bloque.
+async fn un_solde_incoherent_passe_en_revue_avec_son_ecart_et_sans_repli_manuel() {
+    // 100000 + 50000 = 150000, mais le relevé annonce 130000 : écart -20000. Tryton ne bloque qu'à la
+    // validation, Odoo ne fait que signaler : la lecture et la revue ne sont pas empêchées.
     let b = banc(
         "SN",
         &["SN"],
@@ -2384,19 +2385,38 @@ async fn un_solde_incoherent_est_bloquant_et_aucune_ligne_n_est_proposee() {
     b.analysee(&Banc::png(), false).await;
     b.tout_passer().await;
     assert_eq!(
-        b.etats().await.last().unwrap(),
-        &etat("manuelle", Some("controle_bloquant"))
+        b.etats().await[2..].to_vec(),
+        vec![
+            etat("classee", None),
+            etat("extraite", None),
+            etat("proposee", None)
+        ]
     );
-    for t in ["releve_extrait", "releve_extrait_ligne"] {
-        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT count(*) FROM {t} WHERE cabinet_id = $1"
-        )))
-        .bind(b.cabinet.cabinet.uuid())
-        .fetch_one(&b.env.admin)
-        .await
-        .unwrap();
-        assert_eq!(n, 0, "{t}");
-    }
+    let (controle, ecart, lignes): (String, String, i64) = sqlx::query_as(
+        "SELECT e.controle_solde, e.ecart_solde::text, \
+                (SELECT count(*) FROM releve_extrait_ligne l WHERE l.piece_id = e.piece_id) \
+         FROM releve_extrait e WHERE e.piece_id = $1",
+    )
+    .bind(b.piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        (controle.as_str(), ecart.as_str(), lignes),
+        ("echec", "-20000", 1)
+    );
+    // Le contrôle recalculé est aussi consigné dans l'extraction (code et issue).
+    let controles: Vec<String> = sqlx::query_scalar(
+        "SELECT controles FROM extraction WHERE piece_id = $1 AND etape = 'extraction'",
+    )
+    .bind(b.piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert!(
+        controles.contains(&"releve:echec".to_owned()),
+        "{controles:?}"
+    );
 }
 
 #[tokio::test]

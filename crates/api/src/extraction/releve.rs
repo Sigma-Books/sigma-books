@@ -7,9 +7,11 @@
 //!   (ADR 0034 point 5) ; le modèle ne fournit qu'un montant positif et un sens ;
 //! - le **contrôle du solde** (solde initial + mouvements = solde final), recalculé en `Decimal`
 //!   par `compta_core::controles_piece::controler_releve` ; il n'est jamais repris d'une valeur
-//!   déclarée. Il est **bloquant** (spec §8.4) quand il échoue : la pièce reste en traitement
-//!   manuel et rien n'est écrit (comportement de l'extraction, PR 8). Il est `non_applicable`
-//!   quand un solde ou un montant manque (ADR 0034 point 7 : aucun contrôle sans soldes connus) ;
+//!   déclarée. Un échec **n'empêche ni la création ni la revue** (Tryton `statement.py:405-420`,
+//!   Odoo `account_bank_statement.py:190-194` : erreur à la validation, simple indicateur) : le
+//!   relevé est proposé avec `controle_solde = echec` et l'**écart** exact ; c'est l'**import**
+//!   (PR 12a-2) qui est refusé tant que le solde ne concorde pas. Il est `non_applicable` quand un
+//!   solde ou un montant manque (ADR 0034 point 7 : aucun contrôle sans soldes connus) ;
 //! - un champ absent ou illisible n'est **pas inventé** : la ligne garde le champ vide et porte
 //!   l'alerte (`date_manquante`, `montant_manquant`) ; la revue (PR 12a-2) le complète et aucune
 //!   ligne incomplète ne s'importe.
@@ -20,6 +22,7 @@
 use compta_core::controles_piece::{CodeControle, Issue, ResultatControle};
 use ia::schema::{Mouvement, Releve, Sens};
 use ia::valeurs::{AvecDecimal, DateIso};
+use rust_decimal::Decimal;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -30,8 +33,6 @@ use crate::base::releve_extrait::{NouveauReleveExtrait, NouvelleLigneReleve};
 pub enum RefusReleve {
     /// Aucun mouvement lu : rien à relire ni à importer (`donnees_incompletes`).
     SansMouvement,
-    /// Le contrôle du solde échoue : bloquant (`controle_bloquant`).
-    SoldeIncoherent,
     /// Le type du document n'est pas un relevé (`schema`) : ne devrait pas arriver.
     TypeInattendu,
 }
@@ -42,7 +43,6 @@ impl RefusReleve {
     pub const fn code(self) -> &'static str {
         match self {
             Self::SansMouvement => "donnees_incompletes",
-            Self::SoldeIncoherent => "controle_bloquant",
             Self::TypeInattendu => "schema",
         }
     }
@@ -72,11 +72,24 @@ fn ligne(m: &Mouvement) -> NouvelleLigneReleve {
     }
 }
 
+/// Écart du solde : solde final lu moins (solde initial lu + mouvements lus), en décimal exact.
+/// `None` si un solde ou un montant manque (le contrôle n'est alors pas applicable) ou si l'écart
+/// est nul.
+fn ecart(
+    initial: Option<Decimal>,
+    final_: Option<Decimal>,
+    montants: impl Iterator<Item = Option<Decimal>>,
+) -> Option<Decimal> {
+    let somme = montants.sum::<Option<Decimal>>()?;
+    let ecart = final_? - (initial? + somme);
+    (!ecart.is_zero()).then_some(ecart)
+}
+
 /// Relevé à proposer à la revue, tiré de l'extraction **revalidée**. `controles` : résultats de
 /// `extraction::controles::controler` pour cette même extraction.
 ///
 /// # Errors
-/// [`RefusReleve`] : pas de mouvement, solde incohérent (bloquant) ou type inattendu.
+/// [`RefusReleve`] : pas de mouvement ou type inattendu.
 pub fn construire(
     r: &Releve,
     controles: &[ResultatControle],
@@ -96,10 +109,16 @@ pub fn construire(
         .iter()
         .find(|c| c.controle == CodeControle::Releve)
         .map_or(Issue::NonApplicable, |c| c.issue);
-    let controle_solde = match solde {
-        Issue::Reussi => "reussi",
-        Issue::NonApplicable => "non_applicable",
-        Issue::Echec => return Err(RefusReleve::SoldeIncoherent),
+    let lignes: Vec<NouvelleLigneReleve> = r.mouvements.iter().map(ligne).collect();
+    let initial = r.solde_initial.valeur().map(AvecDecimal::decimal);
+    let final_ = r.solde_final.valeur().map(AvecDecimal::decimal);
+    let (controle_solde, ecart_solde) = match solde {
+        Issue::Reussi => ("reussi", None),
+        Issue::NonApplicable => ("non_applicable", None),
+        Issue::Echec => (
+            "echec",
+            ecart(initial, final_, lignes.iter().map(|l| l.montant)),
+        ),
     };
     Ok(NouveauReleveExtrait {
         piece,
@@ -109,11 +128,12 @@ pub fn construire(
         numero_compte: r.numero_compte.as_ref().map(|t| t.as_str().to_owned()),
         periode_debut: r.periode_debut.valeur().map(DateIso::date),
         periode_fin: r.periode_fin.valeur().map(DateIso::date),
-        solde_initial: r.solde_initial.valeur().map(AvecDecimal::decimal),
-        solde_final: r.solde_final.valeur().map(AvecDecimal::decimal),
+        solde_initial: initial,
+        solde_final: final_,
         devise: r.devise.valeur().map(|d| d.as_str().to_owned()),
         controle_solde,
-        lignes: r.mouvements.iter().map(ligne).collect(),
+        ecart_solde,
+        lignes,
         instant,
     })
 }
@@ -121,7 +141,6 @@ pub fn construire(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal::Decimal;
     use std::str::FromStr;
 
     fn releve(corps: &str) -> Releve {
@@ -181,30 +200,36 @@ mod tests {
     }
 
     #[test]
-    fn un_solde_incoherent_est_bloquant_et_un_releve_vide_est_refuse() {
-        let r = releve(r#""mouvements":[{"date":"2026-12-01","montant":"1","sens":"credit"}]"#);
+    fn un_solde_incoherent_passe_en_revue_avec_son_ecart_exact() {
+        // 1000 + 100 - 29.50 = 1070.50 attendu ; le relevé annonce 1070.25 : écart -0.25.
+        let r = releve(
+            r#""solde_initial":"1000","solde_final":"1070.25","mouvements":[
+            {"date":"2026-12-01","montant":"100","sens":"credit"},
+            {"date":"2026-12-02","montant":"29.50","sens":"debit"}]"#,
+        );
         let echec = vec![ResultatControle {
             controle: CodeControle::Releve,
             issue: Issue::Echec,
         }];
-        assert_eq!(
-            construire(&r, &echec, Uuid::nil(), 1, instant()),
-            Err(RefusReleve::SoldeIncoherent)
-        );
+        let x = construire(&r, &echec, Uuid::nil(), 1, instant()).unwrap();
+        assert_eq!(x.controle_solde, "echec");
+        assert_eq!(x.ecart_solde, Some(dec("-0.25")));
+        assert_eq!(x.lignes.len(), 2);
+        let ok = construire(&r, &reussi(), Uuid::nil(), 1, instant()).unwrap();
+        assert_eq!(ok.ecart_solde, None);
+    }
+
+    #[test]
+    fn un_releve_vide_est_refuse() {
         let vide = releve(r#""mouvements":[]"#);
         let e = construire(&vide, &[], Uuid::nil(), 1, instant()).unwrap_err();
         assert_eq!(e, RefusReleve::SansMouvement);
         assert_eq!(e.code(), "donnees_incompletes");
-        assert_eq!(RefusReleve::SoldeIncoherent.code(), "controle_bloquant");
     }
 
     #[test]
     fn chaque_repli_est_un_code_de_la_liste_fermee() {
-        for r in [
-            RefusReleve::SansMouvement,
-            RefusReleve::SoldeIncoherent,
-            RefusReleve::TypeInattendu,
-        ] {
+        for r in [RefusReleve::SansMouvement, RefusReleve::TypeInattendu] {
             assert!(crate::base::traitement::CODES_MANUELS_PIPELINE.contains(&r.code()));
         }
     }
