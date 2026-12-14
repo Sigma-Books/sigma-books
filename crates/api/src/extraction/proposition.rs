@@ -17,6 +17,11 @@
 //!    valide à la main (règle absolue 6) ; « élevé » ne rend l'écriture qu'**éligible** à la
 //!    validation par lot.
 //!
+//! # Relevé PDF ou image (PR 12a)
+//! Un relevé lu n'a ni imputation ni brouillon : [`Pipeline::proposer_releve`] écrit ses lignes en
+//! attente de revue (`releve_extrait*`, donnée dérivée) et range la pièce à `proposee`, sans appel au
+//! modèle (voir [`super::releve`]).
+//!
 //! # Repli manuel, jamais de pièce orpheline
 //! Toute donnée manquante ou refusée (`donnees_incompletes`, `tiers_inconnu`, `compte_a_creer`,
 //! `devise_sans_cours`, `ecart_change_absent`, …) range la pièce en `manuelle` avec un code stable
@@ -50,6 +55,8 @@ use ia::{
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
+use super::controles::bloquant_en_echec;
+use super::releve::construire as construire_releve;
 use super::{Ecriture, Lecture, Ligne, Pipeline, Sortie, Sortie2, frontiere, valider_sortie};
 use crate::base::brouillard::LigneStockee;
 use crate::base::extraction::{brouillon_ia_existe, lire_classification, lire_extraction};
@@ -146,7 +153,75 @@ fn repli_de_requete(e: ErreurRequete) -> Result<&'static str, ErreurBase> {
     }
 }
 
+/// Type d'un relevé lu (bancaire ou mobile money), s'il en est un.
+fn type_releve(code: &str) -> Option<ia::TypeDocument> {
+    match code {
+        "releve_bancaire" => Some(ia::TypeDocument::ReleveBancaire),
+        "releve_mobile_money" => Some(ia::TypeDocument::ReleveMobileMoney),
+        _ => None,
+    }
+}
+
 impl<F: FournisseurModele + 'static> Pipeline<F> {
+    /// Étape `proposition` d'un **relevé** (PR 12a) : l'extraction est **revalidée**, ses contrôles
+    /// sont **recalculés** (solde bloquant s'il échoue), puis les lignes lues sont proposées à la
+    /// revue (`releve_extrait*`, donnée dérivée) et la pièce passe à `proposee`. Aucun appel au
+    /// modèle, aucun brouillon, aucun compte : l'import dans le compte de trésorerie est un acte
+    /// humain par la voie de L3 (règle absolue 6).
+    fn proposer_releve(
+        &self,
+        tache: &crate::base::taches::AnalysePrise,
+        l: &Lecture,
+        donnees: &str,
+        type_document: ia::TypeDocument,
+    ) -> Result<Sortie, ErreurBase> {
+        let t = l.courant.tentative;
+        let manuel = |code: &'static str| {
+            Ok(Sortie::Ecrire(Ecriture::manuelle(
+                EtatTraitement::Extraite,
+                t,
+                "proposition",
+                code,
+            )))
+        };
+        let Some((extraction, _, _)) = valider_sortie(
+            donnees.as_bytes(),
+            type_document,
+            &l.devise_tenue,
+            l.decimales_tenue,
+            &self.0.limites,
+        ) else {
+            return manuel("schema");
+        };
+        let controles = self.controler(&extraction, l)?;
+        let Extraction::Releve(releve) = &extraction else {
+            return manuel("schema");
+        };
+        if bloquant_en_echec(&controles) {
+            return manuel("controle_bloquant");
+        }
+        let nouveau = match construire_releve(releve, tache.piece, t, self.0.horloge.maintenant()) {
+            Ok(n) => n,
+            Err(refus) => return manuel(refus.code()),
+        };
+        // Audit : des codes et un compte, jamais un libellé, un solde ni un numéro de compte (F2.11).
+        let audit = vec![
+            ("document", nouveau.type_document.to_owned()),
+            ("lignes", nouveau.lignes.len().to_string()),
+            ("controle_solde", nouveau.controle_solde.to_owned()),
+        ];
+        Ok(Sortie::Ecrire(Ecriture {
+            attendu: EtatTraitement::Extraite,
+            tentative: t,
+            etape: "proposition",
+            lignes: vec![Ligne::ReleveExtrait(Box::new(nouveau))],
+            vers: vec![(EtatTraitement::Proposee, None)],
+            suite: None,
+            manuelle: false,
+            audit,
+        }))
+    }
+
     /// Étape `proposition`. Voir le module.
     pub(super) async fn proposer(
         &self,
@@ -244,6 +319,15 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         let Some(lue) = lire_extraction(tx, tache.piece, t).await? else {
             return manuel("schema");
         };
+        // Relevé PDF ou image : sa propre voie (lignes en attente de revue), pas d'imputation.
+        if let Some(type_releve) = type_releve(&lue.type_document) {
+            return Ok(Err(self.proposer_releve(
+                tache,
+                &l,
+                &lue.donnees,
+                type_releve,
+            )?));
+        }
         let (type_document, nature, document) = match lue.type_document.as_str() {
             "facture_achat" => (
                 ia::TypeDocument::FactureAchat,
@@ -255,8 +339,8 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                 NatureDocument::Vente,
                 "facture_vente",
             ),
-            // Reçu, avis de virement, relevé : aucune écriture type de facture ; la pièce se traite
-            // à la main (les relevés ont leur propre voie, L3).
+            // Reçu, avis de virement : aucune écriture type de facture ; la pièce se traite à la
+            // main (le relevé a sa voie, ci-dessus : PR 12a).
             _ => return manuel("imputation_absente"),
         };
         // La sortie stockée est **revalidée** : jamais reprise sans contrôle (ADR 0038 point 2).

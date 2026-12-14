@@ -45,3 +45,18 @@ aucun droit pour le rôle applicatif. Une ligne n'est jamais modifiée ni suppri
 (cabinet, dossier, pièce, tentative), RLS forcée sur cabinet ET dossier ; pas de clé étrangère vers \
 `brouillon` (le cabinet peut le supprimer sans effacer la trace). Ne porte que des codes stables \
 (niveau, raisons, alertes, origine de l'imputation) et des identifiants."""
+
+[[ajout_seul]]
+nom = "releve_extrait"
+justification = """
+En-tête d'un relevé lu sur un PDF ou une image (L4, PR 12a ; ADR 0037 point 2) : INSERT et SELECT seuls \
+pour `sigma_ia`, aucun droit pour le rôle applicatif. Une ligne n'est jamais modifiée ni supprimée ; clé \
+primaire (cabinet, dossier, pièce, tentative), clé étrangère composite vers l'extraction validée, RLS \
+forcée sur cabinet ET dossier. Soldes en NUMERIC ; aucun contenu brut de la pièce ni nom de fichier."""
+
+[[ajout_seul]]
+nom = "releve_extrait_ligne"
+justification = """
+Lignes d'un relevé lu sur un PDF ou une image (L4, PR 12a) : mêmes règles que `releve_extrait`, clé \
+primaire (cabinet, dossier, pièce, tentative, rang), clé étrangère composite vers l'en-tête. Ne devient \
+une `ligne_releve` que par l'import humain."""

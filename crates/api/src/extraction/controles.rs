@@ -175,10 +175,17 @@ pub fn encoder(r: &ResultatControle) -> String {
 }
 
 /// Un contrôle **bloquant** est en échec : la proposition est empêchée (ADR 0039 point 5).
+///
+/// **Exception : le solde d'un relevé** (`CodeControle::Releve`). Il bloque l'**import**, pas la
+/// lecture ni la revue : Tryton ne lève l'erreur qu'à la validation du relevé
+/// (`account_statement/statement.py:405-420`, `:462`) et Odoo ne calcule qu'un indicateur
+/// (`account_bank_statement.py:190-194`). Un relevé au solde incohérent passe donc en revue avec
+/// son écart (PR 12a, ADR 0039, amendement) ; le repli manuel reste réservé aux échecs de lecture.
 #[must_use]
 pub fn bloquant_en_echec(resultats: &[ResultatControle]) -> bool {
     resultats
         .iter()
+        .filter(|r| r.controle != CodeControle::Releve)
         .any(ResultatControle::est_bloquant_en_echec)
 }
 
