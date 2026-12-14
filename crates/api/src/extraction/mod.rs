@@ -44,6 +44,7 @@
 pub mod config;
 pub mod controles;
 mod proposition;
+pub mod releve;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,6 +75,7 @@ use crate::base::extraction::{
 use crate::base::imputation::{
     NouveauBrouillonIa, NouvelleProposition, inserer_brouillon_ia, inserer_proposition,
 };
+use crate::base::releve_extrait::{NouveauReleveExtrait, inserer_releve_extrait};
 use crate::base::taches::{
     AnalysePrise, NatureEtape, ouvrir_transaction_travailleur, planifier_etape,
 };
@@ -158,6 +160,8 @@ enum Ligne {
     Extraction(Box<NouvelleExtraction>),
     /// Brouillon d'origine `ia` et la proposition qui le relie à l'extraction (PR 9).
     Brouillon(Box<(NouveauBrouillonIa, NouvelleProposition)>),
+    /// Relevé PDF ou image lu, en attente de revue (PR 12a) : en-tête et lignes.
+    ReleveExtrait(Box<NouveauReleveExtrait>),
 }
 
 struct Ecriture {
@@ -982,6 +986,10 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                 Ligne::Brouillon(b) => {
                     inserer_brouillon_ia(&mut tx, &b.0, instant).await?;
                     inserer_proposition(&mut tx, &b.1).await?;
+                    true
+                }
+                Ligne::ReleveExtrait(r) => {
+                    inserer_releve_extrait(&mut tx, r).await?;
                     true
                 }
             };

@@ -284,11 +284,17 @@ Différence observée entre une proposition et l'écriture validée : codes et n
 
 [[droit_ia]]
 nom = "releve_extrait"
-a_venir = "PR 12"
 select = true
 insert = true
 justification = """
-Lignes lues par IA d'un relevé, en attente de revue : ne deviennent `ligne_releve` que par l'import humain. Créée par la PR 12 du lot, qui pose ses GRANT."""
+En-tête d'un relevé lu par IA sur un PDF ou une image, en attente de revue : donnée dérivée, INSERT seul (SELECT pour la reprise). Ne devient `ligne_releve` que par l'import humain ; aucun droit sur `ligne_releve`. Migrations `0650` et `0652` (PR 12a) ; ADR 0037 point 2 ; le rôle applicatif n'y a aucun droit."""
+
+[[droit_ia]]
+nom = "releve_extrait_ligne"
+select = true
+insert = true
+justification = """
+Lignes d'un relevé lu par IA, en attente de revue : mêmes règles que `releve_extrait`. Migrations `0651` et `0652` (PR 12a) ; amende l'ADR 0037 point 2 (liste des tables écrites par l'IA)."""
 
 [[droit_ia]]
 nom = "avis_virement"

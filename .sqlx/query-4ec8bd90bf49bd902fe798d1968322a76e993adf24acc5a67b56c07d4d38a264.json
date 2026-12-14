@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO releve_extrait_ligne (cabinet_id, dossier_id, piece_id, tentative, rang, date,\n            date_valeur, libelle, montant, solde, alertes)\n        SELECT $1, $2, $3, $4, u.rang, u.date, u.date_valeur, u.libelle, u.montant::numeric,\n               u.solde::numeric, COALESCE(string_to_array(NULLIF(u.alertes, ''), ','), '{}')\n        FROM UNNEST($5::int4[], $6::date[], $7::date[], $8::text[], $9::text[], $10::text[],\n                    $11::text[])\n             AS u(rang, date, date_valeur, libelle, montant, solde, alertes)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int4Array",
+        "DateArray",
+        "DateArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4ec8bd90bf49bd902fe798d1968322a76e993adf24acc5a67b56c07d4d38a264"
+}

@@ -61,6 +61,7 @@ pub mod portail;
 pub mod prelevements;
 pub mod rapprochement;
 pub mod referentiel;
+pub mod releve_extrait;
 pub mod releves;
 pub mod session;
 pub mod taches;
