@@ -164,6 +164,59 @@ async fn le_suivi_dit_l_etat_reel_de_la_piece_meme_pour_le_role_applicatif() {
     refus(r, "acceptee sans écriture validée", CHECK);
     let (r, _) = suivi("refusee").await;
     refus(r, "refusee sur une pièce non écartée", CHECK);
+    // Liée à une écriture validée (et non écartée) : le lien écrit lui-même « acceptée » (déclencheur
+    // de `0662`) ; « refusée » est alors refusée sur cette pièce, comme tout second suivi.
+    let liee = depot_sous_portail(&c, client).await;
+    commun::referentiel::doter(&e.admin, c.cabinet, c.dossier, c.administrateur).await;
+    let ecriture =
+        commun::brouillard::doter_validee(&e.admin, c.cabinet, c.dossier, c.administrateur).await;
+    sqlx::query(
+        "INSERT INTO ecriture_validee_piece (cabinet_id, dossier_id, ecriture_id, piece_id, \
+         position, role) VALUES ($1, $2, $3, $4, 2, 'complementaire')",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .bind(ecriture)
+    .bind(liee)
+    .execute(&e.admin)
+    .await
+    .unwrap();
+    let statut: String =
+        sqlx::query_scalar("SELECT statut FROM suivi_piece_portail WHERE piece_id = $1")
+            .bind(liee)
+            .fetch_one(&e.admin)
+            .await
+            .unwrap();
+    assert_eq!(statut, "acceptee");
+    // « Refusée » sur une pièce liée (et par construction jamais écartée : `piece_liee_non_ecartee`),
+    // même sans suivi encore écrit : refusée.
+    sqlx::query("DELETE FROM suivi_piece_portail WHERE piece_id = $1")
+        .bind(liee)
+        .execute(&e.admin)
+        .await
+        .unwrap();
+    let mut tx = e.application.begin().await.unwrap();
+    contexte(
+        &mut tx,
+        Some(c.cabinet.uuid()),
+        Some(c.dossier.uuid()),
+        None,
+    )
+    .await;
+    let r = sqlx::query(
+        "INSERT INTO suivi_piece_portail (cabinet_id, dossier_id, piece_id, statut, motif_code, \
+         cree_le) VALUES ($1, $2, $3, 'refusee', 'illisible', now())",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .bind(liee)
+    .execute(&mut *tx)
+    .await;
+    refus(
+        r,
+        "refusee sur une pièce liée à une écriture validée",
+        CHECK,
+    );
     // Écartée : « refusée » seulement.
     let mut tx = e.application.begin().await.unwrap();
     contexte(
@@ -256,6 +309,37 @@ async fn un_compte_invisible_ne_recoit_pas_l_appartenance_de_l_autre_nature() {
             &format!("compte invisible (portail {portail}) -> {role}"),
             CHECK,
         );
+    }
+    // Branche « compte introuvable ou invisible » de `0665` (`de_portail IS NULL`) : sous les rôles
+    // qui écrivent des appartenances, elle est inatteignable par construction (la ligne qu'on
+    // insère rend le compte visible : `utilisateur_lecture` cite l'appartenance, relue après
+    // l'insertion) ; elle ne reste qu'une barrière de plus. Ce que la RLS garantit, et que ce test
+    // fixe : l'appartenance **de la bonne nature** s'écrit pour un compte encore invisible.
+    for (portail, role) in [(true, "client"), (false, "collaborateur")] {
+        let u = IdUtilisateur::nouveau();
+        let mut tx = e.admin.begin().await.unwrap();
+        creer_utilisateur(&mut tx, u, "Invisible").await;
+        sqlx::query("UPDATE utilisateur SET portail = $2 WHERE id = $1")
+            .bind(u.uuid())
+            .bind(portail)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = e.application.begin().await.unwrap();
+        contexte(&mut tx, Some(c.cabinet.uuid()), None, None).await;
+        sqlx::query(
+            "INSERT INTO appartenance (cabinet_id, utilisateur_id, role, id) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(c.cabinet.uuid())
+        .bind(u.uuid())
+        .bind(role)
+        .bind(Uuid::new_v4())
+        .execute(&mut *tx)
+        .await
+        .unwrap_or_else(|e| panic!("{role} d'un compte invisible : {e}"));
+        tx.commit().await.unwrap();
     }
 }
 
@@ -428,54 +512,67 @@ async fn la_rls_isole_les_cabinets_et_les_dossiers_sur_chaque_table_du_portail()
     tx.commit().await.unwrap();
 
     let portail = pool_sous_role(ROLE_PORTAIL).await;
-    // Lecture permise à chaque rôle (catalogue) : `depot_portail` n'est lu que par le portail.
-    let lectures: [(&str, &PgPool, &[&str]); 2] = [
+    // Lecture permise à chaque rôle (catalogue) : `depot_portail` n'est lu que par le portail, qui
+    // ne lit l'affectation (borne de `0669`) que sous le contexte de **son** utilisateur.
+    let lectures: [(&str, &PgPool, &[&str], Option<Uuid>); 2] = [
         (
             "application",
             &e.application,
             &["acces_client", "suivi_piece_portail"],
+            None,
         ),
         (
             "portail",
             &portail,
             &["acces_client", "depot_portail", "suivi_piece_portail"],
+            Some(ca.uuid()),
         ),
     ];
     // Lignes de A visibles sous un contexte donné (le filtre explicite vise toujours A : seule la
     // RLS peut les cacher).
-    let visibles = |pool: &PgPool, table: &str, cab: Uuid, dos: Option<Uuid>| {
-        let pool = pool.clone();
-        let sql = format!(
-            "SELECT count(*) FROM {table} WHERE cabinet_id = '{}' AND dossier_id = '{}'",
-            a.cabinet.uuid(),
-            a.dossier.uuid()
-        );
-        async move {
-            let mut tx = pool.begin().await.unwrap();
-            contexte(&mut tx, Some(cab), dos, None).await;
-            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
-                .fetch_one(&mut *tx)
-                .await
-                .unwrap()
-        }
-    };
-    for (nom, pool, tables) in lectures {
+    let visibles =
+        |pool: &PgPool, table: &str, cab: Uuid, dos: Option<Uuid>, user: Option<Uuid>| {
+            let pool = pool.clone();
+            let sql = format!(
+                "SELECT count(*) FROM {table} WHERE cabinet_id = '{}' AND dossier_id = '{}'",
+                a.cabinet.uuid(),
+                a.dossier.uuid()
+            );
+            async move {
+                let mut tx = pool.begin().await.unwrap();
+                contexte(&mut tx, Some(cab), dos, user).await;
+                sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap()
+            }
+        };
+    for (nom, pool, tables, user) in lectures {
         for table in tables {
             // Chez soi (cabinet et dossier de A) : la ligne se voit, le contrôle n'est pas vacu.
-            let chez_soi = visibles(pool, table, a.cabinet.uuid(), Some(a.dossier.uuid())).await;
+            let chez_soi =
+                visibles(pool, table, a.cabinet.uuid(), Some(a.dossier.uuid()), user).await;
             assert!(chez_soi >= 1, "{nom}/{table} : rien chez soi");
-            // Sans dossier en contexte (action du cabinet) : seule `acces_client` s'ouvre (même
+            // Sans dossier en contexte (action du cabinet) : seule l'affectation s'ouvre (même
             // forme que `acces_dossier`), les autres tables exigent le dossier.
-            let hors_dossier = visibles(pool, table, a.cabinet.uuid(), None).await;
+            let hors_dossier = visibles(pool, table, a.cabinet.uuid(), None, user).await;
             assert_eq!(
                 hors_dossier >= 1,
-                *table == "acces_client",
+                table.starts_with("acces_client"),
                 "{nom}/{table} sans dossier en contexte : {hors_dossier}"
             );
             // Un autre cabinet, un autre dossier du même cabinet : rien.
-            let b_voit = visibles(pool, table, b.cabinet.uuid(), Some(b.dossier.uuid())).await;
+            let b_voit =
+                visibles(pool, table, b.cabinet.uuid(), Some(b.dossier.uuid()), user).await;
             assert_eq!(b_voit, 0, "{nom}/{table} : le cabinet B voit A");
-            let autre = visibles(pool, table, a.cabinet.uuid(), Some(a.autre_dossier.uuid())).await;
+            let autre = visibles(
+                pool,
+                table,
+                a.cabinet.uuid(),
+                Some(a.autre_dossier.uuid()),
+                user,
+            )
+            .await;
             assert_eq!(autre, 0, "{nom}/{table} : un autre dossier voit celui-ci");
         }
     }
@@ -593,4 +690,70 @@ async fn le_role_du_portail_ne_planifie_et_ne_traite_que_ses_propres_pieces() {
         CHECK,
     );
     ligne(piece, "recue", 1).await.unwrap();
+}
+
+#[tokio::test]
+async fn le_role_du_portail_ne_lit_que_ses_propres_affectations_et_appartenances() {
+    let e = env().await;
+    let c = creer_cabinet(&e.admin, "Cabinet A").await;
+    let c1 = client_de(&e.admin, &c).await;
+    let c2 = client_de(&e.admin, &c).await;
+    // Le client 1 est aussi affecté à l'autre dossier du cabinet.
+    sqlx::query(
+        "INSERT INTO acces_client (cabinet_id, dossier_id, id, utilisateur_id, cree_le, cree_par) \
+         VALUES ($1, $2, $3, $4, now(), $5)",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.autre_dossier.uuid())
+    .bind(Uuid::new_v4())
+    .bind(c1.uuid())
+    .bind(c.administrateur.uuid())
+    .execute(&e.admin)
+    .await
+    .unwrap();
+    let pool = pool_sous_role(ROLE_PORTAIL).await;
+    // Ce que lit le rôle, sous le contexte du client 1, avec ou sans dossier : jamais le client 2.
+    for (dossier, attendu) in [(None, 2), (Some(c.dossier.uuid()), 1)] {
+        let mut tx = pool.begin().await.unwrap();
+        contexte(&mut tx, Some(c.cabinet.uuid()), dossier, Some(c1.uuid())).await;
+        let lues: Vec<(Uuid,)> = sqlx::query_as("SELECT utilisateur_id FROM acces_client")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(lues.len(), attendu, "dossier {dossier:?}");
+        assert!(lues.iter().all(|(u,)| *u == c1.uuid()), "{lues:?}");
+        let membres: Vec<(Uuid,)> = sqlx::query_as("SELECT utilisateur_id FROM appartenance")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(membres, vec![(c1.uuid(),)], "dossier {dossier:?}");
+    }
+    // Sans utilisateur en contexte : rien (jamais « tout le cabinet »).
+    let mut tx = pool.begin().await.unwrap();
+    contexte(&mut tx, Some(c.cabinet.uuid()), None, None).await;
+    for table in ["acces_client", "appartenance"] {
+        let n: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(n, 0, "{table} sans utilisateur en contexte");
+    }
+    drop(tx);
+    // Contraste : le rôle applicatif, sans dossier en contexte (actions du cabinet), voit les
+    // affectations de tous les clients du cabinet, dont celle du client 2.
+    let mut tx = e.application.begin().await.unwrap();
+    contexte(
+        &mut tx,
+        Some(c.cabinet.uuid()),
+        None,
+        Some(c.administrateur.uuid()),
+    )
+    .await;
+    let vus: Vec<(Uuid,)> = sqlx::query_as("SELECT utilisateur_id FROM acces_client")
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    assert!(vus.iter().any(|(u,)| *u == c2.uuid()), "{vus:?}");
+    assert_eq!(vus.len(), 3);
 }

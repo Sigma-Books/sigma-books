@@ -11,6 +11,8 @@
 //!   pour une table qui porte `dossier_id` (et pour `dossier`, par son `id`), la même condition
 //!   **et** `dossier_id = NULLIF(current_setting('sigma.dossier', true), '')::uuid` ; la variante
 //!   « dossier absent ⇒ tout le cabinet » n'est admise que pour la liste `dossier_facultatif` ;
+//!   la liste `propre_au_client` ajoute, à ces formes, la borne « le rôle du portail ne lit que ses
+//!   propres lignes » (`CURRENT_USER <> 'sigma_portail' OR utilisateur_id = sigma.utilisateur`) ;
 //! - lecture de ses propres cabinets sans cabinet en contexte : seules les tables de la liste
 //!   `lecture_membre` admettent, pour une politique `FOR SELECT` **seulement**, la forme exacte
 //!   « `sigma.cabinet` absent ET appartenance de l'utilisateur du contexte » ;
@@ -79,6 +81,7 @@ struct FichierCatalogue {
     security_definer: Vec<Entree>,
     instance: Vec<Instance>,
     dossier_facultatif: Vec<Entree>,
+    propre_au_client: Vec<Entree>,
     lecture_membre: Vec<Entree>,
     irreversible: Vec<Irreversible>,
     brouillard: Vec<Entree>,
@@ -98,6 +101,11 @@ impl FichierCatalogue {
             .iter()
             .map(|e| ("ajout_seul", &e.nom))
             .chain(
+                self.propre_au_client
+                    .iter()
+                    .map(|e| ("propre_au_client", &e.nom)),
+            )
+            .chain(
                 self.security_definer
                     .iter()
                     .chain(&self.dossier_facultatif)
@@ -109,6 +117,7 @@ impl FichierCatalogue {
 
     fn etendre(&mut self, autre: Self) {
         self.ajout_seul.extend(autre.ajout_seul);
+        self.propre_au_client.extend(autre.propre_au_client);
         self.security_definer.extend(autre.security_definer);
         self.instance.extend(autre.instance);
         self.dossier_facultatif.extend(autre.dossier_facultatif);
@@ -232,6 +241,7 @@ struct Regles {
     instances_sans_rls: Vec<String>,
     instances_avec_rls: Vec<String>,
     dossier_facultatif: Vec<String>,
+    propre_au_client: Vec<String>,
     lecture_membre: Vec<String>,
     ajout_seul: Vec<String>,
     security_definer: Vec<String>,
@@ -297,6 +307,11 @@ fn regles() -> Regles {
         .ajout_seul
         .iter()
         .map(|e| ("ajout_seul", &e.nom, &e.justification))
+        .chain(
+            f.propre_au_client
+                .iter()
+                .map(|e| ("propre_au_client", &e.nom, &e.justification)),
+        )
         .chain(
             f.security_definer
                 .iter()
@@ -376,6 +391,7 @@ fn regles() -> Regles {
             .map(|i| i.nom.clone())
             .collect(),
         dossier_facultatif: noms_de(&f.dossier_facultatif),
+        propre_au_client: noms_de(&f.propre_au_client),
         lecture_membre: noms_de(&f.lecture_membre),
         ajout_seul: noms_de(&f.ajout_seul),
         security_definer: noms_de(&f.security_definer),
@@ -693,7 +709,7 @@ fn formes_admises(table: &str, dossier_id: bool, regles: &Regles) -> Vec<String>
         None
     };
     let Some(cle_dossier) = cle_dossier else {
-        return vec![cabinet];
+        return bornees_a_soi(table, vec![cabinet], regles);
     };
     let dossier = egalite_contexte(cle_dossier, "dossier");
     let mut formes = vec![format!("({cabinet} AND {dossier})")];
@@ -703,7 +719,26 @@ fn formes_admises(table: &str, dossier_id: bool, regles: &Regles) -> Vec<String>
              IS NULL) OR {dossier}))"
         ));
     }
+    bornees_a_soi(table, formes, regles)
+}
+
+/// Tables de la liste `propre_au_client` : le rôle du portail ne lit que ses propres lignes. Les
+/// formes admises sont celles de la table, **et** `(CURRENT_USER <> 'sigma_portail' OR
+/// utilisateur_id = sigma.utilisateur)` (aucune autre borne de rôle n'est admise).
+fn bornees_a_soi(table: &str, formes: Vec<String>, regles: &Regles) -> Vec<String> {
+    if !regles.propre_au_client.iter().any(|t| t == table) {
+        return formes;
+    }
+    let soi = egalite_contexte("utilisateur_id", "utilisateur");
+    let borne = format!("((CURRENT_USER <> 'sigma_portail'::name) OR {soi})");
+    // PostgreSQL aplatit la conjonction : `(a AND b AND borne)`.
     formes
+        .into_iter()
+        .map(|f| match f.strip_suffix(')') {
+            Some(debut) if f.contains(" AND ") => format!("{debut} AND {borne})"),
+            _ => format!("({f} AND {borne})"),
+        })
+        .collect()
 }
 
 /// Forme admise, pour une politique `FOR SELECT` d'une table de la liste `lecture_membre`, de

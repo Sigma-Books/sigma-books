@@ -171,6 +171,23 @@ impl Banc {
         self.appel("GET", &chemin, s, "").await
     }
 
+    /// Alertes « droits modifiés » portant sur ce client : `(auteur, dossier cible)`.
+    async fn alertes_droits(
+        &self,
+        c: &CabinetTest,
+        client: Uuid,
+    ) -> Vec<(Option<Uuid>, Option<Uuid>)> {
+        sqlx::query_as(
+            "SELECT acteur_cible, dossier_cible FROM tache WHERE cabinet_cible = $1 \
+               AND nature = 'notification' AND sujet = 'droits_modifies' AND objet = $2 ORDER BY cree_le, id",
+        )
+        .bind(c.cabinet.uuid())
+        .bind(client)
+        .fetch_all(&self.env.admin)
+        .await
+        .unwrap()
+    }
+
     async fn compter(&self, sql: &'static str, c: &CabinetTest) -> i64 {
         sqlx::query_scalar::<_, i64>(sql)
             .bind(c.cabinet.uuid())
@@ -393,14 +410,16 @@ async fn un_depot_rejoue_rend_la_meme_piece_et_ecrit_une_fois() {
         )
         .await;
     assert_eq!(confirme.statut, StatusCode::CREATED, "{}", confirme.texte());
-    // Audit : une entrée par dépôt effectif ou rejoué, ni nom de fichier ni courriel.
+    // Audit : exactement une entrée par dépôt effectif (2) ou rejoué (1) ; les refus (409) n'en
+    // écrivent aucune ; ni nom de fichier ni courriel.
     let audit: Vec<String> =
         sqlx::query_scalar("SELECT contenu FROM audit_dossier WHERE cabinet_id = $1 ORDER BY rang")
             .bind(b.a.cabinet.uuid())
             .fetch_all(&b.env.admin)
             .await
             .unwrap();
-    assert!(audit.len() >= 3, "{audit:?}");
+    let rejeux = audit.iter().filter(|a| a.contains("rejeu")).count();
+    assert_eq!((audit.len(), rejeux), (3, 1), "{audit:?}");
     let texte = audit.join("\n");
     assert!(
         !texte.contains("releve.pdf") && !texte.contains("exemple.invalid"),
@@ -740,6 +759,11 @@ async fn une_affectation_retiree_ou_un_client_suspendu_est_refuse_aussitot() {
         )
         .await;
     assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    // Le retrait alerte les administrateurs : une alerte, de son auteur, sans dossier cible.
+    assert_eq!(
+        b.alertes_droits(&b.a, client.uuid()).await,
+        vec![(Some(b.a.administrateur.uuid()), None)]
+    );
     let inconnu = b.lister(&s, &b.a, IdDossier::nouveau()).await;
     let r = b.lister(&s, &b.a, b.a.dossier).await;
     assert_eq!(r.statut, StatusCode::NOT_FOUND);
@@ -766,6 +790,13 @@ async fn une_affectation_retiree_ou_un_client_suspendu_est_refuse_aussitot() {
         .await;
     assert_eq!(encore.statut, StatusCode::CONFLICT);
     assert_eq!(encore.json()["erreur"], "client_deja_affecte");
+    // La réaffectation a alerté une fois de plus ; le refus (409) n'alerte pas.
+    let alertes = b.alertes_droits(&b.a, client.uuid()).await;
+    assert_eq!(
+        alertes,
+        vec![(Some(b.a.administrateur.uuid()), None); 2],
+        "une alerte par acte"
+    );
     assert_eq!(b.lister(&s, &b.a, b.a.dossier).await.statut, StatusCode::OK);
     // Les clients du dossier, vus par le cabinet.
     let r = b
@@ -1040,16 +1071,13 @@ async fn l_invitation_d_un_client_est_a_usage_unique_et_cree_un_compte_de_portai
         )
         .await;
     assert_eq!(r.statut, StatusCode::NOT_FOUND);
-    // Changement de droits : une alerte aux administrateurs (spec §21, F1.10).
-    let n: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM tache WHERE cabinet_cible = $1 AND nature = 'notification' \
-           AND sujet = 'droits_modifies'",
-    )
-    .bind(b.a.cabinet.uuid())
-    .fetch_one(&b.env.admin)
-    .await
-    .unwrap();
-    assert!(n >= 1, "alerte droits_modifies attendue");
+    // Changement de droits : l'arrivée du compte (acceptation de l'invitation, sans auteur) puis
+    // **une** alerte propre à l'affectation (objet : le client, auteur : l'administrateur, sans
+    // dossier cible) ; les trois refus ci-dessus n'en ont écrit aucune.
+    assert_eq!(
+        b.alertes_droits(&b.a, client).await,
+        vec![(None, None), (Some(b.a.administrateur.uuid()), None)]
+    );
     // Le cabinet est audité sans courriel ni nom.
     let audit: Vec<String> =
         sqlx::query_scalar("SELECT contenu FROM audit_cabinet WHERE cabinet_id = $1")
