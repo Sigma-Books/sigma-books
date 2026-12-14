@@ -352,39 +352,50 @@ async fn le_registre_de_depot_est_lie_a_un_client_et_a_sa_propre_piece() {
     let c1 = client_de(&e.admin, &c).await;
     let c2 = client_de(&e.admin, &c).await;
     let pool = pool_sous_role(ROLE_PORTAIL).await;
-    // Le client 1 dépose une pièce, puis tente d'inscrire au registre le nom du client 2.
-    let mut tx = pool.begin().await.unwrap();
-    contexte(
-        &mut tx,
-        Some(c.cabinet.uuid()),
-        Some(c.dossier.uuid()),
-        Some(c1.uuid()),
-    )
-    .await;
-    let piece = Uuid::new_v4();
-    let empreinte = empreinte_neuve();
-    sqlx::query(INSERT_PIECE)
-        .bind(c.cabinet.uuid())
-        .bind(c.dossier.uuid())
-        .bind(piece)
-        .bind(&empreinte)
-        .bind(cle_objet(&c))
-        .bind(c1.uuid())
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    let r = sqlx::query(INSERT_DEPOT)
-        .bind(c.cabinet.uuid())
-        .bind(c.dossier.uuid())
-        .bind(c2.uuid())
-        .bind(Uuid::new_v4())
-        .bind(piece)
-        .bind(&empreinte)
-        .execute(&mut *tx)
+    // Le client 1 dépose une pièce, puis tente d'inscrire au registre le nom du client 2. Deux
+    // barrières, éprouvées séparément : (a) sous le contexte du client 1, la **politique** de `0670`
+    // refuse une ligne au nom d'un autre (`utilisateur_id` ≠ utilisateur du contexte, 42501) avant
+    // toute clé étrangère ; (b) sous le contexte du client 2 (la politique passe), la **clé
+    // étrangère** de `0667` refuse une pièce déposée par le client 1 (23503).
+    for (utilisateur_du_contexte, code) in [(c1, "42501"), (c2, "23503")] {
+        let mut tx = pool.begin().await.unwrap();
+        contexte(
+            &mut tx,
+            Some(c.cabinet.uuid()),
+            Some(c.dossier.uuid()),
+            Some(c1.uuid()),
+        )
         .await;
-    // Barrière de la politique (`0670` : `utilisateur_id` = utilisateur du contexte), puis clé étrangère.
-    refus(r, "dépôt au nom d'un autre client", &["23503", "42501"]);
-    drop(tx);
+        let piece = Uuid::new_v4();
+        let empreinte = empreinte_neuve();
+        sqlx::query(INSERT_PIECE)
+            .bind(c.cabinet.uuid())
+            .bind(c.dossier.uuid())
+            .bind(piece)
+            .bind(&empreinte)
+            .bind(cle_objet(&c))
+            .bind(c1.uuid())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        contexte(
+            &mut tx,
+            Some(c.cabinet.uuid()),
+            Some(c.dossier.uuid()),
+            Some(utilisateur_du_contexte.uuid()),
+        )
+        .await;
+        let r = sqlx::query(INSERT_DEPOT)
+            .bind(c.cabinet.uuid())
+            .bind(c.dossier.uuid())
+            .bind(c2.uuid())
+            .bind(Uuid::new_v4())
+            .bind(piece)
+            .bind(&empreinte)
+            .execute(&mut *tx)
+            .await;
+        refus(r, "dépôt au nom d'un autre client", &[code]);
+    }
     // Une pièce du cabinet (source autre que `portail`) ne s'inscrit pas au registre.
     let du_cabinet = commun::pieces::doter(&e.admin, c.cabinet, c.dossier, c.administrateur).await;
     let mut tx = pool.begin().await.unwrap();
@@ -898,4 +909,83 @@ async fn deux_clients_d_un_meme_dossier_ne_lisent_ni_depots_ni_suivi_ni_traiteme
         .execute(&mut *tx)
         .await;
     refus(r, "clé d'idempotence lue par le cabinet", &["42501"]);
+}
+
+#[tokio::test]
+async fn le_decompte_des_depots_du_dossier_est_anonyme_pour_les_autres_clients() {
+    let e = env().await;
+    let c = creer_cabinet(&e.admin, "Cabinet A").await;
+    let c1 = client_de(&e.admin, &c).await;
+    let c2 = client_de(&e.admin, &c).await;
+    let p1 = depot_sous_portail(&c, c1).await;
+    let portail = pool_sous_role(ROLE_PORTAIL).await;
+    let sous = |user: Uuid| {
+        let pool = portail.clone();
+        let (cab, dos) = (c.cabinet.uuid(), c.dossier.uuid());
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            contexte(&mut tx, Some(cab), Some(dos), Some(user)).await;
+            tx
+        }
+    };
+    // Le client 1 inscrit son dépôt au décompte (comme le fait la route), l'heure arrondie.
+    let mut tx = sous(c1.uuid()).await;
+    sqlx::query(
+        "INSERT INTO depot_portail_decompte (cabinet_id, dossier_id, heure) \
+         VALUES ($1, $2, date_trunc('hour', now(), 'UTC'))",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    // Une heure non arrondie est refusée : le décompte ne donne pas l'instant d'un dépôt.
+    let mut tx = sous(c1.uuid()).await;
+    let r = sqlx::query(
+        "INSERT INTO depot_portail_decompte (cabinet_id, dossier_id, heure) VALUES ($1, $2, now())",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .execute(&mut *tx)
+    .await;
+    refus(r, "décompte à l'instant exact", CHECK);
+    drop(tx);
+    // Le client 2 lit tout le décompte du dossier (c'est son usage : le plafond) : une ligne, sans
+    // pièce ni déposant, et rien qui permette de retrouver la pièce du client 1.
+    let colonnes: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns \
+         WHERE table_name = 'depot_portail_decompte' ORDER BY ordinal_position",
+    )
+    .fetch_all(&e.admin)
+    .await
+    .unwrap();
+    assert_eq!(colonnes, ["cabinet_id", "dossier_id", "id", "heure"]);
+    let mut tx = sous(c2.uuid()).await;
+    let lignes: Vec<(Uuid, time::OffsetDateTime)> =
+        sqlx::query_as("SELECT id, heure FROM depot_portail_decompte")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(lignes.len(), 1);
+    assert_ne!(lignes[0].0, p1, "la clé de substitution n'est pas la pièce");
+    assert_eq!(
+        (
+            lignes[0].1.minute(),
+            lignes[0].1.second(),
+            lignes[0].1.nanosecond()
+        ),
+        (0, 0, 0)
+    );
+    // Les dépôts eux-mêmes restent invisibles du client 2.
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM depot_portail")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    // Aucun droit d'écriture autre que l'ajout : ni modification ni suppression.
+    let r = sqlx::query("DELETE FROM depot_portail_decompte")
+        .execute(&mut *tx)
+        .await;
+    refus(r, "suppression du décompte", &["42501"]);
 }

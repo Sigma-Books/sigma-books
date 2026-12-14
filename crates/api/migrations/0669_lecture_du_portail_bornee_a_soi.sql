@@ -43,8 +43,8 @@ CREATE POLICY appartenance_tenant ON appartenance
              OR utilisateur_id = NULLIF(current_setting('sigma.utilisateur', true), '')::uuid)
     );
 
--- `traitement_piece` : la lecture reste entière pour le dossier du contexte (états et codes, jamais
--- un contenu) et ne peut pas être resserrée : le déclencheur de transition de `0607` relit la
--- dernière ligne de la pièce par `SELECT *` **sous les droits de l'appelant** (pas de
--- `SECURITY DEFINER`, règle de la base) ; une vue `security_invoker` exigerait de toute façon le
--- droit sur la table. Résidu accepté, consigné dans l'ADR 0042 : aucune route ne renvoie cette lecture.
+-- `traitement_piece` : la lecture n'est pas bornée ici. Le droit de lecture porte sur toutes les
+-- colonnes (le déclencheur de transition de `0607` relit la dernière ligne de la pièce par
+-- `SELECT *` **sous les droits de l'appelant** : pas de `SECURITY DEFINER`, règle de la base ; une
+-- vue `security_invoker` exigerait de toute façon le droit sur la table), mais ses **lignes** sont
+-- bornées aux pièces du client par `0670` (politique de ligne, via le registre de dépôt).

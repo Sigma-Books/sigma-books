@@ -65,7 +65,8 @@ modifiée ni supprimée : la clé d'une pièce déposée ne sert plus pour une a
 [[ajout_seul]]
 nom = "depot_portail_decompte"
 justification = """
-Décompte sans identité des dépôts d'un dossier (cabinet, dossier, pièce, instant) : le plafond du \
+Décompte **anonyme** des dépôts d'un dossier (cabinet, dossier, clé de substitution aléatoire, heure \
+arrondie à l'heure ; ni pièce, ni utilisateur, ni clé étrangère vers la pièce) : le plafond du \
 dossier (tous clients) ne peut plus se lire dans `depot_portail`, que le client ne lit que pour ses \
 propres dépôts (`0670`). INSERT et SELECT seuls pour le rôle du portail ; jamais modifié ni supprimé."""
 
@@ -126,8 +127,9 @@ nom = "depot_portail_decompte"
 select = true
 insert = true
 justification = """
-Plafond du dossier (tous clients) : nombre de pièces déposées depuis un instant, sans identité du \
-déposant ; ajout seul, à chaque dépôt."""
+Plafond du dossier (tous clients) : nombre de dépôts depuis une heure, comptés dans un décompte \
+anonyme (aucune pièce, aucun déposant : un client n'y apprend rien sur les dépôts d'un autre) ; ajout \
+seul, à chaque dépôt."""
 
 [[droit_portail]]
 nom = "suivi_piece_portail"

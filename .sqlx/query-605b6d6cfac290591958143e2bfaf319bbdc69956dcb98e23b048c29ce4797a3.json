@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO depot_portail_decompte (cabinet_id, dossier_id, heure) VALUES ($1, $2, date_trunc('hour', $3::timestamptz, 'UTC'))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "605b6d6cfac290591958143e2bfaf319bbdc69956dcb98e23b048c29ce4797a3"
+}

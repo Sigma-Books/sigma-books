@@ -82,19 +82,23 @@ CREATE POLICY traitement_piece_tenant ON traitement_piece
     );
 
 -- Plafond du dossier : le portail ne lisant plus que ses propres dépôts, le nombre de dépôts du
--- dossier (tous clients) se lit dans un décompte **sans identité** : ni utilisateur, ni clé, ni
--- empreinte, seulement « une pièce déposée à tel instant ». Ajout seul. Il n'a pas de rattrapage des
--- dépôts antérieurs (le portail n'est pas déployé : aucun dépôt réel) ; en leur absence, le plafond
--- du jour ne compterait que les dépôts postérieurs.
+-- dossier (tous clients) se lit dans un décompte **anonyme** : une ligne par dépôt, avec une clé de
+-- substitution aléatoire et l'**heure** du dépôt arrondie à l'heure entière ; ni utilisateur, ni
+-- pièce, ni clé étrangère vers la pièce, ni clé d'idempotence, ni empreinte. Un client qui lit ce
+-- décompte (tout le dossier : `sigma_portail` y a `SELECT`) n'apprend que « il y a eu des dépôts
+-- dans le dossier cette heure-là », jamais lesquels ni de qui. L'arrondi à l'heure fait compter,
+-- pour la fenêtre glissante d'un jour, au plus une heure de trop (plafond au pire plus strict).
+-- Ajout seul. Pas de rattrapage des dépôts antérieurs (le portail n'est pas déployé : aucun dépôt
+-- réel) ; en leur absence, le plafond du jour ne compterait que les dépôts postérieurs.
 CREATE TABLE depot_portail_decompte (
     cabinet_id uuid NOT NULL,
     dossier_id uuid NOT NULL,
-    piece_id uuid NOT NULL,
-    deposee_le timestamptz NOT NULL,
-    PRIMARY KEY (cabinet_id, dossier_id, piece_id),
-    FOREIGN KEY (cabinet_id, dossier_id, piece_id) REFERENCES piece (cabinet_id, dossier_id, id)
+    id uuid NOT NULL DEFAULT gen_random_uuid(),
+    heure timestamptz NOT NULL CHECK (heure = date_trunc('hour', heure, 'UTC')),
+    PRIMARY KEY (cabinet_id, dossier_id, id),
+    FOREIGN KEY (cabinet_id, dossier_id) REFERENCES dossier (cabinet_id, id)
 );
-CREATE INDEX depot_portail_decompte_jour ON depot_portail_decompte (cabinet_id, dossier_id, deposee_le);
+CREATE INDEX depot_portail_decompte_jour ON depot_portail_decompte (cabinet_id, dossier_id, heure);
 
 ALTER TABLE depot_portail_decompte ENABLE ROW LEVEL SECURITY;
 ALTER TABLE depot_portail_decompte FORCE ROW LEVEL SECURITY;
