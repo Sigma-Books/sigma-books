@@ -374,6 +374,12 @@ fn les_documents_d_avoir_sont_declares_comme_tels() {
     ] {
         let d = t.documents().iter().find(|d| d.code() == code).unwrap();
         assert_eq!(d.est_avoir(), avoir, "{code}");
+        let operation = match code {
+            "facture_achat" | "avoir_achat" => Some(Operation::Achat),
+            "facture_vente" | "avoir_vente" => Some(Operation::Vente),
+            _ => None,
+        };
+        assert_eq!(d.operation(), operation, "{code}");
     }
     let avoirs: Vec<&str> = t
         .types()
@@ -597,6 +603,58 @@ fn rejette_un_avoir_au_sens_de_la_facture() {
         1,
     );
     assert!(rejet(&texte).contains("sens inattendu"));
+}
+
+/// Remplace la **dernière** occurrence de `ancien` (les types d'avoir sont en fin de fichier).
+fn remplacer_derniere(texte: &str, ancien: &str, nouveau: &str) -> String {
+    let i = texte.rfind(ancien).expect("motif absent");
+    format!("{}{nouveau}{}", &texte[..i], &texte[i + ancien.len()..])
+}
+
+#[test]
+fn rejette_un_compte_de_tiers_du_mauvais_cote() {
+    // Facture d'achat : le fournisseur est au crédit.
+    let texte = TEXTE.replacen(
+        "sens = \"credit\"\ncategorie = \"tiers\"\ntiers = \"fournisseur\"",
+        "sens = \"debit\"\ncategorie = \"tiers\"\ntiers = \"fournisseur\"",
+        1,
+    );
+    assert!(rejet(&texte).contains("mauvais côté"));
+    // Avoir d'achat : le fournisseur est au débit, jamais au crédit.
+    let texte = remplacer_derniere(
+        TEXTE,
+        "sens = \"debit\"\ncategorie = \"tiers\"\ntiers = \"fournisseur\"",
+        "sens = \"credit\"\ncategorie = \"tiers\"\ntiers = \"fournisseur\"",
+    );
+    assert!(rejet(&texte).contains("mauvais côté"));
+    // Avoir de vente : le client est au crédit, jamais au débit.
+    let texte = remplacer_derniere(
+        TEXTE,
+        "sens = \"credit\"\ncategorie = \"tiers\"\ntiers = \"client\"",
+        "sens = \"debit\"\ncategorie = \"tiers\"\ntiers = \"client\"",
+    );
+    assert!(rejet(&texte).contains("mauvais côté"));
+    // Facture de vente : le client est au débit.
+    let texte = TEXTE.replacen(
+        "sens = \"debit\"\ncategorie = \"tiers\"\ntiers = \"client\"",
+        "sens = \"credit\"\ncategorie = \"tiers\"\ntiers = \"client\"",
+        1,
+    );
+    assert!(rejet(&texte).contains("mauvais côté"));
+}
+
+#[test]
+fn rejette_une_operation_inconnue_absente_d_un_avoir_ou_melangee() {
+    let texte = TEXTE.replacen("operation = \"achat\"", "operation = \"troc\"", 1);
+    assert!(rejet(&texte).contains("opération inconnue"));
+    let texte = TEXTE.replacen("avoir = true\noperation = \"achat\"", "avoir = true", 1);
+    assert!(rejet(&texte).contains("un avoir déclare son opération"));
+    let texte = TEXTE.replacen(
+        "documents = [\"facture_achat\"]",
+        "documents = [\"facture_achat\", \"facture_vente\"]",
+        1,
+    );
+    assert!(rejet(&texte).contains("opérations différentes"));
 }
 
 #[test]

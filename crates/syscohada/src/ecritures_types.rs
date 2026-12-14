@@ -97,6 +97,28 @@ pub struct DocumentIa {
     intitule: String,
     source: String,
     avoir: bool,
+    operation: Option<Operation>,
+}
+
+/// Sens commercial d'une pièce de facturation : ce que le dossier achète ou vend. Il fixe le côté
+/// du compte de tiers (fournisseur au crédit d'une facture d'achat, client au débit d'une facture
+/// de vente ; l'inverse pour un avoir) : le chargeur le contrôle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    /// Achat : le tiers est un fournisseur.
+    Achat,
+    /// Vente : le tiers est un client.
+    Vente,
+}
+
+impl Operation {
+    /// Côté du compte de tiers sur une **facture** de cette opération (l'avoir l'inverse).
+    fn sens_tiers_facture(self) -> Sens {
+        match self {
+            Self::Achat => Sens::Credit,
+            Self::Vente => Sens::Debit,
+        }
+    }
 }
 
 impl DocumentIa {
@@ -122,6 +144,13 @@ impl DocumentIa {
     #[must_use]
     pub fn est_avoir(&self) -> bool {
         self.avoir
+    }
+
+    /// Opération commerciale (achat ou vente) d'une pièce de facturation ; `None` pour une pièce
+    /// de trésorerie.
+    #[must_use]
+    pub fn operation(&self) -> Option<Operation> {
+        self.operation
     }
 }
 
@@ -349,6 +378,7 @@ struct DocumentBrut {
     source: String,
     #[serde(default)]
     avoir: bool,
+    operation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -471,11 +501,21 @@ impl Referentiel {
             if !texte_valide(&d.intitule) || !texte_valide(&d.source) {
                 return Err(invalide(&d.code, "intitulé ou source invalide"));
             }
+            let operation = match d.operation.as_deref() {
+                None => None,
+                Some("achat") => Some(Operation::Achat),
+                Some("vente") => Some(Operation::Vente),
+                Some(_) => return Err(invalide(&d.code, "opération inconnue")),
+            };
+            if d.avoir && operation.is_none() {
+                return Err(invalide(&d.code, "un avoir déclare son opération"));
+            }
             documents.push(DocumentIa {
                 code: d.code,
                 intitule: d.intitule,
                 source: d.source,
                 avoir: d.avoir,
+                operation,
             });
         }
         let mut types: Vec<EcritureType> = Vec::new();
@@ -545,9 +585,33 @@ impl Referentiel {
         if avoir.iter().any(|a| *a != avoir_du_type) {
             return Err(invalide(&sujet, "pièces d'avoir et de facture mélangées"));
         }
+        // Pièces de facturation : une seule opération par type, et le compte de tiers du côté que
+        // fixent l'opération et la nature de pièce (facture ou avoir).
+        let operations: Vec<Option<Operation>> = documents
+            .iter()
+            .filter(|d| t.documents.contains(&d.code))
+            .map(|d| d.operation)
+            .collect();
+        let operation = operations.first().copied().flatten();
+        if operations.iter().any(|o| *o != operation) {
+            return Err(invalide(&sujet, "opérations différentes ou mélangées"));
+        }
         let mut lignes = Vec::new();
         for l in t.ligne {
             lignes.push(self.ligne_valide(&sujet, avoir_du_type, l)?);
+        }
+        if let Some(operation) = operation {
+            let sens_attendu = if avoir_du_type {
+                operation.sens_tiers_facture().inverse()
+            } else {
+                operation.sens_tiers_facture()
+            };
+            if lignes
+                .iter()
+                .any(|l| l.categorie == CategorieLigne::Tiers && l.sens != sens_attendu)
+            {
+                return Err(invalide(&sujet, "compte de tiers du mauvais côté"));
+            }
         }
         if lignes.is_empty() {
             return Err(invalide(&sujet, "aucune ligne"));

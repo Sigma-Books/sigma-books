@@ -62,7 +62,10 @@
 # Format.
 # [[document]] : type de pièce traité par l'IA (spec §8.2) ; code, intitulé, source ; champ `avoir`
 # (booléen facultatif, faux par défaut) vrai pour un avoir : les types qui le visent ont leurs lignes
-# au sens INVERSE de la facture (un type ne mélange jamais pièces d'avoir et de facture).
+# au sens INVERSE de la facture (un type ne mélange jamais pièces d'avoir et de facture) ;
+# `operation` (`achat` ou `vente`, obligatoire pour un avoir, facultatif sinon) : le chargeur
+# contrôle le côté du compte de tiers (fournisseur au crédit d'une facture d'achat, client au débit
+# d'une facture de vente ; l'inverse pour un avoir).
 # [[ecriture_type]] :
 # - code (minuscules, chiffres, `_`), intitule, source (spec, liste officielle, Guide, moteurs) ;
 # - documents : codes de `[[document]]` pour lesquels le type est un candidat ;
@@ -84,23 +87,27 @@
 code = "facture_achat"
 intitule = "Facture d'achat"
 source = "Spécification §8.2 (ligne « Facture d'achat », journal d'achats)"
+operation = "achat"
 
 [[document]]
 code = "facture_vente"
 intitule = "Facture de vente"
 source = "Spécification §8.2 (ligne « Facture de vente », journal de ventes)"
+operation = "vente"
 
 [[document]]
 code = "avoir_achat"
 intitule = "Avoir d'achat (note de crédit fournisseur)"
 source = "Guide d'application du SYSCOHADA révisé (1er mai 2017), p. PDF 26 (§3.1 : retour au fournisseur, facture d'avoir contre-passée) et p. PDF 28-29 (application 6) ; la spécification §8.2 ne le liste pas (amendement proposé dans docs/lots/L4.md, section Avoirs)"
 avoir = true
+operation = "achat"
 
 [[document]]
 code = "avoir_vente"
 intitule = "Avoir de vente (note de crédit client)"
 source = "Guide d'application du SYSCOHADA révisé (1er mai 2017), p. PDF 26 (§3.1 : facture d'avoir émise chez le fournisseur) et p. PDF 28 (application 6) ; la spécification §8.2 ne le liste pas (amendement proposé dans docs/lots/L4.md, section Avoirs)"
 avoir = true
+operation = "vente"
 
 [[document]]
 code = "releve_bancaire"
