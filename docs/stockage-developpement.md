@@ -44,7 +44,7 @@ sous 5 Go.
    parallèle »)** : emplacement **A** `.worktrees/.target` (défaut, sans variable) et emplacement
    **B** `.worktrees/.target-b`, choisi avec `export CARGO_TARGET_DIR=<clone principal>/.worktrees/.target-b`
    (à poser dans chaque commande cargo ou sqlx de l'agent B ; `scripts/cargo-propre.sh` la respecte).
-   Au plus **deux agents compilent en parallèle, un par emplacement**, attribués par le mainteneur ;
+   Au plus **deux agents compilent en parallèle, un par emplacement**, attribués par le coordinateur des agents (le maître, sur instruction du mainteneur) ;
    un troisième attend (`pgrep -x cargo; pgrep -x rustc`). Aucun `target/` local par worktree.
    Chaque emplacement a son plafond de 12 Go : `scripts/disque-audit.sh` et
    `scripts/disque-nettoyer.sh` traitent A et, s'il existe, B. Ne jamais utiliser `pgrep -f` (il

@@ -28,7 +28,7 @@ appliquer=0
 case "${1:-}" in
   --appliquer) appliquer=1 ;;
   "") ;;
-  -h | --help) sed -n '2,23p' "$0"; exit 0 ;;
+  -h | --help) sed -n '2,24p' "$0"; exit 0 ;;
   *) echo "option inconnue : $1" >&2; exit 64 ;;
 esac
 
@@ -99,6 +99,7 @@ nettoie_emplacement() { # nettoie_emplacement <répertoire>
       done
     fi
   else echo "    sous le plafond : rien à faire"; fi
+  return 0 # sous `set -e`, ne pas propager le code 1 d'un `[ -d … ] && …` final
 }
 nettoie_emplacement "$principal/.worktrees/.target"
 nettoie_emplacement "$principal/.worktrees/.target-b"
@@ -127,6 +128,6 @@ git -C "$principal" worktree list --porcelain | awk '/^worktree /{print $2}' | w
     etat="$(GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh-ccode}" gh pr list --state merged --head "$b" --json number -q '.[0].number' 2>/dev/null || true)"
   fi
   [ -n "$etat" ] && echo "  propre, PR #${etat} fusionnée : git worktree remove ${w#"$principal"/}   # la branche $b est conservée"
-done
+done || true
 echo
 echo "Terminé ($([ "$appliquer" -eq 1 ] && echo appliqué || echo dry-run))."
