@@ -18,7 +18,7 @@ use api::base::appel_ia::{ParametreIaDossier, ecrire_parametre};
 use api::base::extraction::{lire_classification, lire_extraction};
 use api::base::taches::{NatureEtape, planifier_etape};
 use api::base::traitement::{EtatTraitement, NouveauDerive, ajouter_etat, inserer_derive};
-use api::base::{ContexteTenant, ouvrir_transaction};
+use api::base::{ContexteTenant, IdDossier, ouvrir_transaction};
 use api::extraction::{Composants, Pipeline, Reglages, tolerance_du_pack};
 use api::ia::config::{ConfigurationIa, FournisseurConfigure};
 use api::ia::declarations::Declarations;
@@ -412,13 +412,27 @@ impl Banc {
 
     /// Comme [`Banc::analysee`], pour une autre pièce du même dossier.
     async fn analysee_de(&self, piece: Uuid, png: &[u8], empreinte_alteree: bool) {
-        let cle = CleDerive::nouvelle(self.cabinet.cabinet, self.cabinet.dossier);
+        self.analysee_dans(self.cabinet.dossier, piece, png, empreinte_alteree)
+            .await;
+    }
+
+    /// Comme [`Banc::analysee`], pour une pièce d'un dossier quelconque du cabinet.
+    async fn analysee_dans(
+        &self,
+        dossier: IdDossier,
+        piece: Uuid,
+        png: &[u8],
+        empreinte_alteree: bool,
+    ) {
+        let contexte =
+            ContexteTenant::dossier(self.cabinet.cabinet, dossier, self.cabinet.administrateur);
+        let cle = CleDerive::nouvelle(self.cabinet.cabinet, dossier);
         self.derives.deposer(&cle, png).await.unwrap();
         let mut stocke = integrite::Empreinte::calculer(png);
         if empreinte_alteree {
             stocke = integrite::Empreinte::calculer(b"autre contenu");
         }
-        let mut tx = ouvrir_transaction(&self.env.application, self.contexte)
+        let mut tx = ouvrir_transaction(&self.env.application, contexte)
             .await
             .unwrap();
         let t = time::OffsetDateTime::now_utc();
@@ -1590,27 +1604,75 @@ const NOM_FOURNISSEUR: &str = "Societe Secrete Exemple";
 impl Banc {
     /// Référentiel officiel du dossier (exercice 2026) et un fournisseur du nom de la facture.
     async fn avec_fournisseur(&self) -> Uuid {
-        let jour = time::Date::from_calendar_date(2026, time::Month::December, 1).unwrap();
-        commun::referentiel::doter_repris(
-            &self.env.admin,
-            self.cabinet.cabinet,
+        self.tiers_dans(
             self.cabinet.dossier,
-            self.cabinet.administrateur,
-            jour,
+            NOM_FOURNISSEUR,
+            api::base::referentiel::TypeTiers::Fournisseur,
         )
-        .await;
-        let id = Uuid::new_v4();
-        let mut tx = ouvrir_transaction(&self.env.application, self.contexte)
+        .await
+    }
+
+    /// Référentiel officiel de `dossier` (exercice 2026, une fois) et un tiers de ce nom et de ce
+    /// genre ; l'IA est activée sur un autre dossier que celui du banc.
+    async fn tiers_dans(
+        &self,
+        dossier: IdDossier,
+        nom: &str,
+        genre: api::base::referentiel::TypeTiers,
+    ) -> Uuid {
+        let jour = time::Date::from_calendar_date(2026, time::Month::December, 1).unwrap();
+        let deja: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM compte WHERE cabinet_id = $1 AND dossier_id = $2",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .bind(dossier.uuid())
+        .fetch_one(&self.env.admin)
+        .await
+        .unwrap();
+        if deja == 0 {
+            commun::referentiel::doter_repris(
+                &self.env.admin,
+                self.cabinet.cabinet,
+                dossier,
+                self.cabinet.administrateur,
+                jour,
+            )
+            .await;
+        }
+        let contexte =
+            ContexteTenant::dossier(self.cabinet.cabinet, dossier, self.cabinet.administrateur);
+        if dossier != self.cabinet.dossier {
+            let mut tx = ouvrir_transaction(&self.env.application, contexte)
+                .await
+                .unwrap();
+            ecrire_parametre(
+                &mut tx,
+                &ParametreIaDossier {
+                    ia_active: true,
+                    ..ParametreIaDossier::default()
+                },
+                time::OffsetDateTime::now_utc(),
+            )
             .await
             .unwrap();
+            tx.confirmer().await.unwrap();
+        }
+        let id = Uuid::new_v4();
+        let mut tx = ouvrir_transaction(&self.env.application, contexte)
+            .await
+            .unwrap();
+        let comptes = commun::referentiel::comptes();
         api::base::tiers::creer(
             &mut tx,
             &api::base::tiers::NouveauTiers {
                 id,
                 code: None,
-                nom: compta_core::TexteCourt::parse(NOM_FOURNISSEUR).unwrap(),
-                genre: api::base::referentiel::TypeTiers::Fournisseur,
-                compte_collectif: commun::referentiel::comptes().fournisseur.clone(),
+                nom: compta_core::TexteCourt::parse(nom).unwrap(),
+                genre,
+                compte_collectif: match genre {
+                    api::base::referentiel::TypeTiers::Client => comptes.collectif.clone(),
+                    _ => comptes.fournisseur.clone(),
+                },
                 devise: None,
                 assujetti_tva: false,
                 soumis_retenue: false,
@@ -1623,14 +1685,18 @@ impl Banc {
     }
 
     fn compte_de_charge() -> String {
+        Self::compte_du_type("facture_achat", "achat_marchandises")
+    }
+
+    /// Premier compte offert par l'écriture type `code` du document `document`.
+    fn compte_du_type(document: &str, code: &str) -> String {
         let etat = api::base::referentiel::Modele::officiel().unwrap().etat();
         let donnees = api::imputation::Donnees::officielles().unwrap();
-        let types =
-            api::imputation::candidats::types_du_document(&donnees.ecritures, "facture_achat");
+        let types = api::imputation::candidats::types_du_document(&donnees.ecritures, document);
         let t = types
             .iter()
-            .find(|t| t.code() == "achat_marchandises")
-            .expect("écriture type d'achat");
+            .find(|t| t.code() == code)
+            .expect("écriture type");
         api::imputation::candidats::comptes_candidats(&etat.plan, &[*t])[0].to_string()
     }
 
@@ -2595,4 +2661,313 @@ async fn le_lien_d_origine_ne_peut_viser_ni_une_autre_piece_de_dossier_ni_la_sie
         .unwrap_err();
     assert_eq!(commun::code_sql(&e).as_deref(), Some("42501"));
     let _ = tx.annuler().await;
+}
+
+// --- Avoirs : isolation du lien d'origine, ambiguïté, ventes (L4-40, PR 9b) -------------------------
+
+const AUTRE_FOURNISSEUR: &str = "Autre Fournisseur Exemple";
+
+/// Facture d'achat du fournisseur `nom`, portant le numéro `numero`.
+fn facture_numero(nom: &str, numero: &str) -> String {
+    facture("18", "18000", "118000")
+        .replace(NOM_FOURNISSEUR, nom)
+        .replace("\"F-001\"", &format!("\"{numero}\""))
+}
+
+/// Lecture de `proposition_ia` sous le rôle de l'IA, dans le contexte donné (RLS).
+async fn propositions_visibles(contexte: ContexteTenant, piece: Uuid) -> i64 {
+    let pool = pool_sous_role(ROLE_IA).await;
+    let mut tx = ouvrir_transaction(&pool, contexte).await.unwrap();
+    let n = sqlx::query_scalar("SELECT count(*) FROM proposition_ia WHERE piece_id = $1")
+        .bind(piece)
+        .fetch_one(tx.connexion())
+        .await
+        .unwrap();
+    let _ = tx.annuler().await;
+    n
+}
+
+/// Lien et alertes de la proposition d'une pièce.
+async fn lien_et_alertes(b: &Banc, piece: Uuid) -> (Option<Uuid>, Vec<String>, Uuid) {
+    sqlx::query_as(
+        "SELECT facture_origine_piece_id, alertes, tiers_id FROM proposition_ia \
+         WHERE cabinet_id = $1 AND piece_id = $2",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap()
+}
+
+/// Une facture au même numéro, chez le même fournisseur d'un **autre dossier** du cabinet, et une
+/// autre au même numéro chez **un autre tiers** du même dossier : aucune ne lie l'avoir, aucune
+/// n'est révélée (alerte « introuvable » seulement, sans pièce ni nom), et la ligne d'une autre
+/// pièce reste invisible sous la sécurité par ligne.
+#[tokio::test]
+async fn un_numero_d_un_autre_dossier_ou_d_un_autre_tiers_ne_lie_jamais_et_ne_revele_rien() {
+    let compte = Banc::compte_de_charge();
+    let imputation = Banc::imputation(Some(&compte));
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture_numero(NOM_FOURNISSEUR, "F-001")),
+            reponse(&imputation),
+            reponse(CLASSIFICATION),
+            reponse(&facture_numero(AUTRE_FOURNISSEUR, "F-001")),
+            reponse(&imputation),
+            reponse(CLASSIFICATION_AVOIR),
+            reponse(&avoir("18", "18000", "118000", Some("F-001"))),
+            reponse(&imputation),
+        ],
+    )
+    .await;
+    let genre = api::base::referentiel::TypeTiers::Fournisseur;
+    let tiers_avoir = b.avec_fournisseur().await;
+    let autre_dossier = b.cabinet.autre_dossier;
+    let tiers_ailleurs = b.tiers_dans(autre_dossier, NOM_FOURNISSEUR, genre).await;
+    b.tiers_dans(b.cabinet.dossier, AUTRE_FOURNISSEUR, genre)
+        .await;
+    // 1. Facture F-001 du même fournisseur, dans l'autre dossier.
+    let piece_ailleurs = commun::pieces::doter(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        autre_dossier,
+        b.cabinet.administrateur,
+    )
+    .await;
+    b.analysee_dans(autre_dossier, piece_ailleurs, &Banc::png(), false)
+        .await;
+    b.tout_passer().await;
+    let (lien, _, _) = lien_et_alertes(&b, piece_ailleurs).await;
+    assert_eq!(lien, None);
+    // 2. Facture F-001 d'un autre tiers, dans le dossier de l'avoir.
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    // 3. L'avoir du premier fournisseur cite « F-001 ».
+    let piece_avoir = commun::pieces::doter(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        b.cabinet.dossier,
+        b.cabinet.administrateur,
+    )
+    .await;
+    b.analysee_de(piece_avoir, &Banc::png(), false).await;
+    b.tout_passer().await;
+    let (lien, alertes, tiers) = lien_et_alertes(&b, piece_avoir).await;
+    assert_eq!(tiers, tiers_avoir);
+    assert_eq!(lien, None, "aucune facture de ce tiers dans ce dossier");
+    assert_eq!(alertes, vec!["facture_origine_introuvable".to_owned()]);
+    // Rien d'une autre pièce ni d'un autre tiers dans ce que la proposition stocke.
+    let stocke: String = sqlx::query_scalar(
+        "SELECT p::text FROM proposition_ia p WHERE cabinet_id = $1 AND piece_id = $2",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(piece_avoir)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    for interdit in [
+        piece_ailleurs.to_string(),
+        b.piece.to_string(),
+        AUTRE_FOURNISSEUR.to_owned(),
+        tiers_ailleurs.to_string(),
+    ] {
+        assert!(!stocke.contains(&interdit), "{interdit} révélé");
+    }
+    // Sécurité par ligne : la proposition de l'autre dossier n'est visible que de son dossier, et
+    // la recherche des factures d'un tiers ne voit pas celles d'un autre dossier.
+    let ctx = |d| ContexteTenant::dossier(b.cabinet.cabinet, d, b.cabinet.administrateur);
+    assert_eq!(
+        propositions_visibles(ctx(b.cabinet.dossier), piece_ailleurs).await,
+        0
+    );
+    assert_eq!(
+        propositions_visibles(ctx(autre_dossier), piece_ailleurs).await,
+        1
+    );
+    let pool = pool_sous_role(ROLE_IA).await;
+    for (dossier, attendu) in [(b.cabinet.dossier, 0), (autre_dossier, 1)] {
+        let mut tx = ouvrir_transaction(&pool, ctx(dossier)).await.unwrap();
+        let v = api::base::imputation::factures_du_tiers(
+            &mut tx,
+            tiers_ailleurs,
+            "facture_achat",
+            piece_avoir,
+            500,
+        )
+        .await
+        .unwrap();
+        let _ = tx.annuler().await;
+        assert_eq!(v.len(), attendu, "dossier {}", dossier.uuid());
+    }
+}
+
+/// Deux factures du même tiers au même numéro (à la casse près) : le lien n'est pas deviné, il
+/// est laissé vide avec l'alerte « ambiguë ».
+#[tokio::test]
+async fn deux_factures_au_meme_numero_donnent_une_alerte_ambigue_et_aucun_lien() {
+    let compte = Banc::compte_de_charge();
+    let imputation = Banc::imputation(Some(&compte));
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture_numero(NOM_FOURNISSEUR, "F-001")),
+            reponse(&imputation),
+            reponse(CLASSIFICATION),
+            reponse(&facture_numero(NOM_FOURNISSEUR, "f-001")),
+            reponse(&imputation),
+            reponse(CLASSIFICATION_AVOIR),
+            reponse(&avoir("18", "18000", "118000", Some(" F-001"))),
+            reponse(&imputation),
+        ],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let deuxieme = commun::pieces::doter(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        b.cabinet.dossier,
+        b.cabinet.administrateur,
+    )
+    .await;
+    b.analysee_de(deuxieme, &Banc::png(), false).await;
+    b.tout_passer().await;
+    let piece_avoir = commun::pieces::doter(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        b.cabinet.dossier,
+        b.cabinet.administrateur,
+    )
+    .await;
+    b.analysee_de(piece_avoir, &Banc::png(), false).await;
+    b.tout_passer().await;
+    let (lien, alertes, _) = lien_et_alertes(&b, piece_avoir).await;
+    assert_eq!(lien, None);
+    assert_eq!(alertes, vec!["facture_origine_ambigue".to_owned()]);
+    // L'avoir reste un brouillon proposé, sans aucun effet comptable.
+    assert_eq!(b.nombre("brouillon").await, 3);
+    for t in ["ecriture_validee", "lettrage", "pointage"] {
+        assert_eq!(b.nombre(t).await, 0, "{t}");
+    }
+}
+
+/// Passage d'un document d'achat à son document de vente (le tiers devient le destinataire).
+fn en_vente(json: &str) -> String {
+    json.replace("facture_achat", "facture_vente")
+        .replace("avoir_achat", "avoir_vente")
+        .replace("\"emetteur\"", "\"destinataire\"")
+}
+
+/// Sens de la ligne du compte du tiers dans le brouillon d'une pièce.
+async fn sens_du_tiers(b: &Banc, piece: Uuid) -> String {
+    sqlx::query_scalar(
+        "SELECT l.sens FROM brouillon_ligne l JOIN brouillon_piece p \
+           ON p.cabinet_id = l.cabinet_id AND p.dossier_id = l.dossier_id \
+          AND p.brouillon_id = l.brouillon_id \
+         WHERE p.cabinet_id = $1 AND p.piece_id = $2 AND l.tiers_id IS NOT NULL",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap()
+}
+
+/// Facture de vente puis avoir de vente : l'avoir est la contre-passation de la facture (compte
+/// du client au crédit, produit au débit), le lien est proposé, rien n'est validé.
+async fn un_avoir_de_vente_contre_passe_la_facture_et_propose_son_lien(
+    pays: &str,
+    taux: &str,
+    tva: &str,
+    ttc: &str,
+) {
+    let compte = Banc::compte_du_type("facture_vente", "vente_marchandises");
+    let imputation = Banc::imputation(Some(&compte));
+    let b = banc(
+        pays,
+        &[pays],
+        true,
+        vec![
+            reponse(&en_vente(CLASSIFICATION)),
+            reponse(&en_vente(&facture(taux, tva, ttc))),
+            reponse(&imputation),
+            reponse(&en_vente(CLASSIFICATION_AVOIR)),
+            reponse(&en_vente(&avoir(taux, tva, ttc, Some("f-001")))),
+            reponse(&imputation),
+        ],
+    )
+    .await;
+    b.tiers_dans(
+        b.cabinet.dossier,
+        NOM_FOURNISSEUR,
+        api::base::referentiel::TypeTiers::Client,
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(b.etats().await.last().unwrap(), &etat("proposee", None));
+    let piece_avoir = commun::pieces::doter(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        b.cabinet.dossier,
+        b.cabinet.administrateur,
+    )
+    .await;
+    b.analysee_de(piece_avoir, &Banc::png(), false).await;
+    b.tout_passer().await;
+    let types: Vec<String> = sqlx::query_scalar(
+        "SELECT type_document FROM extraction WHERE piece_id = $1 ORDER BY etape",
+    )
+    .bind(piece_avoir)
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(types, vec!["avoir_vente", "avoir_vente"]);
+    let (type_ecriture,): (String,) = sqlx::query_as(
+        "SELECT ecriture_type FROM proposition_ia WHERE cabinet_id = $1 AND piece_id = $2",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(piece_avoir)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(type_ecriture, "avoir_vente_marchandises");
+    let (lien, alertes, _) = lien_et_alertes(&b, piece_avoir).await;
+    assert_eq!(lien, Some(b.piece), "lien proposé vers la facture de vente");
+    assert!(alertes.is_empty(), "{alertes:?}");
+    // Client : débit sur la facture, crédit sur l'avoir (le compte du client est contre-passé).
+    assert_eq!(sens_du_tiers(&b, b.piece).await, "debit");
+    assert_eq!(sens_du_tiers(&b, piece_avoir).await, "credit");
+    let facture_l = lignes_du_brouillon(&b, b.piece).await;
+    let avoir_l = lignes_du_brouillon(&b, piece_avoir).await;
+    let mut miroir: Vec<_> = facture_l
+        .iter()
+        .map(|(c, s, m)| (c.clone(), inverse_sens(s).to_owned(), *m))
+        .collect();
+    miroir.sort();
+    assert_eq!(avoir_l, miroir);
+    for t in ["ecriture_validee", "lettrage", "pointage"] {
+        assert_eq!(b.nombre(t).await, 0, "{t}");
+    }
+}
+
+#[tokio::test]
+async fn un_avoir_de_vente_contre_passe_la_facture_et_propose_son_lien_sn() {
+    un_avoir_de_vente_contre_passe_la_facture_et_propose_son_lien("SN", "18", "18000", "118000")
+        .await;
+}
+
+#[tokio::test]
+async fn un_avoir_de_vente_contre_passe_la_facture_et_propose_son_lien_zz() {
+    un_avoir_de_vente_contre_passe_la_facture_et_propose_son_lien("ZZ", "7", "7000", "107000")
+        .await;
 }

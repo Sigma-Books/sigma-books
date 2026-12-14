@@ -2,12 +2,13 @@
 //! plan `docs/lots/L4.md`, section « Avoirs »).
 //!
 //! # Références ouvertes le 2026-12-14
-//! - Odoo `addons/account/models/account_move.py:629-637` (`reversed_entry_id`) et `:7442-7453` :
-//!   le lien est **facultatif** (`_refunds_origin_required` est faux) ;
-//! - Tryton `modules/account_invoice/invoice.py:3197` (`origin` de la ligne d'avoir), `:313-316` :
-//!   jamais exigé ;
-//! - aucune des deux n'apparie un lien d'après un **numéro cité** sur l'avoir : l'appariement par
-//!   numéro exact est un **choix Sigma** (L'IA propose, l'humain confirme, règle absolue 6).
+//! - Odoo `addons/account/models/account_move.py:629-637` (`reversed_entry_id`, simple champ) et
+//!   `:7442-7453` (`_refunds_origin_required` rend faux : le lien d'origine n'est pas exigé) ;
+//! - Tryton `modules/account_invoice/invoice.py:2631` (`origin = fields.Reference(…,
+//!   states=_states)`, sans `required` : le lien d'origine n'est jamais exigé) ;
+//! - l'appariement par **numéro cité** sur l'avoir n'est lu dans aucune des deux références
+//!   (Odoo `_set_reversed_entry` ne traite que les ventes liées à un bon de commande) : **choix
+//!   Sigma**. L'IA propose, l'humain confirme (règle absolue 6).
 //!
 //! Le lien est au niveau de la **pièce** (choix Sigma, comme `proposition_ia.facture_origine_piece_id`).
 //! Aucun contrôle bloquant : un avoir sans facture reste valide, un avoir supérieur à sa facture

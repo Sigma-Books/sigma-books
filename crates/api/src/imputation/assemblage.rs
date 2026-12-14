@@ -1397,6 +1397,82 @@ mod tests {
         assert!(type_pour(&plan, &types, &[ventile, non_ventile]).is_none());
     }
 
+    /// Exigence de la PR 6d : un tronc couvre ses descendants du plan (le tronc des achats de
+    /// marchandises couvre le compte des rabais obtenus, de sens normal inverse ; celui des
+    /// ventes, le compte des rabais accordés). Un avoir n'impute jamais l'un de ces comptes par
+    /// un type ventilé, et une facture ne l'impute jamais : seul le type « non ventilé » l'admet
+    /// (D3). Le filtre vient du sens normal d'après le plan, jamais d'un numéro codé.
+    #[test]
+    fn un_avoir_ne_confond_jamais_le_compte_de_rabais_avec_celui_de_son_tronc() {
+        let plan = plan();
+        let d = donnees();
+        for t in [&ACHAT, &VENTE] {
+            let types = types_du_document(&d.ecritures, t.avoir);
+            let (non_ventile, ventiles): (Vec<_>, Vec<_>) = types
+                .iter()
+                .copied()
+                .partition(|x| x.code().ends_with("non_ventile"));
+            assert_eq!(non_ventile.len(), 1, "{}", t.avoir);
+            let par_ventile = comptes_candidats(&plan, &ventiles);
+            let rabais = comptes_candidats(&plan, &non_ventile);
+            assert_ne!(rabais.len(), 0);
+            // Le plan couvre bien ces comptes par un tronc de charge ou de produit ventilé : sans
+            // le filtre par le sens, ils seraient offerts deux fois.
+            let troncs: Vec<String> = ventiles
+                .iter()
+                .flat_map(|x| x.lignes())
+                .flat_map(syscohada::LigneType::troncs)
+                .map(ToString::to_string)
+                .collect();
+            assert!(
+                rabais
+                    .iter()
+                    .any(|c| troncs.iter().any(|tr| c.to_string().starts_with(tr))),
+                "{} : un compte de rabais est sous un tronc ventilé",
+                t.avoir
+            );
+            for c in &rabais {
+                assert!(
+                    !par_ventile.contains(c),
+                    "{} : {c} offert deux fois",
+                    t.avoir
+                );
+                for cas in [&SENEGAL, &ZZ] {
+                    // Facture : jamais ; avoir : par le seul type « non ventilé ».
+                    assert_eq!(
+                        assembler_piece(t, false, cas, "1000.00", c.clone()).err(),
+                        Some("imputation_incompatible"),
+                        "{} sur {c}",
+                        t.facture
+                    );
+                    let a = assembler_piece(t, true, cas, "1000.00", c.clone()).unwrap();
+                    assert!(a.type_code.ends_with("non_ventile"), "{}", a.type_code);
+                }
+            }
+            // Chaque compte ventilé (des types dont le compte de tiers est celui du tiers du test :
+            // l'immobilisation passe par un autre collectif) est contre-passé par un type ventilé,
+            // jamais par le type « non ventilé », et l'écriture reste équilibrée.
+            let tiers = tiers_de(&plan, t);
+            let du_tiers: Vec<&EcritureType> = ventiles
+                .iter()
+                .copied()
+                .filter(|x| compte_du_tiers(&plan, &tiers, x).is_ok())
+                .collect();
+            assert_ne!(du_tiers.len(), 0);
+            for c in &comptes_candidats(&plan, &du_tiers) {
+                for cas in [&SENEGAL, &ZZ] {
+                    let a = assembler_piece(t, true, cas, "1000.00", c.clone())
+                        .unwrap_or_else(|e| panic!("{} sur {c} : {e}", t.avoir));
+                    assert!(!a.type_code.ends_with("non_ventile"), "{c}");
+                    let l = lignes_de(&a);
+                    let somme =
+                        |s: Sens| l.iter().filter(|x| x.1 == s).map(|x| x.2).sum::<Decimal>();
+                    assert_eq!(somme(Sens::Debit), somme(Sens::Credit));
+                }
+            }
+        }
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
 
