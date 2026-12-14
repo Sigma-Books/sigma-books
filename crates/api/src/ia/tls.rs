@@ -19,6 +19,7 @@ use rustls::sign::SigningKey;
 use rustls::{Error, SignatureScheme};
 use std::sync::Arc;
 use webpki::ring as algos;
+use zeroize::Zeroizing;
 
 /// Aléa du système d'exploitation (`getrandom`, déjà employé pour les jetons de session).
 #[derive(Debug)]
@@ -30,8 +31,9 @@ impl SecureRandom for AleaSysteme {
     }
 }
 
-/// Chargement des clés privées par `ring` (le client sortant n'en présente aucune : pas
-/// d'authentification du client).
+/// Chargement des clés privées par `ring`. Le client sortant n'a **pas** d'authentification du
+/// client : ce chemin n'est pas atteint ; la copie de la clé est tout de même effacée de la
+/// mémoire (`Zeroizing`), comme le fait rustls.
 #[derive(Debug)]
 struct CleRing;
 
@@ -40,7 +42,7 @@ impl KeyProvider for CleRing {
         &self,
         cle_der: PrivateKeyDer<'static>,
     ) -> Result<Arc<dyn SigningKey>, Error> {
-        sign::any_supported_type(&cle_der)
+        sign::any_supported_type(&Zeroizing::new(cle_der))
     }
 }
 
@@ -120,7 +122,9 @@ pub(crate) fn fournisseur_ring() -> CryptoProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::pki_types::{AlgorithmIdentifier, SignatureVerificationAlgorithm};
     use rustls::{CipherSuite, NamedGroup};
+    use std::fmt::Write as _;
 
     #[test]
     fn suites_et_groupes_identiques_a_rustls_0_23_46() {
@@ -155,11 +159,102 @@ mod tests {
         );
     }
 
+    /// Empreinte stable d'un algorithme : identifiants DER de la clé publique et de la signature.
+    fn empreinte(a: &dyn SignatureVerificationAlgorithm) -> String {
+        let hex = |id: AlgorithmIdentifier| {
+            let mut texte = String::new();
+            for octet in id.as_ref() {
+                write!(texte, "{octet:02x}").unwrap();
+            }
+            texte
+        };
+        format!(
+            "{}/{}",
+            hex(a.public_key_alg_id()),
+            hex(a.signature_alg_id())
+        )
+    }
+
+    // Empreintes « clé publique/signature » (DER, hexadécimal) des algorithmes de rustls 0.23.46.
+    const RSA: &str = "06092a864886f70d0101010500";
+    const P256: &str = "06072a8648ce3d020106082a8648ce3d030107";
+    const P384: &str = "06072a8648ce3d020106052b81040022";
+    const ECDSA_SHA256: &str = "06082a8648ce3d040302";
+    const ECDSA_SHA384: &str = "06082a8648ce3d040303";
+    const PSS: &str = "06092a864886f70d01010a3034a00f300d06096086480165030402";
+    const PSS_SUITE: [&str; 3] = [
+        "010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120",
+        "020500a11c301a06092a864886f70d010108300d06096086480165030402020500a203020130",
+        "030500a11c301a06092a864886f70d010108300d06096086480165030402030500a203020140",
+    ];
+
+    fn pss(i: usize) -> String {
+        format!("{RSA}/{PSS}{}", PSS_SUITE[i])
+    }
+
     #[test]
     fn algorithmes_de_signature_de_rustls_0_23_46() {
         let a = fournisseur_ring().signature_verification_algorithms;
-        assert_eq!(a.all.len(), 14);
-        assert_eq!(a.mapping.len(), 9);
+        let tous: Vec<String> = a.all.iter().map(|x| empreinte(*x)).collect();
+        let attendus_tous = vec![
+            format!("{P256}/{ECDSA_SHA256}"),
+            format!("{P256}/{ECDSA_SHA384}"),
+            format!("{P384}/{ECDSA_SHA256}"),
+            format!("{P384}/{ECDSA_SHA384}"),
+            "06032b6570/06032b6570".to_owned(),
+            pss(0),
+            pss(1),
+            pss(2),
+            format!("{RSA}/06092a864886f70d01010b0500"),
+            format!("{RSA}/06092a864886f70d01010c0500"),
+            format!("{RSA}/06092a864886f70d01010d0500"),
+            format!("{RSA}/06092a864886f70d01010b"),
+            format!("{RSA}/06092a864886f70d01010c"),
+            format!("{RSA}/06092a864886f70d01010d"),
+        ];
+        assert_eq!(tous, attendus_tous);
+
+        let obtenue: Vec<(SignatureScheme, Vec<String>)> = a
+            .mapping
+            .iter()
+            .map(|(s, v)| (*s, v.iter().map(|x| empreinte(*x)).collect()))
+            .collect();
+        let attendue_table = vec![
+            (
+                SignatureScheme::ECDSA_NISTP384_SHA384,
+                vec![
+                    format!("{P384}/{ECDSA_SHA384}"),
+                    format!("{P256}/{ECDSA_SHA384}"),
+                ],
+            ),
+            (
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+                vec![
+                    format!("{P256}/{ECDSA_SHA256}"),
+                    format!("{P384}/{ECDSA_SHA256}"),
+                ],
+            ),
+            (
+                SignatureScheme::ED25519,
+                vec!["06032b6570/06032b6570".to_owned()],
+            ),
+            (SignatureScheme::RSA_PSS_SHA512, vec![pss(2)]),
+            (SignatureScheme::RSA_PSS_SHA384, vec![pss(1)]),
+            (SignatureScheme::RSA_PSS_SHA256, vec![pss(0)]),
+            (
+                SignatureScheme::RSA_PKCS1_SHA512,
+                vec![format!("{RSA}/06092a864886f70d01010d0500")],
+            ),
+            (
+                SignatureScheme::RSA_PKCS1_SHA384,
+                vec![format!("{RSA}/06092a864886f70d01010c0500")],
+            ),
+            (
+                SignatureScheme::RSA_PKCS1_SHA256,
+                vec![format!("{RSA}/06092a864886f70d01010b0500")],
+            ),
+        ];
+        assert_eq!(obtenue, attendue_table);
     }
 
     #[test]
