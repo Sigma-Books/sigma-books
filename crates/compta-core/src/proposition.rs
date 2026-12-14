@@ -70,20 +70,48 @@ use crate::montant::{Cours, Devise, DeviseTenue, ErreurMontant, Montant};
 use crate::plan::{ErreurPlan, PlanComptes};
 use crate::texte::TexteCourt;
 
-/// Sens économique du document : décide du côté des lignes (spec §8.6).
+/// Sens économique du document : achat ou vente (spec §8.6). Associé à la [`NaturePiece`], il
+/// décide du côté des lignes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NatureDocument {
-    /// Facture d'achat : charges et TVA déductible au débit, tiers au crédit.
+    /// Achat : pour une facture, charges et TVA récupérable au débit, tiers au crédit.
     Achat,
-    /// Facture de vente : tiers au débit, produits et TVA collectée au crédit.
+    /// Vente : pour une facture, tiers au débit, produits et TVA facturée au crédit.
     Vente,
 }
 
-impl NatureDocument {
-    fn sens_des_lignes(self) -> Sens {
+/// Nature de la pièce : facture ou avoir (note de crédit), L4-40.
+///
+/// Un avoir (retour, rabais, remise, ristourne) est la **contre-passation** de la facture : mêmes
+/// comptes, **sens inversé**, TVA inversée sur le même compte, **montants positifs**. Ce n'est
+/// pas une facture à montants négatifs. Références (ouvertes le 2026-12-14) : Odoo
+/// `addons/account/models/account_move.py:59-67` (`TYPE_REVERSE_MAP`, type distinct) et `:1162-1167`
+/// (`direction_sign`), `:6647-6657` (`in_refund` est « inbound », `out_refund` « outbound ») ;
+/// OCA `edi/account_invoice_import/wizard/account_invoice_import.py:69-80` et `:666-684` (un total
+/// négatif est converti en `in_refund` à montants positifs) ; Tryton
+/// `modules/account_invoice/invoice.py:3192-3210` et `:3494-3503` (`_credit` : quantités et bases
+/// opposées, même compte) et `:1265-1275`, `:3171-3180` (un montant négatif inverse débit et
+/// crédit sur le même compte) : forme différente, **même effet**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NaturePiece {
+    /// Facture (défaut).
+    #[default]
+    Facture,
+    /// Avoir : mêmes comptes que la facture, sens inversé.
+    Avoir,
+}
+
+impl NaturePiece {
+    /// Sens des lignes de charge, de produit et de TVA, selon le sens économique : débit pour une
+    /// facture d'achat, crédit pour une facture de vente ; l'inverse pour un avoir.
+    fn sens_des_lignes(self, document: NatureDocument) -> Sens {
+        let facture = match document {
+            NatureDocument::Achat => Sens::Debit,
+            NatureDocument::Vente => Sens::Credit,
+        };
         match self {
-            Self::Achat => Sens::Debit,
-            Self::Vente => Sens::Credit,
+            Self::Facture => facture,
+            Self::Avoir => facture.inverse(),
         }
     }
 }
@@ -117,6 +145,8 @@ pub struct CompteTaxe {
 pub struct EntreeProposition {
     /// Achat ou vente.
     pub nature: NatureDocument,
+    /// Facture ou avoir : un avoir porte des montants positifs et inverse le sens des lignes.
+    pub nature_piece: NaturePiece,
     /// Journal choisi par l'imputation.
     pub journal: CodeJournal,
     /// Date comptable.
@@ -159,7 +189,7 @@ pub enum ErreurProposition {
     /// Compte collectif sans tiers (spec §6.2, invariant 4 ; `livre.rs`).
     #[error("le compte collectif {0} exige un tiers connu")]
     TiersRequis(NumeroCompte),
-    /// Base nulle ou négative (les avoirs ne sont pas construits par cette version).
+    /// Base nulle ou négative (un avoir porte des montants positifs : sa nature l'inverse).
     #[error("la base de la ligne sur {0} doit être strictement positive")]
     BaseNonPositive(NumeroCompte),
     /// Aucun compte de TVA pour ce taux.
@@ -432,7 +462,7 @@ pub fn construire(
         return Err(ErreurProposition::TiersRequis(entree.compte_tiers.clone()));
     }
 
-    let sens_lignes = entree.nature.sens_des_lignes();
+    let sens_lignes = entree.nature_piece.sens_des_lignes(entree.nature);
     let ligne = |compte: &NumeroCompte, sens: Sens, valeur: Decimal| {
         let montant = Montant::nouveau(valeur, echelle.devise());
         match entree.cours {
@@ -569,6 +599,7 @@ pub(crate) mod tests {
     pub(crate) fn entree(lignes: Vec<LigneImputee>) -> EntreeProposition {
         EntreeProposition {
             nature: NatureDocument::Achat,
+            nature_piece: NaturePiece::Facture,
             journal: CodeJournal::parse("AC").unwrap(),
             date: date!(2026 - 06 - 01),
             libelle: TexteCourt::parse("Facture").unwrap(),
@@ -636,6 +667,96 @@ pub(crate) mod tests {
         let lignes = p.ecriture().lignes();
         assert_eq!(lignes[0].sens(), Sens::Credit);
         assert_eq!(lignes.last().unwrap().sens(), Sens::Debit);
+    }
+
+    /// Lignes sous la forme (compte, sens, montant en devise de tenue) pour comparer deux écritures.
+    fn forme(p: &PropositionEcriture) -> Vec<(NumeroCompte, Sens, Decimal)> {
+        p.ecriture()
+            .lignes()
+            .iter()
+            .map(|l| (l.compte().clone(), l.sens(), l.debit() + l.credit()))
+            .collect()
+    }
+
+    /// L4-40 : l'avoir est le miroir exact de la facture (mêmes comptes, mêmes montants
+    /// positifs, sens inversé), équilibré, pour l'achat comme pour la vente.
+    #[test]
+    fn avoir_est_le_miroir_de_la_facture() {
+        for nature in [NatureDocument::Achat, NatureDocument::Vente] {
+            let mut en = entree(vec![
+                imputee("601", "1000", Some("18")),
+                imputee("602", "500", Some("10")),
+            ]);
+            en.nature = nature;
+            let facture = construire(&plan(), &en).unwrap();
+            en.nature_piece = NaturePiece::Avoir;
+            let avoir = construire(&plan(), &en).unwrap();
+            assert_eq!(avoir.totaux(), facture.totaux());
+            let attendu: Vec<_> = forme(&facture)
+                .into_iter()
+                .map(|(c, s, m)| (c, s.inverse(), m))
+                .collect();
+            assert_eq!(forme(&avoir), attendu);
+            assert!(forme(&avoir).iter().all(|(_, _, m)| *m > Decimal::ZERO));
+            assert_eq!(avoir.ecriture().total(), facture.ecriture().total());
+            // Les étiquettes fiscales sont reprises telles quelles : les totaux de TVA sont nets
+            // (crédit - débit), l'avoir diminue donc la base et la taxe de la déclaration.
+            let etiquettes = |p: &PropositionEcriture| {
+                p.ecriture()
+                    .lignes()
+                    .iter()
+                    .map(|l| l.etiquette().cloned())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(etiquettes(&avoir), etiquettes(&facture));
+            // Le tiers porte toujours le tiers connu, du côté opposé aux charges ou produits.
+            let tiers = avoir.ecriture().lignes().last().unwrap();
+            assert!(tiers.tiers().is_some());
+            let premiere = &avoir.ecriture().lignes()[0];
+            assert_ne!(tiers.sens(), premiere.sens());
+        }
+    }
+
+    #[test]
+    fn avoir_d_achat_debite_le_fournisseur_et_credite_la_charge() {
+        let mut en = entree(vec![imputee("601", "100", Some("18"))]);
+        en.nature_piece = NaturePiece::Avoir;
+        let p = construire(&plan(), &en).unwrap();
+        let lignes = p.ecriture().lignes();
+        assert_eq!(lignes[0].sens(), Sens::Credit);
+        assert_eq!(lignes[1].sens(), Sens::Credit);
+        assert_eq!(lignes.last().unwrap().sens(), Sens::Debit);
+        assert_eq!(lignes.last().unwrap().compte(), &n("401"));
+    }
+
+    #[test]
+    fn avoir_en_devise_etrangere_inverse_aussi_la_ligne_d_ecart() {
+        let mut en = entree_avec_ecart();
+        let facture = construire(&plan(), &en).unwrap();
+        en.nature_piece = NaturePiece::Avoir;
+        let avoir = construire(&plan(), &en).unwrap();
+        assert_eq!(forme(&avoir).len(), forme(&facture).len());
+        let (ecart_f, ecart_a) = (
+            facture.ecart_de_change().unwrap(),
+            avoir.ecart_de_change().unwrap(),
+        );
+        assert_eq!(ecart_a.montant, ecart_f.montant);
+        assert_eq!(ecart_a.sens, ecart_f.sens.inverse());
+        let attendu: Vec<_> = forme(&facture)
+            .into_iter()
+            .map(|(c, s, m)| (c, s.inverse(), m))
+            .collect();
+        assert_eq!(forme(&avoir), attendu);
+    }
+
+    #[test]
+    fn avoir_a_montants_negatifs_refuse() {
+        let mut en = entree(vec![imputee("601", "-100", None)]);
+        en.nature_piece = NaturePiece::Avoir;
+        assert_eq!(
+            construire(&plan(), &en),
+            Err(ErreurProposition::BaseNonPositive(n("601")))
+        );
     }
 
     #[test]
@@ -954,6 +1075,48 @@ pub(crate) mod tests {
             } else {
                 prop_assert_eq!(e.lignes().len(), nb_hors_ecart);
             }
+        }
+
+        /// L4-40 : pour toute facture, devise de tenue ou étrangère, l'avoir de mêmes lignes est
+        /// son miroir exact (mêmes comptes et montants, sens inversé) et reste équilibré.
+        #[test]
+        fn avoir_toujours_miroir_et_equilibre(
+            bases in proptest::collection::vec((0usize..3, 1i64..100_000_000, 0usize..3), 1..5),
+            nature_achat in any::<bool>(),
+            etrangere in any::<bool>(),
+        ) {
+            let comptes = ["601", "602", "604"];
+            let taux_possibles = [Some("18"), Some("10"), None];
+            let lignes: Vec<LigneImputee> = bases
+                .iter()
+                .map(|(c, b, t)| LigneImputee {
+                    compte: n(comptes[*c]),
+                    base: Decimal::new(*b, 2),
+                    taux: taux_possibles[*t].map(taux),
+                    etiquette_base: None,
+                })
+                .collect();
+            let mut en = entree(lignes);
+            en.nature = if nature_achat { NatureDocument::Achat } else { NatureDocument::Vente };
+            if etrangere {
+                en.devise_document = DeviseTenue::nouvelle(Devise::parse("YYY").unwrap(), 2).unwrap();
+                en.cours = Some(Cours::nouveau(dec("655.957")).unwrap());
+            }
+            let facture = construire(&plan(), &en).unwrap();
+            en.nature_piece = NaturePiece::Avoir;
+            let avoir = construire(&plan(), &en).unwrap();
+            let attendu: Vec<_> = forme(&facture)
+                .into_iter()
+                .map(|(c, s, m)| (c, s.inverse(), m))
+                .collect();
+            prop_assert_eq!(forme(&avoir), attendu);
+            prop_assert_eq!(avoir.totaux(), facture.totaux());
+            let (debit, credit): (Decimal, Decimal) = avoir
+                .ecriture()
+                .lignes()
+                .iter()
+                .fold((Decimal::ZERO, Decimal::ZERO), |(d, c), l| (d + l.debit(), c + l.credit()));
+            prop_assert_eq!(debit, credit);
         }
 
         /// Un compte hors plan n'est jamais accepté, où qu'il soit dans les lignes.
