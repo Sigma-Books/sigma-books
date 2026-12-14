@@ -486,7 +486,8 @@ pub async fn inserer(tx: &mut TransactionTenant, i: &Inscription) -> Result<(), 
     Ok(())
 }
 
-/// Écrit la nouvelle tête de chaîne (tête verrouillée par [`verrouiller_tete`]).
+/// Écrit la nouvelle tête de chaîne (tête verrouillée par [`verrouiller_tete`]) et planifie le
+/// jeton quotidien, dû au début du jour suivant `maintenant` (horloge de l'application).
 ///
 /// # Errors
 /// Contexte sans dossier, tête absente, erreur de PostgreSQL.
@@ -494,6 +495,7 @@ pub async fn mettre_a_jour_tete(
     tx: &mut TransactionTenant,
     rang: i64,
     empreinte: &Empreinte,
+    maintenant: time::OffsetDateTime,
 ) -> Result<(), ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
     let n = sqlx::query!(
@@ -512,7 +514,8 @@ pub async fn mettre_a_jour_tete(
     }
     // Horodatage quotidien (ADR 0010) : la chaîne a changé, un jeton sera demandé au début du
     // jour suivant. Même transaction que la validation : la tâche n'existe que si elle aboutit.
-    super::taches::planifier_horodatage(tx, super::taches::SujetHorodatage::Quotidien).await?;
+    super::taches::planifier_horodatage(tx, super::taches::SujetHorodatage::Quotidien, maintenant)
+        .await?;
     Ok(())
 }
 

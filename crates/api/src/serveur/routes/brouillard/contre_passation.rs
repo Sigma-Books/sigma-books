@@ -271,7 +271,7 @@ pub(super) async fn contre_passer(
         },
     )?;
     base::inserer(tx, &inscription).await?;
-    base::mettre_a_jour_tete(tx, decision.rang, &decision.empreinte).await?;
+    base::mettre_a_jour_tete(tx, decision.rang, &decision.empreinte, instant).await?;
     base::mettre_a_jour_compteur(
         tx,
         journal_id,
