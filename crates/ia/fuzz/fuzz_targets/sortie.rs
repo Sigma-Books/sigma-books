@@ -62,6 +62,8 @@ fuzz_target!(|octets: &[u8]| {
     let types = [
         TypeDocument::FactureAchat,
         TypeDocument::FactureVente,
+        TypeDocument::AvoirAchat,
+        TypeDocument::AvoirVente,
         TypeDocument::Recu,
         TypeDocument::ReleveBancaire,
         TypeDocument::ReleveMobileMoney,

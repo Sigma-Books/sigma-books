@@ -30,6 +30,7 @@ pub mod assemblage;
 pub mod candidats;
 pub mod historique;
 pub mod lignes;
+pub mod origine;
 pub mod reconnaissance;
 
 use syscohada::{ComptesTva, EcrituresTypes, ErreurReferentiel, Referentiel};
@@ -151,9 +152,18 @@ pub(crate) mod essais {
     /// Facture validée par le même chemin que le pipeline (`devise_tenue` : devise de tenue du
     /// dossier de test ; une autre devise déclarée est conservée telle quelle).
     pub(crate) fn facture(json: &str, devise_tenue: &str) -> Facture {
+        piece(json, ia::TypeDocument::FactureAchat, devise_tenue)
+    }
+
+    /// Pièce (facture ou avoir) validée par le même chemin que le pipeline, pour le type attendu.
+    pub(crate) fn piece(
+        json: &str,
+        type_document: ia::TypeDocument,
+        devise_tenue: &str,
+    ) -> Facture {
         let (extraction, _, _) = crate::extraction::valider_sortie(
             json.as_bytes(),
-            ia::TypeDocument::FactureAchat,
+            type_document,
             devise_tenue,
             2,
             &limites(),

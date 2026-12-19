@@ -797,3 +797,205 @@ fn la_sortie_validee_se_reecrit_et_se_relit_a_l_identique() {
     assert_eq!(json["total_ttc"], json!("120.60"));
     assert_eq!(json["date"], json!(""));
 }
+
+// --- Avoirs (L4-40, PR 9b) ---------------------------------------------------------------------
+
+fn avoir(type_document: &str) -> Value {
+    let mut v = facture();
+    v["type_document"] = json!(type_document);
+    v["facture_origine"] = json!("F-000");
+    v
+}
+
+#[test]
+fn un_avoir_se_valide_comme_une_facture_avec_sa_facture_d_origine() {
+    for (code, t) in [
+        ("avoir_achat", TypeDocument::AvoirAchat),
+        ("avoir_vente", TypeDocument::AvoirVente),
+    ] {
+        assert!(t.est_avoir() && t.extractible() && t.est_facture_ou_avoir());
+        assert_eq!(t.code(), code);
+        let (e, alertes) = extraire(&avoir(code), t).unwrap().into_parts();
+        assert!(alertes.is_empty(), "{alertes:?}");
+        assert_eq!(e.type_document(), t);
+        let Extraction::Facture(f) = e else {
+            panic!("schéma de facture attendu")
+        };
+        assert_eq!(f.facture_origine.unwrap().as_str(), "F-000");
+        assert_eq!(f.total_ttc.valeur().unwrap().valeur(), d(12060, 2));
+    }
+}
+
+#[test]
+fn la_facture_d_origine_est_facultative_et_ses_textes_sont_controles() {
+    let mut v = avoir("avoir_achat");
+    v.as_object_mut().unwrap().remove("facture_origine");
+    assert!(extraire(&v, TypeDocument::AvoirAchat).is_ok());
+    v["facture_origine"] = Value::Null;
+    assert!(extraire(&v, TypeDocument::AvoirAchat).is_ok());
+    v["facture_origine"] = json!("x".repeat(81));
+    assert!(matches!(
+        extraire(&v, TypeDocument::AvoirAchat),
+        Err(ErreurSortie::TexteNonConforme(_))
+    ));
+    v["facture_origine"] = json!({"valeur": "F-1"});
+    assert_eq!(
+        extraire(&v, TypeDocument::AvoirAchat),
+        Err(ErreurSortie::HorsSchema)
+    );
+    // Le type déclaré doit être celui qui est attendu, pour un avoir comme pour le reste.
+    let v = avoir("avoir_vente");
+    assert_eq!(
+        extraire(&v, TypeDocument::AvoirAchat),
+        Err(ErreurSortie::TypeDocumentInattendu)
+    );
+    assert_eq!(
+        extraire(&v, TypeDocument::FactureVente),
+        Err(ErreurSortie::TypeDocumentInattendu)
+    );
+}
+
+#[test]
+fn un_avoir_garde_les_memes_regles_qu_une_facture() {
+    // Montant négatif, champ inconnu, confiance déclarée : mêmes refus et mêmes alertes.
+    let mut v = avoir("avoir_vente");
+    v["total_ttc"] = json!("-120.60");
+    let (e, alertes) = extraire(&v, TypeDocument::AvoirVente).unwrap().into_parts();
+    let Extraction::Facture(f) = e else {
+        panic!("facture")
+    };
+    assert!(f.total_ttc.est_illisible());
+    assert!(alertes.contains(&AlerteCode::ChampIllisible("total_ttc")));
+    assert!(!alertes.iter().any(|a| a.code() == "total_negatif"));
+    assert_eq!(f.type_document, TypeDocument::AvoirVente);
+    let mut v = avoir("avoir_achat");
+    v["inconnu"] = json!("x");
+    assert_eq!(
+        extraire(&v, TypeDocument::AvoirAchat),
+        Err(ErreurSortie::HorsSchema)
+    );
+    let mut v = avoir("avoir_achat");
+    v["confiance"] = json!("haute");
+    assert_eq!(
+        extraire(&v, TypeDocument::AvoirAchat),
+        Err(ErreurSortie::ChampConfiance)
+    );
+    let mut v = avoir("avoir_achat");
+    v["lignes"] = json!([[1]]);
+    assert_eq!(
+        extraire(&v, TypeDocument::AvoirAchat),
+        Err(ErreurSortie::HorsSchema)
+    );
+}
+
+fn facture_negative(code: &str) -> Value {
+    let mut v = facture();
+    v["type_document"] = json!(code);
+    v["lignes"][0]["montant_ht"] = json!("-100.50");
+    v["total_ht"] = json!("-100.50");
+    v["tva"][0]["montant"] = json!("-20.10");
+    v["total_ttc"] = json!("-120.60");
+    v
+}
+
+#[test]
+fn un_total_negatif_sur_une_facture_est_un_avoir_avec_une_alerte() {
+    for (code, attendu, avoir) in [
+        (
+            "facture_achat",
+            TypeDocument::FactureAchat,
+            TypeDocument::AvoirAchat,
+        ),
+        (
+            "facture_vente",
+            TypeDocument::FactureVente,
+            TypeDocument::AvoirVente,
+        ),
+    ] {
+        let (e, alertes) = extraire(&facture_negative(code), attendu)
+            .unwrap()
+            .into_parts();
+        // Jamais converti sans trace : l'alerte porte le total qui a décidé.
+        assert_eq!(alertes, vec![AlerteCode::TotalNegatif("total_ttc")]);
+        assert_eq!(alertes[0].code(), "total_negatif");
+        assert_eq!(e.type_document(), avoir);
+        let Extraction::Facture(f) = &e else {
+            panic!("facture")
+        };
+        assert_eq!(f.total_ttc.valeur().unwrap().valeur(), d(12060, 2));
+        assert_eq!(f.total_ht.valeur().unwrap().valeur(), d(10050, 2));
+        assert_eq!(f.tva[0].montant.valeur().unwrap().valeur(), d(2010, 2));
+        assert_eq!(
+            f.lignes[0].montant_ht.valeur().unwrap().valeur(),
+            d(10050, 2)
+        );
+        // La sortie réécrite est celle d'un avoir : elle se relit comme tel, sans conversion.
+        let texte = serde_json::to_string(&e).unwrap();
+        let (relue, relues) = valider_extraction(texte.as_bytes(), avoir, &limites(), &contexte())
+            .unwrap()
+            .into_parts();
+        assert_eq!(relue, e);
+        assert!(relues.is_empty());
+    }
+}
+
+#[test]
+fn le_total_ht_negatif_seul_suffit_et_un_total_nul_ne_convertit_rien() {
+    let mut v = facture();
+    v["total_ht"] = json!("-100.50");
+    let (e, alertes) = extraire(&v, TypeDocument::FactureAchat)
+        .unwrap()
+        .into_parts();
+    assert_eq!(e.type_document(), TypeDocument::AvoirAchat);
+    assert!(alertes.contains(&AlerteCode::TotalNegatif("total_ht")));
+    let mut v = facture();
+    v["total_ttc"] = json!("-0");
+    let (e, alertes) = extraire(&v, TypeDocument::FactureAchat)
+        .unwrap()
+        .into_parts();
+    assert_eq!(e.type_document(), TypeDocument::FactureAchat);
+    assert!(!alertes.iter().any(|a| a.code() == "total_negatif"));
+}
+
+#[test]
+fn seul_un_total_negatif_convertit_un_montant_de_ligne_negatif_reste_illisible() {
+    let mut v = facture();
+    v["lignes"][0]["montant_ht"] = json!("-100.50");
+    let (e, alertes) = extraire(&v, TypeDocument::FactureAchat)
+        .unwrap()
+        .into_parts();
+    assert_eq!(e.type_document(), TypeDocument::FactureAchat);
+    assert!(alertes.contains(&AlerteCode::ChampIllisible("lignes.montant_ht")));
+    // Un montant mal formé n'est jamais une conversion : un total « -abc » reste illisible.
+    let mut v = facture();
+    v["total_ttc"] = json!("-1e3");
+    let (e, alertes) = extraire(&v, TypeDocument::FactureAchat)
+        .unwrap()
+        .into_parts();
+    assert_eq!(e.type_document(), TypeDocument::FactureAchat);
+    assert!(alertes.contains(&AlerteCode::ChampIllisible("total_ttc")));
+}
+
+#[test]
+fn la_conversion_n_echappe_ni_aux_bornes_ni_aux_doublons() {
+    // Le JSON brut passe d'abord la lecture stricte : un doublon refuse avant toute conversion.
+    let double =
+        r#"{"version":1,"type_document":"facture_achat","total_ttc":"-1","total_ttc":"2"}"#;
+    assert_eq!(
+        valider_extraction(
+            double.as_bytes(),
+            TypeDocument::FactureAchat,
+            &limites(),
+            &contexte()
+        ),
+        Err(ErreurSortie::HorsSchema)
+    );
+    // Une échelle que la devise n'a pas reste illisible après conversion.
+    let mut v = facture_negative("facture_achat");
+    v["total_ttc"] = json!("-120.605");
+    let (_, alertes) = extraire(&v, TypeDocument::FactureAchat)
+        .unwrap()
+        .into_parts();
+    assert!(alertes.contains(&AlerteCode::TotalNegatif("total_ttc")));
+    assert!(alertes.contains(&AlerteCode::ChampIllisible("total_ttc")));
+}

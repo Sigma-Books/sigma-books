@@ -36,7 +36,7 @@ pub const CLASSIFICATION: PromptVersionne = PromptVersionne {
     modele: include_str!("../prompts/classification-v1.txt"),
 };
 
-/// Extraction d'une facture.
+/// Extraction d'une facture ou d'un avoir.
 pub const EXTRACTION_FACTURE: PromptVersionne = PromptVersionne {
     nom: "extraction-facture",
     version: VERSION_SCHEMA,
@@ -90,7 +90,10 @@ pub const PROMPTS: [&PromptVersionne; 6] = [
 #[must_use]
 pub const fn pour_extraction(type_document: TypeDocument) -> Option<&'static PromptVersionne> {
     match type_document {
-        TypeDocument::FactureAchat | TypeDocument::FactureVente => Some(&EXTRACTION_FACTURE),
+        TypeDocument::FactureAchat
+        | TypeDocument::FactureVente
+        | TypeDocument::AvoirAchat
+        | TypeDocument::AvoirVente => Some(&EXTRACTION_FACTURE),
         TypeDocument::Recu => Some(&EXTRACTION_RECU),
         TypeDocument::ReleveBancaire | TypeDocument::ReleveMobileMoney => Some(&EXTRACTION_RELEVE),
         TypeDocument::AvisVirement => Some(&EXTRACTION_AVIS),

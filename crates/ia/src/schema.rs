@@ -55,6 +55,11 @@ pub enum TypeDocument {
     FactureAchat,
     /// Facture de vente.
     FactureVente,
+    /// Avoir d'achat : note de crédit reçue d'un fournisseur (L4-40, décision D1 : type distinct,
+    /// montants positifs).
+    AvoirAchat,
+    /// Avoir de vente : note de crédit émise à un client.
+    AvoirVente,
     /// Reçu ou ticket.
     Recu,
     /// Relevé bancaire.
@@ -78,6 +83,8 @@ impl TypeDocument {
         match self {
             Self::FactureAchat => "facture_achat",
             Self::FactureVente => "facture_vente",
+            Self::AvoirAchat => "avoir_achat",
+            Self::AvoirVente => "avoir_vente",
             Self::Recu => "recu",
             Self::ReleveBancaire => "releve_bancaire",
             Self::ReleveMobileMoney => "releve_mobile_money",
@@ -95,11 +102,41 @@ impl TypeDocument {
             self,
             Self::FactureAchat
                 | Self::FactureVente
+                | Self::AvoirAchat
+                | Self::AvoirVente
                 | Self::Recu
                 | Self::ReleveBancaire
                 | Self::ReleveMobileMoney
                 | Self::AvisVirement
         )
+    }
+}
+
+impl TypeDocument {
+    /// Vrai pour un avoir (d'achat ou de vente).
+    #[must_use]
+    pub const fn est_avoir(self) -> bool {
+        matches!(self, Self::AvoirAchat | Self::AvoirVente)
+    }
+
+    /// Vrai pour une pièce du schéma `Facture` : facture ou avoir, d'achat ou de vente.
+    #[must_use]
+    pub const fn est_facture_ou_avoir(self) -> bool {
+        matches!(
+            self,
+            Self::FactureAchat | Self::FactureVente | Self::AvoirAchat | Self::AvoirVente
+        )
+    }
+
+    /// L'avoir de la même opération (achat ou vente) que cette facture ; `None` si ce n'est pas
+    /// une facture.
+    #[must_use]
+    pub const fn avoir_correspondant(self) -> Option<Self> {
+        match self {
+            Self::FactureAchat => Some(Self::AvoirAchat),
+            Self::FactureVente => Some(Self::AvoirVente),
+            _ => None,
+        }
     }
 }
 
@@ -186,13 +223,14 @@ pub struct Retenue {
     pub montant: Champ<Montant>,
 }
 
-/// Facture (achat ou vente), spec §8.3.
+/// Facture ou avoir (achat ou vente), spec §8.3. L'avoir a le **même** schéma, montants positifs
+/// (L4-40, décision D1) ; seule la référence de la facture d'origine lui est propre.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Facture {
     /// Version du schéma.
     pub version: u32,
-    /// `facture_achat` ou `facture_vente`.
+    /// `facture_achat`, `facture_vente`, `avoir_achat` ou `avoir_vente`.
     pub type_document: TypeDocument,
     /// Émetteur.
     #[serde(default)]
@@ -203,6 +241,11 @@ pub struct Facture {
     /// Numéro de la facture.
     #[serde(default)]
     pub numero: Option<TexteCourt>,
+    /// Numéro de la **facture d'origine** cité sur un avoir (facultatif : un avoir sans facture
+    /// reste valide, décision D4). Donnée non fiable : elle ne sert qu'à **proposer** un lien,
+    /// jamais à en imposer un.
+    #[serde(default)]
+    pub facture_origine: Option<TexteCourt>,
     /// Date de la facture.
     #[serde(default)]
     pub date: Champ<DateIso>,
@@ -380,6 +423,21 @@ pub enum Extraction {
 
 /// Réécriture de la sortie **validée** (champs illisibles vidés par le validateur) : le JSON
 /// obtenu se relit par le même schéma, ce qui permet de la **revalider** à chaque relecture.
+impl Extraction {
+    /// Type de la pièce **extraite** : celui de la sortie validée, qui peut différer du type
+    /// attendu (une « facture » à total négatif est lue comme un avoir, avec une alerte
+    /// [`AlerteCode::TotalNegatif`]).
+    #[must_use]
+    pub const fn type_document(&self) -> TypeDocument {
+        match self {
+            Self::Facture(v) => v.type_document,
+            Self::Recu(v) => v.type_document,
+            Self::Releve(v) => v.type_document,
+            Self::AvisVirement(v) => v.type_document,
+        }
+    }
+}
+
 impl Serialize for Extraction {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -460,6 +518,10 @@ pub enum AlerteCode {
     /// retour chariot : conservé **tel quel** ; la neutralisation à l'export est de L7
     /// (ADR 0038 point 3).
     LibelleFormule(&'static str),
+    /// Un **total négatif** sur une pièce déclarée facture : elle est lue comme un **avoir**, les
+    /// montants négatifs étant pris en valeur absolue (L4-40, plan L4 PR 8). Jamais convertie sans
+    /// trace : l'alerte reste dans l'extraction et abaisse la confiance.
+    TotalNegatif(&'static str),
 }
 
 impl AlerteCode {
@@ -469,6 +531,7 @@ impl AlerteCode {
         match self {
             Self::ChampIllisible(_) => "champ_illisible",
             Self::LibelleFormule(_) => "libelle_formule",
+            Self::TotalNegatif(_) => "total_negatif",
         }
     }
 
@@ -476,7 +539,7 @@ impl AlerteCode {
     #[must_use]
     pub const fn chemin(&self) -> &'static str {
         match self {
-            Self::ChampIllisible(c) | Self::LibelleFormule(c) => c,
+            Self::ChampIllisible(c) | Self::LibelleFormule(c) | Self::TotalNegatif(c) => c,
         }
     }
 }
