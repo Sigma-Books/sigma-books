@@ -2537,15 +2537,29 @@ async fn les_releves_lus_sont_isoles_par_cabinet_et_hors_de_portee_du_journal() 
         tx = ouvrir_transaction(&pool, b.contexte).await.unwrap();
     }
     tx.annuler().await.unwrap();
-    // Le rôle applicatif n'a aucun droit sur les deux tables (la revue le demandera : PR 12a-2).
-    for t in ["releve_extrait", "releve_extrait_ligne"] {
+    // Rôle applicatif (PR 12a-2) : il lit sous la RLS et corrige des colonnes nommées (revue), mais
+    // n'insère ni ne supprime jamais (seule l'IA écrit ces lignes) et ne touche pas à la clé.
+    for requete in [
+        "INSERT INTO releve_extrait DEFAULT VALUES",
+        "INSERT INTO releve_extrait_ligne DEFAULT VALUES",
+        "DELETE FROM releve_extrait",
+        "DELETE FROM releve_extrait_ligne",
+        "UPDATE releve_extrait SET piece_id = piece_id",
+        "UPDATE releve_extrait SET cree_le = cree_le",
+        "UPDATE releve_extrait SET nombre_lignes = nombre_lignes",
+        "UPDATE releve_extrait_ligne SET rang = rang",
+    ] {
         let mut tx = ouvrir_transaction(&b.env.application, b.contexte)
             .await
             .unwrap();
-        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT 1 FROM {t}")))
-            .fetch_all(tx.connexion())
-            .await;
-        assert!(r.is_err(), "{t}");
+        let e = sqlx::query(requete)
+            .execute(tx.connexion())
+            .await
+            .expect_err(requete);
+        let code = e
+            .as_database_error()
+            .and_then(|d| d.code().map(|c| c.to_string()));
+        assert_eq!(code.as_deref(), Some("42501"), "{requete}");
         let _ = tx.annuler().await;
     }
 }
