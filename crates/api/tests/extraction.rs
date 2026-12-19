@@ -2416,9 +2416,8 @@ async fn un_avoir_contre_passe_la_facture_et_propose_son_lien(
         .await
         .unwrap();
     assert_eq!(type_ecriture, "avoir_achat_marchandises");
-    assert_eq!(
-        lien,
-        Some(b.piece),
+    assert!(
+        lien == Some(b.piece),
         "lien proposé vers la pièce de la facture"
     );
     assert!(
@@ -2705,6 +2704,7 @@ async fn lien_et_alertes(b: &Banc, piece: Uuid) -> (Option<Uuid>, Vec<String>, U
 /// n'est révélée (alerte « introuvable » seulement, sans pièce ni nom), et la ligne d'une autre
 /// pièce reste invisible sous la sécurité par ligne.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // Un scénario complet : trois pièces, deux dossiers, RLS.
 async fn un_numero_d_un_autre_dossier_ou_d_un_autre_tiers_ne_lie_jamais_et_ne_revele_rien() {
     let compte = Banc::compte_de_charge();
     let imputation = Banc::imputation(Some(&compte));
@@ -2729,7 +2729,8 @@ async fn un_numero_d_un_autre_dossier_ou_d_un_autre_tiers_ne_lie_jamais_et_ne_re
     let tiers_avoir = b.avec_fournisseur().await;
     let autre_dossier = b.cabinet.autre_dossier;
     let tiers_ailleurs = b.tiers_dans(autre_dossier, NOM_FOURNISSEUR, genre).await;
-    b.tiers_dans(b.cabinet.dossier, AUTRE_FOURNISSEUR, genre)
+    let tiers_autre = b
+        .tiers_dans(b.cabinet.dossier, AUTRE_FOURNISSEUR, genre)
         .await;
     // 1. Facture F-001 du même fournisseur, dans l'autre dossier.
     let piece_ailleurs = commun::pieces::doter(
@@ -2744,9 +2745,27 @@ async fn un_numero_d_un_autre_dossier_ou_d_un_autre_tiers_ne_lie_jamais_et_ne_re
     b.tout_passer().await;
     let (lien, _, _) = lien_et_alertes(&b, piece_ailleurs).await;
     assert_eq!(lien, None);
-    // 2. Facture F-001 d'un autre tiers, dans le dossier de l'avoir.
+    // 2. Facture F-001 d'un autre tiers, dans le dossier de l'avoir : elle existe, elle est bien
+    // rattachée à cet autre tiers (sans quoi l'alerte « introuvable » passerait à vide) et ne
+    // porte aucun lien.
     b.analysee(&Banc::png(), false).await;
     b.tout_passer().await;
+    let (lien_autre, _, tiers_de_la_facture) = lien_et_alertes(&b, b.piece).await;
+    assert!(lien_autre.is_none());
+    assert!(
+        tiers_de_la_facture == tiers_autre,
+        "la facture est rattachée à l'autre fournisseur"
+    );
+    let numero: Option<String> = sqlx::query_scalar(
+        "SELECT donnees ->> 'numero' FROM extraction WHERE cabinet_id = $1 AND piece_id = $2 \
+           AND type_document = 'facture_achat' ORDER BY etape DESC LIMIT 1",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(b.piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(numero.as_deref(), Some("F-001"));
     // 3. L'avoir du premier fournisseur cite « F-001 ».
     let piece_avoir = commun::pieces::doter(
         &b.env.admin,
@@ -2758,8 +2777,11 @@ async fn un_numero_d_un_autre_dossier_ou_d_un_autre_tiers_ne_lie_jamais_et_ne_re
     b.analysee_de(piece_avoir, &Banc::png(), false).await;
     b.tout_passer().await;
     let (lien, alertes, tiers) = lien_et_alertes(&b, piece_avoir).await;
-    assert_eq!(tiers, tiers_avoir);
-    assert_eq!(lien, None, "aucune facture de ce tiers dans ce dossier");
+    assert!(
+        tiers == tiers_avoir,
+        "l'avoir est rattaché à son fournisseur"
+    );
+    assert!(lien.is_none(), "aucune facture de ce tiers dans ce dossier");
     assert_eq!(alertes, vec!["facture_origine_introuvable".to_owned()]);
     // Rien d'une autre pièce ni d'un autre tiers dans ce que la proposition stocke.
     let stocke: String = sqlx::query_scalar(
@@ -2776,7 +2798,10 @@ async fn un_numero_d_un_autre_dossier_ou_d_un_autre_tiers_ne_lie_jamais_et_ne_re
         AUTRE_FOURNISSEUR.to_owned(),
         tiers_ailleurs.to_string(),
     ] {
-        assert!(!stocke.contains(&interdit), "{interdit} révélé");
+        assert!(
+            !stocke.contains(&interdit),
+            "une valeur d'une autre pièce ou d'un autre tiers est révélée"
+        );
     }
     // Sécurité par ligne : la proposition de l'autre dossier n'est visible que de son dossier, et
     // la recherche des factures d'un tiers ne voit pas celles d'un autre dossier.
@@ -2946,7 +2971,10 @@ async fn un_avoir_de_vente_contre_passe_la_facture_et_propose_son_lien(
     .unwrap();
     assert_eq!(type_ecriture, "avoir_vente_marchandises");
     let (lien, alertes, _) = lien_et_alertes(&b, piece_avoir).await;
-    assert_eq!(lien, Some(b.piece), "lien proposé vers la facture de vente");
+    assert!(
+        lien == Some(b.piece),
+        "lien proposé vers la facture de vente"
+    );
     assert!(alertes.is_empty(), "{alertes:?}");
     // Client : débit sur la facture, crédit sur l'avoir (le compte du client est contre-passé).
     assert_eq!(sens_du_tiers(&b, b.piece).await, "debit");

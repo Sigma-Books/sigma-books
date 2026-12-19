@@ -2,8 +2,10 @@
 //! plan `docs/lots/L4.md`, section « Avoirs »).
 //!
 //! # Références ouvertes le 2026-12-14
-//! - Odoo `addons/account/models/account_move.py:629-637` (`reversed_entry_id`, simple champ) et
-//!   `:7442-7453` (`_refunds_origin_required` rend faux : le lien d'origine n'est pas exigé) ;
+//! - Odoo `addons/account/models/account_move.py:629-637` (`reversed_entry_id`, champ sans `required` :
+//!   le lien d'origine est facultatif ; `:7442-7453` ne le prouve pas, `_refunds_origin_required`
+//!   ne conditionnant que l'auto-liaison de `_set_reversed_entry`, limitée aux `out_refund` liés à
+//!   des lignes de vente) ;
 //! - Tryton `modules/account_invoice/invoice.py:2631` (`origin = fields.Reference(…,
 //!   states=_states)`, sans `required` : le lien d'origine n'est jamais exigé) ;
 //! - l'appariement par **numéro cité** sur l'avoir n'est lu dans aucune des deux références
