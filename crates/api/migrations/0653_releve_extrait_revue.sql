@@ -82,3 +82,43 @@ $$;
 REVOKE EXECUTE ON FUNCTION releve_extrait_ligne_inserable() FROM PUBLIC;
 CREATE TRIGGER releve_extrait_ligne_inserable BEFORE INSERT ON releve_extrait_ligne
     FOR EACH ROW EXECUTE FUNCTION releve_extrait_ligne_inserable();
+
+-- **La version ne dépend pas de la bonne volonté de l'appelant** : le rôle applicatif a `UPDATE (version)`
+-- et un `UPDATE` direct (hors des routes) ne doit ni figer la version, ni la reculer, ni la sauter.
+-- `releve_extrait_version` : tout `UPDATE` de l'en-tête vaut une modification, la version passe à
+-- `OLD.version + 1` quelle que soit la valeur écrite (version forcée). `releve_extrait_ligne_version` :
+-- modifier une ligne touche l'en-tête (donc sa version) **une fois par transaction** (si l'en-tête
+-- n'a pas déjà été réécrit par cette transaction, ce qui est le cas des routes : en-tête, puis lignes).
+-- Fonctions ordinaires (droits de l'appelant, sous RLS), `search_path` fixé, `EXECUTE` retiré à PUBLIC.
+CREATE FUNCTION releve_extrait_version() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+    NEW.version := OLD.version + 1;
+    RETURN NEW;
+END
+$$;
+REVOKE EXECUTE ON FUNCTION releve_extrait_version() FROM PUBLIC;
+CREATE TRIGGER releve_extrait_version BEFORE UPDATE ON releve_extrait
+    FOR EACH ROW EXECUTE FUNCTION releve_extrait_version();
+
+CREATE FUNCTION releve_extrait_ligne_version() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM public.releve_extrait e
+                    WHERE e.cabinet_id = NEW.cabinet_id AND e.dossier_id = NEW.dossier_id
+                      AND e.piece_id = NEW.piece_id AND e.tentative = NEW.tentative
+                      AND e.xmin = pg_catalog.pg_current_xact_id()::pg_catalog.xid) THEN
+        UPDATE public.releve_extrait e SET version = e.version
+         WHERE e.cabinet_id = NEW.cabinet_id AND e.dossier_id = NEW.dossier_id
+           AND e.piece_id = NEW.piece_id AND e.tentative = NEW.tentative;
+    END IF;
+    RETURN NEW;
+END
+$$;
+REVOKE EXECUTE ON FUNCTION releve_extrait_ligne_version() FROM PUBLIC;
+CREATE TRIGGER releve_extrait_ligne_version BEFORE UPDATE ON releve_extrait_ligne
+    FOR EACH ROW EXECUTE FUNCTION releve_extrait_ligne_version();

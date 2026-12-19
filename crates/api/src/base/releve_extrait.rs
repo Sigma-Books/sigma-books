@@ -390,8 +390,7 @@ pub async fn ecrire_entete(
         "UPDATE releve_extrait SET etablissement = $5, numero_compte = $6, periode_debut = $7, \
                 periode_fin = $8, solde_initial = $9::text::numeric, \
                 solde_final = $10::text::numeric, devise = $11, controle_solde = $12, \
-                ecart_solde = $13::text::numeric, revu_par = $14, revu_le = $15, \
-                version = version + 1 \
+                ecart_solde = $13::text::numeric, revu_par = $14, revu_le = $15 \
          WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND tentative = $4",
         cabinet,
         dossier,

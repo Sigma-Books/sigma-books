@@ -868,3 +868,78 @@ async fn l_acteur_ia_n_ecrit_pas_apres_la_revue_et_n_a_aucune_route_ni_droit_d_i
         let _ = tx.annuler().await;
     }
 }
+
+async fn version_en_tx(tx: &mut api::base::TransactionTenant, extrait: Uuid) -> i32 {
+    sqlx::query_scalar("SELECT version FROM releve_extrait WHERE piece_id = $1")
+        .bind(extrait)
+        .fetch_one(tx.connexion())
+        .await
+        .unwrap()
+}
+
+/// La version ne tient pas à la seule route : un `UPDATE` direct sous le rôle applicatif (qui a
+/// `UPDATE (version)` et celui des valeurs lues) ne la fige, ne la recule ni ne la saute.
+#[tokio::test]
+async fn un_update_direct_ne_fige_ni_ne_recule_la_version() {
+    let banc_de_test = banc().await;
+    let b = &banc_de_test;
+    let extrait = semer(
+        b,
+        Some(("1000000", "1170000")),
+        &LIGNES_COHERENTES,
+        ("reussi", None),
+        None,
+    )
+    .await;
+    assert_eq!(version_de(b, extrait).await, 1);
+    // (requête, version attendue ensuite) : chaque `UPDATE` vaut une modification, de +1 exactement.
+    for (requete, attendu) in [
+        ("UPDATE releve_extrait SET version = 1", 2),
+        ("UPDATE releve_extrait SET version = 99", 3),
+        ("UPDATE releve_extrait SET version = version", 4),
+        ("UPDATE releve_extrait SET devise = 'ZZZ', version = 1", 5),
+        ("UPDATE releve_extrait SET solde_final = 5, version = 0", 6),
+    ] {
+        let mut tx = tx_du_dossier(&b.env.application, b).await;
+        sqlx::query(requete).execute(tx.connexion()).await.unwrap();
+        assert_eq!(version_en_tx(&mut tx, extrait).await, attendu, "{requete}");
+        tx.confirmer().await.unwrap();
+    }
+    // Une ligne modifiée seule fait avancer la version, une fois par transaction (même pour
+    // plusieurs lignes), sans toucher aux autres colonnes de l'en-tête.
+    let mut tx = tx_du_dossier(&b.env.application, b).await;
+    sqlx::query("UPDATE releve_extrait_ligne SET libelle = 'modifie'")
+        .execute(tx.connexion())
+        .await
+        .unwrap();
+    assert_eq!(version_en_tx(&mut tx, extrait).await, 7);
+    sqlx::query("UPDATE releve_extrait_ligne SET montant = 1 WHERE rang = 1")
+        .execute(tx.connexion())
+        .await
+        .unwrap();
+    assert_eq!(
+        version_en_tx(&mut tx, extrait).await,
+        7,
+        "une fois par transaction"
+    );
+    tx.confirmer().await.unwrap();
+    // Un import qui citait une version antérieure à ces modifications directes est refusé.
+    let compte = caisse(b).await;
+    let r = importer_v(
+        b,
+        b.c.collaborateur,
+        compte,
+        extrait,
+        1,
+        r#","sans_controle_solde":true"#,
+    )
+    .await;
+    assert!(
+        matches!(
+            code(&r).as_str(),
+            "releve_extrait_non_revu" | "releve_extrait_modifie"
+        ),
+        "{}",
+        r.texte()
+    );
+}
