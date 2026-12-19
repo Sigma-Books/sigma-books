@@ -891,14 +891,25 @@ async fn un_update_direct_ne_fige_ni_ne_recule_la_version() {
         None,
     )
     .await;
-    assert_eq!(version_de(b, extrait).await, 1);
+    // Relu par un humain (sans quoi l'import est refusé avant toute comparaison de version) :
+    // `relue` est la version que l'importeur a lue.
+    let r = corriger(b, b.c.collaborateur, extrait, "{}").await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let relue = i32::try_from(version_de(b, extrait).await).unwrap();
+    assert_eq!(relue, 2);
     // (requête, version attendue ensuite) : chaque `UPDATE` vaut une modification, de +1 exactement.
     for (requete, attendu) in [
-        ("UPDATE releve_extrait SET version = 1", 2),
-        ("UPDATE releve_extrait SET version = 99", 3),
-        ("UPDATE releve_extrait SET version = version", 4),
-        ("UPDATE releve_extrait SET devise = 'ZZZ', version = 1", 5),
-        ("UPDATE releve_extrait SET solde_final = 5, version = 0", 6),
+        ("UPDATE releve_extrait SET version = 2", relue + 1),
+        ("UPDATE releve_extrait SET version = 99", relue + 2),
+        ("UPDATE releve_extrait SET version = version", relue + 3),
+        (
+            "UPDATE releve_extrait SET devise = 'ZZZ', version = 1",
+            relue + 4,
+        ),
+        (
+            "UPDATE releve_extrait SET solde_final = 5, version = 0",
+            relue + 5,
+        ),
     ] {
         let mut tx = tx_du_dossier(&b.env.application, b).await;
         sqlx::query(requete).execute(tx.connexion()).await.unwrap();
@@ -912,34 +923,35 @@ async fn un_update_direct_ne_fige_ni_ne_recule_la_version() {
         .execute(tx.connexion())
         .await
         .unwrap();
-    assert_eq!(version_en_tx(&mut tx, extrait).await, 7);
+    assert_eq!(version_en_tx(&mut tx, extrait).await, relue + 6);
     sqlx::query("UPDATE releve_extrait_ligne SET montant = 1 WHERE rang = 1")
         .execute(tx.connexion())
         .await
         .unwrap();
     assert_eq!(
         version_en_tx(&mut tx, extrait).await,
-        7,
+        relue + 6,
         "une fois par transaction"
     );
     tx.confirmer().await.unwrap();
-    // Un import qui citait une version antérieure à ces modifications directes est refusé.
+    // Un import qui citait la version relue, antérieure à ces modifications directes, est refusé
+    // pour ce motif exactement (le relevé est revu : ni `non_revu`, ni un autre refus).
     let compte = caisse(b).await;
+    let confirme = r#","sans_controle_solde":true"#;
     let r = importer_v(
         b,
         b.c.collaborateur,
         compte,
         extrait,
-        1,
-        r#","sans_controle_solde":true"#,
+        relue.into(),
+        confirme,
     )
     .await;
-    assert!(
-        matches!(
-            code(&r).as_str(),
-            "releve_extrait_non_revu" | "releve_extrait_modifie"
-        ),
-        "{}",
-        r.texte()
-    );
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    assert_eq!(code(&r), "releve_extrait_modifie");
+    // Avec la version courante, ce refus-là n'a plus lieu.
+    let courante = version_de(b, extrait).await;
+    assert_eq!(courante, i64::from(relue) + 6);
+    let r = importer_v(b, b.c.collaborateur, compte, extrait, courante, confirme).await;
+    assert_ne!(code(&r), "releve_extrait_modifie", "{}", r.texte());
 }
