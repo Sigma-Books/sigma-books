@@ -2802,7 +2802,11 @@ async fn un_numero_d_un_autre_dossier_ou_d_un_autre_tiers_ne_lie_jamais_et_ne_re
         .await
         .unwrap();
         let _ = tx.annuler().await;
-        assert_eq!(v.len(), attendu, "dossier {}", dossier.uuid());
+        assert_eq!(
+            v.len(),
+            attendu,
+            "recherche des factures d'un tiers d'un autre dossier"
+        );
     }
 }
 
