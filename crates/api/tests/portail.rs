@@ -531,7 +531,7 @@ async fn la_taille_et_le_debit_des_depots_sont_bornes() {
     assert!(r.entetes.get("retry-after").is_some());
     // Un autre client du même dossier dépose encore, jusqu'au plafond du dossier (3 par jour).
     let r = b
-        .deposer(&s2, &b.a, b.a.dossier, &cle(), "%PDF-1.7\n% c2\n")
+        .deposer_patient(&s2, &b.a, b.a.dossier, &cle(), "%PDF-1.7\n% c2\n")
         .await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
     let r = b
@@ -1391,7 +1391,7 @@ async fn un_seul_client_n_epuise_pas_le_plafond_du_dossier() {
     assert_eq!(r.statut, StatusCode::TOO_MANY_REQUESTS, "{}", r.texte());
     // Le second client dépose encore : le plafond du dossier n'est pas consommé par le premier.
     let r = b
-        .deposer(&s2, &b.a, b.a.dossier, &cle(), "%PDF-1.7\n% deux\n")
+        .deposer_patient(&s2, &b.a, b.a.dossier, &cle(), "%PDF-1.7\n% deux\n")
         .await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
 }

@@ -57,10 +57,8 @@ pub struct NouveauReleveExtrait {
     pub solde_final: Option<Decimal>,
     /// Devise lue.
     pub devise: Option<String>,
-    /// `reussi`, `echec` ou `non_applicable` (recalculé par le code, jamais repris du modèle).
+    /// `reussi` ou `non_applicable` (recalculé par le code, jamais repris du modèle).
     pub controle_solde: &'static str,
-    /// Écart du contrôle en échec : solde final lu moins (solde initial lu + mouvements lus).
-    pub ecart_solde: Option<Decimal>,
     /// Lignes.
     pub lignes: Vec<NouvelleLigneReleve>,
     /// Instant.
@@ -97,9 +95,9 @@ pub async fn inserer_releve_extrait(
         "INSERT INTO releve_extrait (cabinet_id, dossier_id, piece_id, tentative, type_document, \
                                      etablissement, numero_compte, periode_debut, periode_fin, \
                                      solde_initial, solde_final, devise, controle_solde, \
-                                     ecart_solde, nombre_lignes, cree_le) \
+                                     nombre_lignes, cree_le) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::numeric, $11::text::numeric, \
-                 $12, $13, $14::text::numeric, $15, $16)",
+                 $12, $13, $14, $15)",
         cabinet,
         dossier,
         r.piece,
@@ -113,7 +111,6 @@ pub async fn inserer_releve_extrait(
         texte(r.solde_final),
         r.devise,
         r.controle_solde,
-        texte(r.ecart_solde),
         nombre,
         r.instant,
     )

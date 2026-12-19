@@ -12,14 +12,13 @@
 -- rejouée n'ajoute pas un second relevé. Elle cite l'extraction validée dont elle est tirée.
 --
 -- Soldes en `NUMERIC` (jamais un flottant, règle absolue 2), signe : un compte peut être débiteur.
--- `controle_solde` : « solde initial + somme des mouvements = solde final » (spec §8.4) est
--- **recalculé par le code** à partir de la sortie validée : `reussi`, `echec` (avec `ecart_solde`,
--- solde final lu moins solde initial lu moins somme des mouvements lus, décimal exact) ou
--- `non_applicable` (un solde ou un montant manque : aucun contrôle, ADR 0034 point 7). Un échec
--- **n'empêche ni la création ni la revue** : Tryton ne lève l'erreur qu'à la validation
--- (`account_statement/statement.py:405-420`, `:462`) et Odoo ne fait que calculer un indicateur
--- (`account_bank_statement.py:190-194`) ; il **bloque l'import** (PR 12a-2) tant que le solde ne
--- concorde pas, et la revue le montre.
+-- `controle_solde` : « solde initial + somme des mouvements = solde final » (spec §8.4 : « Bloquant » ;
+-- `docs/lots/L4.md:57`, `:229` : Odoo ne fait que signaler, Tryton bloque seulement si
+-- `journal.validation == 'balance'` (`account_statement/statement.py:64`, `:209`, `:462`) ; les moteurs
+-- divergent, la spec tranche) est **recalculé par le code** à partir de la
+-- sortie validée. `reussi` ou `non_applicable` (un solde ou un montant manque : aucun contrôle,
+-- comme l'ADR 0034 point 7) ; un échec n'arrive jamais ici, la pièce reste alors en traitement
+-- manuel (`controle_bloquant`).
 --
 -- Période : informative, jamais contrôlée ici (une période lue à l'envers se montre à la revue).
 --
@@ -40,17 +39,16 @@ CREATE TABLE releve_extrait (
     solde_initial numeric,
     solde_final numeric,
     devise text CHECK (devise ~ '^[A-Z]{3}$'),
-    controle_solde text NOT NULL CHECK (controle_solde IN ('reussi', 'echec', 'non_applicable')),
-    -- Écart du contrôle en échec (jamais nul alors), absent sinon.
-    ecart_solde numeric,
+    controle_solde text NOT NULL
+        CONSTRAINT releve_extrait_controle_solde CHECK (controle_solde IN ('reussi', 'non_applicable')),
     nombre_lignes integer NOT NULL CHECK (nombre_lignes BETWEEN 1 AND 100000),
     cree_le timestamptz NOT NULL,
     PRIMARY KEY (cabinet_id, dossier_id, piece_id, tentative),
     FOREIGN KEY (cabinet_id, dossier_id, piece_id, tentative, etape)
         REFERENCES extraction (cabinet_id, dossier_id, piece_id, tentative, etape),
-    -- Un contrôle exécuté suppose les deux soldes lus ; l'écart n'existe qu'en échec.
-    CHECK (controle_solde = 'non_applicable' OR (solde_initial IS NOT NULL AND solde_final IS NOT NULL)),
-    CHECK ((controle_solde = 'echec') = (ecart_solde IS NOT NULL AND ecart_solde <> 0))
+    -- Un contrôle réussi suppose les deux soldes lus.
+    CONSTRAINT releve_extrait_soldes_lus
+        CHECK (controle_solde <> 'reussi' OR (solde_initial IS NOT NULL AND solde_final IS NOT NULL))
 );
 
 ALTER TABLE releve_extrait ENABLE ROW LEVEL SECURITY;

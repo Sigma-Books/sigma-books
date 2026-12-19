@@ -7,11 +7,13 @@
 //!   (ADR 0034 point 5) ; le modèle ne fournit qu'un montant positif et un sens ;
 //! - le **contrôle du solde** (solde initial + mouvements = solde final), recalculé en `Decimal`
 //!   par `compta_core::controles_piece::controler_releve` ; il n'est jamais repris d'une valeur
-//!   déclarée. Un échec **n'empêche ni la création ni la revue** (Tryton `statement.py:405-420`,
-//!   Odoo `account_bank_statement.py:190-194` : erreur à la validation, simple indicateur) : le
-//!   relevé est proposé avec `controle_solde = echec` et l'**écart** exact ; c'est l'**import**
-//!   (PR 12a-2) qui est refusé tant que le solde ne concorde pas. Il est `non_applicable` quand un
-//!   solde ou un montant manque (ADR 0034 point 7 : aucun contrôle sans soldes connus) ;
+//!   déclarée. Il est **bloquant** (spec §8.4 ; `docs/lots/L4.md:57`, `:229` : Odoo ne fait que
+//!   signaler, Tryton ne bloque que si `journal.validation == 'balance'`,
+//!   `account_statement/statement.py:64`, `:209`, `:462` ; les moteurs divergent, la spec tranche) :
+//!   un échec range la pièce en `manuelle` (`controle_bloquant`) **avant** d'arriver ici, et aucun
+//!   relevé n'est proposé à la revue ; `releve:echec` reste consigné dans `extraction.controles`.
+//!   Il est `non_applicable` quand un solde ou un montant manque (ADR 0034 point 7 : aucun contrôle
+//!   sans soldes connus) ;
 //! - un champ absent ou illisible n'est **pas inventé** : la ligne garde le champ vide et porte
 //!   l'alerte (`date_manquante`, `montant_manquant`) ; la revue (PR 12a-2) le complète et aucune
 //!   ligne incomplète ne s'importe.
@@ -35,6 +37,9 @@ pub enum RefusReleve {
     SansMouvement,
     /// Le type du document n'est pas un relevé (`schema`) : ne devrait pas arriver.
     TypeInattendu,
+    /// Le solde ne concorde pas (`controle_bloquant`) : l'appelant l'a déjà rangé en traitement
+    /// manuel ; garde de défense en profondeur.
+    SoldeIncoherent,
 }
 
 impl RefusReleve {
@@ -44,6 +49,7 @@ impl RefusReleve {
         match self {
             Self::SansMouvement => "donnees_incompletes",
             Self::TypeInattendu => "schema",
+            Self::SoldeIncoherent => "controle_bloquant",
         }
     }
 }
@@ -74,11 +80,11 @@ fn ligne(m: &Mouvement) -> NouvelleLigneReleve {
 
 /// Contrôle du solde d'un relevé, **recalculé par le code** (jamais repris d'une valeur déclarée) :
 /// solde initial + somme des mouvements signés = solde final, en `Decimal`, par
-/// `compta_core::controles_piece::controler_releve`. Rend le code stocké (`reussi`, `echec`,
+/// `compta_core::controles_piece::controler_releve`. Rend le code (`reussi`, `echec`,
 /// `non_applicable`) et l'écart (solde final lu moins solde initial lu moins mouvements lus) en cas
-/// d'échec. `non_applicable` si un solde ou un montant manque (ADR 0034 point 7), ou si l'écart ne
-/// se calcule pas (dépassement de capacité : aucun écart faux n'est inscrit). Sert la lecture
-/// (étape `proposition`) comme la revue (corrections).
+/// d'échec. `non_applicable` si un solde ou un montant manque (ADR 0034 point 7). Un dépassement
+/// de capacité est un **échec** sans écart (aucun écart faux n'est inscrit). Sert la lecture
+/// (étape `proposition`) comme la revue (corrections, PR 12a-2).
 #[must_use]
 pub fn controler_solde(
     initial: Option<Decimal>,
@@ -100,7 +106,7 @@ pub fn controler_solde(
                 .try_fold(initial, |somme, m| somme.checked_add(*m));
             match attendu.and_then(|a| final_.checked_sub(a)) {
                 Some(ecart) if !ecart.is_zero() => ("echec", Some(ecart)),
-                _ => ("non_applicable", None),
+                _ => ("echec", None),
             }
         }
     }
@@ -109,7 +115,7 @@ pub fn controler_solde(
 /// Relevé à proposer à la revue, tiré de l'extraction **revalidée**.
 ///
 /// # Errors
-/// [`RefusReleve`] : pas de mouvement ou type inattendu.
+/// [`RefusReleve`] : pas de mouvement, type inattendu ou solde qui ne concorde pas.
 pub fn construire(
     r: &Releve,
     piece: Uuid,
@@ -128,7 +134,10 @@ pub fn construire(
     let initial = r.solde_initial.valeur().map(AvecDecimal::decimal);
     let final_ = r.solde_final.valeur().map(AvecDecimal::decimal);
     let montants: Vec<Option<Decimal>> = lignes.iter().map(|l| l.montant).collect();
-    let (controle_solde, ecart_solde) = controler_solde(initial, final_, &montants);
+    let (controle_solde, _) = controler_solde(initial, final_, &montants);
+    if controle_solde == "echec" {
+        return Err(RefusReleve::SoldeIncoherent);
+    }
     Ok(NouveauReleveExtrait {
         piece,
         tentative,
@@ -141,7 +150,6 @@ pub fn construire(
         solde_final: final_,
         devise: r.devise.valeur().map(|d| d.as_str().to_owned()),
         controle_solde,
-        ecart_solde,
         lignes,
         instant,
     })
@@ -202,17 +210,23 @@ mod tests {
     }
 
     #[test]
-    fn un_solde_incoherent_passe_en_revue_avec_son_ecart_exact() {
+    fn un_solde_incoherent_est_bloquant_et_son_ecart_est_exact() {
         // 1000 + 100 - 29.50 = 1070.50 attendu ; le relevé annonce 1070.25 : écart -0.25.
         let r = releve(
             r#""solde_initial":"1000","solde_final":"1070.25","mouvements":[
             {"date":"2026-12-01","montant":"100","sens":"credit"},
             {"date":"2026-12-02","montant":"29.50","sens":"debit"}]"#,
         );
-        let x = construire(&r, Uuid::nil(), 1, instant()).unwrap();
-        assert_eq!(x.controle_solde, "echec");
-        assert_eq!(x.ecart_solde, Some(dec("-0.25")));
-        assert_eq!(x.lignes.len(), 2);
+        // Bloquant (spec §8.4) : aucun relevé n'est proposé à la revue.
+        let e = construire(&r, Uuid::nil(), 1, instant()).unwrap_err();
+        assert_eq!(e, RefusReleve::SoldeIncoherent);
+        assert_eq!(e.code(), "controle_bloquant");
+        let (c, ecart) = controler_solde(
+            Some(dec("1000")),
+            Some(dec("1070.25")),
+            &[Some(dec("100")), Some(dec("-29.50"))],
+        );
+        assert_eq!((c, ecart), ("echec", Some(dec("-0.25"))));
         // Corrigé à 1070.50 : le contrôle réussit, sans écart.
         let (c, e) = controler_solde(
             Some(dec("1000")),
@@ -229,10 +243,10 @@ mod tests {
             controler_solde(Some(dec("1")), Some(dec("2")), &[None]),
             ("non_applicable", None)
         );
-        // Dépassement de capacité : aucun écart faux, jamais de panique.
+        // Dépassement de capacité : un échec sans écart (aucun écart faux), jamais de panique.
         assert_eq!(
             controler_solde(Some(Decimal::MAX), Some(dec("1")), &[Some(Decimal::MAX)]),
-            ("non_applicable", None)
+            ("echec", None)
         );
     }
 
