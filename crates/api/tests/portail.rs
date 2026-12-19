@@ -163,6 +163,35 @@ impl Banc {
         self.appel("POST", &chemin, s, contenu).await
     }
 
+    /// Comme [`Self::deposer`], mais patient : un dépôt du même dossier dont la transaction vient
+    /// d'être annulée (refus 409) peut tenir son verrou consultatif un court instant après sa
+    /// réponse ; le dépôt suivant reçoit alors 429 avec `Retry-After: 1`, que le client rejoue
+    /// (conception du portail : « l'appareil attend »). Seul ce 429-là est rejoué : un plafond de
+    /// débit (délai conseillé d'une heure) reste un refus.
+    async fn deposer_patient(
+        &self,
+        s: &Session,
+        c: &CabinetTest,
+        dossier: IdDossier,
+        parametres: &str,
+        contenu: &str,
+    ) -> Reponse {
+        let mut reponse = self.deposer(s, c, dossier, parametres, contenu).await;
+        for _ in 0..50 {
+            let verrou = reponse.statut == StatusCode::TOO_MANY_REQUESTS
+                && reponse
+                    .entetes
+                    .get("retry-after")
+                    .is_some_and(|v| v.as_bytes() == b"1");
+            if !verrou {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            reponse = self.deposer(s, c, dossier, parametres, contenu).await;
+        }
+        reponse
+    }
+
     async fn lister(&self, s: &Session, c: &CabinetTest, dossier: IdDossier) -> Reponse {
         let chemin = format!(
             "/api/cabinets/{}/dossiers/{dossier}/portail/pieces",
@@ -318,7 +347,7 @@ async fn un_depot_rejoue_rend_la_meme_piece_et_ecrit_une_fois() {
     let s = b.session(client).await;
     let k = cle();
     let r = b
-        .deposer(&s, &b.a, b.a.dossier, &format!("{k}&nom=releve.pdf"), PDF)
+        .deposer_patient(&s, &b.a, b.a.dossier, &format!("{k}&nom=releve.pdf"), PDF)
         .await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
     let piece = id_de(&r);
@@ -327,7 +356,7 @@ async fn un_depot_rejoue_rend_la_meme_piece_et_ecrit_une_fois() {
     // Rejeu (coupure réseau, reprise de la file hors ligne, **autre session**) : même pièce, 200.
     let autre_session = b.session(client).await;
     let rejeu = b
-        .deposer(
+        .deposer_patient(
             &autre_session,
             &b.a,
             b.a.dossier,
@@ -380,7 +409,7 @@ async fn un_depot_rejoue_rend_la_meme_piece_et_ecrit_une_fois() {
     assert_eq!(deposant, client.uuid());
     // Un autre contenu sous la même clé : refusé, rien n'est écrit.
     let autre = b
-        .deposer(&s, &b.a, b.a.dossier, &k, "%PDF-1.7\n% autre contenu\n")
+        .deposer_patient(&s, &b.a, b.a.dossier, &k, "%PDF-1.7\n% autre contenu\n")
         .await;
     assert_eq!(autre.statut, StatusCode::CONFLICT);
     assert_eq!(autre.json()["erreur"], "cle_depot_autre_contenu");
@@ -393,15 +422,15 @@ async fn un_depot_rejoue_rend_la_meme_piece_et_ecrit_une_fois() {
     .execute(&b.env.admin)
     .await
     .unwrap();
-    let expiree = b.deposer(&s, &b.a, b.a.dossier, &k, PDF).await;
+    let expiree = b.deposer_patient(&s, &b.a, b.a.dossier, &k, PDF).await;
     assert_eq!(expiree.statut, StatusCode::CONFLICT);
     assert_eq!(expiree.json()["erreur"], "cle_depot_expiree");
     // Même contenu, autre clé : doublon signalé, confirmable.
-    let doublon = b.deposer(&s, &b.a, b.a.dossier, &cle(), PDF).await;
+    let doublon = b.deposer_patient(&s, &b.a, b.a.dossier, &cle(), PDF).await;
     assert_eq!(doublon.statut, StatusCode::CONFLICT);
     assert_eq!(doublon.json()["erreur"], "doublon_portail");
     let confirme = b
-        .deposer(
+        .deposer_patient(
             &s,
             &b.a,
             b.a.dossier,
