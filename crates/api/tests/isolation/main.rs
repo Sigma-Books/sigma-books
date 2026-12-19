@@ -173,6 +173,10 @@ async fn monde(admin: &PgPool) -> Monde {
             .await;
             inscrire_sous_ressource(dossier, "import", import);
             inscrire_sous_ressource(dossier, "regle", regle);
+            // Un relevé PDF lu et relu (L4, PR 12a-2), sous-ressource `{extrait}`.
+            let extrait =
+                commun::releves::doter_extrait(admin, c.cabinet, dossier, c.administrateur).await;
+            inscrire_sous_ressource(dossier, "extrait", extrait);
             // Une condition de règlement (L3, PR 8), sous-ressource `{condition}`.
             let condition = commun::echeancier::doter(admin, c.cabinet, dossier).await;
             inscrire_sous_ressource(dossier, "condition", condition);

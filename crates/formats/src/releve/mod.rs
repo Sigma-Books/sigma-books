@@ -231,6 +231,33 @@ impl Releve {
         self.lignes.iter().map(|l| &l.mouvement)
     }
 
+    /// Relevé de lignes **déjà lues** : un relevé PDF ou image relu par un humain (L4, PR 12a), non
+    /// un fichier analysé. Mêmes types, mêmes empreintes de ligne et mêmes alertes de texte
+    /// (`libelle_formule`, `caractere_bidirectionnel`) qu'un fichier analysé, pour que l'import passe
+    /// par **la même voie** (doublons, rang, soldes). `empreinte` est celle du fichier d'origine
+    /// (couche 1 des doublons) ; chaque ligne est (rang à partir de 1, texte brut, mouvement), le
+    /// texte brut étant la forme canonique que l'appelant conserve avec la ligne.
+    #[must_use]
+    pub fn depuis_lignes(empreinte: Empreinte, lignes: Vec<(usize, String, Mouvement)>) -> Self {
+        let mut alertes = Vec::new();
+        let lignes = lignes
+            .into_iter()
+            .map(|(ligne, brut, mouvement)| {
+                alertes_texte(ligne, &mouvement, &mut alertes);
+                LigneReleve {
+                    ligne,
+                    brut,
+                    mouvement,
+                }
+            })
+            .collect();
+        Self {
+            empreinte,
+            lignes,
+            alertes,
+        }
+    }
+
     /// Empreintes de ligne et rangs d'occurrence pour le compte de trésorerie `compte`.
     #[must_use]
     pub fn empreintes_rangees(&self, compte: &str) -> Vec<EmpreinteRangee> {
@@ -403,6 +430,21 @@ fn formule(texte: &str) -> bool {
 
 fn bidirectionnel(c: char) -> bool {
     matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Alertes d'un texte libre lu sur un document (libellé, établissement…) : le même contrôle que
+/// pour un champ de fichier, pour qu'un texte de relevé PDF ou image ne soit jamais rendu sans
+/// l'alerte qui lui revient (formule de tableur, caractère bidirectionnel).
+#[must_use]
+pub fn alertes_du_texte(texte: &str) -> Vec<NatureAlerte> {
+    let mut natures = Vec::new();
+    if formule(texte) {
+        natures.push(NatureAlerte::LibelleFormule);
+    }
+    if texte.contains(bidirectionnel) {
+        natures.push(NatureAlerte::CaractereBidirectionnel);
+    }
+    natures
 }
 
 /// Alertes des champs texte d'un mouvement, dans l'ordre des champs.

@@ -95,10 +95,10 @@ use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
 use crate::base::brouillard::{PieceALier, verrouiller_piece};
 use crate::base::releves::import::{
-    self as base, ImportLu, LigneLue, NouvelImport, NouvellesLignes,
+    self as base, ImportLu, LigneLue, NouvelImport, NouvellesLignes, SourceImport,
 };
 use crate::base::releves::lire_profil;
-use crate::base::tresorerie;
+use crate::base::tresorerie::{self, CompteTresorerieLu};
 use crate::pieces::base::lire_piece;
 use crate::pieces::interne;
 use crate::serveur::audit::Trace;
@@ -365,9 +365,15 @@ pub(super) fn partager(
 pub(super) struct VueImport {
     id: String,
     compte_tresorerie: String,
-    depot: String,
-    profil: String,
-    profil_version: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    depot: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profil: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profil_version: Option<i32>,
+    /// Pièce du relevé PDF ou image relu par un humain (L4 PR 12a), à la place du dépôt et du profil.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extrait: Option<String>,
     empreinte: String,
     rang: i64,
     solde_debut: Option<String>,
@@ -392,9 +398,10 @@ pub(super) fn vue_import(i: &ImportLu) -> Result<VueImport, ErreurApi> {
     Ok(VueImport {
         id: i.id.to_string(),
         compte_tresorerie: i.compte_tresorerie_id.to_string(),
-        depot: i.depot_id.to_string(),
-        profil: i.profil_id.to_string(),
+        depot: i.depot_id.map(|d| d.to_string()),
+        profil: i.profil_id.map(|p| p.to_string()),
         profil_version: i.profil_version,
+        extrait: i.extrait_piece_id.map(|p| p.to_string()),
         empreinte: empreinte_lue(&i.empreinte_fichier)?.to_string(),
         rang: i.rang,
         solde_debut: i.solde_debut.as_deref().map(texte_decimal),
@@ -747,12 +754,64 @@ pub(super) async fn importer(
         Err(alerte) => return Ok(alerte),
     };
 
-    // Analyse, empreintes et soldes : calcul borné, hors de la boucle asynchrone.
+    // Analyse du fichier : calcul borné, hors de la boucle asynchrone.
     let limites = requete.releves.limites;
+    let releve = tokio::task::spawn_blocking(move || {
+        formats::releve::analyser(&octets, &profil, &limites).map_err(|e| refus_fichier(&e))
+    })
+    .await
+    .map_err(|_| ErreurApi::Interne(CategorieErreur::Panique))??;
+    inscrire(
+        tx,
+        dossier,
+        requete,
+        Entree {
+            compte,
+            source: SourceImport::Depot {
+                depot: depot.id,
+                profil: profil_lu.id,
+                version: profil_lu.version,
+            },
+            releve,
+            declares,
+            confirmer: corps.confirmer,
+        },
+    )
+    .await
+}
+
+/// Ce que le cœur commun de l'import reçoit : le compte, la source, le relevé **déjà lu** (fichier
+/// analysé, ou lignes d'un relevé PDF ou image relues par un humain), les soldes déclarés et les
+/// lignes que l'utilisateur confirme distinctes.
+pub(super) struct Entree {
+    pub(super) compte: CompteTresorerieLu,
+    pub(super) source: SourceImport,
+    pub(super) releve: Releve,
+    pub(super) declares: Option<(Decimal, Decimal)>,
+    pub(super) confirmer: Vec<u32>,
+}
+
+/// Cœur de l'import de L3, **commun** au CSV et au relevé PDF ou image relu (L4, PR 12a-2) : soldes,
+/// doublons (empreinte du fichier, empreinte de ligne et rang), confirmations, rupture, inscription
+/// de `releve_import` et `ligne_releve`, audit. Seul chemin vers `ligne_releve` (règle absolue 6).
+/// L'appelant a déjà verrouillé le compte de trésorerie (rang 3) et la pièce (rang 4).
+#[allow(clippy::too_many_lines)]
+pub(super) async fn inscrire(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+    entree: Entree,
+) -> Result<Resultat, ErreurApi> {
+    let Entree {
+        compte,
+        source,
+        releve,
+        declares,
+        confirmer,
+    } = entree;
+    // Soldes et empreintes de ligne : calcul borné, hors de la boucle asynchrone.
     let cle_compte = compte.id.to_string();
     let analyse = tokio::task::spawn_blocking(move || {
-        let releve =
-            formats::releve::analyser(&octets, &profil, &limites).map_err(|e| refus_fichier(&e))?;
         let mouvements: Vec<&Mouvement> = releve.mouvements().collect();
         let soldes = controler_soldes(&mouvements, declares).map_err(|i| {
             refus(
@@ -782,7 +841,7 @@ pub(super) async fn importer(
 
     // Confirmations : lignes physiques du fichier, chacune une fois.
     let mut a_confirmer = BTreeSet::new();
-    for physique in &corps.confirmer {
+    for physique in &confirmer {
         let i = lignes
             .iter()
             .position(|l| u32::try_from(l.ligne()).ok() == Some(*physique))
@@ -858,9 +917,7 @@ pub(super) async fn importer(
         &NouvelImport {
             id,
             compte_tresorerie_id: compte.id,
-            depot_id: depot.id,
-            profil_id: profil_lu.id,
-            profil_version: profil_lu.version,
+            source,
             empreinte_fichier: releve.empreinte().octets(),
             rang,
             soldes: soldes.map(|s| (s.debut.to_string(), s.fin.to_string(), s.source)),
@@ -967,9 +1024,21 @@ pub(super) async fn importer(
     let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "releve_import", id);
     let mut champ = |nom: &'static str, v: String| trace.champs.push((nom, None, Some(v)));
     champ("compte_tresorerie", compte.id.to_string());
-    champ("depot", depot.id.to_string());
-    champ("profil", profil_lu.id.to_string());
-    champ("profil_version", profil_lu.version.to_string());
+    match source {
+        SourceImport::Depot {
+            depot,
+            profil,
+            version,
+        } => {
+            champ("depot", depot.to_string());
+            champ("profil", profil.to_string());
+            champ("profil_version", version.to_string());
+        }
+        SourceImport::Extrait { piece, tentative } => {
+            champ("extrait", piece.to_string());
+            champ("extrait_tentative", tentative.to_string());
+        }
+    }
     champ("empreinte", releve.empreinte().to_string());
     champ("lignes_lues", lignes.len().to_string());
     champ("lignes_importees", nouvelles.to_string());

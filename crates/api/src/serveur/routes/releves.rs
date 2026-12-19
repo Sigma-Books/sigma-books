@@ -83,6 +83,7 @@ use crate::serveur::audit::Trace;
 use crate::serveur::erreur::{CategorieErreur, ErreurApi, MotifConflit, MotifReleve};
 use crate::serveur::pipeline::{DossierAutorise, Garde, id_chemin};
 
+mod extraits;
 mod import;
 pub(crate) mod propositions;
 pub(crate) mod regles;
@@ -116,6 +117,14 @@ pub enum Cas {
     LignesImport,
     /// Propositions de brouillon tirées des lignes d'un import.
     Proposer,
+    /// Relevés PDF ou image lus par l'IA (L4, PR 12a-2).
+    ListerExtraits,
+    /// Un relevé lu, avec une page de ses lignes.
+    LireExtrait,
+    /// Revue : correction des valeurs lues.
+    CorrigerExtrait,
+    /// Import des lignes revues, par la voie de L3.
+    ImporterExtrait,
     /// Règles de suggestion du dossier (dernière version de chacune).
     ListerRegles,
     /// Créer une règle de suggestion (version 1).
@@ -199,6 +208,31 @@ pub const ROUTES: &[Route] = &[
     ),
     // PR 12b : règles et compte d'attente (avant les propositions), import, lignes,
     // propositions.
+    // L4, PR 12a-2 : revue et import des relevés PDF ou image.
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/extraits",
+        Action::ConsulterTresorerie,
+        Cas::ListerExtraits,
+    ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/extraits/{extrait}",
+        Action::ConsulterTresorerie,
+        Cas::LireExtrait,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/extraits/{extrait}/corrections",
+        Action::ImporterReleve,
+        Cas::CorrigerExtrait,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/comptes/{compte_tresorerie}/extraits/{extrait}/import",
+        Action::ImporterReleve,
+        Cas::ImporterExtrait,
+    ),
     route(
         Methode::Get,
         "/api/cabinets/{cabinet}/dossiers/{dossier}/releves/regles",
@@ -366,6 +400,16 @@ pub(crate) async fn executer(
         Cas::Analyser => {
             exiger_role(tx, &saisie).await?;
             analyser(tx, &dossier, requete).await
+        }
+        Cas::ListerExtraits => extraits::lister(tx, requete).await,
+        Cas::LireExtrait => extraits::lire(tx, requete).await,
+        Cas::CorrigerExtrait => {
+            exiger_role(tx, &saisie).await?;
+            extraits::corriger(tx, &dossier, requete).await
+        }
+        Cas::ImporterExtrait => {
+            exiger_role(tx, &saisie).await?;
+            extraits::importer(tx, &dossier, requete).await
         }
         Cas::ListerImports => import::lister(tx, requete).await,
         Cas::LireImport => import::lire(tx, requete).await,

@@ -285,6 +285,12 @@ pub enum MotifConflit {
     /// importées) : rien n'est ajouté (ADR 0034 point 7 ; OCA, `account_statement_import.py:36-
     /// 40`).
     ReleveDejaImporte,
+    /// Relevé PDF ou image déjà importé : il ne se corrige plus, ses lignes sont dans l'import (L4,
+    /// PR 12a-2).
+    ReleveExtraitFige,
+    /// Import d'un relevé PDF ou image qu'aucun humain n'a relu : la revue est obligatoire (règle
+    /// absolue 6 ; L4, PR 12a-2).
+    ReleveExtraitNonRevu,
     /// Nombre maximal de règles de suggestion du dossier atteint (PR 12b).
     RegleReleveMax,
     /// Nombre maximal de versions d'une règle de suggestion atteint (PR 12b).
@@ -336,7 +342,7 @@ pub enum MotifConflit {
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 84] = [
+    pub const TOUS: [Self; 86] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -401,6 +407,8 @@ impl MotifConflit {
         Self::TiersEcheanceOuverte,
         Self::TiersBrouillonEnCours,
         Self::ReleveDejaImporte,
+        Self::ReleveExtraitFige,
+        Self::ReleveExtraitNonRevu,
         Self::RegleReleveMax,
         Self::RegleReleveVersionsMax,
         Self::CompteAttenteNonDesigne,
@@ -491,6 +499,8 @@ impl MotifConflit {
             Self::TiersEcheanceOuverte => "tiers_echeance_ouverte",
             Self::TiersBrouillonEnCours => "tiers_brouillon_en_cours",
             Self::ReleveDejaImporte => "releve_deja_importe",
+            Self::ReleveExtraitFige => "releve_extrait_fige",
+            Self::ReleveExtraitNonRevu => "releve_extrait_non_revu",
             Self::RegleReleveMax => "releve_regles_max",
             Self::RegleReleveVersionsMax => "releve_regle_versions_max",
             Self::CompteAttenteNonDesigne => "releve_compte_attente_non_designe",
@@ -590,11 +600,20 @@ pub enum MotifReleve {
     /// Compte désigné pour un prélèvement, ou compte des frais, collectif ou admis en journal de
     /// trésorerie (ses lignes n'ont pas de tiers).
     ComptePrelevementInvalide,
+    /// Relevé PDF ou image : une ligne n'a ni date ni montant (la revue doit les saisir avant
+    /// l'import ; L4, PR 12a-2).
+    ExtraitIncomplet,
+    /// Correction d'un relevé PDF ou image invalide : ligne inconnue ou citée deux fois, date,
+    /// montant, solde ou devise mal formés, valeur hors des bornes (L4, PR 12a-2).
+    ExtraitCorrectionInvalide,
+    /// Relevé PDF ou image dans une autre devise que le compte de trésorerie : aucune conversion
+    /// à l'import (L4, PR 12a-2).
+    ExtraitDeviseDifferente,
 }
 
 impl MotifReleve {
     /// Tous les motifs.
-    pub const TOUS: [Self; 33] = [
+    pub const TOUS: [Self; 36] = [
         Self::FichierTropGrand,
         Self::OctetNul,
         Self::EncodageInvalide,
@@ -628,6 +647,9 @@ impl MotifReleve {
         Self::ReglePrelevementInvalide,
         Self::OperationPrelevementInvalide,
         Self::ComptePrelevementInvalide,
+        Self::ExtraitIncomplet,
+        Self::ExtraitCorrectionInvalide,
+        Self::ExtraitDeviseDifferente,
     ];
 
     /// Code du corps de la réponse.
@@ -667,6 +689,9 @@ impl MotifReleve {
             Self::ReglePrelevementInvalide => "prelevement_regle_invalide",
             Self::OperationPrelevementInvalide => "prelevement_operation_invalide",
             Self::ComptePrelevementInvalide => "prelevement_compte_invalide",
+            Self::ExtraitIncomplet => "releve_extrait_incomplet",
+            Self::ExtraitCorrectionInvalide => "releve_extrait_correction_invalide",
+            Self::ExtraitDeviseDifferente => "releve_extrait_devise_differente",
         }
     }
 }

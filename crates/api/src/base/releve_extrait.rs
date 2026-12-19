@@ -149,3 +149,333 @@ pub async fn inserer_releve_extrait(
     .await?;
     Ok(())
 }
+
+// --- Revue humaine (L4, PR 12a-2) ---------------------------------------------------------------
+
+/// En-tête d'un relevé extrait, relu (la dernière tentative d'une pièce). Les montants passent en
+/// texte décimal exact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnteteLu {
+    /// Pièce (PDF ou image).
+    pub piece: Uuid,
+    /// Tentative de traitement.
+    pub tentative: i32,
+    /// `releve_bancaire` ou `releve_mobile_money`.
+    pub type_document: String,
+    /// Établissement lu.
+    pub etablissement: Option<String>,
+    /// Numéro de compte lu.
+    pub numero_compte: Option<String>,
+    /// Début de la période.
+    pub periode_debut: Option<Date>,
+    /// Fin de la période.
+    pub periode_fin: Option<Date>,
+    /// Solde initial.
+    pub solde_initial: Option<String>,
+    /// Solde final.
+    pub solde_final: Option<String>,
+    /// Devise lue.
+    pub devise: Option<String>,
+    /// `reussi`, `echec` ou `non_applicable`.
+    pub controle_solde: String,
+    /// Écart du contrôle en échec.
+    pub ecart_solde: Option<String>,
+    /// Nombre de lignes.
+    pub nombre_lignes: i32,
+    /// Instant de la lecture.
+    pub cree_le: OffsetDateTime,
+    /// Dernier relecteur.
+    pub revu_par: Option<Uuid>,
+    /// Instant de la dernière revue.
+    pub revu_le: Option<OffsetDateTime>,
+    /// Premier import qui a lu ce relevé : il est alors figé.
+    pub import_id: Option<Uuid>,
+}
+
+macro_rules! entetes {
+    ($filtre:tt, $($arg:expr),* $(,)?) => {
+        sqlx::query_as!(
+            EnteteLu,
+            r#"SELECT e.piece_id AS piece, e.tentative, e.type_document, e.etablissement,
+                      e.numero_compte, e.periode_debut, e.periode_fin,
+                      e.solde_initial::text AS solde_initial, e.solde_final::text AS solde_final,
+                      e.devise, e.controle_solde, e.ecart_solde::text AS ecart_solde,
+                      e.nombre_lignes, e.cree_le, e.revu_par, e.revu_le,
+                      (SELECT i.id FROM releve_import i
+                        WHERE i.cabinet_id = e.cabinet_id AND i.dossier_id = e.dossier_id
+                          AND i.extrait_piece_id = e.piece_id AND i.extrait_tentative = e.tentative
+                        ORDER BY i.rang LIMIT 1) AS import_id
+               FROM releve_extrait e
+               WHERE e.cabinet_id = $1 AND e.dossier_id = $2
+                 AND e.tentative = (SELECT max(m.tentative) FROM releve_extrait m
+                                     WHERE m.cabinet_id = e.cabinet_id
+                                       AND m.dossier_id = e.dossier_id
+                                       AND m.piece_id = e.piece_id) "#
+                + $filtre,
+            $($arg),*
+        )
+    };
+}
+
+/// Relevés extraits du dossier (dernière tentative de chaque pièce), les plus récents d'abord,
+/// `limite` au plus, après la pièce `apres` (curseur).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, erreur de PostgreSQL.
+pub async fn lister_extraits(
+    tx: &mut TransactionTenant,
+    apres: Option<Uuid>,
+    limite: i64,
+) -> Result<Vec<EnteteLu>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(entetes!(
+        "AND ($3::uuid IS NULL OR (e.cree_le, e.piece_id) < (
+             SELECT c.cree_le, c.piece_id FROM releve_extrait c
+             WHERE c.cabinet_id = $1 AND c.dossier_id = $2 AND c.piece_id = $3
+               AND c.tentative = e.tentative))
+         ORDER BY e.cree_le DESC, e.piece_id DESC LIMIT $4",
+        cabinet,
+        dossier,
+        apres,
+        limite,
+    )
+    .fetch_all(tx.connexion())
+    .await?)
+}
+
+/// Relevé extrait de la pièce `piece` (dernière tentative), si le dossier en a un.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, erreur de PostgreSQL.
+pub async fn lire_extrait(
+    tx: &mut TransactionTenant,
+    piece: Uuid,
+) -> Result<Option<EnteteLu>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(entetes!("AND e.piece_id = $3", cabinet, dossier, piece)
+        .fetch_optional(tx.connexion())
+        .await?)
+}
+
+/// Comme [`lire_extrait`], en **verrouillant** l'en-tête (`FOR UPDATE`) pour la durée de la
+/// transaction : une correction et un import du même relevé se suivent (choix Sigma ; verrou pris
+/// après celui de la pièce et avant celui du compteur de pointage, dans l'ordre de l'ADR 0032).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, erreur de PostgreSQL.
+pub async fn verrouiller_extrait(
+    tx: &mut TransactionTenant,
+    piece: Uuid,
+) -> Result<Option<EnteteLu>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let Some(tentative) = sqlx::query_scalar!(
+        "SELECT tentative FROM releve_extrait \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 \
+         ORDER BY tentative DESC LIMIT 1 FOR UPDATE",
+        cabinet,
+        dossier,
+        piece,
+    )
+    .fetch_optional(tx.connexion())
+    .await?
+    else {
+        return Ok(None);
+    };
+    Ok(entetes!(
+        "AND e.piece_id = $3 AND e.tentative = $4",
+        cabinet,
+        dossier,
+        piece,
+        tentative
+    )
+    .fetch_optional(tx.connexion())
+    .await?)
+}
+
+/// Ligne d'un relevé extrait, relue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LigneExtraiteLue {
+    /// Rang dans le document (à partir de 1).
+    pub rang: i32,
+    /// Date d'opération.
+    pub date: Option<Date>,
+    /// Date de valeur.
+    pub date_valeur: Option<Date>,
+    /// Libellé.
+    pub libelle: Option<String>,
+    /// Montant signé, texte décimal exact.
+    pub montant: Option<String>,
+    /// Solde après le mouvement.
+    pub solde: Option<String>,
+    /// Alertes (`date_manquante`, `montant_manquant`).
+    pub alertes: Vec<String>,
+}
+
+/// Lignes d'une tentative, dans l'ordre du document, `limite` au plus après le rang `apres`.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, erreur de PostgreSQL.
+pub async fn lignes_extraites(
+    tx: &mut TransactionTenant,
+    piece: Uuid,
+    tentative: i32,
+    apres: i32,
+    limite: i64,
+) -> Result<Vec<LigneExtraiteLue>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query_as!(
+        LigneExtraiteLue,
+        r#"SELECT rang, date, date_valeur, libelle, montant::text AS montant,
+                  solde::text AS solde, alertes
+           FROM releve_extrait_ligne
+           WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND tentative = $4
+             AND rang > $5
+           ORDER BY rang LIMIT $6"#,
+        cabinet,
+        dossier,
+        piece,
+        tentative,
+        apres,
+        limite,
+    )
+    .fetch_all(tx.connexion())
+    .await?)
+}
+
+/// En-tête **après** correction : toutes les colonnes que la revue peut écrire, le contrôle du solde
+/// et son écart étant recalculés par le code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnteteCorrige {
+    /// Pièce.
+    pub piece: Uuid,
+    /// Tentative.
+    pub tentative: i32,
+    /// Établissement.
+    pub etablissement: Option<String>,
+    /// Numéro de compte.
+    pub numero_compte: Option<String>,
+    /// Début de la période.
+    pub periode_debut: Option<Date>,
+    /// Fin de la période.
+    pub periode_fin: Option<Date>,
+    /// Solde initial.
+    pub solde_initial: Option<Decimal>,
+    /// Solde final.
+    pub solde_final: Option<Decimal>,
+    /// Devise.
+    pub devise: Option<String>,
+    /// `reussi`, `echec` ou `non_applicable`.
+    pub controle_solde: &'static str,
+    /// Écart en cas d'échec.
+    pub ecart_solde: Option<Decimal>,
+    /// Relecteur.
+    pub revu_par: Uuid,
+    /// Instant de la revue.
+    pub revu_le: OffsetDateTime,
+}
+
+/// Écrit l'en-tête corrigé (sous le verrou de [`verrouiller_extrait`]).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, relevé déjà importé (déclencheur de gel), valeur hors des bornes
+/// de la table, ou erreur de PostgreSQL.
+pub async fn ecrire_entete(
+    tx: &mut TransactionTenant,
+    e: &EnteteCorrige,
+) -> Result<(), ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    sqlx::query!(
+        "UPDATE releve_extrait SET etablissement = $5, numero_compte = $6, periode_debut = $7, \
+                periode_fin = $8, solde_initial = $9::text::numeric, \
+                solde_final = $10::text::numeric, devise = $11, controle_solde = $12, \
+                ecart_solde = $13::text::numeric, revu_par = $14, revu_le = $15 \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND tentative = $4",
+        cabinet,
+        dossier,
+        e.piece,
+        e.tentative,
+        e.etablissement,
+        e.numero_compte,
+        e.periode_debut,
+        e.periode_fin,
+        texte(e.solde_initial),
+        texte(e.solde_final),
+        e.devise,
+        e.controle_solde,
+        texte(e.ecart_solde),
+        e.revu_par,
+        e.revu_le,
+    )
+    .execute(tx.connexion())
+    .await?;
+    Ok(())
+}
+
+/// Ligne **après** correction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LigneCorrigee {
+    /// Rang (clé, jamais modifié).
+    pub rang: i32,
+    /// Ligne, valeurs et alertes recalculées.
+    pub ligne: NouvelleLigneReleve,
+}
+
+/// Écrit les lignes corrigées (sous le verrou de [`verrouiller_extrait`]).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, relevé déjà importé, valeur hors des bornes de la table, ou
+/// erreur de PostgreSQL.
+pub async fn ecrire_lignes(
+    tx: &mut TransactionTenant,
+    piece: Uuid,
+    tentative: i32,
+    lignes: &[LigneCorrigee],
+) -> Result<(), ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let rangs: Vec<i32> = lignes.iter().map(|l| l.rang).collect();
+    let dates: Vec<Option<Date>> = lignes.iter().map(|l| l.ligne.date).collect();
+    let valeurs: Vec<Option<Date>> = lignes.iter().map(|l| l.ligne.date_valeur).collect();
+    let libelles: Vec<Option<String>> = lignes.iter().map(|l| l.ligne.libelle.clone()).collect();
+    let montants: Vec<Option<String>> = lignes.iter().map(|l| texte(l.ligne.montant)).collect();
+    let soldes: Vec<Option<String>> = lignes.iter().map(|l| texte(l.ligne.solde)).collect();
+    let alertes: Vec<String> = lignes.iter().map(|l| l.ligne.alertes.join(",")).collect();
+    sqlx::query!(
+        r#"
+        UPDATE releve_extrait_ligne l
+           SET date = u.date, date_valeur = u.date_valeur, libelle = u.libelle,
+               montant = u.montant::numeric, solde = u.solde::numeric,
+               alertes = COALESCE(string_to_array(NULLIF(u.alertes, ''), ','), '{}')
+          FROM UNNEST($5::int4[], $6::date[], $7::date[], $8::text[], $9::text[], $10::text[],
+                      $11::text[])
+               AS u(rang, date, date_valeur, libelle, montant, solde, alertes)
+         WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.piece_id = $3 AND l.tentative = $4
+           AND l.rang = u.rang
+        "#,
+        cabinet,
+        dossier,
+        piece,
+        tentative,
+        &rangs,
+        &dates as &[Option<Date>],
+        &valeurs as &[Option<Date>],
+        &libelles as &[Option<String>],
+        &montants as &[Option<String>],
+        &soldes as &[Option<String>],
+        &alertes,
+    )
+    .execute(tx.connexion())
+    .await?;
+    Ok(())
+}
+
+/// Toutes les lignes d'une tentative (import : le relevé entier est relu sous le verrou).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, erreur de PostgreSQL.
+pub async fn toutes_les_lignes(
+    tx: &mut TransactionTenant,
+    piece: Uuid,
+    tentative: i32,
+) -> Result<Vec<LigneExtraiteLue>, ErreurBase> {
+    lignes_extraites(tx, piece, tentative, 0, i64::from(i32::MAX)).await
+}

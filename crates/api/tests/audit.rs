@@ -870,6 +870,9 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
     let mut depot = uuid::Uuid::nil();
     let mut regle = uuid::Uuid::nil();
     let mut import = uuid::Uuid::nil();
+    // L4, PR 12a-2 : `{extrait}` est un relevé PDF lu et relu, fixe (correction, puis import).
+    let extrait =
+        commun::releves::doter_extrait(&env.admin, c.cabinet, c.dossier, c.administrateur).await;
     // Échéancier (L3, PR 8) : `{condition}` est une condition fixe.
     let condition = commun::echeancier::doter(&env.admin, c.cabinet, c.dossier).await;
     // Lettrage (L3, PR 9a) : `{lettrage}` est celui que crée la route de lettrage, rompu ensuite.
@@ -910,6 +913,7 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 "depot" => depot,
                 "regle" => regle,
                 "import" => import,
+                "extrait" => extrait,
                 "condition" => condition,
                 "lettrage" => lettrage,
                 "pointage" => pointage,

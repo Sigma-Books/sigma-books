@@ -54,6 +54,8 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
     };
     Some(match cas {
         Cas::ListerProfils
+        | Cas::ListerExtraits
+        | Cas::LireExtrait
         | Cas::ListerDepots
         | Cas::LireProfil
         | Cas::LireDepot
@@ -66,6 +68,7 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
                 Cas::LireProfil => Ressource(sous_ressource(d, "profil")),
                 Cas::LireDepot => Ressource(sous_ressource(d, "depot")),
                 Cas::LireImport => Ressource(sous_ressource(d, "import")),
+                Cas::LireExtrait => Ressource(sous_ressource(d, "extrait")),
                 _ => ok(),
             };
             let mut v = vec![
@@ -86,7 +89,11 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             ];
             if matches!(
                 cas,
-                Cas::LireProfil | Cas::LireDepot | Cas::LireImport | Cas::LignesImport
+                Cas::LireProfil
+                    | Cas::LireDepot
+                    | Cas::LireImport
+                    | Cas::LignesImport
+                    | Cas::LireExtrait
             ) {
                 v.push(attendu_croise(
                     a.administrateur,
@@ -142,7 +149,9 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
                 absent(),
             ),
         ],
-        Cas::Analyser => vec![
+        // Une correction n'est jamais définitive avant l'import : elle se répète (200), comme
+        // l'analyse ; relevé du second dossier de A, sous le premier : absent.
+        Cas::Analyser | Cas::CorrigerExtrait => vec![
             attendu(a.administrateur, a.cabinet, a.dossier, ok()),
             attendu(m.valideur, a.cabinet, a.dossier, ok()),
             attendu(a.collaborateur, a.cabinet, a.dossier, ok()),
@@ -171,7 +180,7 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             attendu(m.multi, b.cabinet, b.dossier, interdit()),
             attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
         ],
-        Cas::Importer | Cas::Proposer => vec![
+        Cas::Importer | Cas::Proposer | Cas::ImporterExtrait => vec![
             attendu(a.administrateur, a.cabinet, a.dossier, cree()),
             // Déjà importé, ou lignes déjà proposées : 409, rien n'est ajouté.
             attendu(m.valideur, a.cabinet, a.dossier, conflit()),
@@ -182,7 +191,7 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             // Collaborateur affecté dans B : l'import et les propositions lui sont permis.
             attendu(m.multi, b.cabinet, b.dossier, cree()),
             attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
-            // Dépôt, profil ou import du second dossier de A, sous le premier : absents.
+            // Dépôt, profil, import ou relevé du second dossier de A, sous le premier : absents.
             attendu_croise(
                 a.administrateur,
                 a.cabinet,

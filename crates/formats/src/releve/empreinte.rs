@@ -39,6 +39,13 @@ const DOMAINE: &[u8] = b"sigma-books/releve-ligne/v1\n";
 pub struct Empreinte([u8; 32]);
 
 impl Empreinte {
+    /// Empreinte déjà calculée ailleurs (SHA-256 d'une pièce conservée : relevé PDF ou image dont
+    /// les lignes sont relues par un humain, L4 PR 12a).
+    #[must_use]
+    pub const fn depuis_octets(octets: [u8; 32]) -> Self {
+        Self(octets)
+    }
+
     /// Octets de l'empreinte.
     #[must_use]
     pub fn octets(&self) -> &[u8; 32] {
