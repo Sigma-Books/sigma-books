@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT e.piece_id AS piece, e.tentative, e.type_document, e.etablissement,\n                      e.numero_compte, e.periode_debut, e.periode_fin,\n                      e.solde_initial::text AS solde_initial, e.solde_final::text AS solde_final,\n                      e.devise, e.controle_solde, e.ecart_solde::text AS ecart_solde,\n                      e.nombre_lignes, e.cree_le, e.revu_par, e.revu_le,\n                      (SELECT i.id FROM releve_import i\n                        WHERE i.cabinet_id = e.cabinet_id AND i.dossier_id = e.dossier_id\n                          AND i.extrait_piece_id = e.piece_id AND i.extrait_tentative = e.tentative\n                        ORDER BY i.rang LIMIT 1) AS import_id\n               FROM releve_extrait e\n               WHERE e.cabinet_id = $1 AND e.dossier_id = $2\n                 AND e.tentative = (SELECT max(m.tentative) FROM releve_extrait m\n                                     WHERE m.cabinet_id = e.cabinet_id\n                                       AND m.dossier_id = e.dossier_id\n                                       AND m.piece_id = e.piece_id) AND ($3::uuid IS NULL OR (e.cree_le, e.piece_id) < (\n             SELECT c.cree_le, c.piece_id FROM releve_extrait c\n             WHERE c.cabinet_id = $1 AND c.dossier_id = $2 AND c.piece_id = $3\n               AND c.tentative = e.tentative))\n         ORDER BY e.cree_le DESC, e.piece_id DESC LIMIT $4",
+  "query": "SELECT e.piece_id AS piece, e.tentative, e.type_document, e.etablissement,\n                      e.numero_compte, e.periode_debut, e.periode_fin,\n                      e.solde_initial::text AS solde_initial, e.solde_final::text AS solde_final,\n                      e.devise, e.controle_solde, e.ecart_solde::text AS ecart_solde,\n                      e.nombre_lignes, e.cree_le, e.version, e.revu_par, e.revu_le,\n                      (SELECT i.id FROM releve_import i\n                        WHERE i.cabinet_id = e.cabinet_id AND i.dossier_id = e.dossier_id\n                          AND i.extrait_piece_id = e.piece_id AND i.extrait_tentative = e.tentative\n                        ORDER BY i.rang LIMIT 1) AS import_id\n               FROM releve_extrait e\n               WHERE e.cabinet_id = $1 AND e.dossier_id = $2\n                 AND e.tentative = (SELECT max(m.tentative) FROM releve_extrait m\n                                     WHERE m.cabinet_id = e.cabinet_id\n                                       AND m.dossier_id = e.dossier_id\n                                       AND m.piece_id = e.piece_id) AND e.piece_id = $3 AND e.tentative = $4",
   "describe": {
     "columns": [
       {
@@ -144,6 +144,17 @@
       },
       {
         "ordinal": 14,
+        "name": "version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "releve_extrait",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
         "name": "revu_par",
         "type_info": "Uuid",
         "origin": {
@@ -154,7 +165,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 16,
         "name": "revu_le",
         "type_info": "Timestamptz",
         "origin": {
@@ -165,7 +176,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 17,
         "name": "import_id",
         "type_info": "Uuid",
         "origin": "Expression"
@@ -176,7 +187,7 @@
         "Uuid",
         "Uuid",
         "Uuid",
-        "Int8"
+        "Int4"
       ]
     },
     "nullable": [
@@ -194,10 +205,11 @@
       null,
       false,
       false,
+      false,
       true,
       true,
       null
     ]
   },
-  "hash": "14e05ebedd0b3a3919f5bd991612c106bfaa224b9de027f7d2ff5ad560034305"
+  "hash": "0f4f5998f90490087e48ea9567a226c488283702f371b600dd11dd9811d9b691"
 }

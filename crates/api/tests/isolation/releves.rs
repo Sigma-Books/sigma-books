@@ -169,6 +169,27 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
                 absent(),
             ),
         ],
+        // Import d'un relevé PDF lu : le corps cite la version 1 du relevé semé, que les corrections
+        // de la table ont avancée : 409 `releve_extrait_modifie` pour qui a le droit (le succès de
+        // l'import est éprouvé par `tests/releves_extrait_revue.rs` et le scénario d'audit).
+        Cas::ImporterExtrait => vec![
+            attendu(a.administrateur, a.cabinet, a.dossier, conflit()),
+            attendu(m.valideur, a.cabinet, a.dossier, conflit()),
+            attendu(a.collaborateur, a.cabinet, a.dossier, conflit()),
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(m.multi, a.cabinet, a.autre_dossier, conflit()),
+            attendu(m.multi, b.cabinet, b.dossier, conflit()),
+            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+            // Compte et relevé du second dossier de A, sous le premier : absents.
+            attendu_croise(
+                a.administrateur,
+                a.cabinet,
+                a.dossier,
+                a.autre_dossier,
+                absent(),
+            ),
+        ],
         Cas::DesignerCompteAttente => vec![
             attendu(a.administrateur, a.cabinet, a.dossier, cree()),
             // Même compte, déjà désigné : aucun changement.
@@ -180,7 +201,7 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             attendu(m.multi, b.cabinet, b.dossier, interdit()),
             attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
         ],
-        Cas::Importer | Cas::Proposer | Cas::ImporterExtrait => vec![
+        Cas::Importer | Cas::Proposer => vec![
             attendu(a.administrateur, a.cabinet, a.dossier, cree()),
             // Déjà importé, ou lignes déjà proposées : 409, rien n'est ajouté.
             attendu(m.valideur, a.cabinet, a.dossier, conflit()),

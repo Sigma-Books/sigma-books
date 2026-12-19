@@ -2,18 +2,25 @@
 //! points 5 et 7, ADR 0037, ADR 0039 ; règle absolue 6 : l'IA propose, l'humain valide).
 //!
 //! # Parcours
-//! 1. L'IA lit le relevé (PR 12a-1) : `releve_extrait` et ses lignes, en ajout seul pour elle, avec
-//!    le contrôle du solde recalculé par le code. Un solde incohérent **n'empêche pas** la revue : il
-//!    s'affiche avec son écart (Tryton `account_statement/statement.py:405-420` : refus seulement à
-//!    la validation ; Odoo `account/models/account_bank_statement.py:190-194` : indicateur).
+//! 1. L'IA lit le relevé (PR 12a-1) : `releve_extrait` et ses lignes, en ajout seul pour elle. Le
+//!    solde est **bloquant à la lecture** (spec §8.4 ; `docs/lots/L4.md:57`, `:229` : Odoo ne fait
+//!    que signaler, Tryton ne bloque que si `journal.validation == 'balance'`,
+//!    `account_statement/statement.py:64`, `:209`, `:462` ; les moteurs divergent, la spec tranche) :
+//!    un relevé au solde incohérent n'arrive jamais en revue (traitement manuel). Seuls les relevés
+//!    dont le solde concorde, ou n'est pas contrôlable, sont proposés.
 //! 2. L'humain relit et **corrige** (`POST …/extraits/{extrait}/corrections`) : valeurs lues, soldes,
 //!    dates, montants, textes. Chaque correction recalcule les alertes, le contrôle du solde et son
-//!    écart (`Decimal`, jamais `f64`) et marque la revue (auteur, instant). Un corps vide marque la
-//!    relecture sans rien changer. L'extraction d'origine (`extraction.donnees`) n'est jamais
-//!    modifiée.
-//! 3. L'humain **importe** (`POST …/releves/comptes/{compte_tresorerie}/extraits/{extrait}/import`) sur un compte de trésorerie : refusé
-//!    tant que la revue n'est pas faite (409), qu'une ligne n'a pas de date ou de montant (422) ou
-//!    que le solde ne concorde pas (422 `releve_soldes_incoherents`, comme un fichier CSV).
+//!    écart (`Decimal`, jamais `f64`), incrémente la **version** et marque la revue (auteur,
+//!    instant). Une correction peut rompre l'égalité : le relevé affiche alors `solde_incoherent` et
+//!    l'écart, et l'import est refusé. Un corps vide marque la relecture sans rien changer.
+//!    L'extraction d'origine (`extraction.donnees`) n'est jamais modifiée.
+//! 3. L'humain **importe** (`POST …/releves/comptes/{compte_tresorerie}/extraits/{extrait}/import`)
+//!    sur un compte de trésorerie, en citant la **version** qu'il a relue (409
+//!    `releve_extrait_modifie` si une autre correction est passée depuis). Refusé aussi tant que la
+//!    revue n'est pas faite (409), qu'une ligne n'a pas de date ou de montant (422), que le solde
+//!    ne concorde pas (422 `releve_soldes_incoherents`, recalculé sur l'état courant, comme un
+//!    fichier CSV), ou que le solde n'est pas contrôlable (un solde ou la devise non lus : 422
+//!    `solde_non_controle` sans `sans_controle_solde: true`, *choix Sigma*, tracé à l'audit).
 //!
 //! # Même voie que le CSV (règle 6)
 //! L'import ne code aucune seconde voie : les lignes revues deviennent un
@@ -101,6 +108,8 @@ fn texte(t: &str) -> VueTexte {
 struct VueExtrait {
     /// Identifiant du relevé : celui de sa pièce PDF ou image.
     id: String,
+    /// Version, à citer à l'import (incrémentée à chaque correction).
+    version: i32,
     tentative: i32,
     type_document: String,
     etablissement: Option<VueTexte>,
@@ -132,6 +141,7 @@ fn vue_extrait(e: &EnteteLu) -> VueExtrait {
     let exact = |t: &String| Decimal::from_str(t).map_or_else(|_| t.clone(), decimal);
     VueExtrait {
         id: e.piece.to_string(),
+        version: e.version,
         tentative: e.tentative,
         type_document: e.type_document.clone(),
         etablissement: e.etablissement.as_deref().map(texte),
@@ -572,17 +582,20 @@ pub(super) async fn corriger(
 
 // --- Import -----------------------------------------------------------------------------------
 
-#[derive(Debug, Default, Deserialize)]
+/// Corps de l'import : la **version** relue (obligatoire : l'import ne vaut que pour ce qui a été
+/// revu), les lignes jugées distinctes, et la confirmation explicite d'un import sans contrôle du
+/// solde (*choix Sigma* : la spec §8.4 ne dit rien du cas « soldes non lus »).
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CorpsImportExtrait {
+    version: i32,
     #[serde(default)]
     confirmer: Vec<u32>,
+    #[serde(default)]
+    sans_controle_solde: bool,
 }
 
 fn corps_import(octets: &[u8]) -> Result<CorpsImportExtrait, ErreurApi> {
-    if octets.iter().all(u8::is_ascii_whitespace) {
-        return Ok(CorpsImportExtrait::default());
-    }
     let Json(c) =
         Json::<CorpsImportExtrait>::from_bytes(octets).map_err(|_| ErreurApi::RequeteInvalide)?;
     Ok(c)
@@ -628,6 +641,13 @@ pub(super) async fn importer(
             nombre: None,
         });
     }
+    // Ce qui s'importe est ce qui a été relu : une autre correction est passée entre-temps.
+    if entete.version != corps.version {
+        return Err(ErreurApi::Conflit {
+            motif: MotifConflit::ReleveExtraitModifie,
+            nombre: None,
+        });
+    }
     let compte = tresorerie::lire(tx, compte_id, false)
         .await?
         .ok_or(ErreurApi::Introuvable)?;
@@ -638,6 +658,11 @@ pub(super) async fn importer(
         return Err(refus(MotifReleve::ExtraitDeviseDifferente, None));
     }
     let lues = base::toutes_les_lignes(tx, entete.piece, entete.tentative).await?;
+    // Intégrité : toutes les lignes lues par l'IA sont là, ni plus ni moins (une ligne ajoutée après
+    // la lecture est refusée par la base ; ce contrôle ferme le reste).
+    if i64::try_from(lues.len()).ok() != Some(i64::from(entete.nombre_lignes)) {
+        return Err(donnee());
+    }
     let limites = requete.releves.limites;
     if lues.len() > limites.lignes {
         return Err(refus(MotifReleve::TropDeLignes, None));
@@ -679,6 +704,11 @@ pub(super) async fn importer(
         (Some(d), Some(f)) => Some((d, f)),
         _ => None,
     };
+    // Soldes ou devise non lus : aucun contrôle possible, donc jamais en silence (choix Sigma) :
+    // confirmation explicite, tracée à l'audit.
+    if (declares.is_none() || entete.devise.is_none()) && !corps.sans_controle_solde {
+        return Err(refus(MotifReleve::SoldeNonControle, None));
+    }
     inscrire(
         tx,
         dossier,
@@ -692,6 +722,7 @@ pub(super) async fn importer(
             releve,
             declares,
             confirmer: corps.confirmer,
+            sans_controle_solde: corps.sans_controle_solde,
         },
     )
     .await

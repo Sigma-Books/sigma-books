@@ -775,6 +775,7 @@ pub(super) async fn importer(
             releve,
             declares,
             confirmer: corps.confirmer,
+            sans_controle_solde: false,
         },
     )
     .await
@@ -789,6 +790,9 @@ pub(super) struct Entree {
     pub(super) releve: Releve,
     pub(super) declares: Option<(Decimal, Decimal)>,
     pub(super) confirmer: Vec<u32>,
+    /// Import confirmé sans contrôle du solde (relevé PDF ou image sans les deux soldes ou sans
+    /// devise lue) : tracé à l'audit, sans valeur.
+    pub(super) sans_controle_solde: bool,
 }
 
 /// Cœur de l'import de L3, **commun** au CSV et au relevé PDF ou image relu (L4, PR 12a-2) : soldes,
@@ -808,6 +812,7 @@ pub(super) async fn inscrire(
         releve,
         declares,
         confirmer,
+        sans_controle_solde,
     } = entree;
     // Soldes et empreintes de ligne : calcul borné, hors de la boucle asynchrone.
     let cle_compte = compte.id.to_string();
@@ -1046,6 +1051,9 @@ pub(super) async fn inscrire(
     champ("lignes_confirmees", confirmees.to_string());
     if let Some(s) = soldes {
         champ("source_soldes", s.source.to_owned());
+    }
+    if sans_controle_solde {
+        champ("sans_controle_solde", "true".to_owned());
     }
     // Ambiguïté du sens tracée : un booléen, aucune valeur du relevé.
     if soldes_ambigus {

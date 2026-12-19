@@ -93,6 +93,8 @@ pub fn corps(cas: api::serveur::routes::releves::Cas) -> &'static str {
         }
         Cas::DesignerCompteAttente => ATTENTE.get_or_init(corps_compte_attente),
         Cas::CorrigerExtrait => "{}",
+        // Version relue : celle du relevé semé ; les corrections de la table l'ont avancée (409).
+        Cas::ImporterExtrait => r#"{"version":1}"#,
         Cas::ListerProfils
         | Cas::LireProfil
         | Cas::ListerDepots
@@ -106,7 +108,6 @@ pub fn corps(cas: api::serveur::routes::releves::Cas) -> &'static str {
         | Cas::ListerRegles
         | Cas::ListerExtraits
         | Cas::LireExtrait
-        | Cas::ImporterExtrait
         | Cas::LireCompteAttente => "",
     }
 }
@@ -368,14 +369,14 @@ pub async fn doter_extrait(
     .expect("extraction de test");
     sqlx::query(
         "INSERT INTO releve_extrait (cabinet_id, dossier_id, piece_id, tentative, type_document, \
-         solde_initial, solde_final, controle_solde, nombre_lignes, cree_le, revu_par, revu_le) \
-         VALUES ($1, $2, $3, 1, 'releve_bancaire', 1000, 1150, 'reussi', 2, $4, $5, $4)",
+         solde_initial, solde_final, devise, controle_solde, nombre_lignes, cree_le) \
+         VALUES ($1, $2, $3, 1, 'releve_bancaire', 1000, 1150, \
+         (SELECT devise_tenue FROM dossier WHERE cabinet_id = $1 AND id = $2), 'reussi', 2, $4)",
     )
     .bind(cabinet.uuid())
     .bind(dossier.uuid())
     .bind(piece)
     .bind(maintenant)
-    .bind(auteur.uuid())
     .execute(admin)
     .await
     .expect("relevé extrait de test");
@@ -398,5 +399,13 @@ pub async fn doter_extrait(
         .await
         .expect("ligne extraite de test");
     }
+    // Relu (la revue ne s'inscrit qu'après les lignes : un relevé neuf n'est pas revu).
+    sqlx::query("UPDATE releve_extrait SET revu_par = $2, revu_le = $3 WHERE piece_id = $1")
+        .bind(piece)
+        .bind(auteur.uuid())
+        .bind(maintenant)
+        .execute(admin)
+        .await
+        .expect("revue de test");
     piece
 }

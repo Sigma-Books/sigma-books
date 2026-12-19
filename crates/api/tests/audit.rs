@@ -1262,6 +1262,25 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             .await;
             assert!(validation.statut.is_success(), "{}", validation.texte());
             appeler_route(&routeur, route, &chemin, Some(c.administrateur)).await
+        } else if route.cas_usage
+            == CasUsage::Releves(api::serveur::routes::releves::Cas::ImporterExtrait)
+        {
+            // Import d'un relevé PDF relu : le corps cite la version courante (les corrections de
+            // la table précèdent l'import).
+            let version: i32 =
+                sqlx::query_scalar("SELECT version FROM releve_extrait WHERE piece_id = $1")
+                    .bind(extrait)
+                    .fetch_one(&env.admin)
+                    .await
+                    .unwrap();
+            commun::serveur::envoyer(
+                &routeur,
+                &chemin,
+                Some(c.administrateur),
+                &format!(r#"{{"version":{version}}}"#),
+                None,
+            )
+            .await
         } else if route.cas_usage == CasUsage::Pieces(api::serveur::routes::pieces::Cas::Liberer) {
             // Libération (PR 4c) : la pièce doit être en quarantaine (reçue puis mise en
             // quarantaine par le superviseur, ici en ajout direct sous le rôle d'administration).
