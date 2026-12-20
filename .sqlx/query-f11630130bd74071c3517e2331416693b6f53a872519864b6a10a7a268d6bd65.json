@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE releve_extrait_ligne l\n           SET date = u.date, date_valeur = u.date_valeur, libelle = u.libelle,\n               montant = u.montant::numeric, solde = u.solde::numeric,\n               alertes = COALESCE(string_to_array(NULLIF(u.alertes, ''), ','), '{}')\n          FROM UNNEST($5::int4[], $6::date[], $7::date[], $8::text[], $9::text[], $10::text[],\n                      $11::text[])\n               AS u(rang, date, date_valeur, libelle, montant, solde, alertes)\n         WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.piece_id = $3 AND l.tentative = $4\n           AND l.rang = u.rang\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int4Array",
+        "DateArray",
+        "DateArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f11630130bd74071c3517e2331416693b6f53a872519864b6a10a7a268d6bd65"
+}

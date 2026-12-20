@@ -99,13 +99,17 @@ pub struct ImportLu {
     pub id: Uuid,
     /// Compte de trésorerie.
     pub compte_tresorerie_id: Uuid,
-    /// Dépôt lu.
-    pub depot_id: Uuid,
-    /// Profil et sa version.
-    pub profil_id: Uuid,
-    /// Version du profil.
-    pub profil_version: i32,
-    /// SHA-256 du fichier.
+    /// Dépôt lu (import d'un fichier lu par un profil ; `None` pour un relevé extrait).
+    pub depot_id: Option<Uuid>,
+    /// Profil (`None` pour un relevé extrait).
+    pub profil_id: Option<Uuid>,
+    /// Version du profil (`None` pour un relevé extrait).
+    pub profil_version: Option<i32>,
+    /// Pièce du relevé extrait relu par un humain (L4 PR 12a ; `None` pour un fichier lu).
+    pub extrait_piece_id: Option<Uuid>,
+    /// Tentative de traitement de ce relevé extrait.
+    pub extrait_tentative: Option<i32>,
+    /// SHA-256 du fichier (ou de la pièce PDF ou image d'un relevé extrait).
     pub empreinte_fichier: Vec<u8>,
     /// Rang de l'import dans le compte.
     pub rang: i64,
@@ -133,6 +137,27 @@ pub struct ImportLu {
     pub importe_le: OffsetDateTime,
 }
 
+/// D'où viennent les lignes d'un import : une seule voie d'import, deux sources (L4, PR 12a-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceImport {
+    /// Fichier d'un dépôt lu par un profil de dossier (L3).
+    Depot {
+        /// Dépôt.
+        depot: Uuid,
+        /// Profil.
+        profil: Uuid,
+        /// Version du profil.
+        version: i32,
+    },
+    /// Relevé PDF ou image lu par l'IA, **relu et corrigé par un humain** (L4).
+    Extrait {
+        /// Pièce du relevé.
+        piece: Uuid,
+        /// Tentative de traitement.
+        tentative: i32,
+    },
+}
+
 /// Nouvel import.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NouvelImport<'a> {
@@ -140,13 +165,9 @@ pub struct NouvelImport<'a> {
     pub id: Uuid,
     /// Compte de trésorerie.
     pub compte_tresorerie_id: Uuid,
-    /// Dépôt lu.
-    pub depot_id: Uuid,
-    /// Profil.
-    pub profil_id: Uuid,
-    /// Version du profil.
-    pub profil_version: i32,
-    /// SHA-256 du fichier.
+    /// Source : dépôt lu par un profil, ou relevé extrait relu par un humain.
+    pub source: SourceImport,
+    /// SHA-256 du fichier (ou de la pièce d'un relevé extrait).
     pub empreinte_fichier: &'a [u8; 32],
     /// Rang de l'import dans le compte.
     pub rang: i64,
@@ -179,22 +200,33 @@ pub async fn inserer_import(
         Some((d, f, s)) => (Some(d.as_str()), Some(f.as_str()), Some(*s)),
         None => (None, None, None),
     };
+    let (depot, profil, version, extrait, tentative) = match i.source {
+        SourceImport::Depot {
+            depot,
+            profil,
+            version,
+        } => (Some(depot), Some(profil), Some(version), None, None),
+        SourceImport::Extrait { piece, tentative } => {
+            (None, None, None, Some(piece), Some(tentative))
+        }
+    };
     sqlx::query!(
         r#"
         INSERT INTO releve_import (cabinet_id, dossier_id, id, compte_tresorerie_id, depot_id,
             profil_id, profil_version, empreinte_fichier, rang, solde_debut, solde_fin,
             source_soldes, premiere_date, derniere_date, lignes_lues, lignes_importees,
-            lignes_ignorees, lignes_confirmees, importe_par, importe_le, soldes_ambigus)
+            lignes_ignorees, lignes_confirmees, importe_par, importe_le, soldes_ambigus,
+            extrait_piece_id, extrait_tentative)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::numeric, $11::text::numeric, $12,
-                $13, $14, $15, $16, $17, $18, $19, $20, $21)
+                $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
         "#,
         cabinet,
         dossier,
         i.id,
         i.compte_tresorerie_id,
-        i.depot_id,
-        i.profil_id,
-        i.profil_version,
+        depot,
+        profil,
+        version,
         i.empreinte_fichier.as_slice(),
         i.rang,
         debut,
@@ -209,6 +241,8 @@ pub async fn inserer_import(
         auteur,
         i.importe_le,
         i.soldes_ambigus,
+        extrait,
+        tentative,
     )
     .execute(tx.connexion())
     .await?;
@@ -220,7 +254,7 @@ macro_rules! imports {
         sqlx::query_as!(
             ImportLu,
             r#"SELECT id, compte_tresorerie_id, depot_id, profil_id, profil_version,
-                   empreinte_fichier, rang, solde_debut::text AS solde_debut,
+                   extrait_piece_id, extrait_tentative, empreinte_fichier, rang, solde_debut::text AS solde_debut,
                    solde_fin::text AS solde_fin, source_soldes, premiere_date, derniere_date,
                    lignes_lues, lignes_importees, lignes_ignorees, lignes_confirmees, importe_par,
                    importe_le
@@ -229,6 +263,24 @@ macro_rules! imports {
             $($arg),*
         )
     };
+}
+
+/// Pièce justificative d'un import : celle de son dépôt (relevé CSV) ou la pièce du relevé extrait
+/// (PDF ou image). `None` si le dépôt est absent du dossier.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn piece_de_l_import(
+    tx: &mut TransactionTenant,
+    i: &ImportLu,
+) -> Result<Option<Uuid>, ErreurBase> {
+    if let Some(piece) = i.extrait_piece_id {
+        return Ok(Some(piece));
+    }
+    let Some(depot) = i.depot_id else {
+        return Ok(None);
+    };
+    Ok(super::lire_depot(tx, depot).await?.map(|d| d.piece_id))
 }
 
 /// Import `id` du dossier du contexte.

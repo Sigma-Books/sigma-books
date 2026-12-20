@@ -92,6 +92,9 @@ pub fn corps(cas: api::serveur::routes::releves::Cas) -> &'static str {
             REGLE.get_or_init(|| corps_regle("Versements", 10, Some("versement")))
         }
         Cas::DesignerCompteAttente => ATTENTE.get_or_init(corps_compte_attente),
+        Cas::CorrigerExtrait => "{}",
+        // Version relue : celle du relevé semé ; les corrections de la table l'ont avancée (409).
+        Cas::ImporterExtrait => r#"{"version":1}"#,
         Cas::ListerProfils
         | Cas::LireProfil
         | Cas::ListerDepots
@@ -103,6 +106,8 @@ pub fn corps(cas: api::serveur::routes::releves::Cas) -> &'static str {
         | Cas::LignesImport
         | Cas::Proposer
         | Cas::ListerRegles
+        | Cas::ListerExtraits
+        | Cas::LireExtrait
         | Cas::LireCompteAttente => "",
     }
 }
@@ -336,4 +341,71 @@ pub async fn doter_import(
     .await
     .expect("règle de test");
     (import, regle)
+}
+
+/// Dote un dossier d'un relevé PDF lu par l'IA, **déjà relu**, équilibré, de deux lignes
+/// complètes (L4, PR 12a-2) : pièce PDF, extraction, `releve_extrait` et lignes, insérés par le
+/// super-utilisateur. Rend l'identifiant du relevé (celui de sa pièce).
+pub async fn doter_extrait(
+    admin: &PgPool,
+    cabinet: IdCabinet,
+    dossier: IdDossier,
+    auteur: IdUtilisateur,
+) -> Uuid {
+    let piece = super::pieces::doter(admin, cabinet, dossier, auteur).await;
+    let maintenant = time::OffsetDateTime::now_utc();
+    sqlx::query(
+        "INSERT INTO extraction (cabinet_id, dossier_id, piece_id, tentative, etape, \
+         type_document, donnees, fournisseur, modele, prompt_nom, prompt_version, \
+         schema_version, cree_le) VALUES ($1, $2, $3, 1, 'extraction', 'releve_bancaire', '{}', \
+         'test', 'test', 'test', 1, 1, $4)",
+    )
+    .bind(cabinet.uuid())
+    .bind(dossier.uuid())
+    .bind(piece)
+    .bind(maintenant)
+    .execute(admin)
+    .await
+    .expect("extraction de test");
+    sqlx::query(
+        "INSERT INTO releve_extrait (cabinet_id, dossier_id, piece_id, tentative, type_document, \
+         solde_initial, solde_final, devise, controle_solde, nombre_lignes, cree_le) \
+         VALUES ($1, $2, $3, 1, 'releve_bancaire', 1000, 1150, \
+         (SELECT devise_tenue FROM dossier WHERE cabinet_id = $1 AND id = $2), 'reussi', 2, $4)",
+    )
+    .bind(cabinet.uuid())
+    .bind(dossier.uuid())
+    .bind(piece)
+    .bind(maintenant)
+    .execute(admin)
+    .await
+    .expect("relevé extrait de test");
+    for (rang, jour, libelle, montant) in [
+        (1, "2026-02-03", "extrait un", 200),
+        (2, "2026-02-04", "extrait deux", -50),
+    ] {
+        sqlx::query(
+            "INSERT INTO releve_extrait_ligne (cabinet_id, dossier_id, piece_id, tentative, rang, \
+             date, libelle, montant) VALUES ($1, $2, $3, 1, $4, $5::date, $6, $7::text::numeric)",
+        )
+        .bind(cabinet.uuid())
+        .bind(dossier.uuid())
+        .bind(piece)
+        .bind(rang)
+        .bind(jour)
+        .bind(libelle)
+        .bind(montant.to_string())
+        .execute(admin)
+        .await
+        .expect("ligne extraite de test");
+    }
+    // Relu (la revue ne s'inscrit qu'après les lignes : un relevé neuf n'est pas revu).
+    sqlx::query("UPDATE releve_extrait SET revu_par = $2, revu_le = $3 WHERE piece_id = $1")
+        .bind(piece)
+        .bind(auteur.uuid())
+        .bind(maintenant)
+        .execute(admin)
+        .await
+        .expect("revue de test");
+    piece
 }

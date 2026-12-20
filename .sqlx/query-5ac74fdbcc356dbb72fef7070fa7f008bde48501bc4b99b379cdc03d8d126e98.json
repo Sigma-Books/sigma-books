@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT tentative FROM releve_extrait WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 ORDER BY tentative DESC LIMIT 1 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tentative",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "releve_extrait",
+            "name": "tentative"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5ac74fdbcc356dbb72fef7070fa7f008bde48501bc4b99b379cdc03d8d126e98"
+}

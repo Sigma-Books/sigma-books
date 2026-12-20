@@ -74,7 +74,6 @@ use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
 use crate::base::brouillard::{PieceALier, verrouiller_date, verrouiller_piece};
 use crate::base::releves::import::{self as base, LigneLue, NouvelleProposition};
-use crate::base::releves::lire_depot;
 use crate::base::tresorerie::{self, CompteTresorerieLu};
 use crate::pieces::interne;
 use crate::serveur::audit::Trace;
@@ -248,7 +247,9 @@ pub(super) async fn proposer(
     let import = base::lire_import(tx, id_chemin(requete.chemin, "import")?)
         .await?
         .ok_or(ErreurApi::Introuvable)?;
-    let depot = lire_depot(tx, import.depot_id).await?.ok_or_else(donnee)?;
+    let piece_import = base::piece_de_l_import(tx, &import)
+        .await?
+        .ok_or_else(donnee)?;
     let compte = tresorerie::lire(tx, import.compte_tresorerie_id, false)
         .await?
         .ok_or_else(donnee)?;
@@ -278,7 +279,7 @@ pub(super) async fn proposer(
     base::verrouiller_compte_tresorerie(tx, compte.id)
         .await?
         .ok_or_else(donnee)?;
-    match verrouiller_piece(tx, depot.piece_id).await? {
+    match verrouiller_piece(tx, piece_import).await? {
         PieceALier::Liable => {}
         PieceALier::Ecartee => {
             return Err(ErreurApi::Conflit {
@@ -419,7 +420,7 @@ pub(super) async fn proposer(
                 dossier,
                 brouillon,
                 version,
-                depot.piece_id,
+                piece_import,
             )
             .await?,
         );
