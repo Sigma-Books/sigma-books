@@ -929,8 +929,9 @@ async fn une_erreur_de_donnee_est_absorbee_et_auditee_sans_bloquer_les_suivantes
 #[tokio::test]
 async fn les_refus_de_droit_survenus_dans_un_point_de_sauvegarde_sont_propages() {
     let env = env().await;
-    // Rôle de test en lecture seule (créé par les seuls tests) : les lectures de l'observation
-    // passent, la **première écriture**, faite dans un point de sauvegarde, est refusée (42501).
+    // Rôle de test (créé par les seuls tests) : l'écriture de la correction (phase des
+    // propositions) ou de la règle (phase des règles), faite dans un point de sauvegarde, est
+    // refusée (42501).
     sqlx::query(
         "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sigma_test_lecture') \
          THEN CREATE ROLE sigma_test_lecture NOLOGIN; END IF; END $$",
@@ -942,7 +943,17 @@ async fn les_refus_de_droit_survenus_dans_un_point_de_sauvegarde_sont_propages()
         .execute(&env.admin)
         .await
         .unwrap();
-    sqlx::query("GRANT SELECT ON ALL TABLES IN SCHEMA public TO sigma_test_lecture")
+    // Tous les droits d'écriture **sauf** l'insertion dans `correction` et `regle_imputation` : le
+    // repli (`observation_proposition`, `correction_ecartee`, audit) reste possible, de sorte que
+    // seule la **propagation** du 42501 fait échouer l'observation (un repli élargi au 42501
+    // réussirait et masquerait le refus).
+    sqlx::query(
+        "GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO sigma_test_lecture",
+    )
+    .execute(&env.admin)
+    .await
+    .unwrap();
+    sqlx::query("REVOKE INSERT ON correction, regle_imputation FROM sigma_test_lecture")
         .execute(&env.admin)
         .await
         .unwrap();
@@ -986,7 +997,7 @@ async fn les_refus_de_droit_survenus_dans_un_point_de_sauvegarde_sont_propages()
         time::OffsetDateTime::now_utc(),
     )
     .await;
-    refus(r.unwrap_err(), "observation_proposition");
+    refus(r.unwrap_err(), "correction");
     drop(tx);
     assert_eq!(compter(&env, &c, "observation_proposition").await, 0);
 

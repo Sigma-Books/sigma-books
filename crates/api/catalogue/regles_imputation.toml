@@ -47,4 +47,3 @@ justification = """
 Correction qui ne peut fonder une règle (donnée invalide constatée à la proposition, ADR 0041 point 8, \
 migration 0642) : notée une fois avec un motif constant, pour n'être ni relue ni réauditée à chaque \
 passage. Ni UPDATE ni DELETE."""
-
