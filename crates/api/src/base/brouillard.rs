@@ -133,6 +133,12 @@ pub enum RefusSaisie {
     /// Échéance sur une ligne sans tiers : l'échéance est portée par une ligne de tiers (ADR 0033
     /// point 1).
     EcheanceSansTiers,
+    /// Règle d'imputation invalide en soi : critère absent, journal ou compte de TVA hors du
+    /// dossier, texte non sûr (L4, PR 11a, ADR 0041).
+    RegleImputationInvalide,
+    /// Mot-clé d'une règle d'imputation refusé : expression trop longue, trop complexe ou
+    /// invalide (même moteur borné que les règles de relevé, ADR 0034 point 8).
+    RegleImputationMotif,
 }
 
 impl RefusSaisie {
@@ -167,11 +173,13 @@ impl RefusSaisie {
             Self::EtiquetteExigibiliteNonAdmise => "etiquette_exigibilite_non_admise",
             Self::ParametresFiscauxAbsents => "parametres_fiscaux_absents",
             Self::EcheanceSansTiers => "echeance_sans_tiers",
+            Self::RegleImputationInvalide => "regle_imputation_invalide",
+            Self::RegleImputationMotif => "regle_imputation_motif",
         }
     }
 
     /// Tous les motifs (test de l'unicité des codes).
-    pub const TOUS: [Self; 27] = [
+    pub const TOUS: [Self; 29] = [
         Self::JournalInconnu,
         Self::JournalSansSaisie,
         Self::DateHorsExercice,
@@ -199,6 +207,8 @@ impl RefusSaisie {
         Self::EtiquetteExigibiliteNonAdmise,
         Self::ParametresFiscauxAbsents,
         Self::EcheanceSansTiers,
+        Self::RegleImputationInvalide,
+        Self::RegleImputationMotif,
     ];
 }
 
