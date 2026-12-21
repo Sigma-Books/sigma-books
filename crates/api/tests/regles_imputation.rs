@@ -41,6 +41,17 @@ const ACCES_REFUSE: &str = "42501";
 
 /// Écriture validée de rang `k` : débit du compte de charge de test, crédit du collectif du tiers.
 async fn ecriture_validee(env: &Env, c: &CabinetTest, f: &Fixtures, k: i32) -> Uuid {
+    ecriture_validee_sur(env, c, f, k, comptes().base.as_str()).await
+}
+
+/// Écriture validée de rang `k` dont la charge est imputée au compte `charge`.
+async fn ecriture_validee_sur(
+    env: &Env,
+    c: &CabinetTest,
+    f: &Fixtures,
+    k: i32,
+    charge: &str,
+) -> Uuid {
     let id = Uuid::new_v4();
     let code_journal = journal_de_saisie();
     let journal: Uuid =
@@ -79,7 +90,7 @@ async fn ecriture_validee(env: &Env, c: &CabinetTest, f: &Fixtures, k: i32) -> U
     .unwrap();
     let k_comptes = comptes();
     for (position, compte, sens, tiers) in [
-        (1i16, k_comptes.base.as_str(), "debit", None),
+        (1i16, charge, "debit", None),
         (2, k_comptes.collectif.as_str(), "credit", Some(f.tiers)),
     ] {
         sqlx::query(
@@ -103,6 +114,26 @@ async fn ecriture_validee(env: &Env, c: &CabinetTest, f: &Fixtures, k: i32) -> U
 /// Proposition de l'IA pour une pièce, dont le brouillon est `ecriture` (l'écriture validée reprend
 /// son identifiant) ; imputation proposée : le compte `propose`, dans le journal de saisie.
 async fn proposition(env: &Env, c: &CabinetTest, f: &Fixtures, ecriture: Uuid, propose: &str) {
+    proposition_de(
+        env,
+        c,
+        f,
+        ecriture,
+        &journal_de_saisie(),
+        &[propose.to_owned()],
+    )
+    .await;
+}
+
+/// Proposition au journal `journal` et aux comptes `propose`.
+async fn proposition_de(
+    env: &Env,
+    c: &CabinetTest,
+    f: &Fixtures,
+    ecriture: Uuid,
+    journal: &str,
+    propose: &[String],
+) {
     let piece = commun::pieces::doter(&env.admin, c.cabinet, c.dossier, c.administrateur).await;
     sqlx::query(
         "INSERT INTO extraction (cabinet_id, dossier_id, piece_id, tentative, etape, type_document, \
@@ -121,14 +152,14 @@ async fn proposition(env: &Env, c: &CabinetTest, f: &Fixtures, ecriture: Uuid, p
          tiers_id, niveau, raisons, alertes, origine_imputation, ecriture_type, cree_le, \
          journal_code, comptes_imputation, comptes_tva) \
          VALUES ($1, $2, $3, 1, $4, $5, 'moyen', ARRAY['essai'], '{}', 'historique', 'essai', now(), \
-                 $6, ARRAY[$7], '{}')",
+                 $6, $7, '{}')",
     )
     .bind(c.cabinet.uuid())
     .bind(c.dossier.uuid())
     .bind(piece)
     .bind(ecriture)
     .bind(f.tiers)
-    .bind(journal_de_saisie())
+    .bind(journal)
     .bind(propose)
     .execute(&env.admin)
     .await
@@ -766,4 +797,173 @@ async fn une_regle_saisie_est_controlee_contre_le_plan_du_dossier_et_le_paquet()
     assert_eq!(c.statut, StatusCode::FORBIDDEN);
     let a = lire(&b.routeur, &racine(&b), Some(b.auditeur)).await;
     assert_eq!(a.statut, StatusCode::FORBIDDEN);
+}
+
+// --- Robustesse de l'observation ---------------------------------------------------------------
+
+#[tokio::test]
+async fn une_ecriture_a_deux_cents_comptes_distincts_est_observee_sans_bloquer_la_surveillance() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet 200 comptes").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    // 200 comptes distincts du plan du dossier (l'écriture en porte 198 sans tiers, soit presque LIGNES_MAX = 200 lignes).
+    let plan: Vec<String> = sqlx::query_scalar(
+        "SELECT numero FROM compte WHERE dossier_id = $1 AND numero NOT LIKE '%-%' \
+         ORDER BY numero LIMIT 200",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_all(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        plan.len(),
+        200,
+        "le plan de test compte au moins 200 comptes"
+    );
+    let e = ecriture_validee(&env, &c, &f, 1).await;
+    sqlx::query("DELETE FROM ecriture_validee_ligne WHERE ecriture_id = $1 AND position = 1")
+        .bind(e)
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    for (i, numero) in plan.iter().take(198).enumerate() {
+        sqlx::query(
+            "INSERT INTO ecriture_validee_ligne (cabinet_id, dossier_id, ecriture_id, position, \
+             compte_numero, sens, montant) VALUES ($1, $2, $3, $4, $5, 'debit', 1)",
+        )
+        .bind(c.cabinet.uuid())
+        .bind(c.dossier.uuid())
+        .bind(e)
+        .bind(i16::try_from(i + 3).unwrap())
+        .bind(numero)
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    }
+    proposition_de(&env, &c, &f, e, &journal_de_saisie(), &plan[1..198]).await;
+    surveiller(&env, &c).await;
+    assert_eq!(compter(&env, &c, "observation_proposition").await, 1);
+    let n: i32 = sqlx::query_scalar(
+        "SELECT max(cardinality(comptes_finaux)) FROM correction WHERE dossier_id = $1",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap();
+    assert!(
+        n > 50,
+        "la correction porte {n} comptes, au-delà de l'ancienne borne de 50"
+    );
+}
+
+#[tokio::test]
+async fn une_proposition_illisible_ne_bloque_ni_les_suivantes_ni_les_alertes() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet poison").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    // Proposition au journal inconnu du dossier : la clé étrangère de la correction échoue.
+    let e1 = ecriture_validee(&env, &c, &f, 1).await;
+    proposition_de(
+        &env,
+        &c,
+        &f,
+        e1,
+        "ZZZZ",
+        &[comptes().banque.as_str().to_owned()],
+    )
+    .await;
+    let e2 = ecriture_validee(&env, &c, &f, 2).await;
+    proposition(&env, &c, &f, e2, comptes().banque.as_str()).await;
+    surveiller(&env, &c).await;
+    // Les deux sont examinées (la première sans correction), la seconde est une correction.
+    assert_eq!(compter(&env, &c, "observation_proposition").await, 2);
+    assert_eq!(compter(&env, &c, "correction").await, 1);
+}
+
+#[tokio::test]
+async fn des_corrections_sous_le_seuil_n_affament_pas_les_suivantes() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet famine").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    seuil_du_dossier(&env, &c, 5).await;
+    // Quatre corrections d'une clé (compte final : caisse), sous le seuil de 5, plus anciennes ;
+    // puis cinq d'une autre clé (compte final : base). Fenêtre de lecture : 5 corrections.
+    for k in 1..=4 {
+        let e = ecriture_validee_sur(&env, &c, &f, k, comptes().caisse.as_str()).await;
+        proposition(&env, &c, &f, e, comptes().banque.as_str()).await;
+    }
+    for k in 5..=9 {
+        let e = ecriture_validee_sur(&env, &c, &f, k, comptes().base.as_str()).await;
+        proposition(&env, &c, &f, e, comptes().banque.as_str()).await;
+    }
+    let reglages = Reglages {
+        observation: api::base::regles::BornesObservation {
+            propositions: 100,
+            corrections: 5,
+        },
+        ..Reglages::default()
+    };
+    let constat = constater(
+        &env.application,
+        &reglages,
+        c.cabinet.uuid(),
+        c.dossier.uuid(),
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    assert!(constat.is_some());
+    let compte: String = sqlx::query_scalar(
+        "SELECT v.compte_numero FROM regle_imputation r JOIN regle_imputation_version v \
+         ON v.regle_id = r.id WHERE r.dossier_id = $1",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!(compte, comptes().base.as_str());
+    // Ni règle répétée ni corrections relues pour la clé qui a déjà sa règle ouverte.
+    corrections_de_plus(&env, &c, &f, 10, 3).await;
+    surveiller(&env, &c).await;
+    assert_eq!(compter(&env, &c, "regle_imputation").await, 1);
+}
+
+async fn corrections_de_plus(env: &Env, c: &CabinetTest, f: &Fixtures, depuis: i32, n: i32) {
+    for k in depuis..depuis + n {
+        let e = ecriture_validee_sur(env, c, f, k, comptes().base.as_str()).await;
+        proposition(env, c, f, e, comptes().banque.as_str()).await;
+    }
+}
+
+#[tokio::test]
+async fn le_plafond_de_regles_du_dossier_vaut_aussi_pour_l_observation() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet plafond").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    for _ in 0..api::base::regles::REGLES_MAX {
+        commun::regles_imputation::doter(
+            &env.admin,
+            c.cabinet,
+            c.dossier,
+            c.administrateur,
+            f.tiers,
+        )
+        .await;
+    }
+    corrections(&env, &c, &f, 1, 3).await;
+    surveiller(&env, &c).await;
+    assert_eq!(
+        compter(&env, &c, "correction").await,
+        3,
+        "corrections enregistrées"
+    );
+    assert_eq!(
+        compter(&env, &c, "regle_imputation").await,
+        api::base::regles::REGLES_MAX,
+        "aucune règle proposée au-delà du plafond"
+    );
 }

@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use integrite::audit::{Acteur, Evenement, Ressource as RessourceAudit, Symbole, Texte};
+use syscohada::ComptesTva;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -415,25 +416,56 @@ async fn lignes_validees(
     Ok(par)
 }
 
-/// Corrections enregistrées qui ne fondent encore aucune règle, des plus anciennes aux plus
-/// récentes, au plus `limite`.
-async fn corrections_libres(
+/// Corrections enregistrées **éligibles** à une règle, des plus anciennes aux plus récentes, au
+/// plus `limite` : pas encore rattachées à une règle, à un seul compte d'imputation (une règle
+/// n'en a qu'un), dont la clé (tiers, journal, compte, TVA finaux) atteint `seuil` corrections et
+/// n'a pas déjà de règle ouverte. Le filtre est fait par la requête : des corrections qui
+/// n'atteignent pas le seuil, ou dont la règle existe déjà, ne peuvent pas occuper la fenêtre de
+/// lecture et affamer les suivantes.
+async fn corrections_eligibles(
     tx: &mut TransactionTenant,
+    seuil: u32,
     limite: i64,
 ) -> Result<Vec<CorrectionLue>, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
     Ok(sqlx::query!(
-        r#"SELECT c.id, c.tiers_id, c.journal_final, c.comptes_finaux, c.tva_finale, c.auteur
-           FROM correction c
-           WHERE c.cabinet_id = $1 AND c.dossier_id = $2
-             AND NOT EXISTS (
-                 SELECT 1 FROM regle_imputation_correction l
-                 WHERE l.cabinet_id = c.cabinet_id AND l.dossier_id = c.dossier_id
-                   AND l.correction_id = c.id)
-           ORDER BY c.cree_le, c.id
-           LIMIT $3"#,
+        r#"SELECT id AS "id!", tiers_id AS "tiers_id!", journal_final AS "journal_final!",
+                  comptes_finaux AS "comptes_finaux!", tva_finale AS "tva_finale!",
+                  auteur AS "auteur!", cree_le
+           FROM (
+               SELECT c.id, c.tiers_id, c.journal_final, c.comptes_finaux, c.tva_finale,
+                      c.auteur, c.cree_le,
+                      count(*) OVER (PARTITION BY c.tiers_id, c.journal_final,
+                                                  c.comptes_finaux, c.tva_finale) AS n
+               FROM correction c
+               WHERE c.cabinet_id = $1 AND c.dossier_id = $2
+                 AND cardinality(c.comptes_finaux) = 1
+                 AND NOT EXISTS (
+                     SELECT 1 FROM regle_imputation_correction l
+                     WHERE l.cabinet_id = c.cabinet_id AND l.dossier_id = c.dossier_id
+                       AND l.correction_id = c.id)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM regle_imputation r
+                     JOIN regle_imputation_version v
+                       ON v.cabinet_id = r.cabinet_id AND v.dossier_id = r.dossier_id
+                      AND v.regle_id = r.id
+                     WHERE r.cabinet_id = c.cabinet_id AND r.dossier_id = c.dossier_id
+                       AND r.etat IN ('proposee', 'active', 'suspendue')
+                       AND v.tiers_id = c.tiers_id AND v.mot_cle IS NULL
+                       AND v.compte_numero = c.comptes_finaux[1]
+                       AND v.journal_code IS NOT DISTINCT FROM c.journal_final
+                       AND COALESCE(v.tva_comptes, '{}') = c.tva_finale
+                       AND v.version = (SELECT max(w.version) FROM regle_imputation_version w
+                                         WHERE w.cabinet_id = r.cabinet_id
+                                           AND w.dossier_id = r.dossier_id
+                                           AND w.regle_id = r.id))
+           ) e
+           WHERE e.n >= $3
+           ORDER BY e.cree_le, e.id
+           LIMIT $4"#,
         cabinet.uuid(),
         dossier.uuid(),
+        i64::from(seuil.max(1)),
         limite,
     )
     .fetch_all(tx.connexion())
@@ -616,6 +648,10 @@ pub struct BilanObservation {
     pub regles_proposees: usize,
 }
 
+/// Nombre maximal de règles (tous états) d'un dossier : choix Sigma, borne la lecture des règles
+/// par l'imputation (PR 11b) ; appliqué à la saisie **et** à l'observation.
+pub const REGLES_MAX: i64 = 500;
+
 /// Bornes d'un passage (réglage d'instance : ne pas tenir une transaction trop longtemps).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BornesObservation {
@@ -637,6 +673,115 @@ impl Default for BornesObservation {
     }
 }
 
+/// Note qu'une proposition a été examinée (une seule fois : clé primaire).
+async fn noter_observation(
+    tx: &mut TransactionTenant,
+    p: &AObserver,
+    corrigee: bool,
+    instant: OffsetDateTime,
+) -> Result<(), ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    sqlx::query!(
+        "INSERT INTO observation_proposition (cabinet_id, dossier_id, piece_id, tentative, \
+                                              ecriture_id, corrigee, observee_le) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        cabinet.uuid(),
+        dossier.uuid(),
+        p.piece,
+        p.tentative,
+        p.ecriture,
+        corrigee,
+        instant,
+    )
+    .execute(tx.connexion())
+    .await?;
+    Ok(())
+}
+
+/// Compare une proposition à l'écriture validée ; rend `true` si elle a été corrigée (et la
+/// correction enregistrée).
+async fn observer_une(
+    tx: &mut TransactionTenant,
+    p: &AObserver,
+    lignes: &[(String, bool)],
+    comptes_tva: &ComptesTva,
+    instant: OffsetDateTime,
+) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let valide = imputation_de_lignes(
+        comptes_tva,
+        &p.journal_final,
+        lignes.iter().map(|(c, t)| (c.as_str(), *t)),
+    );
+    let champs = champs_corriges(&p.propose, &valide);
+    noter_observation(tx, p, !champs.is_empty(), instant).await?;
+    if champs.is_empty() || valide.comptes.is_empty() {
+        return Ok(false);
+    }
+    let champs: Vec<String> = champs.iter().map(|c| (*c).to_owned()).collect();
+    sqlx::query!(
+        "INSERT INTO correction (cabinet_id, dossier_id, id, piece_id, tentative, ecriture_id, \
+                                 tiers_id, journal_propose, journal_final, comptes_proposes, \
+                                 comptes_finaux, tva_proposee, tva_finale, champs, auteur, \
+                                 cree_le) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+        cabinet.uuid(),
+        dossier.uuid(),
+        Uuid::new_v4(),
+        p.piece,
+        p.tentative,
+        p.ecriture,
+        p.tiers,
+        p.propose.journal,
+        valide.journal,
+        &p.propose.comptes,
+        &valide.comptes,
+        &p.propose.tva,
+        &valide.tva,
+        &champs,
+        p.valideur,
+        instant,
+    )
+    .execute(tx.connexion())
+    .await?;
+    Ok(true)
+}
+
+/// [`observer`] **isolé** dans un point de sauvegarde : une erreur d'observation (donnée
+/// inattendue, contrainte) annule seulement l'observation, jamais la transaction de l'appelant
+/// (la surveillance du dossier, dont les alertes ne doivent pas dépendre de l'apprentissage).
+/// L'erreur est journalisée sans valeur ; le passage suivant réessaie.
+///
+/// # Errors
+/// Seulement si le point de sauvegarde lui-même ne peut être posé, annulé ou libéré.
+pub async fn observer_isole(
+    tx: &mut TransactionTenant,
+    bornes: BornesObservation,
+    instant: OffsetDateTime,
+) -> Result<BilanObservation, ErreurBase> {
+    sqlx::query("SAVEPOINT observation_regles")
+        .execute(tx.connexion())
+        .await?;
+    match observer(tx, bornes, instant).await {
+        Ok(bilan) => {
+            sqlx::query("RELEASE SAVEPOINT observation_regles")
+                .execute(tx.connexion())
+                .await?;
+            Ok(bilan)
+        }
+        Err(e) => {
+            sqlx::query("ROLLBACK TO SAVEPOINT observation_regles")
+                .execute(tx.connexion())
+                .await?;
+            sqlx::query("RELEASE SAVEPOINT observation_regles")
+                .execute(tx.connexion())
+                .await?;
+            tracing::error!(erreur = %e, "observation des corrections d'imputation abandonnée");
+            Ok(BilanObservation::default())
+        }
+    }
+}
+
 /// **Observe** les corrections du dossier du contexte et propose les règles qui en naissent.
 /// Acteur « système » : voir le module. N'écrit ni écriture, ni brouillon, ni règle active.
 ///
@@ -647,7 +792,7 @@ pub async fn observer(
     bornes: BornesObservation,
     instant: OffsetDateTime,
 ) -> Result<BilanObservation, ErreurBase> {
-    let (cabinet, dossier) = tenant(tx)?;
+    tenant(tx)?;
     let comptes_tva = &donnees()?.comptes_tva;
     let mut bilan = BilanObservation::default();
 
@@ -655,70 +800,45 @@ pub async fn observer(
     let ids: Vec<Uuid> = a_voir.iter().map(|p| p.ecriture).collect();
     let lignes = lignes_validees(tx, &ids).await?;
     for p in &a_voir {
-        let valide = imputation_de_lignes(
-            comptes_tva,
-            &p.journal_final,
-            lignes
-                .get(&p.ecriture)
-                .into_iter()
-                .flatten()
-                .map(|(c, t)| (c.as_str(), *t)),
-        );
-        let champs = champs_corriges(&p.propose, &valide);
-        sqlx::query!(
-            "INSERT INTO observation_proposition (cabinet_id, dossier_id, piece_id, tentative, \
-                                                  ecriture_id, corrigee, observee_le) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            cabinet.uuid(),
-            dossier.uuid(),
-            p.piece,
-            p.tentative,
-            p.ecriture,
-            !champs.is_empty(),
-            instant,
-        )
-        .execute(tx.connexion())
-        .await?;
-        bilan.examinees += 1;
-        if champs.is_empty() || valide.comptes.is_empty() {
-            continue;
+        // Une proposition illisible ne doit pas bloquer les suivantes : son observation est
+        // isolée, et en cas d'erreur elle est notée examinée sans correction (journalisée).
+        sqlx::query("SAVEPOINT observation_proposition")
+            .execute(tx.connexion())
+            .await?;
+        let vide = Vec::new();
+        let l = lignes.get(&p.ecriture).unwrap_or(&vide);
+        match observer_une(tx, p, l, comptes_tva, instant).await {
+            Ok(corrigee) => {
+                sqlx::query("RELEASE SAVEPOINT observation_proposition")
+                    .execute(tx.connexion())
+                    .await?;
+                bilan.examinees += 1;
+                bilan.corrigees += usize::from(corrigee);
+            }
+            Err(e) => {
+                sqlx::query("ROLLBACK TO SAVEPOINT observation_proposition")
+                    .execute(tx.connexion())
+                    .await?;
+                sqlx::query("RELEASE SAVEPOINT observation_proposition")
+                    .execute(tx.connexion())
+                    .await?;
+                tracing::error!(erreur = %e, "proposition d'imputation non observable, ignorée");
+                noter_observation(tx, p, false, instant).await?;
+                bilan.examinees += 1;
+            }
         }
-        let champs: Vec<String> = champs.iter().map(|c| (*c).to_owned()).collect();
-        sqlx::query!(
-            "INSERT INTO correction (cabinet_id, dossier_id, id, piece_id, tentative, ecriture_id, \
-                                     tiers_id, journal_propose, journal_final, comptes_proposes, \
-                                     comptes_finaux, tva_proposee, tva_finale, champs, auteur, \
-                                     cree_le) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
-            cabinet.uuid(),
-            dossier.uuid(),
-            Uuid::new_v4(),
-            p.piece,
-            p.tentative,
-            p.ecriture,
-            p.tiers,
-            p.propose.journal,
-            valide.journal,
-            &p.propose.comptes,
-            &valide.comptes,
-            &p.propose.tva,
-            &valide.tva,
-            &champs,
-            p.valideur,
-            instant,
-        )
-        .execute(tx.connexion())
-        .await?;
-        bilan.corrigees += 1;
     }
 
-    let libres = corrections_libres(tx, bornes.corrections).await?;
     let seuil = seuil(tx).await?;
-    // Comme l'historique d'imputation (`imputation::historique`), une règle n'a qu'**un** compte
-    // d'imputation, appliqué à toutes les lignes : une imputation à plusieurs comptes n'en fonde pas.
+    // Plafond de règles du dossier (comme la saisie) : au-delà, plus aucune proposition.
+    let places = REGLES_MAX - nombre_de_regles(tx).await?;
+    if places <= 0 {
+        return Ok(bilan);
+    }
+    let libres = corrections_eligibles(tx, seuil, bornes.corrections).await?;
     let candidates: Vec<RegleAProposer> = regles_a_proposer(&libres, seuil)
         .into_iter()
-        .filter(|r| r.cle.finale.comptes.len() == 1)
+        .take(usize::try_from(places).unwrap_or(0))
         .collect();
     let mut rang = rang_suivant(tx).await?;
     let mut deja = BTreeSet::new();

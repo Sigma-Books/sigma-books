@@ -12,12 +12,12 @@
 ALTER TABLE proposition_ia
     ADD COLUMN journal_code text CHECK (journal_code ~ '^[A-Z0-9]{1,8}$'),
     ADD COLUMN comptes_imputation text[] CHECK (
-        cardinality(comptes_imputation) BETWEEN 1 AND 50
+        cardinality(comptes_imputation) BETWEEN 1 AND 200
         AND array_position(comptes_imputation, NULL) IS NULL
         AND array_to_string(comptes_imputation, ',')
             ~ '^[1-9][0-9]{1,3}(-[A-Z0-9]{1,12})*(,[1-9][0-9]{1,3}(-[A-Z0-9]{1,12})*)*$'),
     ADD COLUMN comptes_tva text[] CHECK (
-        cardinality(comptes_tva) <= 50
+        cardinality(comptes_tva) <= 200
         AND array_position(comptes_tva, NULL) IS NULL
         AND (cardinality(comptes_tva) = 0
              OR array_to_string(comptes_tva, ',')

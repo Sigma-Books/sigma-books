@@ -7,7 +7,7 @@
 --                               jamais (comme `regle_releve`, `0572`, et les profils, `0561`).
 --
 -- Moteurs lus le 2026-12-21. Convergence : les règles sont des **données ordonnées** et **la première
--- qui correspond l'emporte** (Tryton `account_statement_rule/account.py:46-57`, `break` ligne 57 ;
+-- qui correspond l'emporte** (Tryton `account_statement_rule/account.py:46-57`, `break` ligne 55 ;
 -- Odoo `account/models/account_reconcile_model.py:98`, `_order = 'sequence, id'`) ; OCA garde une
 -- configuration d'import par tiers (compte, taxes, journal) qui joue le rôle d'une règle saisie
 -- (`edi/account_invoice_import/models/res_partner.py:15-47`). Aucun moteur n'apprend de corrections :

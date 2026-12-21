@@ -59,9 +59,9 @@ CREATE TABLE correction (
         REFERENCES journal (cabinet_id, dossier_id, code),
     FOREIGN KEY (cabinet_id, dossier_id, journal_final)
         REFERENCES journal (cabinet_id, dossier_id, code),
-    CHECK (cardinality(comptes_proposes) BETWEEN 1 AND 50
-           AND cardinality(comptes_finaux) BETWEEN 1 AND 50
-           AND cardinality(tva_proposee) <= 50 AND cardinality(tva_finale) <= 50
+    CHECK (cardinality(comptes_proposes) BETWEEN 1 AND 200
+           AND cardinality(comptes_finaux) BETWEEN 1 AND 200
+           AND cardinality(tva_proposee) <= 200 AND cardinality(tva_finale) <= 200
            AND array_position(comptes_proposes, NULL) IS NULL
            AND array_position(comptes_finaux, NULL) IS NULL
            AND array_position(tva_proposee, NULL) IS NULL

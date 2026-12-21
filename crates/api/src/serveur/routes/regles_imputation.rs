@@ -11,7 +11,7 @@
 //! et ne figure ici qu'en lecture.
 //!
 //! Moteurs de référence (ouverts le 2026-12-21) : Tryton `account_statement_rule/account.py:46-57`
-//! (les règles s'appliquent dans l'ordre, `break` à la première qui correspond, ligne 57) ; Odoo
+//! (les règles s'appliquent dans l'ordre, `break` à la première qui correspond, ligne 55) ; Odoo
 //! `account/models/account_reconcile_model.py:98` (`_order = 'sequence, id'`), critères de montant,
 //! de libellé (`contains`, `not_contains`, `match_regex`, `:138-146`) et de tiers (`match_partner_ids`,
 //! `:147`) ; OCA `edi/account_invoice_import/models/res_partner.py:15-47` (compte, taxes, journal par
@@ -56,7 +56,6 @@ use crate::serveur::erreur::{ErreurApi, MotifConflit};
 use crate::serveur::pipeline::{Garde, id_chemin};
 
 /// Règles du dossier, au plus (choix Sigma, comme `regles_max` des relevés).
-const REGLES_MAX: i64 = 500;
 /// Taille d'une page de la liste, par défaut et au plus.
 const PAGE_PAR_DEFAUT: i64 = 100;
 const PAGE_MAX: u64 = 100;
@@ -455,10 +454,10 @@ async fn creer(
     if !crate::pieces::base::verrouiller_dossier(tx).await? {
         return Err(ErreurApi::Introuvable);
     }
-    if base::nombre_de_regles(tx).await? >= REGLES_MAX {
+    if base::nombre_de_regles(tx).await? >= base::REGLES_MAX {
         return Err(ErreurApi::Conflit {
             motif: MotifConflit::ReglesImputationMax,
-            nombre: u32::try_from(REGLES_MAX).ok(),
+            nombre: u32::try_from(base::REGLES_MAX).ok(),
         });
     }
     let rang = match rang {
