@@ -36,10 +36,22 @@ use ia::schema::Facture;
 use ia::valeurs::AvecDecimal;
 use uuid::Uuid;
 
-/// Nombre maximal de candidats comparés pour une pièce (borne d'instance de lecture, choix Sigma :
-/// il faudrait cinq cents pièces de même nature, même total et même devise dans un dossier pour
-/// l'atteindre ; au-delà, la lecture s'arrête plutôt que de grossir sans limite).
+/// Nombre maximal de candidats comparés pour une pièce (borne de lecture, choix Sigma : il faudrait
+/// cinq cents pièces de même nature, de même devise et de totaux voisins dans un dossier pour
+/// l'atteindre). Les candidats sont lus **par pertinence** (même numéro d'abord, puis total le plus
+/// proche) et le dépassement est **signalé** à l'audit (`doublons_candidats_tronques`), jamais
+/// silencieux.
 pub const CANDIDATS_MAX: i64 = 500;
+
+/// Ce que la recherche rend pour une pièce : les propositions, et si la lecture des candidats a été
+/// bornée (un signal d'audit, sans valeur : un doublon a pu manquer au-delà de la borne).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Doublons {
+    /// Propositions à écrire (ajout seul).
+    pub propositions: Vec<DoublonPropose>,
+    /// Vrai si plus de [`CANDIDATS_MAX`] candidats existaient.
+    pub tronque: bool,
+}
 
 /// Couche 2 de l'ADR 0040 : doublon logique.
 pub const COUCHE_LOGIQUE: i16 = 2;
@@ -313,6 +325,50 @@ mod tests {
         assert_eq!(proposer(x, &a, &[(y, b.clone())], None).len(), 1);
         assert_eq!(proposer(x, &a, &[(y, b.clone())], Some(60)), Vec::new());
         assert_eq!(proposer(x, &a, &[(y, b)], Some(400)).len(), 1);
+    }
+
+    /// Le montant se compare à l'échelle de la devise de tenue du dossier (0, 2 ou 3 décimales),
+    /// jamais à celle d'un pays.
+    #[test]
+    fn le_montant_est_compare_a_l_echelle_de_la_devise_de_tenue() {
+        let cle = |ttc: &str, decimales| {
+            // Validation à l'échelle du dossier : un total à 3 décimales n'est lu que si la devise de
+            // tenue en a 3.
+            let (extraction, _, _) = crate::extraction::valider_sortie(
+                json("Dupont", "ID-1", "FA-001", ttc).as_bytes(),
+                TypeDocument::FactureAchat,
+                "ZZD",
+                i16::from(decimales),
+                &crate::imputation::essais::limites(),
+            )
+            .expect("facture valide");
+            let ia::Extraction::Facture(f) = extraction else {
+                panic!("facture attendue")
+            };
+            cle_logique(
+                &f,
+                NatureDocument::Achat,
+                NaturePiece::Facture,
+                None,
+                false,
+                &tenue(decimales),
+            )
+            .unwrap()
+        };
+        let (x, y) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let trouve = |a: &str, b: &str, decimales| {
+            !proposer(x, &cle(a, decimales), &[(y, cle(b, decimales))], None).is_empty()
+        };
+        // À chaque échelle, le même total (écrit avec ou sans zéros de queue) est le même, et un
+        // total qui diffère d'une seule plus petite unité de la devise ne l'est jamais.
+        for (decimales, meme, voisin) in [
+            (0, ("118", "118"), "119"),
+            (2, ("118.5", "118.50"), "118.51"),
+            (3, ("118.5", "118.500"), "118.501"),
+        ] {
+            assert!(trouve(meme.0, meme.1, decimales), "échelle {decimales}");
+            assert!(!trouve(meme.0, voisin, decimales), "échelle {decimales}");
+        }
     }
 
     #[test]

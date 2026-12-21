@@ -31,17 +31,49 @@ pub struct Candidat {
     pub piece: Uuid,
     /// Code du type de document de sa dernière extraction.
     pub type_document: String,
-    /// Sortie validée (JSON) : à **revalider** avant tout emploi.
+    /// Sortie validée (JSON) : à **revalider** avant tout emploi. Son tiers n'est **pas** lu dans
+    /// `proposition_ia` (absent d'une pièce rangée en manuel, donc dépendant de l'ordre de
+    /// traitement) : l'appelant le retrouve comme celui de la pièce courante.
     pub donnees: String,
-    /// Tiers du dossier auquel sa proposition l'a rapprochée, s'il y en a une.
-    pub tiers: Option<Uuid>,
 }
 
-/// Dernières extractions des **autres pièces non écartées du dossier du contexte**, du même type de
-/// document (donc de mêmes nature et nature de pièce), de la devise de tenue (ou sans devise lue) et
-/// dont la **partie entière** du total TTC est à moins d'une unité de celle de `total` (borne sûre pour
-/// toute échelle de devise ; l'égalité à l'échelle de la devise est décidée ensuite par
-/// `compta-core`). La requête passe par l'index `extraction_doublon` (`0632`). Au plus `limite` candidats, par identifiant de pièce.
+/// Candidats lus, et si la lecture a été **bornée** (il y en avait davantage).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Candidats {
+    /// Les plus pertinents d'abord (voir [`SQL_CANDIDATS`]).
+    pub liste: Vec<Candidat>,
+    /// Vrai si la borne a écarté des candidats : le signal est tracé à l'audit (sans valeur).
+    pub tronque: bool,
+}
+
+/// **Une seule** constante pour la requête des candidats : la fonction l'exécute et le test de plan
+/// l'`EXPLAIN` (jamais une copie). Dernières extractions des autres pièces non écartées du dossier,
+/// du même type de document (donc de mêmes nature et nature de pièce), de la devise de tenue (ou sans
+/// devise lue) et dont la **partie entière** du total est à moins d'une unité de celle de la pièce
+/// (colonne entière `total_unite` : sous la RLS, seule une comparaison *leakproof* sert de condition
+/// d'index, `0632`). Ordre de **pertinence** : même numéro (à la casse et aux séparateurs près,
+/// approximation ASCII de la normalisation de `compta-core`, qui décide ensuite) d'abord, puis total
+/// le plus proche, puis identifiant. La date, facultative, n'entre pas dans l'ordre (la fenêtre
+/// est un filtre de `compta-core`). Paramètres : 1 cabinet, 2 dossier, 3 pièce exclue, 4 type, 5 partie
+/// entière du total, 6 devise, 7 numéro normalisé, 8 total, 9 limite.
+pub const SQL_CANDIDATS: &str = "SELECT e.piece_id, e.type_document, e.donnees::text \
+    FROM extraction e \
+    JOIN piece pc ON pc.cabinet_id = e.cabinet_id AND pc.dossier_id = e.dossier_id \
+        AND pc.id = e.piece_id \
+    WHERE e.cabinet_id = $1 AND e.dossier_id = $2 AND e.etape = 'extraction' \
+      AND e.piece_id <> $3 AND e.type_document = $4 \
+      AND e.total_unite BETWEEN ($5::bigint - 1) AND ($5::bigint + 1) \
+      AND (e.devise IS NULL OR e.devise = $6) AND pc.ecartee_le IS NULL \
+      AND e.tentative = (SELECT max(x.tentative) FROM extraction x \
+          WHERE x.cabinet_id = e.cabinet_id AND x.dossier_id = e.dossier_id \
+            AND x.piece_id = e.piece_id AND x.etape = 'extraction') \
+    ORDER BY (regexp_replace(lower(coalesce(e.donnees ->> 'numero', '')), '[^a-z0-9]', '', 'g') = $7) DESC, \
+             abs(e.total_ttc - $8::text::numeric), e.piece_id \
+    LIMIT $9";
+
+/// Dernières extractions des **autres pièces non écartées du dossier du contexte** candidates au
+/// doublon de la pièce (`numero` : celui de la pièce, déjà normalisé), selon [`SQL_CANDIDATS`], au
+/// plus `limite`. Une lecture bornée est **signalée** (`tronque`), jamais silencieuse.
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
@@ -51,54 +83,37 @@ pub async fn candidats_du_dossier(
     type_document: &str,
     devise: &str,
     total: Decimal,
+    numero: &str,
     limite: i64,
-) -> Result<Vec<Candidat>, ErreurBase> {
+) -> Result<Candidats, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
-    // Partie entière du total, comparée sur une colonne entière : seule une comparaison *leakproof*
-    // sert de condition d'index sous la sécurité par ligne (migration `0632`). Un total hors des
-    // bornes de la colonne (`numeric(20, 8)`) n'a, par construction, aucun voisin.
+    // Un total hors des bornes de la colonne (`numeric(20, 8)`) n'a, par construction, aucun voisin.
     let Ok(unite) = i64::try_from(total.floor()) else {
-        return Ok(Vec::new());
+        return Ok(Candidats::default());
     };
-    let lignes = sqlx::query!(
-        r#"SELECT e.piece_id, e.type_document, e.donnees::text AS "donnees!", p.tiers_id AS "tiers_id?"
-           FROM extraction e
-           JOIN piece pc
-             ON pc.cabinet_id = e.cabinet_id AND pc.dossier_id = e.dossier_id
-            AND pc.id = e.piece_id
-           LEFT JOIN proposition_ia p
-             ON p.cabinet_id = e.cabinet_id AND p.dossier_id = e.dossier_id
-            AND p.piece_id = e.piece_id AND p.tentative = e.tentative
-           WHERE e.cabinet_id = $1 AND e.dossier_id = $2
-             AND e.etape = 'extraction' AND e.piece_id <> $3
-             AND e.type_document = $4
-             AND e.total_unite BETWEEN ($5::bigint - 1) AND ($5::bigint + 1)
-             AND (e.devise IS NULL OR e.devise = $6)
-             AND pc.ecartee_le IS NULL
-             AND e.tentative = (SELECT max(x.tentative) FROM extraction x
-                                WHERE x.cabinet_id = e.cabinet_id AND x.dossier_id = e.dossier_id
-                                  AND x.piece_id = e.piece_id AND x.etape = 'extraction')
-           ORDER BY e.piece_id
-           LIMIT $7"#,
-        cabinet.uuid(),
-        dossier.uuid(),
-        hors_piece,
-        type_document,
-        unite,
-        devise,
-        limite,
-    )
-    .fetch_all(tx.connexion())
-    .await?;
-    Ok(lignes
+    let lignes: Vec<(Uuid, String, String)> = sqlx::query_as(SQL_CANDIDATS)
+        .bind(cabinet.uuid())
+        .bind(dossier.uuid())
+        .bind(hors_piece)
+        .bind(type_document)
+        .bind(unite)
+        .bind(devise)
+        .bind(numero)
+        .bind(total.to_string())
+        .bind(limite.saturating_add(1))
+        .fetch_all(tx.connexion())
+        .await?;
+    let tronque = i64::try_from(lignes.len()).is_ok_and(|n| n > limite);
+    let mut liste: Vec<Candidat> = lignes
         .into_iter()
-        .map(|l| Candidat {
-            piece: l.piece_id,
-            type_document: l.type_document,
-            donnees: l.donnees,
-            tiers: l.tiers_id,
+        .map(|(piece, type_document, donnees)| Candidat {
+            piece,
+            type_document,
+            donnees,
         })
-        .collect())
+        .collect();
+    liste.truncate(usize::try_from(limite).unwrap_or(usize::MAX));
+    Ok(Candidats { liste, tronque })
 }
 
 /// Inscrit un doublon proposé (ajout seul). Une paire déjà proposée pour la même couche (autre
