@@ -41,7 +41,7 @@ Toute requête de déduplication porte `cabinet_id` **et** `dossier_id` (RLS for
 Requête sur index ; objectif de départ **moins de 200 ms par pièce** sur un jeu de 10 000 pièces et 50 000 extractions, **à confirmer par la mesure** (PR 10).
 
 ## Conséquences
-- PR 6b (`compta-core` : règle d'unicité, normalisation), PR 10 (migrations `0630`–`0639`, couches 1 à 4, isolation et uniformité des réponses), PR 12b (couche 3 et mouvement provisoire).
+- PR 6b (`compta-core` : règle d'unicité, normalisation), PR 10a (migrations `0630`–`0633`, couches 1 et 2, isolation et uniformité des réponses), puis PR 12b (couche 3 et mouvement provisoire), puis PR 10b (migrations `0634`–`0639`, décisions humaines, fusion, couche 4 : le reçu est une extraction, sans dépendance à la 12b ; la 10b suit la 12b parce que les décisions portent aussi sur les paires de la couche 3).
 - Évaluation (ADR 0043) : « doublons non détectés ≤ 1 % » et « fusions à tort ≤ 2 % » sur des paires **presque identiques** (numéros voisins, montants proches).
 - Aucune suppression : un doublon confirmé encombre moins qu'une pièce perdue ; la purge relève de la résiliation (ADR 0013).
 
@@ -52,9 +52,10 @@ Requête sur index ; objectif de départ **moins de 200 ms par pièce** sur un j
 - **Doublon sur l'empreinte globale** (OCA `unique(unique_import_id)` est global à la base, `account_statement_import_base`, cité par l'ADR 0034) : canal de fuite entre cabinets.
 
 ## Amendement du 2026-12-21 (PR 10a : stockage des propositions et couche 2)
-La PR 10 est livrée en deux PR (la plage `0630`–`0639` reste celle de la PR 10) : **10a** (cet
-amendement : table `doublon_piece`, couche 2 dans le pipeline, isolation) puis **10b** (décisions
-humaines, fusion, couches 3 et 4).
+La PR 10 est livrée en deux PR (la plage `0630`–`0639` reste celle de la PR 10), **dans cet ordre** :
+**10a** (cet amendement : table `doublon_piece`, couche 2 dans le pipeline, isolation), puis la **12b**
+(couche 3, avis de virement), puis **10b** (décisions humaines, fusion, couche 4). Le plan du lot
+(`L4.md`) est corrigé en conséquence : la 10b dépend de la 12b, qui dépend de la 10a.
 
 - **Moteurs relus le 2026-12-21** (le texte de l'ADR ci-dessus reste exact ; deux précisions). *OCA* :
   le doublon **écarte l'import** avec un avertissement (`account_invoice_import.py:797-816`, `continue` à la ligne 816),
@@ -72,7 +73,10 @@ humaines, fusion, couches 3 et 4).
 - **Couche 2 dans l'étape `proposition`** : la clé de la pièce (rapprochée du tiers **avant** la
   recherche) est comparée aux **dernières extractions des autres pièces non écartées du dossier**, de
   même type de document (donc mêmes nature et nature de pièce, décision D5), de la devise de tenue,
-  revalidées comme la pièce. La recherche a lieu **avant** tout repli manuel : une pièce rangée en
+  revalidées comme la pièce. Le **tiers de chaque côté est retrouvé de la même façon**
+  (`retrouver_le_tiers`, sur la même liste de tiers actifs) : celui d'un candidat n'est **pas** lu dans
+  `proposition_ia` (absent d'une pièce rangée en manuel), ce qui ferait dépendre la paire de l'ordre de
+  traitement. La recherche a lieu **avant** tout repli manuel : une pièce rangée en
   `manuelle` (`tiers_inconnu`, `donnees_incompletes`, …) est quand même comparée. Un émetteur inconnu
   donne « possible » (`logique_possible`), un même tiers ou un même émetteur normalisé « probable »
   (`logique_probable`). Aucun blocage, aucune fusion : une proposition et le nombre de doublons dans
@@ -91,7 +95,16 @@ humaines, fusion, couches 3 et 4).
 - **Choix Sigma signalés** : (1) les candidats sont les **extractions** du dossier (ADR point 1, couche
   2 : « extractions liées à une écriture validée par les liens de pièces ») : une facture saisie à la main
   sans pièce lue n'a ni numéro ni émetteur comparables et n'est pas candidate ; (2) borne de lecture de 500
-  candidats par pièce (`CANDIDATS_MAX`) ; (3) une pièce dans une devise autre que la devise de tenue n'atteint pas
+  candidats par pièce (`CANDIDATS_MAX`), lus **par pertinence** (même numéro d'abord, puis total le plus
+  proche, la date n'entrant pas dans l'ordre) et dont le dépassement est **signalé** à l'audit
+  (`doublons_candidats_tronques`, sans valeur) ; (3) une pièce dans une devise autre que la devise de tenue n'atteint pas
   l'étape (contrôle de devise bloquant, aucune table de cours) : elle n'est pas comparée ; (4) la couche 1
   (fichier) reste celle de l'ADR 0015 : elle n'écrit rien dans `doublon_piece` (la valeur 1 de `couche`
   est réservée pour ne pas rouvrir la contrainte).
+- **Résidus documentés** : (a) après un **retraitement** (nouvelle tentative d'extraction), une
+  proposition écrite pour l'ancienne tentative reste (ajout seul, `ON CONFLICT DO NOTHING`) même si la
+  nouvelle lecture ne la justifierait plus : la décision humaine (PR 10b) l'arbitre, la ligne ne porte
+  pas la tentative ; (b) la force d'une paire (probable ou possible) est celle du moment de la
+  première écriture (la liste des tiers peut évoluer ensuite) ; (c) le paquet de pays embarqué illisible
+  est une **erreur** du pipeline (reprise de la tâche), jamais un repli silencieux qui ignorerait
+  l'identifiant légal.
