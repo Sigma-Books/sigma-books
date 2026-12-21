@@ -1068,8 +1068,9 @@ mod tests {
         // lettrage, fusion et anonymisation des tiers, import des relevés, prélèvements, pointage,
         // figement d'un état de rapprochement, libération de la quarantaine d'une pièce,
         // retraitement d'une pièce), et celles du portail (L4 PR 13a : invitation d'un client,
-        // affectation d'un client, dépôt du client).
-        assert_eq!(mutations.len(), 74);
+        // affectation d'un client, dépôt du client), et la revue et l'import d'un relevé PDF ou
+        // image (L4 PR 12a-2 : correction, import).
+        assert_eq!(mutations.len(), 76);
         for route in mutations {
             assert_eq!(
                 exiger_traces(route, &[]),

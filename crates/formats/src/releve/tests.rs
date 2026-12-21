@@ -418,3 +418,43 @@ montant = 2
         ErreurEcriture::ColonnesPartagees
     );
 }
+
+#[test]
+fn releve_de_lignes_deja_lues_garde_les_empreintes_et_les_alertes_du_fichier() {
+    // Relevé PDF ou image relu par un humain (L4 PR 12a) : mêmes empreintes de ligne et mêmes
+    // alertes de texte qu'un fichier analysé, pour passer par la même voie d'import.
+    let origine = empreinte_fichier(b"releve.pdf");
+    let lignes = vec![
+        (1, "ligne 1".to_owned(), mouvement("VIREMENT", "100")),
+        (2, "ligne 2".to_owned(), mouvement("=SUM(A1)", "-5")),
+        (3, "ligne 3".to_owned(), mouvement("VIREMENT", "100")),
+    ];
+    let r = Releve::depuis_lignes(origine, lignes);
+    assert_eq!(r.empreinte(), origine);
+    assert_eq!(r.lignes().len(), 3);
+    assert_eq!(r.lignes()[1].brut(), "ligne 2");
+    assert_eq!(r.lignes()[1].ligne(), 2);
+    assert_eq!(r.alertes().len(), 1);
+    assert_eq!(r.alertes()[0].ligne, 2);
+    assert_eq!(r.alertes()[0].nature, NatureAlerte::LibelleFormule);
+    // Rang d'occurrence : la troisième ligne est la deuxième occurrence de la première.
+    let e = r.empreintes_rangees("compte");
+    assert_eq!(e[0].empreinte, e[2].empreinte);
+    assert_eq!((e[0].rang, e[2].rang), (1, 2));
+}
+
+#[test]
+fn alertes_d_un_texte_libre() {
+    assert_eq!(
+        alertes_du_texte("VIREMENT RECU"),
+        Vec::<NatureAlerte>::new()
+    );
+    assert_eq!(
+        alertes_du_texte("=HYPERLINK(\"x\")"),
+        vec![NatureAlerte::LibelleFormule]
+    );
+    assert_eq!(
+        alertes_du_texte("abc\u{202e}def"),
+        vec![NatureAlerte::CaractereBidirectionnel]
+    );
+}

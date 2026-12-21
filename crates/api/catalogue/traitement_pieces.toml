@@ -45,3 +45,10 @@ aucun droit pour le rôle applicatif. Une ligne n'est jamais modifiée ni suppri
 (cabinet, dossier, pièce, tentative), RLS forcée sur cabinet ET dossier ; pas de clé étrangère vers \
 `brouillon` (le cabinet peut le supprimer sans effacer la trace). Ne porte que des codes stables \
 (niveau, raisons, alertes, origine de l'imputation) et des identifiants."""
+
+
+# PR 12a-2 (migrations `0653`, `0654`) : `releve_extrait` et `releve_extrait_ligne` ne sont plus en
+# ajout seul pour le rôle applicatif : la revue humaine corrige les valeurs lues (`UPDATE` de colonnes
+# nommées : jamais la clé, `cree_le`, `type_document` ni `nombre_lignes`), jamais `INSERT` ni `DELETE`
+# (l'IA seule les écrit). Le déclencheur `releve_extrait_gele` (fonction ordinaire, sans `SECURITY
+# DEFINER`, `EXECUTE` retiré à PUBLIC) interdit toute modification dès qu'un import cite le relevé.

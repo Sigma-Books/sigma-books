@@ -1,0 +1,95 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT rang, date, date_valeur, libelle, montant::text AS montant,\n                  solde::text AS solde, alertes\n           FROM releve_extrait_ligne\n           WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND tentative = $4\n             AND rang > $5\n           ORDER BY rang LIMIT $6",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "rang",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "releve_extrait_ligne",
+            "name": "rang"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "date",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "releve_extrait_ligne",
+            "name": "date"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "date_valeur",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "releve_extrait_ligne",
+            "name": "date_valeur"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "libelle",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "releve_extrait_ligne",
+            "name": "libelle"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "montant",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "solde",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "alertes",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "releve_extrait_ligne",
+            "name": "alertes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "459a6e3e6ff7b4f1310d5c2a2327e5107347141a6363954b417408a25dbdda3e"
+}
