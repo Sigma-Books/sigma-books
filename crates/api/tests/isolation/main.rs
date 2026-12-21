@@ -52,6 +52,7 @@ mod editions_tiers;
 mod lettrage;
 mod prelevements;
 mod rapprochement;
+mod regles_imputation;
 mod releves;
 mod tiers;
 mod tresorerie;
@@ -189,6 +190,16 @@ async fn monde(admin: &PgPool) -> Monde {
                 commun::rapprochement::doter(admin, c.cabinet, dossier, c.administrateur, caisse)
                     .await;
             inscrire_sous_ressource(dossier, "pointage", pointage);
+            // Une règle d'imputation réelle (L4, PR 11a), sous-ressource `{regle_imputation}`.
+            let regle_imputation = commun::regles_imputation::doter(
+                admin,
+                c.cabinet,
+                dossier,
+                c.administrateur,
+                f.tiers,
+            )
+            .await;
+            inscrire_sous_ressource(dossier, "regle_imputation", regle_imputation);
             fixtures.insert(dossier, f);
         }
     }
@@ -367,6 +378,7 @@ fn cas_du_module(nom: &str) -> Option<&'static CasModule> {
         "releves" => &releves::CAS,
         "rapprochement" => &rapprochement::CAS,
         "prelevements" => &prelevements::CAS,
+        "regles_imputation" => &regles_imputation::CAS,
         _ => return None,
     })
 }

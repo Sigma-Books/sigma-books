@@ -29,6 +29,7 @@ pub mod editions_tiers;
 pub mod lettrage;
 pub mod prelevements;
 pub mod rapprochement;
+pub mod regles_imputation;
 pub mod releves;
 pub mod tiers;
 pub mod tresorerie;
