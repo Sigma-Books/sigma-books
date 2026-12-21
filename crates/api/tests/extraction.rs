@@ -3997,3 +3997,119 @@ async fn deux_pieces_traitees_simultanement_ne_donnent_qu_une_paire() {
     );
     assert_eq!(b.nombre("brouillon").await, 2);
 }
+
+/// Cas **positif** d'indépendance à l'ordre : le même fournisseur (la pièce écrite autrement : numéro
+/// et casse), dont le tiers n'est créé qu'**après** le traitement de la première pièce (rangée en
+/// manuel, `tiers_inconnu`). Quelle que soit la forme traitée en premier, la paire est proposée,
+/// une seule fois, en « probable ».
+async fn meme_fournisseur_tiers_cree_apres(forme_a_d_abord: bool) -> Vec<(i16, String, String)> {
+    let compte = Banc::compte_de_charge();
+    let imputation = Banc::imputation(Some(&compte));
+    let forme_a = facture_numero(AUTRE_FOURNISSEUR, "F-001");
+    let forme_b = facture_numero(&AUTRE_FOURNISSEUR.to_uppercase(), "f 001");
+    let (premiere, seconde) = if forme_a_d_abord {
+        (forme_a, forme_b)
+    } else {
+        (forme_b, forme_a)
+    };
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&premiere),
+            reponse(CLASSIFICATION),
+            reponse(&seconde),
+            reponse(&imputation),
+        ],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last(),
+        Some(&etat("manuelle", Some("tiers_inconnu"))),
+        "la première pièce est rangée en manuel : aucune proposition, donc aucun tiers côté candidat"
+    );
+    let genre = api::base::referentiel::TypeTiers::Fournisseur;
+    b.tiers_dans(b.cabinet.dossier, AUTRE_FOURNISSEUR, genre)
+        .await;
+    let deuxieme = b.deposer_et_traiter().await;
+    let (x, y) = ordre(b.piece, deuxieme);
+    let attendu = vec![(x, y, 2, "logique_probable".to_owned(), "fusion".to_owned())];
+    let lues = doublons_du_cabinet(&b).await;
+    assert_eq!(lues, attendu);
+    lues.into_iter().map(|(_, _, c, m, p)| (c, m, p)).collect()
+}
+
+#[tokio::test]
+async fn le_meme_fournisseur_donne_la_paire_quel_que_soit_l_ordre_des_formes() {
+    let a_puis_b = meme_fournisseur_tiers_cree_apres(true).await;
+    let b_puis_a = meme_fournisseur_tiers_cree_apres(false).await;
+    assert_eq!(
+        a_puis_b, b_puis_a,
+        "même couche, même motif, même proposition"
+    );
+    assert_eq!(a_puis_b.len(), 1);
+}
+
+/// Plus de `CANDIDATS_MAX` (500) candidats possibles : la lecture est bornée et le **signal** est
+/// tracé à l'audit (code seul, sans valeur : ni montant, ni numéro, ni nombre de candidats).
+#[tokio::test]
+async fn plus_de_cinq_cents_candidats_laissent_le_signal_de_troncature_a_l_audit() {
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+        ],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    sqlx::query(
+        "INSERT INTO piece (cabinet_id, dossier_id, id, nature, type_contenu, taille, \
+                            empreinte, nom_origine, cle_objet, version_objet, retenue_jusqu_au, \
+                            deposee_par, deposee_le) \
+         SELECT $1, $2, md5($1::text || n::text)::uuid, 'externe', \
+                'application/pdf', 10, sha256(n::text::bytea), 'p.pdf', \
+                $1::text || '/' || $2::text || '/' || gen_random_uuid()::text, 'v', now() + interval '11 years', \
+                $3, now() \
+         FROM generate_series(1, 501) n",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(b.cabinet.dossier.uuid())
+    .bind(b.cabinet.administrateur.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO extraction (cabinet_id, dossier_id, piece_id, tentative, etape, \
+                                 type_document, donnees, total_ttc, devise, fournisseur, \
+                                 modele, prompt_nom, prompt_version, schema_version, cree_le) \
+         SELECT $1, $2, md5($1::text || n::text)::uuid, 1, \
+                'extraction', 'facture_achat', jsonb_build_object('numero', 'G-' || n), \
+                118000, 'XOF', 'f', 'm', 'p', 1, 1, now() \
+         FROM generate_series(1, 501) n",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(b.cabinet.dossier.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let audit = b.audit().await;
+    let signaux: Vec<_> = audit
+        .iter()
+        .filter(|c| c.contains("doublons_candidats_tronques"))
+        .collect();
+    assert_eq!(signaux.len(), 1, "un seul signal de troncature : {audit:?}");
+    assert!(
+        !signaux[0].contains("501") && !signaux[0].contains("118000"),
+        "aucune valeur dans le signal : {}",
+        signaux[0]
+    );
+}
