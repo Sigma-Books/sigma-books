@@ -3323,3 +3323,546 @@ async fn les_releves_lus_sont_isoles_par_cabinet_et_hors_de_portee_du_journal() 
         let _ = tx.annuler().await;
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// PR 10 : doublon logique (couche 2 de l'ADR 0040), propositions seulement (règle absolue 6).
+// ---------------------------------------------------------------------------------------------
+
+/// Doublons proposés du cabinet : `(pièce a, pièce b, couche, motif, proposition)`.
+async fn doublons_du_cabinet(b: &Banc) -> Vec<(Uuid, Uuid, i16, String, String)> {
+    sqlx::query_as(
+        "SELECT piece_a, piece_b, couche, motif, proposition FROM doublon_piece \
+         WHERE cabinet_id = $1 ORDER BY piece_a, piece_b, couche",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap()
+}
+
+impl Banc {
+    /// Nouvelle pièce du dossier du banc, analysée puis traitée jusqu'au bout.
+    async fn deposer_et_traiter(&self) -> Uuid {
+        let piece = commun::pieces::doter(
+            &self.env.admin,
+            self.cabinet.cabinet,
+            self.cabinet.dossier,
+            self.cabinet.administrateur,
+        )
+        .await;
+        self.analysee_de(piece, &Banc::png(), false).await;
+        self.tout_passer().await;
+        piece
+    }
+}
+
+fn ordre(a: Uuid, b: Uuid) -> (Uuid, Uuid) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+/// La même facture déposée deux fois sous deux formes : une **proposition** de fusion (couche 2),
+/// les deux brouillons restent, rien n'est fusionné ni validé ; sans écart pour un pays fictif.
+async fn la_meme_facture_deux_fois_donne_une_proposition_de_fusion(
+    pays: &str,
+    taux: &str,
+    tva: &str,
+    ttc: &str,
+) {
+    let compte = Banc::compte_de_charge();
+    let un_passage = [
+        reponse(CLASSIFICATION),
+        reponse(&facture(taux, tva, ttc)),
+        reponse(&Banc::imputation(Some(&compte))),
+    ];
+    let b = banc(
+        pays,
+        &[pays],
+        true,
+        un_passage.iter().chain(&un_passage).cloned().collect(),
+    )
+    .await;
+    b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert!(
+        doublons_du_cabinet(&b).await.is_empty(),
+        "aucun doublon proposé à ce stade"
+    );
+    let seconde = b.deposer_et_traiter().await;
+    let (a, z) = ordre(b.piece, seconde);
+    assert_eq!(
+        doublons_du_cabinet(&b).await,
+        vec![(a, z, 2, "logique_probable".to_owned(), "fusion".to_owned())]
+    );
+    // Aucun blocage : les deux pièces sont proposées, chacune avec son brouillon et son lien.
+    assert_eq!(b.nombre("brouillon").await, 2);
+    assert_eq!(
+        b.compter("SELECT count(*) FROM brouillon_piece WHERE cabinet_id = $1")
+            .await,
+        2
+    );
+    for piece in [b.piece, seconde] {
+        let etats: Vec<String> = sqlx::query_scalar(
+            "SELECT etat FROM traitement_piece WHERE piece_id = $1 ORDER BY rang DESC LIMIT 1",
+        )
+        .bind(piece)
+        .fetch_all(&b.env.admin)
+        .await
+        .unwrap();
+        assert_eq!(etats, vec!["proposee".to_owned()]);
+    }
+    // Règle 6 : rien n'est validé, lettré ni pointé ; aucune pièce n'est supprimée.
+    for t in ["ecriture_validee", "lettrage", "pointage"] {
+        assert_eq!(b.nombre(t).await, 0, "{t}");
+    }
+    assert_eq!(
+        b.compter("SELECT count(*) FROM piece WHERE cabinet_id = $1 AND ecartee_le IS NULL")
+            .await,
+        2
+    );
+    // Audit : le nombre de doublons, jamais un champ lu (F2.11).
+    let contenus = b.audit().await;
+    assert!(contenus.iter().any(|c| c.contains("doublons")));
+    assert!(
+        contenus
+            .iter()
+            .all(|c| !c.contains("Secrete") && !c.contains("F-001") && !c.contains("ID-0001"))
+    );
+    // Reprise : un nouvel enregistrement de la même paire n'ajoute rien (ajout seul, idempotent).
+    let mut tx = ouvrir_transaction(&pool_sous_role(ROLE_IA).await, b.contexte)
+        .await
+        .unwrap();
+    let d = api::doublon::DoublonPropose::paire(b.piece, seconde, 2, "logique_probable", "fusion");
+    let ajoute = api::base::doublon::inserer_doublon(&mut tx, &d, time::OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    tx.confirmer().await.unwrap();
+    assert!(!ajoute);
+    assert_eq!(doublons_du_cabinet(&b).await.len(), 1);
+}
+
+#[tokio::test]
+async fn la_meme_facture_deux_fois_donne_une_proposition_de_fusion_sn() {
+    la_meme_facture_deux_fois_donne_une_proposition_de_fusion("SN", "18", "18000", "118000").await;
+}
+
+#[tokio::test]
+async fn la_meme_facture_deux_fois_donne_une_proposition_de_fusion_zz() {
+    la_meme_facture_deux_fois_donne_une_proposition_de_fusion("ZZ", "7", "7000", "107000").await;
+}
+
+/// Un même numéro et un même montant chez deux fournisseurs **connus** du dossier ne sont pas un
+/// doublon (même tiers exigé, Tryton `:2238`, Odoo `:2190`) ; un autre numéro non plus.
+#[tokio::test]
+async fn deux_tiers_connus_ou_deux_numeros_ne_donnent_aucune_proposition() {
+    let compte = Banc::compte_de_charge();
+    let imputation = Banc::imputation(Some(&compte));
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture_numero(NOM_FOURNISSEUR, "F-001")),
+            reponse(&imputation),
+            reponse(CLASSIFICATION),
+            reponse(&facture_numero(AUTRE_FOURNISSEUR, "F-001")),
+            reponse(&imputation),
+            reponse(CLASSIFICATION),
+            reponse(&facture_numero(NOM_FOURNISSEUR, "F-002")),
+            reponse(&imputation),
+        ],
+    )
+    .await;
+    let genre = api::base::referentiel::TypeTiers::Fournisseur;
+    b.avec_fournisseur().await;
+    b.tiers_dans(b.cabinet.dossier, AUTRE_FOURNISSEUR, genre)
+        .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    b.deposer_et_traiter().await;
+    b.deposer_et_traiter().await;
+    assert_eq!(b.nombre("brouillon").await, 3);
+    assert!(
+        doublons_du_cabinet(&b).await.is_empty(),
+        "aucun doublon proposé à ce stade"
+    );
+}
+
+/// Un émetteur inconnu du dossier : la pièce passe en traitement manuel (`tiers_inconnu`), mais le
+/// doublon est **quand même proposé** (« possible » si les émetteurs diffèrent, « probable » si le nom
+/// normalisé est le même) : l'avertissement ne dépend pas de la réussite de l'imputation.
+#[tokio::test]
+async fn un_emetteur_inconnu_est_quand_meme_compare_et_la_force_suit_l_emetteur() {
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture_numero(NOM_FOURNISSEUR, "F-001")),
+            reponse(CLASSIFICATION),
+            reponse(&facture_numero(AUTRE_FOURNISSEUR, "F-001").replace("ID-0001", "ID-0002")),
+            reponse(CLASSIFICATION),
+            reponse(&facture_numero(&NOM_FOURNISSEUR.to_uppercase(), "f 001")),
+        ],
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last(),
+        Some(&etat("manuelle", Some("tiers_inconnu")))
+    );
+    assert!(
+        doublons_du_cabinet(&b).await.is_empty(),
+        "aucun doublon proposé à ce stade"
+    );
+    let autre = b.deposer_et_traiter().await;
+    let meme_nom = b.deposer_et_traiter().await;
+    let rangees = doublons_du_cabinet(&b).await;
+    let motif = |x: Uuid, y: Uuid| {
+        let (a, z) = ordre(x, y);
+        rangees
+            .iter()
+            .find(|r| (r.0, r.1) == (a, z))
+            .map(|r| r.3.clone())
+    };
+    assert_eq!(
+        motif(b.piece, autre).as_deref(),
+        Some("logique_possible"),
+        "émetteurs différents, tiers inconnus"
+    );
+    assert_eq!(
+        motif(b.piece, meme_nom).as_deref(),
+        Some("logique_probable"),
+        "même nom normalisé"
+    );
+    assert_eq!(motif(autre, meme_nom).as_deref(), Some("logique_possible"));
+    assert_eq!(rangees.len(), 3);
+    assert_eq!(b.nombre("brouillon").await, 0);
+}
+
+/// Décision D5 : une facture et son avoir de mêmes émetteur, numéro et montant ne sont **jamais**
+/// comparés ; deux avoirs identiques le restent.
+#[tokio::test]
+async fn une_facture_et_son_avoir_ne_sont_jamais_un_doublon_mais_deux_avoirs_le_sont() {
+    let compte = Banc::compte_de_charge();
+    let imputation = Banc::imputation(Some(&compte));
+    let meme_numero = avoir("18", "18000", "118000", None).replace("AV-001", "F-001");
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+            reponse(&imputation),
+            reponse(CLASSIFICATION_AVOIR),
+            reponse(&meme_numero),
+            reponse(&imputation),
+            reponse(CLASSIFICATION_AVOIR),
+            reponse(&meme_numero),
+            reponse(&imputation),
+        ],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let premier_avoir = b.deposer_et_traiter().await;
+    assert!(
+        doublons_du_cabinet(&b).await.is_empty(),
+        "une facture et son avoir"
+    );
+    let second_avoir = b.deposer_et_traiter().await;
+    let (a, z) = ordre(premier_avoir, second_avoir);
+    assert_eq!(
+        doublons_du_cabinet(&b).await,
+        vec![(a, z, 2, "logique_probable".to_owned(), "fusion".to_owned())]
+    );
+}
+
+/// L'ordre de traitement des deux pièces ne change pas la paire écrite (ordre canonique), et la
+/// fenêtre de dates du **dossier** (réglage facultatif) écarte une pièce trop éloignée.
+#[tokio::test]
+async fn l_ordre_de_traitement_ne_change_pas_la_paire_et_la_fenetre_du_dossier_s_applique() {
+    let compte = Banc::compte_de_charge();
+    let imputation = Banc::imputation(Some(&compte));
+    let ancienne = facture("18", "18000", "118000").replace("2026-12-01", "2026-03-01");
+    let lointaine = facture("18", "18000", "118000").replace("2026-12-01", "2026-07-01");
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+            reponse(&imputation),
+            reponse(CLASSIFICATION),
+            reponse(&ancienne),
+            reponse(&imputation),
+            reponse(CLASSIFICATION),
+            reponse(&lointaine),
+            reponse(&imputation),
+        ],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    // La plus petite des deux pièces est traitée en dernier : la paire reste (petite, grande).
+    let autre = commun::pieces::doter(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        b.cabinet.dossier,
+        b.cabinet.administrateur,
+    )
+    .await;
+    let (petite, grande) = ordre(b.piece, autre);
+    let (premiere, seconde) = (grande, petite);
+    b.analysee_de(premiere, &Banc::png(), false).await;
+    b.tout_passer().await;
+    b.analysee_de(seconde, &Banc::png(), false).await;
+    b.tout_passer().await;
+    let rangees = doublons_du_cabinet(&b).await;
+    assert_eq!(rangees.len(), 1);
+    assert_eq!((rangees[0].0, rangees[0].1), (petite, grande));
+    // Fenêtre de 30 jours posée par l'exploitant : une pièce de juillet, à plus de 30 jours des
+    // deux autres, n'est plus proposée ; sans fenêtre (défaut), elle l'aurait été.
+    sqlx::query(
+        "UPDATE parametre_ia_dossier SET doublon_fenetre_jours = 30 \
+         WHERE cabinet_id = $1 AND dossier_id = $2",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(b.cabinet.dossier.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    let troisieme = b.deposer_et_traiter().await;
+    let nouvelles = doublons_du_cabinet(&b).await;
+    assert!(
+        nouvelles
+            .iter()
+            .all(|r| r.0 != troisieme && r.1 != troisieme),
+        "la fenêtre de 30 jours écarte les factures de décembre et de mars : {nouvelles:?}"
+    );
+}
+
+/// Isolation (F3.5) : le même document dans un autre dossier du cabinet ne produit **aucun signal**
+/// et la pièce suit exactement le même chemin que sans jumeau ; dans un autre cabinet, la
+/// recherche ne rend rien non plus.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Un scénario complet : deux dossiers, deux cabinets, RLS.
+async fn un_document_identique_d_un_autre_dossier_ou_cabinet_ne_donne_aucun_signal() {
+    let compte = Banc::compte_de_charge();
+    let imputation = Banc::imputation(Some(&compte));
+    let un_passage = [
+        reponse(CLASSIFICATION),
+        reponse(&facture("18", "18000", "118000")),
+        reponse(&imputation),
+    ];
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        un_passage
+            .iter()
+            .chain(&un_passage)
+            .chain(&un_passage)
+            .cloned()
+            .collect(),
+    )
+    .await;
+    b.avec_fournisseur().await;
+    // Témoin : la pièce seule dans son dossier.
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let observe = |piece: Uuid| {
+        let b = &b;
+        async move {
+            let etats: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT etat, code FROM traitement_piece WHERE piece_id = $1 ORDER BY rang",
+            )
+            .bind(piece)
+            .fetch_all(&b.env.admin)
+            .await
+            .unwrap();
+            let proposition: (String, Vec<String>, Vec<String>) = sqlx::query_as(
+                "SELECT niveau, raisons, alertes FROM proposition_ia WHERE piece_id = $1",
+            )
+            .bind(piece)
+            .fetch_one(&b.env.admin)
+            .await
+            .unwrap();
+            (etats, proposition)
+        }
+    };
+    let temoin = observe(b.piece).await;
+    // Le même document, dans l'autre dossier du cabinet (même fournisseur).
+    let autre = b.cabinet.autre_dossier;
+    b.tiers_dans(
+        autre,
+        NOM_FOURNISSEUR,
+        api::base::referentiel::TypeTiers::Fournisseur,
+    )
+    .await;
+    let piece_ailleurs = commun::pieces::doter(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        autre,
+        b.cabinet.administrateur,
+    )
+    .await;
+    b.analysee_dans(autre, piece_ailleurs, &Banc::png(), false)
+        .await;
+    b.tout_passer().await;
+    assert!(
+        doublons_du_cabinet(&b).await.is_empty(),
+        "aucun doublon proposé à ce stade"
+    );
+    assert_eq!(
+        observe(piece_ailleurs).await,
+        temoin,
+        "même chemin, mêmes états, mêmes raisons, mêmes alertes qu'en l'absence de jumeau"
+    );
+    assert!(
+        b.audit().await.iter().all(|c| !c.contains("doublons")),
+        "aucune trace d'un doublon dans l'audit"
+    );
+    // Autre cabinet : la recherche des candidats, sous son contexte, ne voit rien du premier.
+    let env = &b.env;
+    let autre_cabinet = creer_cabinet(&env.admin, "Cabinet jumeau").await;
+    let pool = pool_sous_role(ROLE_IA).await;
+    let total: Decimal = "118000".parse().unwrap();
+    let candidats = |contexte: ContexteTenant| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = ouvrir_transaction(&pool, contexte).await.unwrap();
+            let v = api::base::doublon::candidats_du_dossier(
+                &mut tx,
+                Uuid::new_v4(),
+                "facture_achat",
+                "XOF",
+                total,
+                500,
+            )
+            .await
+            .unwrap();
+            let _ = tx.annuler().await;
+            v.len()
+        }
+    };
+    assert_eq!(candidats(b.contexte).await, 1, "le dossier voit sa pièce");
+    assert_eq!(
+        candidats(ContexteTenant::dossier(
+            b.cabinet.cabinet,
+            autre,
+            b.cabinet.administrateur
+        ))
+        .await,
+        1,
+        "l'autre dossier ne voit que la sienne"
+    );
+    assert_eq!(
+        candidats(ContexteTenant::dossier(
+            autre_cabinet.cabinet,
+            autre_cabinet.dossier,
+            autre_cabinet.administrateur
+        ))
+        .await,
+        0,
+        "un autre cabinet ne voit rien"
+    );
+    // Sécurité par ligne : l'écriture d'une paire d'un autre dossier est refusée (WITH CHECK) et
+    // une paire ne peut mêler deux dossiers (clés étrangères composites).
+    let mut tx = ouvrir_transaction(&pool, b.contexte).await.unwrap();
+    let croisee = api::doublon::DoublonPropose::paire(
+        b.piece,
+        piece_ailleurs,
+        2,
+        "logique_probable",
+        "fusion",
+    );
+    let refus =
+        api::base::doublon::inserer_doublon(&mut tx, &croisee, time::OffsetDateTime::now_utc())
+            .await;
+    assert!(refus.is_err(), "deux dossiers dans une même paire");
+    let _ = tx.annuler().await;
+}
+
+/// `sigma_ia` n'a ni `UPDATE` ni `DELETE` sur `doublon_piece` ; le rôle applicatif n'a encore aucun
+/// droit (la décision humaine arrive avec la PR 10b) ; l'ordre canonique est imposé par la base.
+#[tokio::test]
+async fn doublon_piece_est_en_ajout_seul_et_en_ordre_canonique() {
+    let compte = Banc::compte_de_charge();
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+            reponse(&Banc::imputation(Some(&compte))),
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+            reponse(&Banc::imputation(Some(&compte))),
+        ],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let seconde = b.deposer_et_traiter().await;
+    let pool = pool_sous_role(ROLE_IA).await;
+    for requete in [
+        "UPDATE doublon_piece SET motif = 'logique_possible'",
+        "DELETE FROM doublon_piece",
+    ] {
+        let mut tx = ouvrir_transaction(&pool, b.contexte).await.unwrap();
+        let e = sqlx::query(requete)
+            .execute(tx.connexion())
+            .await
+            .expect_err(requete);
+        let code = e
+            .as_database_error()
+            .and_then(|d| d.code().map(|c| c.to_string()));
+        assert_eq!(code.as_deref(), Some("42501"), "{requete}");
+        let _ = tx.annuler().await;
+    }
+    for requete in [
+        "SELECT count(*) FROM doublon_piece",
+        "INSERT INTO doublon_piece DEFAULT VALUES",
+        "DELETE FROM doublon_piece",
+    ] {
+        let mut tx = ouvrir_transaction(&b.env.application, b.contexte)
+            .await
+            .unwrap();
+        let e = sqlx::query(requete)
+            .execute(tx.connexion())
+            .await
+            .expect_err(requete);
+        let code = e
+            .as_database_error()
+            .and_then(|d| d.code().map(|c| c.to_string()));
+        assert_eq!(code.as_deref(), Some("42501"), "{requete}");
+        let _ = tx.annuler().await;
+    }
+    // Une paire à l'envers est refusée par la base (CHECK), pas seulement par le code.
+    let (a, z) = ordre(b.piece, seconde);
+    let e = sqlx::query(
+        "INSERT INTO doublon_piece (cabinet_id, dossier_id, piece_a, piece_b, couche, motif, \
+         proposition, cree_le) VALUES ($1, $2, $3, $4, 3, 'x', 'lien', now())",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(b.cabinet.dossier.uuid())
+    .bind(z)
+    .bind(a)
+    .execute(&b.env.admin)
+    .await
+    .expect_err("ordre inverse");
+    assert_eq!(
+        e.as_database_error()
+            .and_then(|d| d.constraint().map(str::to_owned))
+            .as_deref(),
+        Some("doublon_piece_ordre_canonique")
+    );
+}
