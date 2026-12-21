@@ -64,7 +64,7 @@ use uuid::Uuid;
 
 use crate::base::alertes as constats;
 use crate::base::audit::{PorteeAudit, inscrire};
-use crate::base::regles::{BornesObservation, observer_isole};
+use crate::base::regles::{BornesObservation, observer};
 use crate::base::taches::{
     SujetNotification, SurveillancePrise, ouvrir_transaction_travailleur, signaler_alerte_dossier,
 };
@@ -389,7 +389,7 @@ pub async fn constater(
     }
     // Corrections d'imputation (ADR 0041) : lecture des écritures validées après coup, au passage
     // de la surveillance ; aucun effet comptable (une règle proposée n'est lue par personne).
-    let observation = observer_isole(&mut tx, reglages.observation, maintenant).await?;
+    let observation = observer(&mut tx, reglages.observation, maintenant).await?;
     let reste_a_observer =
         i64::try_from(observation.examinees).is_ok_and(|n| n >= reglages.observation.propositions);
     constat.a_surveiller =

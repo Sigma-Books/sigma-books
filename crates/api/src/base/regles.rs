@@ -646,6 +646,8 @@ pub struct BilanObservation {
     pub corrigees: usize,
     /// Règles proposées.
     pub regles_proposees: usize,
+    /// Propositions abandonnées pour une donnée invalide (notées, auditées, non réessayées).
+    pub abandonnees: usize,
 }
 
 /// Nombre maximal de règles (tous états) d'un dossier : choix Sigma, borne la lecture des règles
@@ -678,19 +680,21 @@ async fn noter_observation(
     tx: &mut TransactionTenant,
     p: &AObserver,
     corrigee: bool,
+    abandon: Option<&str>,
     instant: OffsetDateTime,
 ) -> Result<(), ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
     sqlx::query!(
         "INSERT INTO observation_proposition (cabinet_id, dossier_id, piece_id, tentative, \
-                                              ecriture_id, corrigee, observee_le) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                                              ecriture_id, corrigee, abandon, observee_le) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         cabinet.uuid(),
         dossier.uuid(),
         p.piece,
         p.tentative,
         p.ecriture,
         corrigee,
+        abandon,
         instant,
     )
     .execute(tx.connexion())
@@ -714,7 +718,7 @@ async fn observer_une(
         lignes.iter().map(|(c, t)| (c.as_str(), *t)),
     );
     let champs = champs_corriges(&p.propose, &valide);
-    noter_observation(tx, p, !champs.is_empty(), instant).await?;
+    noter_observation(tx, p, !champs.is_empty(), None, instant).await?;
     if champs.is_empty() || valide.comptes.is_empty() {
         return Ok(false);
     }
@@ -747,52 +751,93 @@ async fn observer_une(
     Ok(true)
 }
 
-/// [`observer`] **isolé** dans un point de sauvegarde : une erreur d'observation (donnée
-/// inattendue, contrainte) annule seulement l'observation, jamais la transaction de l'appelant
-/// (la surveillance du dossier, dont les alertes ne doivent pas dépendre de l'apprentissage).
-/// L'erreur est journalisée sans valeur ; le passage suivant réessaie.
-///
-/// # Errors
-/// Seulement si le point de sauvegarde lui-même ne peut être posé, annulé ou libéré.
-pub async fn observer_isole(
-    tx: &mut TransactionTenant,
-    bornes: BornesObservation,
-    instant: OffsetDateTime,
-) -> Result<BilanObservation, ErreurBase> {
-    sqlx::query("SAVEPOINT observation_regles")
+/// Motif constant (aucune valeur) d'un abandon pour donnée invalide : colonne `abandon` de
+/// `observation_proposition`, donnée de l'événement d'audit.
+const MOTIF_DONNEE_INVALIDE: &str = "donnee_invalide";
+
+/// Erreur **propre à une donnée** (violation de contrainte, de clé étrangère ou de CHECK : classe
+/// SQLSTATE 23 ; valeur invalide : classe 22 ; donnée stockée illisible), seule tolérée par
+/// l'observation. Toute autre erreur est **propagée** : refus de droit ou de RLS (`42501`, qui
+/// masquerait une faille d'isolation), délai, interblocage, sérialisation, connexion, audit.
+fn erreur_de_donnee(e: &ErreurBase) -> bool {
+    match e {
+        ErreurBase::Donnee(_) => true,
+        ErreurBase::Sqlx(sqlx::Error::Database(d)) => d
+            .code()
+            .is_some_and(|c| c.starts_with("22") || c.starts_with("23")),
+        _ => false,
+    }
+}
+
+/// Pose un point de sauvegarde (`nom` constant : jamais une valeur externe).
+async fn poser(tx: &mut TransactionTenant, nom: &'static str) -> Result<(), ErreurBase> {
+    sqlx::query(sqlx::AssertSqlSafe(format!("SAVEPOINT {nom}")))
         .execute(tx.connexion())
         .await?;
-    match observer(tx, bornes, instant).await {
-        Ok(bilan) => {
-            sqlx::query("RELEASE SAVEPOINT observation_regles")
-                .execute(tx.connexion())
-                .await?;
-            Ok(bilan)
-        }
-        Err(e) => {
-            sqlx::query("ROLLBACK TO SAVEPOINT observation_regles")
-                .execute(tx.connexion())
-                .await?;
-            sqlx::query("RELEASE SAVEPOINT observation_regles")
-                .execute(tx.connexion())
-                .await?;
-            tracing::error!(erreur = %e, "observation des corrections d'imputation abandonnée");
-            Ok(BilanObservation::default())
-        }
+    Ok(())
+}
+
+/// Libère le point de sauvegarde, après annulation des écritures depuis sa pose si `annuler`.
+async fn clore(
+    tx: &mut TransactionTenant,
+    nom: &'static str,
+    annuler: bool,
+) -> Result<(), ErreurBase> {
+    if annuler {
+        sqlx::query(sqlx::AssertSqlSafe(format!("ROLLBACK TO SAVEPOINT {nom}")))
+            .execute(tx.connexion())
+            .await?;
     }
+    sqlx::query(sqlx::AssertSqlSafe(format!("RELEASE SAVEPOINT {nom}")))
+        .execute(tx.connexion())
+        .await?;
+    Ok(())
+}
+
+/// Inscrit à l'audit chaîné l'abandon d'une observation : code constant, **aucune valeur**.
+async fn auditer_abandon(
+    tx: &mut TransactionTenant,
+    genre: &str,
+    id: Uuid,
+    instant: OffsetDateTime,
+) -> Result<(), ErreurBase> {
+    let (_, dossier) = tenant(tx)?;
+    let invalide = || ErreurBase::Audit("événement d'abandon invalide");
+    let evenement = Evenement::new(
+        Acteur::Systeme,
+        Symbole::parse("AbandonnerObservation").map_err(|_| invalide())?,
+        RessourceAudit {
+            genre: Symbole::parse(genre).map_err(|_| invalide())?,
+            id: integrite::audit::Uuid::depuis_octets(*id.as_bytes()),
+        },
+    )
+    .avec_donnee(
+        Symbole::parse("motif").map_err(|_| invalide())?,
+        Texte::parse(MOTIF_DONNEE_INVALIDE).map_err(|_| invalide())?,
+    )
+    .map_err(|_| invalide())?;
+    inscrire(tx, PorteeAudit::Dossier(dossier), instant, evenement).await?;
+    Ok(())
 }
 
 /// **Observe** les corrections du dossier du contexte et propose les règles qui en naissent.
 /// Acteur « système » : voir le module. N'écrit ni écriture, ni brouillon, ni règle active.
 ///
+/// **Erreurs tolérées** (points de sauvegarde, la transaction de l'appelant n'est pas perdue) :
+/// seulement celles d'une **donnée** ([`erreur_de_donnee`]). Une proposition en défaut est notée
+/// examinée avec le motif `donnee_invalide` (**non réessayée** : sinon une proposition défectueuse
+/// bloquerait les suivantes à chaque passage), inscrite à l'audit (code constant) et journalisée
+/// sans valeur ; une erreur de donnée de la phase des règles annule cette phase seule, avec la même
+/// inscription, et sera réessayée. **Toute autre erreur est propagée.**
+///
 /// # Errors
-/// Hors du contexte d'un dossier, donnée stockée illisible, ou erreur de PostgreSQL.
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL autre qu'une erreur de donnée.
 pub async fn observer(
     tx: &mut TransactionTenant,
     bornes: BornesObservation,
     instant: OffsetDateTime,
 ) -> Result<BilanObservation, ErreurBase> {
-    tenant(tx)?;
+    let (_, dossier) = tenant(tx)?;
     let comptes_tva = &donnees()?.comptes_tva;
     let mut bilan = BilanObservation::default();
 
@@ -800,40 +845,62 @@ pub async fn observer(
     let ids: Vec<Uuid> = a_voir.iter().map(|p| p.ecriture).collect();
     let lignes = lignes_validees(tx, &ids).await?;
     for p in &a_voir {
-        // Une proposition illisible ne doit pas bloquer les suivantes : son observation est
-        // isolée, et en cas d'erreur elle est notée examinée sans correction (journalisée).
-        sqlx::query("SAVEPOINT observation_proposition")
-            .execute(tx.connexion())
-            .await?;
+        poser(tx, "observation_proposition").await?;
         let vide = Vec::new();
         let l = lignes.get(&p.ecriture).unwrap_or(&vide);
         match observer_une(tx, p, l, comptes_tva, instant).await {
             Ok(corrigee) => {
-                sqlx::query("RELEASE SAVEPOINT observation_proposition")
-                    .execute(tx.connexion())
-                    .await?;
+                clore(tx, "observation_proposition", false).await?;
                 bilan.examinees += 1;
                 bilan.corrigees += usize::from(corrigee);
             }
-            Err(e) => {
-                sqlx::query("ROLLBACK TO SAVEPOINT observation_proposition")
-                    .execute(tx.connexion())
-                    .await?;
-                sqlx::query("RELEASE SAVEPOINT observation_proposition")
-                    .execute(tx.connexion())
-                    .await?;
-                tracing::error!(erreur = %e, "proposition d'imputation non observable, ignorée");
-                noter_observation(tx, p, false, instant).await?;
+            Err(e) if erreur_de_donnee(&e) => {
+                clore(tx, "observation_proposition", true).await?;
+                noter_observation(tx, p, false, Some(MOTIF_DONNEE_INVALIDE), instant).await?;
+                auditer_abandon(tx, "piece", p.piece, instant).await?;
+                tracing::error!(
+                    motif = MOTIF_DONNEE_INVALIDE,
+                    "proposition d'imputation non observable, abandonnée"
+                );
                 bilan.examinees += 1;
+                bilan.abandonnees += 1;
             }
+            Err(e) => return Err(e),
         }
     }
 
+    poser(tx, "observation_regles").await?;
+    match proposer_les_regles(tx, bornes, instant).await {
+        Ok(n) => {
+            clore(tx, "observation_regles", false).await?;
+            bilan.regles_proposees = n;
+        }
+        Err(e) if erreur_de_donnee(&e) => {
+            clore(tx, "observation_regles", true).await?;
+            auditer_abandon(tx, "dossier", dossier.uuid(), instant).await?;
+            tracing::error!(
+                motif = MOTIF_DONNEE_INVALIDE,
+                "propositions de règles d'imputation abandonnées pour ce passage"
+            );
+            bilan.abandonnees += 1;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(bilan)
+}
+
+/// Propose les règles qui naissent des corrections éligibles ; rend leur nombre.
+async fn proposer_les_regles(
+    tx: &mut TransactionTenant,
+    bornes: BornesObservation,
+    instant: OffsetDateTime,
+) -> Result<usize, ErreurBase> {
+    let mut proposees = 0;
     let seuil = seuil(tx).await?;
     // Plafond de règles du dossier (comme la saisie) : au-delà, plus aucune proposition.
     let places = REGLES_MAX - nombre_de_regles(tx).await?;
     if places <= 0 {
-        return Ok(bilan);
+        return Ok(0);
     }
     let libres = corrections_eligibles(tx, seuil, bornes.corrections).await?;
     let candidates: Vec<RegleAProposer> = regles_a_proposer(&libres, seuil)
@@ -851,7 +918,7 @@ pub async fn observer(
         };
         proposer(tx, r, rg, instant).await?;
         rang = rg.checked_add(1).filter(|x| *x <= 100_000);
-        bilan.regles_proposees += 1;
+        proposees += 1;
     }
-    Ok(bilan)
+    Ok(proposees)
 }

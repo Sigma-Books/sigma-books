@@ -22,6 +22,10 @@ CREATE TABLE observation_proposition (
     tentative integer NOT NULL,
     ecriture_id uuid NOT NULL,
     corrigee boolean NOT NULL,
+    -- Motif constant d'une proposition abandonnée (donnée invalide) : notée examinée, jamais
+    -- réessayée, inscrite à l'audit ; NULL pour une proposition observée normalement.
+    abandon text CHECK (abandon = 'donnee_invalide'),
+    CHECK (abandon IS NULL OR NOT corrigee),
     observee_le timestamptz NOT NULL,
     PRIMARY KEY (cabinet_id, dossier_id, piece_id, tentative),
     FOREIGN KEY (cabinet_id, dossier_id, piece_id, tentative)

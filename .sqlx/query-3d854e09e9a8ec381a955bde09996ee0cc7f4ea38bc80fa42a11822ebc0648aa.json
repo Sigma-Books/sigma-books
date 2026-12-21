@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO observation_proposition (cabinet_id, dossier_id, piece_id, tentative, ecriture_id, corrigee, abandon, observee_le) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Uuid",
+        "Bool",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3d854e09e9a8ec381a955bde09996ee0cc7f4ea38bc80fa42a11822ebc0648aa"
+}

@@ -802,12 +802,13 @@ async fn une_regle_saisie_est_controlee_contre_le_plan_du_dossier_et_le_paquet()
 // --- Robustesse de l'observation ---------------------------------------------------------------
 
 #[tokio::test]
-async fn une_ecriture_a_deux_cents_comptes_distincts_est_observee_sans_bloquer_la_surveillance() {
+async fn une_ecriture_au_maximum_de_lignes_est_observee_sans_bloquer_la_surveillance() {
     let env = env().await;
-    let c = creer_cabinet(&env.admin, "Cabinet 200 comptes").await;
+    let c = creer_cabinet(&env.admin, "Cabinet maximum").await;
     let f =
         commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
-    // 200 comptes distincts du plan du dossier (l'écriture en porte 198 sans tiers, soit presque LIGNES_MAX = 200 lignes).
+    // Maximum atteignable : 200 lignes (`LIGNES_MAX`) sur 200 comptes distincts, sans ligne de
+    // tiers (le tiers de la proposition n'est pas porté par les lignes).
     let plan: Vec<String> = sqlx::query_scalar(
         "SELECT numero FROM compte WHERE dossier_id = $1 AND numero NOT LIKE '%-%' \
          ORDER BY numero LIMIT 200",
@@ -822,12 +823,12 @@ async fn une_ecriture_a_deux_cents_comptes_distincts_est_observee_sans_bloquer_l
         "le plan de test compte au moins 200 comptes"
     );
     let e = ecriture_validee(&env, &c, &f, 1).await;
-    sqlx::query("DELETE FROM ecriture_validee_ligne WHERE ecriture_id = $1 AND position = 1")
+    sqlx::query("DELETE FROM ecriture_validee_ligne WHERE ecriture_id = $1")
         .bind(e)
         .execute(&env.admin)
         .await
         .unwrap();
-    for (i, numero) in plan.iter().take(198).enumerate() {
+    for (i, numero) in plan.iter().enumerate() {
         sqlx::query(
             "INSERT INTO ecriture_validee_ligne (cabinet_id, dossier_id, ecriture_id, position, \
              compte_numero, sens, montant) VALUES ($1, $2, $3, $4, $5, 'debit', 1)",
@@ -835,35 +836,44 @@ async fn une_ecriture_a_deux_cents_comptes_distincts_est_observee_sans_bloquer_l
         .bind(c.cabinet.uuid())
         .bind(c.dossier.uuid())
         .bind(e)
-        .bind(i16::try_from(i + 3).unwrap())
+        .bind(i16::try_from(i + 1).unwrap())
         .bind(numero)
         .execute(&env.admin)
         .await
         .unwrap();
     }
-    proposition_de(&env, &c, &f, e, &journal_de_saisie(), &plan[1..198]).await;
+    // Proposition aux mêmes 200 comptes mais à un autre journal : le compte n'est pas corrigé, le
+    // journal l'est ; les deux tableaux de la correction portent 200 comptes.
+    let autre_journal: String = sqlx::query_scalar(
+        "SELECT code FROM journal WHERE dossier_id = $1 AND code <> $2 ORDER BY code LIMIT 1",
+    )
+    .bind(c.dossier.uuid())
+    .bind(journal_de_saisie())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap();
+    proposition_de(&env, &c, &f, e, &autre_journal, &plan).await;
     surveiller(&env, &c).await;
     assert_eq!(compter(&env, &c, "observation_proposition").await, 1);
-    let n: i32 = sqlx::query_scalar(
-        "SELECT max(cardinality(comptes_finaux)) FROM correction WHERE dossier_id = $1",
+    let (finaux, proposes): (i32, i32) = sqlx::query_as(
+        "SELECT cardinality(comptes_finaux), cardinality(comptes_proposes) FROM correction \
+         WHERE dossier_id = $1",
     )
     .bind(c.dossier.uuid())
     .fetch_one(&env.admin)
     .await
     .unwrap();
-    assert!(
-        n > 50,
-        "la correction porte {n} comptes, au-delà de l'ancienne borne de 50"
-    );
+    assert_eq!((finaux, proposes), (200, 200));
 }
 
 #[tokio::test]
-async fn une_proposition_illisible_ne_bloque_ni_les_suivantes_ni_les_alertes() {
+async fn une_erreur_de_donnee_est_absorbee_et_auditee_sans_bloquer_les_suivantes() {
     let env = env().await;
-    let c = creer_cabinet(&env.admin, "Cabinet poison").await;
+    let c = creer_cabinet(&env.admin, "Cabinet donnée").await;
     let f =
         commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
-    // Proposition au journal inconnu du dossier : la clé étrangère de la correction échoue.
+    // Proposition au journal inconnu du dossier : la clé étrangère de la correction échoue
+    // (SQLSTATE 23503, erreur de donnée propre à cette proposition).
     let e1 = ecriture_validee(&env, &c, &f, 1).await;
     proposition_de(
         &env,
@@ -877,9 +887,73 @@ async fn une_proposition_illisible_ne_bloque_ni_les_suivantes_ni_les_alertes() {
     let e2 = ecriture_validee(&env, &c, &f, 2).await;
     proposition(&env, &c, &f, e2, comptes().banque.as_str()).await;
     surveiller(&env, &c).await;
-    // Les deux sont examinées (la première sans correction), la seconde est une correction.
+    // Les deux sont notées examinées ; la première est abandonnée (motif constant, jamais
+    // réessayée), la seconde est une correction.
     assert_eq!(compter(&env, &c, "observation_proposition").await, 2);
     assert_eq!(compter(&env, &c, "correction").await, 1);
+    let abandons: Vec<String> = sqlx::query_scalar(
+        "SELECT abandon FROM observation_proposition WHERE dossier_id = $1 \
+         AND abandon IS NOT NULL AND ecriture_id = $2",
+    )
+    .bind(c.dossier.uuid())
+    .bind(e1)
+    .fetch_all(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!(abandons, ["donnee_invalide"]);
+    // Audit chaîné : code constant, aucune valeur (ni journal, ni compte).
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT contenu FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2 \
+         AND contenu LIKE '%AbandonnerObservation%'",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .fetch_all(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert!(audit[0].contains("donnee_invalide"), "{}", audit[0]);
+    assert!(!audit[0].contains("ZZZZ"), "{}", audit[0]);
+    assert!(
+        !audit[0].contains(comptes().banque.as_str()),
+        "{}",
+        audit[0]
+    );
+    // Un second passage ne réessaie pas et n'ajoute rien.
+    surveiller(&env, &c).await;
+    assert_eq!(compter(&env, &c, "observation_proposition").await, 2);
+}
+
+#[tokio::test]
+async fn un_refus_de_droit_n_est_pas_absorbe() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet droit").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    let e = ecriture_validee(&env, &c, &f, 1).await;
+    proposition(&env, &c, &f, e, comptes().banque.as_str()).await;
+    // Un rôle sans droit sur les tables d'observation (`sigma_ia`) : le refus (42501) remonte,
+    // il n'est ni avalé par un point de sauvegarde ni compté comme donnée invalide.
+    let ia = pool_sous_role(ROLE_IA).await;
+    let mut tx = ouvrir_transaction(
+        &ia,
+        ContexteTenant::dossier(c.cabinet, c.dossier, c.administrateur),
+    )
+    .await
+    .unwrap();
+    let e = api::base::regles::observer(
+        &mut tx,
+        api::base::regles::BornesObservation::default(),
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap_err();
+    match e {
+        api::base::ErreurBase::Sqlx(sqlx::Error::Database(d)) => {
+            assert_eq!(d.code().as_deref(), Some(ACCES_REFUSE));
+        }
+        autre => panic!("le refus de droit doit être propagé : {autre:?}"),
+    }
 }
 
 #[tokio::test]
