@@ -1,0 +1,42 @@
+# Catalogue « règles d'imputation » (L4, PR 11a ; migrations `0640` à `0643` ; ADR 0041) : exceptions
+# du test de catalogue (ADR 0011 ; crates/api/tests/catalogue.rs). Un fichier par module ; chaque
+# entrée est justifiée ; toute modification passe par la revue de l'équipe core.
+#
+# Aucune exception de politique : toutes ces tables sont des tables de dossier ordinaires, sous la
+# politique exacte « cabinet ET dossier du contexte » (USING et WITH CHECK, RLS forcée), sans
+# SECURITY DEFINER. Les clés étrangères sont composites (le dossier y figure).
+#
+# `regle_imputation` n'est PAS en ajout seul : le rôle applicatif y a l'UPDATE des seules colonnes
+# `etat`, `modifie_par`, `modifie_le` (jamais DELETE), et les déclencheurs `regle_imputation_naissance`,
+# `regle_imputation_transition` et `regle_imputation_origine_requise` (fonctions ordinaires, sans
+# SECURITY DEFINER, EXECUTE retiré à PUBLIC) imposent, quel que soit le rôle : une règle saisie naît
+# `active`, une règle apprise naît `proposee` et ne devient `active` que si elle porte ses corrections
+# d'origine, les transitions admises, l'immuabilité de l'identité et de l'origine. `sigma_ia` n'a aucun
+# droit sur aucune de ces tables (voir `acteur_ia.toml`).
+
+[[ajout_seul]]
+nom = "regle_imputation_version"
+justification = """
+Critère et effet d'une règle d'imputation (ADR 0041 point 1, migration 0640) : versionnés en ajout \
+seul, comme `regle_releve` ; une version publiée ne change jamais. Compte, journal et tiers par clés \
+étrangères composites ; aucun code évalué."""
+
+[[ajout_seul]]
+nom = "observation_proposition"
+justification = """
+Proposition de l'IA examinée par l'acteur système (ADR 0041 point 2, migration 0642) : une ligne par \
+proposition dont le brouillon a été validé, corrigée ou non. Sert de dénominateur à la suspension \
+(PR 11b) et rend l'observation idempotente ; ni UPDATE ni DELETE."""
+
+[[ajout_seul]]
+nom = "correction"
+justification = """
+Différence constatée entre l'imputation proposée par l'IA et l'écriture validée (ADR 0041 point 2, \
+migration 0642) : codes de journal et numéros de comptes seulement, jamais un texte (F2.11) ; le \
+valideur de l'écriture en est l'auteur (séparation des tâches, PR 11b). Ni UPDATE ni DELETE."""
+
+[[ajout_seul]]
+nom = "regle_imputation_correction"
+justification = """
+Corrections d'origine d'une règle apprise (ADR 0041 point 2, migration 0642) : visibles à l'activation ; \
+une correction ne fonde qu'une règle (UNIQUE). Ni UPDATE ni DELETE."""
