@@ -38,7 +38,7 @@ Spec §9.3 : un **doublon** est la même facture sous deux formes, le même fich
 Toute requête de déduplication porte `cabinet_id` **et** `dossier_id` (RLS forcée, index commençant par le dossier) ; **aucun index, aucune empreinte comparable entre dossiers** (l'empreinte logique éventuelle prend l'identifiant du dossier en entrée) ; la réponse et son délai **ne dépendent pas** du contenu d'un autre dossier ; deux dépôts concurrents du même fichier n'ajoutent pas deux pièces (verrou sur l'empreinte du dossier). Aucune comparaison entre cabinets même s'ils sont **un même client** : Odoo et Tryton cloisonnent par société, Sigma par dossier.
 
 ### 5. Performance
-Requête sur index ; objectif de départ **moins de 200 ms par pièce** sur un jeu de 10 000 pièces et 50 000 extractions, **à confirmer par la mesure** (PR 10).
+Requête sur index ; objectif de départ **moins de 200 ms par pièce** sur un jeu de 10 000 pièces et 50 000 extractions, **à confirmer par la mesure** (PR 10a).
 
 ## Conséquences
 - PR 6b (`compta-core` : règle d'unicité, normalisation), PR 10a (migrations `0630`–`0633`, couches 1 et 2, isolation et uniformité des réponses), puis PR 12b (couche 3 et mouvement provisoire), puis PR 10b (migrations `0634`–`0639`, décisions humaines, fusion, couche 4 : le reçu est une extraction, sans dépendance à la 12b ; la 10b suit la 12b parce que les décisions portent aussi sur les paires de la couche 3).
