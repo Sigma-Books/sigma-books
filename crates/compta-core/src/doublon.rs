@@ -43,6 +43,17 @@ pub enum ForceDoublon {
     Probable,
 }
 
+impl ForceDoublon {
+    /// Code stable du motif (`doublon_piece.motif`, couche 2 de l'ADR 0040).
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Possible => "logique_possible",
+            Self::Probable => "logique_probable",
+        }
+    }
+}
+
 /// Remplace une lettre accentuée courante par sa forme sans accent (minuscule). Les lettres hors
 /// de cette table sont conservées telles quelles : la table couvre le français et les langues
 /// latines usuelles de la zone ; l'ajout d'une lettre est un changement de la règle.
@@ -222,6 +233,26 @@ pub fn doublon_logique(
         _ if a.emetteur_etabli_identique(b) => Some(ForceDoublon::Probable),
         _ => Some(ForceDoublon::Possible),
     }
+}
+
+/// Compare une clé à celles des **autres pièces du même dossier** (l'appelant ne charge que
+/// celles-là, ADR 0040 point 4) et rend les doublons trouvés, du plus fort au plus faible, puis
+/// par identifiant croissant : **le résultat ne dépend ni de l'ordre des candidats ni de l'ordre de
+/// traitement des pièces** (propriété testée). Une proposition, jamais une action : la décision de
+/// fusionner ou de rejeter est humaine (règle absolue 6).
+#[must_use]
+pub fn chercher_doublons<I: Ord + Copy>(
+    cle: &CleLogique,
+    candidats: &[(I, CleLogique)],
+    fenetre_jours: Option<u32>,
+) -> Vec<(I, ForceDoublon)> {
+    let mut trouves: Vec<(I, ForceDoublon)> = candidats
+        .iter()
+        .filter_map(|(id, autre)| doublon_logique(cle, autre, fenetre_jours).map(|f| (*id, f)))
+        .collect();
+    trouves.sort_by(|(ia, fa), (ib, fb)| fb.cmp(fa).then(ia.cmp(ib)));
+    trouves.dedup_by_key(|(id, _)| *id);
+    trouves
 }
 
 #[cfg(test)]
@@ -477,6 +508,32 @@ mod tests {
         assert!(doublon_logique(&a, &sans_date, Some(1)).is_some());
     }
 
+    #[test]
+    fn la_recherche_classe_les_doublons_et_ignore_les_autres() {
+        let a = cle(Some(tiers("T1")), "Dupont", "FA-1", "1000", None).unwrap();
+        let candidats = vec![
+            (3u32, cle(None, "Autre", "FA-1", "1000", None).unwrap()),
+            (
+                2,
+                cle(Some(tiers("T1")), "Dupont SA", "fa 1", "1000", None).unwrap(),
+            ),
+            (
+                1,
+                cle(Some(tiers("T2")), "Dupont", "FA-1", "1000", None).unwrap(),
+            ),
+            (
+                4,
+                cle(Some(tiers("T1")), "Dupont", "FA-2", "1000", None).unwrap(),
+            ),
+        ];
+        assert_eq!(
+            chercher_doublons(&a, &candidats, None),
+            vec![(2, ForceDoublon::Probable), (3, ForceDoublon::Possible)]
+        );
+        assert_eq!(ForceDoublon::Probable.code(), "logique_probable");
+        assert_eq!(ForceDoublon::Possible.code(), "logique_possible");
+    }
+
     fn cle_quelconque() -> impl Strategy<Value = CleLogique> {
         (
             prop::option::of(0u8..3),
@@ -540,6 +597,30 @@ mod tests {
                 prop_assert!(doublon_logique(&a, &b, Some(f + 1)).is_some());
                 prop_assert!(doublon_logique(&a, &b, None).is_some());
             }
+        }
+
+        /// PR 10 : la recherche dans un dossier ne dépend pas de l'ordre des candidats, ne rend
+        /// que des candidats réellement comparables, du plus fort au plus faible, sans répétition.
+        #[test]
+        fn la_recherche_ne_depend_pas_de_l_ordre_des_candidats(
+            cle in cle_quelconque(),
+            candidats in prop::collection::vec(cle_quelconque(), 0..8),
+            f in prop::option::of(0u32..100),
+            tour in 0usize..8,
+        ) {
+            let liste: Vec<(u32, CleLogique)> = (0u32..).zip(candidats).collect();
+            let mut tournee = liste.clone();
+            if !tournee.is_empty() {
+                let n = tournee.len();
+                tournee.rotate_left(tour % n);
+                tournee.reverse();
+            }
+            let trouves = chercher_doublons(&cle, &liste, f);
+            prop_assert_eq!(&trouves, &chercher_doublons(&cle, &tournee, f));
+            for (id, force) in &trouves {
+                prop_assert_eq!(doublon_logique(&cle, &liste[*id as usize].1, f), Some(*force));
+            }
+            prop_assert!(trouves.windows(2).all(|w| w[0].1 > w[1].1 || (w[0].1 == w[1].1 && w[0].0 < w[1].0)));
         }
 
         /// L4-40 : quels que soient émetteur, numéro, montant, devise et date, une facture et un
