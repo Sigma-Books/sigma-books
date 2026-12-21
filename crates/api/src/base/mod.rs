@@ -43,6 +43,7 @@ pub mod appel_ia;
 pub mod audit;
 pub mod brouillard;
 pub mod config;
+pub mod doublon;
 pub mod echeancier;
 pub mod editions;
 pub mod editions_tiers;

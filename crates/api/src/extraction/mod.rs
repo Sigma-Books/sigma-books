@@ -67,6 +67,7 @@ use uuid::Uuid;
 use self::controles::{ParametresDossier, bloquant_en_echec, controler, encoder, total_et_devise};
 use crate::alertes::delai_de_rejeu;
 use crate::base::appel_ia::contexte_ia;
+use crate::base::doublon::inserer_doublon;
 use crate::base::extraction::{
     NouvelleClassification, NouvelleExtraction, PageADeposer, Provenance, exercices_ouverts,
     inserer_classification, inserer_extraction, lire_classification, lire_dossier,
@@ -87,6 +88,7 @@ use crate::base::{
     ContexteTenant, ErreurBase, IdCabinet, IdDossier, IdUtilisateur, TransactionTenant,
     ouvrir_transaction,
 };
+use crate::doublon::{DoublonPropose, Doublons};
 use crate::ia::config::ConfigurationIa;
 use crate::ia::service::{DemandeAppel, RefusIa, ServiceIa};
 use crate::imputation::Donnees;
@@ -162,6 +164,8 @@ enum Ligne {
     Brouillon(Box<(NouveauBrouillonIa, NouvelleProposition)>),
     /// Relevé PDF ou image lu, en attente de revue (PR 12a) : en-tête et lignes.
     ReleveExtrait(Box<NouveauReleveExtrait>),
+    /// Doublon proposé entre deux pièces du dossier (PR 10) : une proposition, jamais une action.
+    Doublon(DoublonPropose),
 }
 
 struct Ecriture {
@@ -195,6 +199,23 @@ impl Ecriture {
             manuelle: true,
             audit: Vec::new(),
         }
+    }
+
+    /// Ajoute les doublons proposés de la pièce, quelle que soit l'issue de l'étape (même une pièce
+    /// rangée en traitement manuel peut être le doublon d'une autre), leur nombre à l'audit et le
+    /// signal d'une lecture bornée des candidats (codes seulement, F2.11).
+    fn avec_doublons(mut self, doublons: &Doublons) -> Self {
+        if !doublons.propositions.is_empty() {
+            self.lignes
+                .extend(doublons.propositions.iter().cloned().map(Ligne::Doublon));
+            self.audit
+                .push(("doublons", doublons.propositions.len().to_string()));
+        }
+        if doublons.tronque {
+            self.audit
+                .push(("doublons_candidats_tronques", "1".to_owned()));
+        }
+        self
     }
 }
 
@@ -994,6 +1015,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                     inserer_releve_extrait(&mut tx, r).await?;
                     true
                 }
+                Ligne::Doublon(d) => inserer_doublon(&mut tx, d, instant).await?,
             };
         }
         let mut dernier = e.attendu;
@@ -1177,6 +1199,34 @@ impl Drop for AbandonAuDrop {
 mod tests {
     #![allow(clippy::assert_is_empty)]
     use super::*;
+
+    #[test]
+    fn les_doublons_et_la_troncature_s_ajoutent_a_l_ecriture_sans_valeur() {
+        use crate::doublon::DoublonPropose;
+        let d = DoublonPropose::paire(
+            uuid::Uuid::from_u128(1),
+            uuid::Uuid::from_u128(2),
+            2,
+            "logique_probable",
+            "fusion",
+        );
+        let base =
+            || Ecriture::manuelle(EtatTraitement::Extraite, 1, "proposition", "tiers_inconnu");
+        let e = base().avec_doublons(&Doublons::default());
+        assert!(e.lignes.is_empty() && e.audit.is_empty());
+        let e = base().avec_doublons(&Doublons {
+            propositions: vec![d],
+            tronque: true,
+        });
+        assert_eq!(e.lignes.len(), 1);
+        assert_eq!(
+            e.audit,
+            vec![
+                ("doublons", "1".to_owned()),
+                ("doublons_candidats_tronques", "1".to_owned())
+            ]
+        );
+    }
 
     fn limites() -> LimitesSortie {
         LimitesSortie {

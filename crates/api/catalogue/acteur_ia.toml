@@ -260,11 +260,10 @@ Comptes désignés par le dossier pour un rôle (ici le compte d'écart de chang
 
 [[droit_ia]]
 nom = "doublon_piece"
-a_venir = "PR 10"
 select = true
 insert = true
 justification = """
-Paire de pièces proposée comme doublon : décision humaine. Créée par la PR 10 du lot, qui pose ses GRANT."""
+Paire de pièces proposée comme doublon (fusion ou lien) : donnée dérivée, ajout seul (SELECT pour la reprise, INSERT pour écrire). Aucun effet comptable : la décision (fusion, lien, distinct) est un acte humain, ligne d'une autre table. Migrations `0630` et `0631` (PR 10) ; ADR 0037 point 2 liste déjà cette table."""
 
 [[droit_ia]]
 nom = "regle_imputation"

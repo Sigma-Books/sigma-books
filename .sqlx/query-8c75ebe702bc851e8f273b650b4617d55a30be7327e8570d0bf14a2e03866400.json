@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO doublon_piece (cabinet_id, dossier_id, piece_a, piece_b, couche, motif, proposition, cree_le) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (cabinet_id, dossier_id, piece_a, piece_b, couche) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int2",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8c75ebe702bc851e8f273b650b4617d55a30be7327e8570d0bf14a2e03866400"
+}

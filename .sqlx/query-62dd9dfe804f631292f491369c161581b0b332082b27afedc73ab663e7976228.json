@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT seuil_immobilisation::text AS seuil, exemples_historique_max, montant_comparables_min, montant_ecarts_types::text AS ecarts, montant_fenetre_max FROM parametre_ia_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
+  "query": "SELECT seuil_immobilisation::text AS seuil, exemples_historique_max, montant_comparables_min, montant_ecarts_types::text AS ecarts, montant_fenetre_max, doublon_fenetre_jours FROM parametre_ia_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
   "describe": {
     "columns": [
       {
@@ -47,6 +47,17 @@
             "name": "montant_fenetre_max"
           }
         }
+      },
+      {
+        "ordinal": 5,
+        "name": "doublon_fenetre_jours",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "doublon_fenetre_jours"
+          }
+        }
       }
     ],
     "parameters": {
@@ -60,8 +71,9 @@
       true,
       true,
       null,
+      true,
       true
     ]
   },
-  "hash": "ac6ddc1cf298edfee3e49f2a8a0ca3d8b9b5b15b033c5d3f5d1b36bb40275d06"
+  "hash": "62dd9dfe804f631292f491369c161581b0b332082b27afedc73ab663e7976228"
 }
