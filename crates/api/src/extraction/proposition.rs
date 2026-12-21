@@ -59,6 +59,7 @@ use super::controles::bloquant_en_echec;
 use super::releve::construire as construire_releve;
 use super::{Ecriture, Lecture, Ligne, Pipeline, Sortie, Sortie2, frontiere, valider_sortie};
 use crate::base::brouillard::LigneStockee;
+use crate::base::doublon::candidats_du_dossier;
 use crate::base::extraction::{brouillon_ia_existe, lire_classification, lire_extraction};
 use crate::base::imputation::{
     EcritureHistorique, NouveauBrouillonIa, NouvelleProposition, ProvenanceModele,
@@ -68,6 +69,7 @@ use crate::base::imputation::{
 use crate::base::referentiel::{charger_plan_et_journaux, nom_type_journal};
 use crate::base::traitement::EtatTraitement;
 use crate::base::{ErreurBase, TransactionTenant, ouvrir_transaction};
+use crate::doublon::{CANDIDATS_MAX, DoublonPropose, cle_logique, proposer};
 use crate::imputation::assemblage::{
     Assemblee, Choix, Entree, EntreeScore, assembler, controles_prealables, evaluer, rapport,
 };
@@ -142,6 +144,9 @@ struct Preparation {
     compte_ecart: Option<NumeroCompte>,
     version_parametres: Option<(String, VersionParametres)>,
     tenue: DeviseTenue,
+    /// Doublons logiques proposés (couche 2, ADR 0040) : écrits **avec** l'issue de l'étape, quelle
+    /// qu'elle soit.
+    doublons: Vec<DoublonPropose>,
 }
 
 /// Issue de la lecture : prête, ou une sortie (reprise, sans objet, repli).
@@ -279,6 +284,21 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             Ok(prep) => prep,
             Err(sortie) => return Ok(sortie),
         };
+        let sortie = self.conclure(tache, &prep, derniere).await?;
+        // Les doublons proposés (couche 2) s'écrivent avec l'issue de l'étape, quelle qu'elle soit.
+        Ok(match sortie {
+            Sortie::Ecrire(e) => Sortie::Ecrire(e.avec_doublons(&prep.doublons)),
+            autre => autre,
+        })
+    }
+
+    /// Imputation, appel au modèle si besoin et construction de l'écriture proposée.
+    async fn conclure(
+        &self,
+        tache: &crate::base::taches::AnalysePrise,
+        prep: &Preparation,
+        derniere: bool,
+    ) -> Result<Sortie, ErreurBase> {
         let t = prep.l.courant.tentative;
         let manuel = |code: &'static str| {
             Ok(Sortie::Ecrire(Ecriture::manuelle(
@@ -291,13 +311,13 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
 
         // Avant tout appel payant : devise, compte du tiers, comptes de TVA et journal ne dépendent
         // pas du choix du modèle.
-        if let Err(code) = self.controles_prealables(&prep) {
+        if let Err(code) = self.controles_prealables(prep) {
             return manuel(code);
         }
         // Étage 1 : règle validée. Aucune table avant la PR 11a : aucune règle ne s'applique.
         // Étage 2 : historique du même tiers.
         let mut modele: Option<ProvenanceModele> = None;
-        let mut decision = self.depuis_historique(&prep);
+        let mut decision = self.depuis_historique(prep);
         if let Some(Err(code)) = &decision
             && !matches!(*code, "imputation_incompatible" | "journal_indetermine")
         {
@@ -305,10 +325,10 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         }
         // Étage 3 : le modèle, si l'historique n'a pas conclu.
         if !matches!(decision, Some(Ok(_))) {
-            match self.interroger(tache, &prep, derniere).await? {
+            match self.interroger(tache, prep, derniere).await? {
                 Ok((choix, provenance)) => {
                     modele = Some(provenance);
-                    decision = Some(self.assembler(&prep, choix));
+                    decision = Some(self.assembler(prep, choix));
                 }
                 Err(s) => return Ok(s.en(EtatTraitement::Extraite, t, "proposition")),
             }
@@ -318,7 +338,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             Some(Err(code)) => return manuel(code),
             None => return manuel("imputation_absente"),
         };
-        match self.construire_ecriture(tache, &prep, &choix, &assemblee, modele) {
+        match self.construire_ecriture(tache, prep, &choix, &assemblee, modele) {
             Ok(e) => Ok(Sortie::Ecrire(e)),
             Err(code) => manuel(code),
         }
@@ -391,6 +411,29 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         let Extraction::Facture(facture) = extraction else {
             return manuel("schema");
         };
+        // Doublon logique (couche 2, ADR 0040) : cherché **avant** tout repli manuel, parce qu'une
+        // pièce rangée en traitement manuel peut être le doublon d'une autre. Une proposition,
+        // jamais un blocage ni une action (Odoo `:2099-2205`, Tryton `:2198-2224` : avertissement).
+        let tenue = Self::devise_de_tenue(&l)?;
+        let tiers = Self::retrouver_le_tiers(tx, &l.pays, &facture, nature).await?;
+        let reglages = reglages_imputation(tx).await?;
+        let doublons = self
+            .doublons_logiques(
+                tx,
+                tache.piece,
+                &l,
+                (&facture, lue.type_document.as_str(), nature, nature_piece),
+                tiers.as_ref().map(|x| x.id),
+                &tenue,
+                reglages.doublon_fenetre_jours,
+            )
+            .await?;
+        let manuel = |code: &'static str| {
+            Ok(Err(Sortie::Ecrire(
+                Ecriture::manuelle(EtatTraitement::Extraite, t, "proposition", code)
+                    .avec_doublons(&doublons),
+            )))
+        };
         let lignes = match lignes_a_imputer(&facture) {
             Ok(v) => v,
             Err(code) => return manuel(code),
@@ -402,12 +445,11 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         let classification = lire_classification(tx, tache.piece, t).await?;
         let lecture = classification.map_or(QualiteLecture::Illisible, |c| qualite_de(&c.qualite));
 
-        let tenue = Self::devise_de_tenue(&l)?;
         let (cabinet, dossier) = (tache.cabinet, tache.dossier);
         let (plan, journaux, _, ids_journaux, _) =
             charger_plan_et_journaux(tx, cabinet, dossier).await?;
 
-        let Some(tiers) = Self::retrouver_le_tiers(tx, &l.pays, &facture, nature).await? else {
+        let Some(tiers) = tiers else {
             return manuel("tiers_inconnu");
         };
         let id = tiers.id;
@@ -431,7 +473,6 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             Lien::NonCite
         };
 
-        let reglages = reglages_imputation(tx).await?;
         let types = types_du_document(&i.donnees.ecritures, document);
         let Some(genre_journal) = types.first().and_then(|t| t.type_journal()) else {
             return manuel("imputation_absente");
@@ -477,7 +518,82 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             compte_ecart,
             version_parametres,
             tenue,
+            doublons,
         }))
+    }
+
+    /// Doublons logiques (couche 2, ADR 0040) de la pièce : comparée aux dernières extractions des
+    /// **autres pièces du même dossier** (RLS et filtres de requête), jamais à un autre dossier.
+    /// `(facture, type_document, nature, nature_piece)` : la pièce lue et son type stocké.
+    #[allow(clippy::too_many_arguments)] // Une lecture et sa clé : regrouper n'éclairerait rien.
+    async fn doublons_logiques(
+        &self,
+        tx: &mut TransactionTenant,
+        piece: Uuid,
+        l: &Lecture,
+        lue: (&Facture, &str, NatureDocument, NaturePiece),
+        tiers: Option<Uuid>,
+        tenue: &DeviseTenue,
+        fenetre_jours: Option<u32>,
+    ) -> Result<Vec<DoublonPropose>, ErreurBase> {
+        let i = &self.0;
+        let (facture, type_document, nature, nature_piece) = lue;
+        // L'identifiant légal ne compte que si le paquet du pays en définit le type (ADR 0027).
+        let identifiants_definis = syscohada::PackPays::officiel()
+            .ok()
+            .and_then(|pack| pack.pays_par_code(&l.pays))
+            .is_some_and(|pays| !pays.identifiants().is_empty());
+        let Some(cle) = cle_logique(
+            facture,
+            nature,
+            nature_piece,
+            tiers,
+            identifiants_definis,
+            tenue,
+        ) else {
+            return Ok(Vec::new());
+        };
+        let Some(total) = facture.total_ttc.valeur().map(AvecDecimal::decimal) else {
+            return Ok(Vec::new());
+        };
+        let brutes = candidats_du_dossier(
+            tx,
+            piece,
+            type_document,
+            &l.devise_tenue,
+            total,
+            CANDIDATS_MAX,
+        )
+        .await?;
+        let mut candidats = Vec::with_capacity(brutes.len());
+        for c in brutes {
+            // Chaque candidat est **revalidé** comme la pièce (jamais repris tel que stocké).
+            let Some((type_candidat, nature_c, nature_piece_c, _)) =
+                type_de_la_piece(&c.type_document)
+            else {
+                continue;
+            };
+            let Some((Extraction::Facture(f), _, _)) = valider_sortie(
+                c.donnees.as_bytes(),
+                type_candidat,
+                &l.devise_tenue,
+                l.decimales_tenue,
+                &i.limites,
+            ) else {
+                continue;
+            };
+            if let Some(autre) = cle_logique(
+                &f,
+                nature_c,
+                nature_piece_c,
+                c.tiers,
+                identifiants_definis,
+                tenue,
+            ) {
+                candidats.push((c.piece, autre));
+            }
+        }
+        Ok(proposer(piece, &cle, &candidats, fenetre_jours))
     }
 
     /// Tiers du dossier désigné par la pièce : correspondance **exacte** de l'identifiant légal

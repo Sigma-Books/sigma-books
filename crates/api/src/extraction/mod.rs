@@ -67,6 +67,7 @@ use uuid::Uuid;
 use self::controles::{ParametresDossier, bloquant_en_echec, controler, encoder, total_et_devise};
 use crate::alertes::delai_de_rejeu;
 use crate::base::appel_ia::contexte_ia;
+use crate::base::doublon::inserer_doublon;
 use crate::base::extraction::{
     NouvelleClassification, NouvelleExtraction, PageADeposer, Provenance, exercices_ouverts,
     inserer_classification, inserer_extraction, lire_classification, lire_dossier,
@@ -87,6 +88,7 @@ use crate::base::{
     ContexteTenant, ErreurBase, IdCabinet, IdDossier, IdUtilisateur, TransactionTenant,
     ouvrir_transaction,
 };
+use crate::doublon::DoublonPropose;
 use crate::ia::config::ConfigurationIa;
 use crate::ia::service::{DemandeAppel, RefusIa, ServiceIa};
 use crate::imputation::Donnees;
@@ -162,6 +164,8 @@ enum Ligne {
     Brouillon(Box<(NouveauBrouillonIa, NouvelleProposition)>),
     /// Relevé PDF ou image lu, en attente de revue (PR 12a) : en-tête et lignes.
     ReleveExtrait(Box<NouveauReleveExtrait>),
+    /// Doublon proposé entre deux pièces du dossier (PR 10) : une proposition, jamais une action.
+    Doublon(DoublonPropose),
 }
 
 struct Ecriture {
@@ -195,6 +199,18 @@ impl Ecriture {
             manuelle: true,
             audit: Vec::new(),
         }
+    }
+
+    /// Ajoute les doublons proposés de la pièce, quelle que soit l'issue de l'étape (même une pièce
+    /// rangée en traitement manuel peut être le doublon d'une autre), et leur nombre à l'audit
+    /// (codes seulement, F2.11).
+    fn avec_doublons(mut self, doublons: &[DoublonPropose]) -> Self {
+        if !doublons.is_empty() {
+            self.lignes
+                .extend(doublons.iter().cloned().map(Ligne::Doublon));
+            self.audit.push(("doublons", doublons.len().to_string()));
+        }
+        self
     }
 }
 
@@ -994,6 +1010,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                     inserer_releve_extrait(&mut tx, r).await?;
                     true
                 }
+                Ligne::Doublon(d) => inserer_doublon(&mut tx, d, instant).await?,
             };
         }
         let mut dernier = e.attendu;

@@ -249,6 +249,9 @@ pub struct ReglagesImputation {
     /// Contrôle de montant : minimum de comparables, facteur d'écarts-types, fenêtre ; les trois
     /// vont ensemble (contrainte de la table).
     pub montant: Option<(u32, Decimal, u32)>,
+    /// Fenêtre de dates facultative du doublon logique, en jours (ADR 0040 point 2) ; sans valeur,
+    /// aucune fenêtre : seuls l'émetteur, le numéro et le montant comptent.
+    pub doublon_fenetre_jours: Option<u32>,
 }
 
 /// Réglages d'imputation du dossier du contexte ; vides si le dossier n'en a posé aucun.
@@ -262,7 +265,7 @@ pub async fn reglages_imputation(
     let ligne = sqlx::query!(
         "SELECT seuil_immobilisation::text AS seuil, exemples_historique_max, \
                 montant_comparables_min, montant_ecarts_types::text AS ecarts, \
-                montant_fenetre_max \
+                montant_fenetre_max, doublon_fenetre_jours \
          FROM parametre_ia_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
         cabinet.uuid(),
         dossier.uuid(),
@@ -276,6 +279,7 @@ pub async fn reglages_imputation(
     Ok(ReglagesImputation {
         seuil_immobilisation: l.seuil.as_deref().map(decimal).transpose()?,
         exemples_max: l.exemples_historique_max.map(entier).transpose()?,
+        doublon_fenetre_jours: l.doublon_fenetre_jours.map(entier).transpose()?,
         montant: match (
             l.montant_comparables_min,
             l.ecarts.as_deref(),

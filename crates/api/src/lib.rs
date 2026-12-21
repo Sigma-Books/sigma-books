@@ -20,6 +20,7 @@ pub mod alertes;
 pub mod base;
 pub mod contexte_dossier;
 pub mod courriel;
+pub mod doublon;
 pub mod envoi;
 pub mod extraction;
 pub mod facteurs;
