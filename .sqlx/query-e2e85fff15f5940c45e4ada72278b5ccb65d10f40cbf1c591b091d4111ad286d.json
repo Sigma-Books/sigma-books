@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO regle_imputation (cabinet_id, dossier_id, id, origine, etat, rang, cree_le, modifie_le) VALUES ($1, $2, $3, 'apprise', 'proposee', $4, $5, $5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e2e85fff15f5940c45e4ada72278b5ccb65d10f40cbf1c591b091d4111ad286d"
+}

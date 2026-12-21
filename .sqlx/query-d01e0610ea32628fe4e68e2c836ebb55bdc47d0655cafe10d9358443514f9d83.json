@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO regle_imputation_version (cabinet_id, dossier_id, regle_id, version, tiers_id, mot_cle, mode_mot_cle, compte_numero, journal_code, tva_comptes, cree_par, cree_le) VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "TextArray",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d01e0610ea32628fe4e68e2c836ebb55bdc47d0655cafe10d9358443514f9d83"
+}

@@ -78,6 +78,7 @@ use crate::imputation::historique::{exemples, reprise};
 use crate::imputation::lignes::{LigneALire, date_de, lignes_a_imputer};
 use crate::imputation::origine::{Lien, proposer_le_lien};
 use crate::imputation::reconnaissance::{identifiant_normalise, reconnaitre};
+use crate::imputation::regles::imputation_de_lignes;
 use crate::imputation::{Etage, TEXTE_BLOC_MAX};
 use crate::parametres_fiscaux::ParametresDuDossier;
 use crate::serveur::journal::CIBLE;
@@ -924,6 +925,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
     }
 
     /// Score, brouillon et proposition à écrire.
+    #[allow(clippy::too_many_lines)]
     fn construire_ecriture(
         &self,
         tache: &crate::base::taches::AnalysePrise,
@@ -1005,6 +1007,15 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             alertes,
             origine_imputation: choix.etage.code(),
             ecriture_type: a.type_code.clone(),
+            imputation: imputation_de_lignes(
+                &i.donnees.comptes_tva,
+                a.journal.as_str(),
+                a.proposition
+                    .ecriture()
+                    .lignes()
+                    .iter()
+                    .map(|l| (l.compte().as_str(), l.tiers().is_some())),
+            ),
             modele,
             facture_origine: prep.lien.piece(),
             instant: i.horloge.maintenant(),

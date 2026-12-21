@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use super::brouillard::{LigneStockee, inserer_lignes};
 use super::{ErreurBase, IdCabinet, IdDossier, TransactionTenant};
+use crate::imputation::regles::ImputationObservee;
 
 fn tenant(tx: &TransactionTenant) -> Result<(IdCabinet, IdDossier), ErreurBase> {
     let c = tx.contexte();
@@ -342,6 +343,9 @@ pub struct NouvelleProposition {
     pub origine_imputation: &'static str,
     /// Code de l'écriture type appliquée.
     pub ecriture_type: String,
+    /// Imputation proposée, en codes et numéros de comptes (instantané de `0641`, base de la
+    /// comparaison avec l'écriture validée, ADR 0041 point 2).
+    pub imputation: ImputationObservee,
     /// Fournisseur, modèle, consigne et version, **si et seulement si** l'imputation vient du
     /// modèle.
     pub modele: Option<ProvenanceModele>,
@@ -444,8 +448,10 @@ pub async fn inserer_proposition(
         "INSERT INTO proposition_ia (cabinet_id, dossier_id, piece_id, tentative, brouillon_id, \
                                      tiers_id, niveau, raisons, alertes, origine_imputation, \
                                      ecriture_type, fournisseur, modele, prompt_nom, \
-                                     prompt_version, cree_le, facture_origine_piece_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+                                     prompt_version, cree_le, facture_origine_piece_id, \
+                                     journal_code, comptes_imputation, comptes_tva) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
+                 $18, $19, $20)",
         cabinet.uuid(),
         dossier.uuid(),
         p.piece,
@@ -463,6 +469,9 @@ pub async fn inserer_proposition(
         version,
         p.instant,
         p.facture_origine,
+        p.imputation.journal,
+        &p.imputation.comptes,
+        &p.imputation.tva,
     )
     .execute(tx.connexion())
     .await?;

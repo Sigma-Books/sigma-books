@@ -1,0 +1,126 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.piece_id, p.tentative, p.tiers_id, e.id AS ecriture_id, e.valide_par,\n                  p.journal_code AS \"journal_propose!\",\n                  p.comptes_imputation AS \"comptes_proposes!\",\n                  p.comptes_tva AS \"tva_proposee!\",\n                  j.code AS journal_final\n           FROM proposition_ia p\n           JOIN ecriture_validee e\n             ON e.cabinet_id = p.cabinet_id AND e.dossier_id = p.dossier_id\n            AND e.id = p.brouillon_id AND e.origine_id IS NULL\n           JOIN journal j\n             ON j.cabinet_id = e.cabinet_id AND j.dossier_id = e.dossier_id AND j.id = e.journal_id\n           WHERE p.cabinet_id = $1 AND p.dossier_id = $2 AND p.journal_code IS NOT NULL\n             AND NOT EXISTS (\n                 SELECT 1 FROM observation_proposition o\n                 WHERE o.cabinet_id = p.cabinet_id AND o.dossier_id = p.dossier_id\n                   AND o.piece_id = p.piece_id AND o.tentative = p.tentative)\n           ORDER BY p.cree_le, p.piece_id, p.tentative\n           LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "piece_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "piece_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tentative",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "tentative"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "tiers_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "tiers_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "ecriture_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "valide_par",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee",
+            "name": "valide_par"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "journal_propose!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "journal_code"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "comptes_proposes!",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "comptes_imputation"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "tva_proposee!",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "comptes_tva"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "journal_final",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "journal",
+            "name": "code"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "75956a558f412f5a38916b5a5fd306ed6725a46ce7413bdd64e65acdc377ee39"
+}

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT 1 FROM regle_imputation r\n               JOIN regle_imputation_version v\n                 ON v.cabinet_id = r.cabinet_id AND v.dossier_id = r.dossier_id\n                AND v.regle_id = r.id\n               WHERE r.cabinet_id = $1 AND r.dossier_id = $2\n                 AND r.etat IN ('proposee', 'active', 'suspendue')\n                 AND v.tiers_id = $3 AND v.mot_cle IS NULL AND v.compte_numero = $4\n                 AND v.journal_code IS NOT DISTINCT FROM $5\n                 AND v.tva_comptes IS NOT DISTINCT FROM $6\n                 AND v.version = (SELECT max(w.version) FROM regle_imputation_version w\n                                   WHERE w.cabinet_id = r.cabinet_id AND w.dossier_id = r.dossier_id\n                                     AND w.regle_id = r.id)) AS \"existe!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "existe!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "062b498c42dd8b455c635c240d434724ba94b28aa9d5b803cb715316821e8a67"
+}
