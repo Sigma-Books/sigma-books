@@ -3369,16 +3369,23 @@ async fn la_meme_facture_deux_fois_donne_une_proposition_de_fusion(
     ttc: &str,
 ) {
     let compte = Banc::compte_de_charge();
-    let un_passage = [
-        reponse(CLASSIFICATION),
-        reponse(&facture(taux, tva, ttc)),
-        reponse(&Banc::imputation(Some(&compte))),
-    ];
+    // La seconde pièce porte le même document **écrit autrement** : numéro et nom ne diffèrent que
+    // par la casse, les espaces, les séparateurs et la ponctuation (normalisation de `compta-core`).
+    let seconde_forme = facture(taux, tva, ttc)
+        .replace("F-001", "f 001")
+        .replace(NOM_FOURNISSEUR, "SOCIETE  SECRETE, EXEMPLE.");
     let b = banc(
         pays,
         &[pays],
         true,
-        un_passage.iter().chain(&un_passage).cloned().collect(),
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture(taux, tva, ttc)),
+            reponse(&Banc::imputation(Some(&compte))),
+            reponse(CLASSIFICATION),
+            reponse(&seconde_forme),
+            reponse(&Banc::imputation(Some(&compte))),
+        ],
     )
     .await;
     b.avec_fournisseur().await;
@@ -3605,6 +3612,9 @@ async fn l_ordre_de_traitement_ne_change_pas_la_paire_et_la_fenetre_du_dossier_s
             reponse(CLASSIFICATION),
             reponse(&lointaine),
             reponse(&imputation),
+            reponse(CLASSIFICATION),
+            reponse(&lointaine),
+            reponse(&imputation),
         ],
     )
     .await;
@@ -3645,6 +3655,24 @@ async fn l_ordre_de_traitement_ne_change_pas_la_paire_et_la_fenetre_du_dossier_s
             .all(|r| r.0 != troisieme && r.1 != troisieme),
         "la fenêtre de 30 jours écarte les factures de décembre et de mars : {nouvelles:?}"
     );
+    // Témoin : sans fenêtre, la **même** pièce (même date, même contenu) est comparée et proposée
+    // contre les trois autres : l'absence de proposition ci-dessus vient bien de la fenêtre.
+    sqlx::query(
+        "UPDATE parametre_ia_dossier SET doublon_fenetre_jours = NULL \
+         WHERE cabinet_id = $1 AND dossier_id = $2",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(b.cabinet.dossier.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    let quatrieme = b.deposer_et_traiter().await;
+    let temoin: Vec<_> = doublons_du_cabinet(&b)
+        .await
+        .into_iter()
+        .filter(|r| r.0 == quatrieme || r.1 == quatrieme)
+        .collect();
+    assert_eq!(temoin.len(), 3, "sans fenêtre : les trois autres pièces");
 }
 
 /// Isolation (F3.5) : le même document dans un autre dossier du cabinet ne produit **aucun signal**
@@ -3743,12 +3771,13 @@ async fn un_document_identique_d_un_autre_dossier_ou_cabinet_ne_donne_aucun_sign
                 "facture_achat",
                 "XOF",
                 total,
+                "f001",
                 500,
             )
             .await
             .unwrap();
             let _ = tx.annuler().await;
-            v.len()
+            v.liste.len()
         }
     };
     assert_eq!(candidats(b.contexte).await, 1, "le dossier voit sa pièce");
@@ -3865,4 +3894,106 @@ async fn doublon_piece_est_en_ajout_seul_et_en_ordre_canonique() {
             .as_deref(),
         Some("doublon_piece_ordre_canonique")
     );
+}
+
+/// Le tiers de **chaque côté** est retrouvé de la même façon : une pièce déjà rangée en manuel
+/// (`tiers_inconnu`, donc sans proposition) n'est pas comparée avec un tiers « absent » qui ferait
+/// une paire « possible » à tort. Deux fournisseurs **différents** de mêmes numéro et montant ne
+/// sont jamais proposés, quel que soit l'ordre de traitement et même si l'un des deux tiers n'est
+/// créé qu'après le traitement de sa pièce.
+async fn deux_fournisseurs_distincts(a_d_abord: bool) -> usize {
+    let compte = Banc::compte_de_charge();
+    let imputation = Banc::imputation(Some(&compte));
+    let piece_a = facture_numero(AUTRE_FOURNISSEUR, "F-001").replace("ID-0001", "ID-0002");
+    let piece_b = facture_numero(NOM_FOURNISSEUR, "F-001");
+    let programmes = if a_d_abord {
+        // A : tiers inconnu (manuel, sans imputation) ; B : proposée.
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&piece_a),
+            reponse(CLASSIFICATION),
+            reponse(&piece_b),
+            reponse(&imputation),
+        ]
+    } else {
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&piece_b),
+            reponse(&imputation),
+            reponse(CLASSIFICATION),
+            reponse(&piece_a),
+            reponse(&imputation),
+        ]
+    };
+    let b = banc("SN", &["SN"], true, programmes).await;
+    let genre = api::base::referentiel::TypeTiers::Fournisseur;
+    b.avec_fournisseur().await;
+    if !a_d_abord {
+        b.tiers_dans(b.cabinet.dossier, AUTRE_FOURNISSEUR, genre)
+            .await;
+    }
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    if a_d_abord {
+        // Le tiers de A n'est créé qu'après le traitement de sa pièce.
+        assert_eq!(
+            b.etats().await.last(),
+            Some(&etat("manuelle", Some("tiers_inconnu")))
+        );
+        b.tiers_dans(b.cabinet.dossier, AUTRE_FOURNISSEUR, genre)
+            .await;
+    }
+    b.deposer_et_traiter().await;
+    doublons_du_cabinet(&b).await.len()
+}
+
+#[tokio::test]
+async fn deux_fournisseurs_distincts_ne_donnent_aucune_paire_quel_que_soit_l_ordre() {
+    assert_eq!(deux_fournisseurs_distincts(true).await, 0, "A puis B");
+    assert_eq!(deux_fournisseurs_distincts(false).await, 0, "B puis A");
+}
+
+/// Deux pièces traitées **en même temps** par deux travailleurs : une seule paire est proposée
+/// (ordre canonique et `ON CONFLICT DO NOTHING`), sans erreur ni étape perdue.
+#[tokio::test]
+async fn deux_pieces_traitees_simultanement_ne_donnent_qu_une_paire() {
+    let compte = Banc::compte_de_charge();
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        // Phases : deux classifications, deux extractions, deux imputations.
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+            reponse(&facture("18", "18000", "118000")),
+            reponse(&Banc::imputation(Some(&compte))),
+            reponse(&Banc::imputation(Some(&compte))),
+        ],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    let seconde = commun::pieces::doter(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        b.cabinet.dossier,
+        b.cabinet.administrateur,
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.analysee_de(seconde, &Banc::png(), false).await;
+    let autre = assembler(&b.env, &b.config, &b.fictif, &b.derives, false, 3).await;
+    for _ in 0..10 {
+        let (x, y) = tokio::join!(b.pipeline.passer(), autre.passer());
+        if x.unwrap().prises + y.unwrap().prises == 0 {
+            break;
+        }
+    }
+    let (a, z) = ordre(b.piece, seconde);
+    assert_eq!(
+        doublons_du_cabinet(&b).await,
+        vec![(a, z, 2, "logique_probable".to_owned(), "fusion".to_owned())]
+    );
+    assert_eq!(b.nombre("brouillon").await, 2);
 }

@@ -10,6 +10,7 @@ mod commun;
 
 use std::time::Instant;
 
+use api::base::doublon::{SQL_CANDIDATS, candidats_du_dossier};
 use api::base::{ContexteTenant, ouvrir_transaction};
 use commun::{ROLE_IA, creer_cabinet, env, pool_sous_role};
 use rust_decimal::Decimal;
@@ -17,23 +18,6 @@ use uuid::Uuid;
 
 const PIECES: i64 = 10_000;
 const TENTATIVES: i32 = 5;
-
-/// Copie de la requête de `api::base::doublon::candidats_du_dossier` : si elle diverge, ce test
-/// d'index ne mesure plus la requête réelle (la lecture de cette fonction suit le même texte).
-const EXPLIQUER_CANDIDATS: &str = "EXPLAIN SELECT e.piece_id, e.type_document, e.donnees::text, p.tiers_id \
-    FROM extraction e \
-    JOIN piece pc ON pc.cabinet_id = e.cabinet_id AND pc.dossier_id = e.dossier_id \
-        AND pc.id = e.piece_id \
-    LEFT JOIN proposition_ia p ON p.cabinet_id = e.cabinet_id AND p.dossier_id = e.dossier_id \
-        AND p.piece_id = e.piece_id AND p.tentative = e.tentative \
-    WHERE e.cabinet_id = $1 AND e.dossier_id = $2 AND e.etape = 'extraction' \
-      AND e.piece_id <> $3 AND e.type_document = $4 \
-      AND e.total_unite BETWEEN ($5::bigint - 1) AND ($5::bigint + 1) \
-      AND (e.devise IS NULL OR e.devise = $6) AND pc.ecartee_le IS NULL \
-      AND e.tentative = (SELECT max(x.tentative) FROM extraction x \
-          WHERE x.cabinet_id = e.cabinet_id AND x.dossier_id = e.dossier_id \
-            AND x.piece_id = e.piece_id AND x.etape = 'extraction') \
-    ORDER BY e.piece_id LIMIT $7";
 
 #[tokio::test]
 async fn la_recherche_du_doublon_logique_passe_par_l_index_sur_un_gros_dossier() {
@@ -85,20 +69,28 @@ async fn la_recherche_du_doublon_logique_passe_par_l_index_sur_un_gros_dossier()
     let pool = pool_sous_role(ROLE_IA).await;
     let contexte = ContexteTenant::dossier(c.cabinet, c.dossier, c.administrateur);
     let mut tx = ouvrir_transaction(&pool, contexte).await.unwrap();
-    let plan: Vec<String> = {
-        sqlx::query_scalar(EXPLIQUER_CANDIDATS)
+    // `EXPLAIN` de la requête **réelle** (la constante que la fonction exécute), mêmes paramètres.
+    let plan: Vec<String> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {SQL_CANDIDATS}")))
             .bind(c.cabinet.uuid())
             .bind(c.dossier.uuid())
             .bind(Uuid::new_v4())
             .bind("facture_achat")
-            .bind(123_456_i64)
+            .bind(39_595_i64)
             .bind("XOF")
-            .bind(500_i64)
+            .bind("f001")
+            .bind("39595")
+            .bind(501_i64)
             .fetch_all(tx.connexion())
             .await
-            .unwrap()
-    };
+            .unwrap();
     let plan = plan.join("\n");
+    // La borne sur `total_unite` doit être une **condition d'index** (pas un filtre après coup).
+    assert!(
+        plan.lines()
+            .any(|l| l.contains("Index Cond") && l.contains("total_unite")),
+        "la borne sur `total_unite` doit être une condition d'index :\n{plan}"
+    );
     assert!(
         plan.contains("extraction_doublon"),
         "la recherche doit passer par l'index `extraction_doublon` :\n{plan}"
@@ -112,25 +104,112 @@ async fn la_recherche_du_doublon_logique_passe_par_l_index_sur_un_gros_dossier()
     // La fonction réelle : durée affichée, jamais comparée.
     let mut tx = ouvrir_transaction(&pool, contexte).await.unwrap();
     let debut = Instant::now();
-    let v = api::base::doublon::candidats_du_dossier(
+    let v = candidats_du_dossier(
         &mut tx,
         Uuid::new_v4(),
         "facture_achat",
         "XOF",
         Decimal::from(39_595),
+        "f001",
         500,
     )
     .await
     .unwrap();
     assert!(
-        !v.is_empty(),
+        !v.liste.is_empty(),
         "la ligne 5 du jeu (dernière tentative de la première pièce) a un total de 39595"
     );
     eprintln!(
         "doublon logique : {} candidat(s) parmi {PIECES} pièces et {} extractions en {:?}",
-        v.len(),
+        v.liste.len(),
         PIECES * i64::from(TENTATIVES),
         debut.elapsed()
     );
     let _ = tx.annuler().await;
+}
+
+/// Lecture bornée : les candidats sont rendus **par pertinence** (même numéro d'abord, puis total le
+/// plus proche) et le dépassement de la borne est **signalé**, jamais silencieux.
+#[tokio::test]
+async fn les_candidats_sont_tries_par_pertinence_et_la_troncature_est_signalee() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet pertinence").await;
+    // (numéro, total) : le numéro identique d'abord, même avec un total plus éloigné.
+    let lignes = [
+        ("G-9", "1000.00"),
+        ("G-8", "1000.40"),
+        ("F-1", "1000.90"),
+        ("F 1", "1000.50"),
+    ];
+    let mut pieces = Vec::new();
+    for (numero, total) in lignes {
+        let id = Uuid::new_v4();
+        pieces.push(id);
+        sqlx::query(
+            "INSERT INTO piece (cabinet_id, dossier_id, id, nature, type_contenu, taille, \
+                                empreinte, nom_origine, cle_objet, version_objet, \
+                                retenue_jusqu_au, deposee_par, deposee_le) \
+             VALUES ($1, $2, $3, 'externe', 'application/pdf', 10, sha256($3::text::bytea), 'p.pdf', \
+                     $1::text || '/' || $2::text || '/' || gen_random_uuid()::text, 'v', \
+                     now() + interval '11 years', $4, now())",
+        )
+        .bind(c.cabinet.uuid())
+        .bind(c.dossier.uuid())
+        .bind(id)
+        .bind(c.administrateur.uuid())
+        .execute(&env.admin)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO extraction (cabinet_id, dossier_id, piece_id, tentative, etape, \
+                                     type_document, donnees, total_ttc, devise, fournisseur, \
+                                     modele, prompt_nom, prompt_version, schema_version, cree_le) \
+             VALUES ($1, $2, $3, 1, 'extraction', 'facture_achat', \
+                     jsonb_build_object('numero', $4::text), $5::text::numeric, 'XOF', 'f', 'm', \
+                     'p', 1, 1, now())",
+        )
+        .bind(c.cabinet.uuid())
+        .bind(c.dossier.uuid())
+        .bind(id)
+        .bind(numero)
+        .bind(total)
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    }
+    let pool = pool_sous_role(ROLE_IA).await;
+    let contexte = ContexteTenant::dossier(c.cabinet, c.dossier, c.administrateur);
+    let lire = |limite: i64| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = ouvrir_transaction(&pool, contexte).await.unwrap();
+            let v = candidats_du_dossier(
+                &mut tx,
+                Uuid::new_v4(),
+                "facture_achat",
+                "XOF",
+                Decimal::from(1000),
+                "f1",
+                limite,
+            )
+            .await
+            .unwrap();
+            let _ = tx.annuler().await;
+            v
+        }
+    };
+    let tout = lire(10).await;
+    assert!(!tout.tronque);
+    let ordre: Vec<Uuid> = tout.liste.iter().map(|x| x.piece).collect();
+    // Les deux « f1 » d'abord (total 1000.50 avant 1000.90), puis G-9 (1000.00) avant G-8 (1000.40).
+    assert_eq!(ordre, vec![pieces[3], pieces[2], pieces[0], pieces[1]]);
+    let borne = lire(2).await;
+    assert!(borne.tronque, "la borne a écarté deux candidats : signalé");
+    assert_eq!(
+        borne.liste.iter().map(|x| x.piece).collect::<Vec<_>>(),
+        vec![pieces[3], pieces[2]],
+        "les plus pertinents sont gardés"
+    );
+    let exact = lire(4).await;
+    assert!(!exact.tronque, "exactement la borne : pas de troncature");
 }
