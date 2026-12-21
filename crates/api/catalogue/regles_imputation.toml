@@ -40,3 +40,11 @@ nom = "regle_imputation_correction"
 justification = """
 Corrections d'origine d'une règle apprise (ADR 0041 point 2, migration 0642) : visibles à l'activation ; \
 une correction ne fonde qu'une règle (UNIQUE). Ni UPDATE ni DELETE."""
+
+[[ajout_seul]]
+nom = "correction_ecartee"
+justification = """
+Correction qui ne peut fonder une règle (donnée invalide constatée à la proposition, ADR 0041 point 8, \
+migration 0642) : notée une fois avec un motif constant, pour n'être ni relue ni réauditée à chaque \
+passage. Ni UPDATE ni DELETE."""
+

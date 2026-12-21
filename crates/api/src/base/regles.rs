@@ -417,8 +417,8 @@ async fn lignes_validees(
 }
 
 /// Corrections enregistrées **éligibles** à une règle, des plus anciennes aux plus récentes, au
-/// plus `limite` : pas encore rattachées à une règle, à un seul compte d'imputation (une règle
-/// n'en a qu'un), dont la clé (tiers, journal, compte, TVA finaux) atteint `seuil` corrections et
+/// plus `limite` : pas encore rattachées à une règle ni écartées, à un seul compte d'imputation (une
+/// règle n'en a qu'un) et à huit comptes de TVA au plus (borne d'une version de règle), dont la clé (tiers, journal, compte, TVA finaux) atteint `seuil` corrections et
 /// n'a pas déjà de règle ouverte. Le filtre est fait par la requête : des corrections qui
 /// n'atteignent pas le seuil, ou dont la règle existe déjà, ne peuvent pas occuper la fenêtre de
 /// lecture et affamer les suivantes.
@@ -440,6 +440,11 @@ async fn corrections_eligibles(
                FROM correction c
                WHERE c.cabinet_id = $1 AND c.dossier_id = $2
                  AND cardinality(c.comptes_finaux) = 1
+                 AND cardinality(c.tva_finale) <= 8
+                 AND NOT EXISTS (
+                     SELECT 1 FROM correction_ecartee e
+                     WHERE e.cabinet_id = c.cabinet_id AND e.dossier_id = c.dossier_id
+                       AND e.correction_id = c.id)
                  AND NOT EXISTS (
                      SELECT 1 FROM regle_imputation_correction l
                      WHERE l.cabinet_id = c.cabinet_id AND l.dossier_id = c.dossier_id
@@ -571,9 +576,10 @@ async fn auditer(
     Ok(())
 }
 
-/// Propose une règle **apprise** (état `proposee`, version 1, corrections d'origine liées) et
-/// l'inscrit à l'audit. Aucun effet comptable : la règle n'est pas active.
-async fn proposer(
+/// Écrit une règle **apprise** (état `proposee`, version 1, corrections d'origine liées). Aucun
+/// effet comptable : la règle n'est pas active. L'audit est écrit par l'appelant, **hors** du point
+/// de sauvegarde (une erreur d'audit n'est jamais absorbée).
+async fn ecrire_regle(
     tx: &mut TransactionTenant,
     p: &RegleAProposer,
     rang: i32,
@@ -624,15 +630,6 @@ async fn proposer(
         &p.corrections,
     )
     .execute(tx.connexion())
-    .await?;
-    auditer(
-        tx,
-        dossier,
-        id,
-        "ProposerRegleApprise",
-        p.corrections.len(),
-        instant,
-    )
     .await?;
     Ok(id)
 }
@@ -794,6 +791,28 @@ async fn clore(
     Ok(())
 }
 
+/// Écarte les corrections d'un groupe qui ne peut fonder une règle (donnée invalide) : notées une
+/// fois, elles ne sont plus relues.
+async fn ecarter(
+    tx: &mut TransactionTenant,
+    corrections: &[Uuid],
+    instant: OffsetDateTime,
+) -> Result<(), ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    sqlx::query!(
+        "INSERT INTO correction_ecartee (cabinet_id, dossier_id, correction_id, motif, ecartee_le) \
+         SELECT $1, $2, c, $3, $4 FROM unnest($5::uuid[]) AS c",
+        cabinet.uuid(),
+        dossier.uuid(),
+        MOTIF_DONNEE_INVALIDE,
+        instant,
+        corrections,
+    )
+    .execute(tx.connexion())
+    .await?;
+    Ok(())
+}
+
 /// Inscrit à l'audit chaîné l'abandon d'une observation : code constant, **aucune valeur**.
 async fn auditer_abandon(
     tx: &mut TransactionTenant,
@@ -827,8 +846,10 @@ async fn auditer_abandon(
 /// seulement celles d'une **donnée** ([`erreur_de_donnee`]). Une proposition en défaut est notée
 /// examinée avec le motif `donnee_invalide` (**non réessayée** : sinon une proposition défectueuse
 /// bloquerait les suivantes à chaque passage), inscrite à l'audit (code constant) et journalisée
-/// sans valeur ; une erreur de donnée de la phase des règles annule cette phase seule, avec la même
-/// inscription, et sera réessayée. **Toute autre erreur est propagée.**
+/// sans valeur. De même pour la proposition d'une règle : une erreur de donnée écarte le groupe de
+/// corrections (`correction_ecartee`, une fois), avec la même inscription. La configuration (seuil
+/// du paquet), les lectures et l'audit sont **hors** des points de sauvegarde. **Toute autre erreur
+/// est propagée.**
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, ou erreur de PostgreSQL autre qu'une erreur de donnée.
@@ -837,7 +858,7 @@ pub async fn observer(
     bornes: BornesObservation,
     instant: OffsetDateTime,
 ) -> Result<BilanObservation, ErreurBase> {
-    let (_, dossier) = tenant(tx)?;
+    tenant(tx)?;
     let comptes_tva = &donnees()?.comptes_tva;
     let mut bilan = BilanObservation::default();
 
@@ -869,23 +890,7 @@ pub async fn observer(
         }
     }
 
-    poser(tx, "observation_regles").await?;
-    match proposer_les_regles(tx, bornes, instant).await {
-        Ok(n) => {
-            clore(tx, "observation_regles", false).await?;
-            bilan.regles_proposees = n;
-        }
-        Err(e) if erreur_de_donnee(&e) => {
-            clore(tx, "observation_regles", true).await?;
-            auditer_abandon(tx, "dossier", dossier.uuid(), instant).await?;
-            tracing::error!(
-                motif = MOTIF_DONNEE_INVALIDE,
-                "propositions de règles d'imputation abandonnées pour ce passage"
-            );
-            bilan.abandonnees += 1;
-        }
-        Err(e) => return Err(e),
-    }
+    bilan.regles_proposees = proposer_les_regles(tx, bornes, instant, &mut bilan).await?;
     Ok(bilan)
 }
 
@@ -894,8 +899,11 @@ async fn proposer_les_regles(
     tx: &mut TransactionTenant,
     bornes: BornesObservation,
     instant: OffsetDateTime,
+    bilan: &mut BilanObservation,
 ) -> Result<usize, ErreurBase> {
     let mut proposees = 0;
+    // Lectures et configuration (seuil du paquet, plafond, rang) : **hors** point de sauvegarde,
+    // toute erreur est propagée (une configuration absente n'est pas une donnée de la proposition).
     let seuil = seuil(tx).await?;
     // Plafond de règles du dossier (comme la saisie) : au-delà, plus aucune proposition.
     let places = REGLES_MAX - nombre_de_regles(tx).await?;
@@ -916,9 +924,39 @@ async fn proposer_les_regles(
         let Some(rg) = rang else {
             return Err(ErreurBase::Donnee("rang de règle épuisé"));
         };
-        proposer(tx, r, rg, instant).await?;
-        rang = rg.checked_add(1).filter(|x| *x <= 100_000);
-        proposees += 1;
+        // Seules les écritures de la règle sont dans le point de sauvegarde : une erreur de
+        // donnée écarte le groupe (une fois : il n'est plus éligible) ; l'audit, écrit hors du
+        // point de sauvegarde, n'est jamais absorbé.
+        poser(tx, "proposition_regle").await?;
+        match ecrire_regle(tx, r, rg, instant).await {
+            Ok(id) => {
+                clore(tx, "proposition_regle", false).await?;
+                let (_, dossier) = tenant(tx)?;
+                auditer(
+                    tx,
+                    dossier,
+                    id,
+                    "ProposerRegleApprise",
+                    r.corrections.len(),
+                    instant,
+                )
+                .await?;
+                rang = rg.checked_add(1).filter(|x| *x <= 100_000);
+                proposees += 1;
+            }
+            Err(e) if erreur_de_donnee(&e) => {
+                clore(tx, "proposition_regle", true).await?;
+                ecarter(tx, &r.corrections, instant).await?;
+                let premiere = r.corrections.first().copied().unwrap_or_else(Uuid::nil);
+                auditer_abandon(tx, "correction", premiere, instant).await?;
+                tracing::error!(
+                    motif = MOTIF_DONNEE_INVALIDE,
+                    "règle d'imputation non proposable, corrections écartées"
+                );
+                bilan.abandonnees += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(proposees)
 }

@@ -118,6 +118,31 @@ CREATE POLICY observation_proposition_tenant ON observation_proposition
         cabinet_id = NULLIF(current_setting('sigma.cabinet', true), '')::uuid
         AND dossier_id = NULLIF(current_setting('sigma.dossier', true), '')::uuid
     );
+-- Corrections écartées : une correction qui ne peut fonder une règle (donnée invalide, constatée à la
+-- proposition de la règle) est notée une fois, avec un motif constant, et n'est plus relue ni
+-- réauditée à chaque passage. Ajout seul.
+CREATE TABLE correction_ecartee (
+    cabinet_id uuid NOT NULL,
+    dossier_id uuid NOT NULL,
+    correction_id uuid NOT NULL,
+    motif text NOT NULL CHECK (motif = 'donnee_invalide'),
+    ecartee_le timestamptz NOT NULL,
+    PRIMARY KEY (cabinet_id, dossier_id, correction_id),
+    FOREIGN KEY (cabinet_id, dossier_id, correction_id)
+        REFERENCES correction (cabinet_id, dossier_id, id)
+);
+ALTER TABLE correction_ecartee ENABLE ROW LEVEL SECURITY;
+ALTER TABLE correction_ecartee FORCE ROW LEVEL SECURITY;
+CREATE POLICY correction_ecartee_tenant ON correction_ecartee
+    FOR ALL
+    USING (
+        cabinet_id = NULLIF(current_setting('sigma.cabinet', true), '')::uuid
+        AND dossier_id = NULLIF(current_setting('sigma.dossier', true), '')::uuid
+    )
+    WITH CHECK (
+        cabinet_id = NULLIF(current_setting('sigma.cabinet', true), '')::uuid
+        AND dossier_id = NULLIF(current_setting('sigma.dossier', true), '')::uuid
+    );
 ALTER TABLE correction ENABLE ROW LEVEL SECURITY;
 ALTER TABLE correction FORCE ROW LEVEL SECURITY;
 CREATE POLICY correction_tenant ON correction
@@ -144,5 +169,6 @@ CREATE POLICY regle_imputation_correction_tenant ON regle_imputation_correction
     );
 
 -- Ajout seul, rôle applicatif (acteur « système ») : ni UPDATE ni DELETE. Aucun droit pour `sigma_ia`.
-GRANT SELECT, INSERT ON observation_proposition, correction, regle_imputation_correction
+GRANT SELECT, INSERT ON observation_proposition, correction, regle_imputation_correction,
+    correction_ecartee
     TO sigma_application;

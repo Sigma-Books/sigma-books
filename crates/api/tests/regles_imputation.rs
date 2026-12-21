@@ -374,6 +374,7 @@ async fn le_seuil_est_celui_du_dossier_et_rien_ne_traverse_les_dossiers() {
             "correction",
             "observation_proposition",
             "regle_imputation_correction",
+            "correction_ecartee",
         ] {
             let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT count(*) FROM {table} WHERE cabinet_id = $1 AND dossier_id = $2"
@@ -602,6 +603,7 @@ async fn sigma_ia_n_a_aucun_droit_sur_les_regles_ni_les_corrections() {
         "correction",
         "observation_proposition",
         "regle_imputation_correction",
+        "correction_ecartee",
     ] {
         for requete in [
             format!("SELECT count(*) FROM {table}"),
@@ -925,35 +927,142 @@ async fn une_erreur_de_donnee_est_absorbee_et_auditee_sans_bloquer_les_suivantes
 }
 
 #[tokio::test]
-async fn un_refus_de_droit_n_est_pas_absorbe() {
+async fn les_refus_de_droit_survenus_dans_un_point_de_sauvegarde_sont_propages() {
     let env = env().await;
-    let c = creer_cabinet(&env.admin, "Cabinet droit").await;
+    // Rôle de test en lecture seule (créé par les seuls tests) : les lectures de l'observation
+    // passent, la **première écriture**, faite dans un point de sauvegarde, est refusée (42501).
+    sqlx::query(
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sigma_test_lecture') \
+         THEN CREATE ROLE sigma_test_lecture NOLOGIN; END IF; END $$",
+    )
+    .execute(&env.admin)
+    .await
+    .ok();
+    sqlx::query("GRANT USAGE ON SCHEMA public TO sigma_test_lecture")
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    sqlx::query("GRANT SELECT ON ALL TABLES IN SCHEMA public TO sigma_test_lecture")
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    let lecture = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|connexion, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE sigma_test_lecture")
+                    .execute(connexion)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&std::env::var("SIGMA_TEST_ADMIN_URL").unwrap())
+        .await
+        .unwrap();
+    let refus = |e: api::base::ErreurBase, table: &str| match e {
+        api::base::ErreurBase::Sqlx(sqlx::Error::Database(d)) => {
+            assert_eq!(d.code().as_deref(), Some(ACCES_REFUSE));
+            // C'est bien l'**écriture** (dans le point de sauvegarde) qui est refusée.
+            assert!(d.message().contains(table), "{}", d.message());
+        }
+        autre => panic!("le refus de droit doit être propagé, pas absorbé : {autre:?}"),
+    };
+
+    // Phase des propositions : une proposition à observer, première écriture refusée.
+    let c = creer_cabinet(&env.admin, "Cabinet droit propositions").await;
     let f =
         commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
     let e = ecriture_validee(&env, &c, &f, 1).await;
     proposition(&env, &c, &f, e, comptes().banque.as_str()).await;
-    // Un rôle sans droit sur les tables d'observation (`sigma_ia`) : le refus (42501) remonte,
-    // il n'est ni avalé par un point de sauvegarde ni compté comme donnée invalide.
-    let ia = pool_sous_role(ROLE_IA).await;
     let mut tx = ouvrir_transaction(
-        &ia,
+        &lecture,
         ContexteTenant::dossier(c.cabinet, c.dossier, c.administrateur),
     )
     .await
     .unwrap();
-    let e = api::base::regles::observer(
+    let r = api::base::regles::observer(
         &mut tx,
         api::base::regles::BornesObservation::default(),
         time::OffsetDateTime::now_utc(),
     )
+    .await;
+    refus(r.unwrap_err(), "observation_proposition");
+    drop(tx);
+    assert_eq!(compter(&env, &c, "observation_proposition").await, 0);
+
+    // Phase des règles : trois corrections au-dessous du seuil, puis seuil atteint ; la première
+    // écriture de la règle est refusée.
+    let c = creer_cabinet(&env.admin, "Cabinet droit règles").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    seuil_du_dossier(&env, &c, 99).await;
+    corrections(&env, &c, &f, 1, 3).await;
+    surveiller(&env, &c).await;
+    seuil_du_dossier(&env, &c, 3).await;
+    let mut tx = ouvrir_transaction(
+        &lecture,
+        ContexteTenant::dossier(c.cabinet, c.dossier, c.administrateur),
+    )
     .await
-    .unwrap_err();
-    match e {
-        api::base::ErreurBase::Sqlx(sqlx::Error::Database(d)) => {
-            assert_eq!(d.code().as_deref(), Some(ACCES_REFUSE));
-        }
-        autre => panic!("le refus de droit doit être propagé : {autre:?}"),
-    }
+    .unwrap();
+    let r = api::base::regles::observer(
+        &mut tx,
+        api::base::regles::BornesObservation::default(),
+        time::OffsetDateTime::now_utc(),
+    )
+    .await;
+    refus(r.unwrap_err(), "regle_imputation");
+    drop(tx);
+    assert_eq!(compter(&env, &c, "regle_imputation").await, 0);
+    assert_eq!(
+        compter(&env, &c, "correction_ecartee").await,
+        0,
+        "rien d'écarté à tort"
+    );
+}
+
+#[tokio::test]
+async fn une_erreur_de_donnee_de_la_phase_des_regles_ecarte_le_groupe_une_seule_fois() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet règle invalide").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    seuil_du_dossier(&env, &c, 99).await;
+    corrections(&env, &c, &f, 1, 3).await;
+    surveiller(&env, &c).await;
+    // Les trois corrections portent désormais un compte final hors du plan : la version de la
+    // règle viole la clé étrangère (23503), erreur de donnée propre au groupe.
+    sqlx::query("UPDATE correction SET comptes_finaux = $2 WHERE dossier_id = $1")
+        .bind(c.dossier.uuid())
+        .bind(vec![format!("{}-ABSENT", comptes().base)])
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    seuil_du_dossier(&env, &c, 3).await;
+    // Une autre proposition, plus tard : l'observation continue après l'abandon.
+    let e = ecriture_validee(&env, &c, &f, 10).await;
+    proposition(&env, &c, &f, e, comptes().banque.as_str()).await;
+    surveiller(&env, &c).await;
+    assert_eq!(compter(&env, &c, "regle_imputation").await, 0);
+    assert_eq!(compter(&env, &c, "correction_ecartee").await, 3);
+    assert_eq!(compter(&env, &c, "observation_proposition").await, 4);
+    let audit = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2 \
+             AND contenu LIKE '%AbandonnerObservation%'",
+        )
+        .bind(c.cabinet.uuid())
+        .bind(c.dossier.uuid())
+        .fetch_one(&env.admin)
+        .await
+        .unwrap()
+    };
+    assert_eq!(audit().await, 1, "une seule inscription pour le groupe");
+    // Pas de réessai ni de nouvelle inscription aux passages suivants.
+    surveiller(&env, &c).await;
+    surveiller(&env, &c).await;
+    assert_eq!(audit().await, 1);
+    assert_eq!(compter(&env, &c, "correction_ecartee").await, 3);
 }
 
 #[tokio::test]
