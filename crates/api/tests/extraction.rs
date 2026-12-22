@@ -7037,3 +7037,96 @@ async fn un_recu_d_un_autre_dossier_ou_cabinet_ne_donne_aucun_signal() {
         "un autre cabinet ne voit rien"
     );
 }
+
+/// Un reçu qui ne porte pas de devise est lu dans la devise de tenue du dossier : il se rapproche
+/// d'une facture dans cette devise, dans les deux ordres (la clé des deux côtés est la même).
+#[tokio::test]
+async fn un_recu_sans_devise_se_lit_dans_la_devise_de_tenue() {
+    let compte = Banc::compte_de_charge();
+    let sans_devise = r#"{"version":1,"type_document":"recu",
+        "commercant":{"nom":"Societe Secrete Exemple"},"date":"2026-12-05",
+        "total_ttc":"118000","montant_tva":"0"}"#;
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+            reponse(&Banc::imputation(Some(&compte))),
+            reponse(CLASSIFICATION_RECU),
+            reponse(sans_devise),
+        ],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let recu_piece = b.deposer_et_traiter().await;
+    assert_eq!(
+        b.propositions_couche_4().await,
+        vec![(
+            paire(b.piece, recu_piece),
+            "recu_facture_achat".to_owned(),
+            "lien".to_owned()
+        )]
+    );
+    // La devise du reçu n'a pas été lue : la colonne est vide, la proposition vient de la tenue.
+    let devise: Option<String> = sqlx::query_scalar(
+        "SELECT devise FROM extraction WHERE piece_id = $1 AND etape = 'extraction'",
+    )
+    .bind(recu_piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(devise, None);
+}
+
+/// Un reçu et une facture traités **en même temps** proposent la même paire, chacun de son côté :
+/// deux transactions ouvertes ensemble n'en écrivent qu'une (ni deux, ni zéro), sans erreur. Les
+/// deux propositions viennent des deux sens de la fonction pure, donc de la même paire canonique.
+#[tokio::test]
+async fn un_recu_et_sa_facture_traites_simultanement_ne_donnent_qu_une_proposition() {
+    use api::base::doublon::inserer_doublon;
+    use api::doublon::proposer_achats_payes;
+    use compta_core::{CleAchatPaye, Devise, IdTiers};
+    let b = banc("SN", &["SN"], true, Vec::new()).await;
+    let facture_piece = b.piece;
+    let recu_piece = commun::pieces::doter(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        b.cabinet.dossier,
+        b.cabinet.administrateur,
+    )
+    .await;
+    let cle = || {
+        CleAchatPaye::nouvelle(
+            Some(IdTiers::parse("T1").unwrap()),
+            "118000".parse().unwrap(),
+            Devise::parse("XOF").unwrap(),
+            Some(time::macros::date!(2026 - 12 - 05)),
+        )
+        .unwrap()
+    };
+    let (du_recu, de_la_facture) = (
+        proposer_achats_payes(recu_piece, &cle(), &[(facture_piece, cle())], 30),
+        proposer_achats_payes(facture_piece, &cle(), &[(recu_piece, cle())], 30),
+    );
+    assert_eq!(du_recu, de_la_facture);
+    let (p_recu, p_facture) = (du_recu[0].clone(), de_la_facture[0].clone());
+    let pool = pool_sous_role(ROLE_IA).await;
+    let instant = time::OffsetDateTime::now_utc();
+    let mut t1 = ouvrir_transaction(&pool, b.contexte).await.unwrap();
+    let mut t2 = ouvrir_transaction(&pool, b.contexte).await.unwrap();
+    let premiere = inserer_doublon(&mut t1, &p_recu, instant).await.unwrap();
+    let seconde = tokio::spawn(async move {
+        let r = inserer_doublon(&mut t2, &p_facture, instant).await;
+        t2.confirmer().await.unwrap();
+        r
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    t1.confirmer().await.unwrap();
+    let seconde = seconde.await.unwrap().unwrap();
+    assert!(premiere && !seconde, "une seule des deux écrit");
+    assert_eq!(b.propositions_couche_4().await.len(), 1);
+}

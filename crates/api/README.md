@@ -1084,6 +1084,10 @@ pièce reste `analysee`).
   `rapprochement_fenetre_jours` (30 par défaut) au plus sont proposés en **lien** (`doublon_piece`,
   couche 4, motif `recu_facture_achat`), dans les deux ordres d'arrivée ; ni avoir ni vente ; aucune
   migration (choix Sigma, à confirmer par l'expert-comptable : ADR 0040, amendement de la PR 10b-2).
+  **La fenêtre est celle de la couche 3** (`0657` : écart avis ↔ relevé) : la régler règle aussi la
+  couche 4 ; un réglage distinct (migration `0636`) est reporté à la PR 17. Limites : reçu contre reçu
+  non traité (seul le hachage les signale) ; « reçu = preuve du règlement » non matérialisé (la
+  décision `lien` n'a aucun effet).
 - **Tests** : `tests/extraction.rs` (PostgreSQL, fournisseur fictif : flux complet SN et ZZ, refus de
   localisation, IA désactivée, sorties hostiles, contrôle bloquant, page altérée, reprise, rejeu,
   droits de `sigma_ia`, isolation, routes) ; unitaires dans `src/extraction/*` ;

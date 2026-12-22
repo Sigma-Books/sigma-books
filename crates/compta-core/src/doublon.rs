@@ -262,10 +262,13 @@ pub fn chercher_doublons<I: Ord + Copy>(
 /// montant, ± 30 jours), **à confirmer par l'expert-comptable** : la spec §9.3 dit seulement
 /// « écriture d'achat (facture) + écriture de caisse (reçu comme preuve du règlement), jamais deux
 /// achats » ; aucun critère n'y est donné. Aucun moteur ne compare un reçu à une facture : Odoo
-/// exige le même `move_type` (`account_move.py:2187`), Tryton le même `type`
-/// (`account_invoice/invoice.py:2237`) ; ils rapprochent un **règlement** d'une facture par le
-/// **même tiers** et la **même devise** (Odoo `account_payment_register.py:266-283`, Tryton
-/// `account_invoice/invoice.py:4054-4057`, `:1806-1830`).
+/// exige le même `move_type` pour son bandeau de doublon (`account_move.py:2187` ; `in_receipt`
+/// est distinct de `in_invoice`, `:151`) ; **Tryton n'a pas de reçu** (son `type` ne dit que le
+/// sens, `out` ou `in`, `account_invoice/invoice.py:98-101`). Les deux rapprochent un **règlement**
+/// d'une facture : Odoo regroupe les factures à payer ensemble par tiers, compte, devise **et
+/// compte bancaire** (`account_payment_register.py:266-283`), Tryton propose pour le paiement la
+/// devise et le montant à payer de la facture de ce tiers (`invoice.py:4054-4057`, `:1806-1830`).
+/// Même tiers et même devise sont donc un point commun ; montant exact et fenêtre sont un choix Sigma.
 ///
 /// Les quatre éléments sont **obligatoires** : un tiers inconnu, un montant nul, une devise ou une
 /// date absentes ne donnent pas de clé, donc aucune proposition (sans tiers connu, un montant
