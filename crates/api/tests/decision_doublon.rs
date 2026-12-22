@@ -279,6 +279,56 @@ async fn deux_decisions_simultanees_une_seule_gagne() {
 }
 
 #[tokio::test]
+async fn le_rejeu_concurrent_de_la_meme_decision_rend_deux_reponses_identiques() {
+    let b = banc().await;
+    let (brouillon, _, conservee) = b.pret("Facture").await;
+    let autre = piece(&b).await;
+    proposer(
+        &b,
+        b.c.cabinet.uuid(),
+        b.c.dossier.uuid(),
+        conservee,
+        autre,
+        2,
+        "fusion",
+    )
+    .await;
+    // La même décision, demandée depuis l'une puis l'autre pièce de la paire.
+    let (c, inverse) = (
+        corps(autre, 2, "fusion", Some(conservee)),
+        corps(conservee, 2, "fusion", Some(conservee)),
+    );
+    let (x, y) = tokio::join!(
+        decider(&b, b.c.administrateur, conservee, &c),
+        decider(&b, b.valideur, autre, &inverse),
+    );
+    assert_eq!(x.statut, StatusCode::OK, "{}", x.texte());
+    assert_eq!(y.statut, StatusCode::OK, "{}", y.texte());
+    // La même réponse, sauf l'instant et l'auteur qui ne figurent pas dans la réponse de décision.
+    assert_eq!(x.json(), y.json());
+    assert_eq!(nombre(&b, "decision_doublon").await, 1);
+    // Un seul lien ajouté ; l'audit : une décision, un lien de brouillon, un rejeu tracé à part.
+    let compte = |motif: &'static str| {
+        let (env, dossier) = (b.env.admin.clone(), b.c.dossier.uuid());
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_dossier WHERE dossier_id = $1 \
+                 AND contenu LIKE '%action=DecideDoublon%' AND contenu LIKE $2",
+            )
+            .bind(dossier)
+            .bind(motif)
+            .fetch_one(&env)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(liens(&b, brouillon).await.len(), 2);
+    assert_eq!(compte("%valeur=lien_piece%").await, 1);
+    assert_eq!(compte("%donnee=rejeu%").await, 1);
+    assert_eq!(compte("%champ=decision%").await, 1);
+}
+
+#[tokio::test]
 async fn sur_une_ecriture_validee_le_lien_est_verrouille_et_rien_ne_change() {
     let b = banc().await;
     let (brouillon, version, conservee) = b.pret("Facture validée").await;
