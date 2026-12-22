@@ -1,0 +1,55 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT engagement_fenetre_jours, engagement_ecart_pourcent::text AS ecart,\n                  engagement_frais_montants::text[] AS frais, rapprochement_reference_min\n             FROM parametre_ia_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "engagement_fenetre_jours",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "engagement_fenetre_jours"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "ecart",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "frais",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "rapprochement_reference_min",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "rapprochement_reference_min"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      null,
+      true
+    ]
+  },
+  "hash": "5031391ceca2de3522e1cc4caa52ba58d04c45cd5d434ec6c6cbd2d4cc31afa2"
+}

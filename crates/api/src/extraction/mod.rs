@@ -71,6 +71,10 @@ use crate::alertes::delai_de_rejeu;
 use crate::base::appel_ia::contexte_ia;
 use crate::base::avis::{NouvelAvis, inserer_avis};
 use crate::base::doublon::inserer_doublon;
+use crate::base::engagement::{
+    NouvelleProposition as PropositionRapprochement,
+    inserer_proposition as inserer_proposition_rapprochement,
+};
 use crate::base::extraction::{
     NouvelleClassification, NouvelleExtraction, PageADeposer, Provenance, exercices_ouverts,
     inserer_classification, inserer_extraction, lire_classification, lire_dossier,
@@ -172,6 +176,8 @@ enum Ligne {
     Avis(Box<(NouvelAvis, Option<NouveauBrouillonIa>)>),
     /// Doublon proposé entre deux pièces du dossier (PR 10) : une proposition, jamais une action.
     Doublon(DoublonPropose),
+    /// Proposition de rapprochement avec un engagement (PR 12b-2) : jamais un lettrage ni un pointage.
+    Rapprochement(Box<PropositionRapprochement>),
 }
 
 struct Ecriture {
@@ -1034,6 +1040,10 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                     true
                 }
                 Ligne::Doublon(d) => inserer_doublon(&mut tx, d, instant).await?,
+                Ligne::Rapprochement(r) => {
+                    inserer_proposition_rapprochement(&mut tx, r).await?;
+                    true
+                }
             };
         }
         let mut dernier = e.attendu;

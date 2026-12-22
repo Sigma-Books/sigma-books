@@ -33,10 +33,14 @@ use crate::base::avis::{
     IssueAvis, NouvelAvis, compte_collectif_actif, lignes_candidates, reglages_de_rapprochement,
     tresoreries_bancaires,
 };
+use crate::base::engagement::{
+    Cible, NouvelleProposition, criteres_du_dossier, engagements_ouverts,
+};
 use crate::base::imputation::{NouveauBrouillonIa, TiersLu, tiers_actifs, tiers_par_identifiant};
 use crate::base::traitement::EtatTraitement;
 use crate::base::{ErreurBase, TransactionTenant};
 use crate::doublon::{COUCHE_AVIS_RELEVE, DoublonPropose, PROPOSITION_LIEN};
+use crate::engagement::{Mouvement, rapprocher};
 use crate::imputation::reconnaissance::{identifiant_normalise, reconnaitre};
 use ia::FournisseurModele;
 
@@ -207,6 +211,24 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                     )
                 }
             };
+        // Rapprochement avec les engagements du tiers (spec §9.4) : des **propositions**, jamais un
+        // lettrage. Le mouvement provisoire est déjà l'écriture de règlement au brouillard.
+        let propositions = self
+            .proposer_rapprochements(
+                tx,
+                tache.piece,
+                t,
+                tiers,
+                sens,
+                &Mouvement {
+                    montant,
+                    date,
+                    reference: avis.reference.as_ref().map(TexteCourt::as_str),
+                    motif: avis.motif.as_ref().map(TexteCourt::as_str),
+                },
+                brouillon.as_ref().map(|b| b.id),
+            )
+            .await?;
         let nouvel = NouvelAvis {
             piece: tache.piece,
             tentative: t,
@@ -236,18 +258,87 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                 audit.push(("issue", "mouvement_provisoire".to_owned()));
             }
         }
+        audit.push((
+            "rapprochement",
+            propositions
+                .first()
+                .map_or("a_justifier", |p| p.niveau)
+                .to_owned(),
+        ));
+        audit.push(("candidats", propositions.len().to_string()));
         Ok(Sortie::Ecrire(Ecriture {
             attendu: EtatTraitement::Extraite,
             tentative: t,
             etape: "proposition",
             lignes: std::iter::once(Ligne::Avis(Box::new((nouvel, brouillon))))
                 .chain(doublons.into_iter().map(Ligne::Doublon))
+                .chain(
+                    propositions
+                        .into_iter()
+                        .map(|p| Ligne::Rapprochement(Box::new(p))),
+                )
                 .collect(),
             vers: vec![(EtatTraitement::Proposee, None)],
             suite: None,
             manuelle: false,
             audit,
         }))
+    }
+
+    /// Propositions de rapprochement de l'avis avec les engagements du tiers (spec §9.4), du meilleur
+    /// niveau au moins bon ; **une seule** proposition « à justifier » quand aucun candidat ne
+    /// convient.
+    #[allow(clippy::too_many_arguments)] // Les identifiants d'une même pièce et de son tiers.
+    async fn proposer_rapprochements(
+        &self,
+        tx: &mut TransactionTenant,
+        piece: Uuid,
+        tentative: i32,
+        tiers: &TiersLu,
+        sens: SensAvis,
+        mouvement: &Mouvement<'_>,
+        brouillon: Option<Uuid>,
+    ) -> Result<Vec<NouvelleProposition>, ErreurBase> {
+        let criteres = criteres_du_dossier(tx).await?;
+        // Un virement émis règle une dette : le règlement débite le compte du fournisseur, la ligne
+        // à solder est au crédit ; un virement reçu, l'inverse.
+        let sens_ligne = match sens {
+            SensAvis::Emis => "credit",
+            SensAvis::Recu => "debit",
+        };
+        let candidats =
+            engagements_ouverts(tx, tiers.id, &tiers.compte_collectif, sens_ligne).await?;
+        let instant = self.0.horloge.maintenant();
+        let trouvees = rapprocher(mouvement, &candidats, &criteres);
+        let base = |rang: i16, niveau: &'static str, cible: Option<Cible>| NouvelleProposition {
+            piece,
+            tentative,
+            rang,
+            nature: "reglement",
+            niveau,
+            cible,
+            brouillon,
+            instant,
+        };
+        if trouvees.is_empty() {
+            return Ok(vec![base(1, "a_justifier", None)]);
+        }
+        Ok(trouvees
+            .into_iter()
+            .zip(1_i16..)
+            .map(|(p, rang)| {
+                base(
+                    rang,
+                    p.niveau.code(),
+                    Some(Cible {
+                        ecriture: p.ecriture,
+                        position: p.position,
+                        critere: p.critere.code(),
+                        montant: p.montant,
+                    }),
+                )
+            })
+            .collect())
     }
 
     /// Brouillon du mouvement provisoire, ou le code du repli manuel.

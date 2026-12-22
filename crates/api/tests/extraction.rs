@@ -488,6 +488,15 @@ impl Banc {
             .unwrap()
     }
 
+    /// États de traitement d'une pièce quelconque du banc.
+    async fn etats_de(&self, piece: Uuid) -> Vec<(String, Option<String>)> {
+        sqlx::query_as("SELECT etat, code FROM traitement_piece WHERE piece_id = $1 ORDER BY rang")
+            .bind(piece)
+            .fetch_all(&self.env.admin)
+            .await
+            .unwrap()
+    }
+
     async fn audit(&self) -> Vec<String> {
         sqlx::query_scalar("SELECT contenu FROM audit_dossier WHERE dossier_id = $1 ORDER BY rang")
             .bind(self.cabinet.dossier.uuid())
@@ -5523,4 +5532,1105 @@ async fn les_avis_sont_isoles_par_cabinet_et_en_ajout_seul_pour_l_ia() {
         assert_eq!(code.as_deref(), Some("42501"), "{requete}");
         let _ = tx.annuler().await;
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// PR 12b-2 : rapprochement d'un avis de virement avec un engagement (spec §9.4) et lien d'un avoir
+// avec sa facture d'origine (D6) : des propositions, jamais un lettrage.
+// ---------------------------------------------------------------------------------------------
+
+/// Proposition de rapprochement lue : (rang, nature, niveau, critère, écriture visée, montant,
+/// brouillon).
+type Proposee = (
+    i16,
+    String,
+    String,
+    Option<String>,
+    Option<Uuid>,
+    Option<String>,
+    Option<Uuid>,
+);
+
+impl Banc {
+    /// Écriture **validée** du tiers (chargée par le super-utilisateur) : une ligne de tiers sur
+    /// `compte_tiers`, du sens `sens`, et sa contrepartie sur le compte de charge ; liée à `piece`
+    /// si elle est donnée. `rang` est aussi la séquence du journal d'achats.
+    #[allow(clippy::too_many_arguments)] // Les colonnes d'une écriture de test.
+    async fn ecriture_du_tiers_dans(
+        &self,
+        dossier: IdDossier,
+        tiers: Uuid,
+        compte_tiers: &str,
+        sens: &str,
+        rang: i16,
+        libelle: &str,
+        montant: &str,
+        jour: &str,
+        piece: Option<Uuid>,
+    ) -> Uuid {
+        let (journal, code): (Uuid, String) = sqlx::query_as(
+            "SELECT id, code FROM journal WHERE dossier_id = $1 AND type = 'achats' \
+             ORDER BY code LIMIT 1",
+        )
+        .bind(dossier.uuid())
+        .fetch_one(&self.env.admin)
+        .await
+        .unwrap();
+        let (exercice, annee): (Uuid, String) = sqlx::query_as(
+            "SELECT id, code FROM exercice WHERE dossier_id = $1 ORDER BY debut LIMIT 1",
+        )
+        .bind(dossier.uuid())
+        .fetch_one(&self.env.admin)
+        .await
+        .unwrap();
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO ecriture_validee (cabinet_id, dossier_id, id, journal_id, exercice_id, \
+             sequence, numero, date_comptable, libelle, format, contenu_canonique, empreinte, \
+             empreinte_precedente, rang, valide_par, date_validation, valide_le) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::date, $9, 1, 'fictif', $10, $11, $6, $12, \
+                     $8::date, now())",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .bind(dossier.uuid())
+        .bind(id)
+        .bind(journal)
+        .bind(exercice)
+        .bind(i32::from(rang))
+        .bind(format!("{code}-{annee}-{rang:06}"))
+        .bind(jour)
+        .bind(libelle)
+        .bind(vec![1u8; 32])
+        .bind(vec![0u8; 32])
+        .bind(self.cabinet.administrateur.uuid())
+        .execute(&self.env.admin)
+        .await
+        .unwrap();
+        let contre = if sens == "credit" { "debit" } else { "credit" };
+        for (position, compte, s, t) in [
+            (1i16, Self::compte_de_charge(), contre, None),
+            (2, compte_tiers.to_owned(), sens, Some(tiers)),
+        ] {
+            sqlx::query(
+                "INSERT INTO ecriture_validee_ligne (cabinet_id, dossier_id, ecriture_id, position, \
+                 compte_numero, sens, montant, tiers_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7::text::numeric, $8)",
+            )
+            .bind(self.cabinet.cabinet.uuid())
+            .bind(dossier.uuid())
+            .bind(id)
+            .bind(position)
+            .bind(compte)
+            .bind(s)
+            .bind(montant)
+            .bind(t)
+            .execute(&self.env.admin)
+            .await
+            .unwrap();
+        }
+        if let Some(p) = piece {
+            sqlx::query(
+                "INSERT INTO ecriture_validee_piece (cabinet_id, dossier_id, ecriture_id, piece_id, \
+                 position, role) VALUES ($1, $2, $3, $4, 1, 'principale')",
+            )
+            .bind(self.cabinet.cabinet.uuid())
+            .bind(dossier.uuid())
+            .bind(id)
+            .bind(p)
+            .execute(&self.env.admin)
+            .await
+            .unwrap();
+        }
+        id
+    }
+
+    #[allow(clippy::too_many_arguments)] // Les colonnes d'une écriture de test.
+    async fn ecriture_du_tiers(
+        &self,
+        tiers: Uuid,
+        compte_tiers: &str,
+        sens: &str,
+        rang: i16,
+        libelle: &str,
+        montant: &str,
+        jour: &str,
+        piece: Option<Uuid>,
+    ) -> Uuid {
+        self.ecriture_du_tiers_dans(
+            self.cabinet.dossier,
+            tiers,
+            compte_tiers,
+            sens,
+            rang,
+            libelle,
+            montant,
+            jour,
+            piece,
+        )
+        .await
+    }
+
+    /// Facture d'achat validée du fournisseur de test (crédit de son compte collectif).
+    async fn facture_validee(
+        &self,
+        fournisseur: Uuid,
+        rang: i16,
+        libelle: &str,
+        montant: &str,
+        jour: &str,
+    ) -> Uuid {
+        let compte = commun::referentiel::comptes().fournisseur.to_string();
+        self.ecriture_du_tiers(
+            fournisseur,
+            &compte,
+            "credit",
+            rang,
+            libelle,
+            montant,
+            jour,
+            None,
+        )
+        .await
+    }
+
+    /// Lettre entièrement une ligne de tiers (écriture `credit`, position 2) avec une ligne au débit
+    /// (écriture `debit`, position 2), du `montant` : comme le ferait un humain par `Lettrer`.
+    async fn lettrer_a_la_main(
+        &self,
+        compte: &str,
+        credit: Uuid,
+        debit: Uuid,
+        rang: i64,
+        montant: &str,
+    ) {
+        let lettrage = Uuid::new_v4();
+        let compte_id: Uuid =
+            sqlx::query_scalar("SELECT id FROM compte WHERE dossier_id = $1 AND numero = $2")
+                .bind(self.cabinet.dossier.uuid())
+                .bind(compte)
+                .fetch_one(&self.env.admin)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO lettrage (cabinet_id, dossier_id, id, compte_id, lettre, rang, \
+             date_operation, origine, auteur, cree_le) \
+             VALUES ($1, $2, $3, $4, 'A', $5, '2026-11-22', 'manuelle', $6, now())",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .bind(self.cabinet.dossier.uuid())
+        .bind(lettrage)
+        .bind(compte_id)
+        .bind(rang)
+        .bind(self.cabinet.administrateur.uuid())
+        .execute(&self.env.admin)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO lettrage_lien (cabinet_id, dossier_id, lettrage_id, position, \
+             debit_ecriture_id, debit_position, credit_ecriture_id, credit_position, montant) \
+             VALUES ($1, $2, $3, 1, $4, 2, $5, 2, $6::text::numeric)",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .bind(self.cabinet.dossier.uuid())
+        .bind(lettrage)
+        .bind(debit)
+        .bind(credit)
+        .bind(montant)
+        .execute(&self.env.admin)
+        .await
+        .unwrap();
+    }
+
+    async fn fournisseur(&self) -> Uuid {
+        sqlx::query_scalar(
+            "SELECT id FROM tiers WHERE cabinet_id = $1 AND dossier_id = $2 AND nom = $3",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .bind(self.cabinet.dossier.uuid())
+        .bind(NOM_FOURNISSEUR)
+        .fetch_one(&self.env.admin)
+        .await
+        .unwrap()
+    }
+
+    /// Propositions de rapprochement d'une pièce, dans l'ordre de présentation.
+    async fn rapprochements(&self, piece: Uuid) -> Vec<Proposee> {
+        sqlx::query_as(
+            "SELECT rang, nature, niveau, critere, ecriture_id, montant::text, brouillon_id \
+             FROM proposition_rapprochement WHERE cabinet_id = $1 AND piece_id = $2 \
+             ORDER BY tentative, rang",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .bind(piece)
+        .fetch_all(&self.env.admin)
+        .await
+        .unwrap()
+    }
+
+    /// Une proposition n'est jamais un lettrage ni un pointage, et n'ajoute aucune écriture
+    /// validée à celles que le test a chargées (règle absolue 6, C18).
+    async fn aucun_lettrage_ni_pointage(&self, ecritures_chargees: i64) {
+        for t in ["lettrage", "lettrage_lien", "pointage"] {
+            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM {t} WHERE cabinet_id = $1"
+            )))
+            .bind(self.cabinet.cabinet.uuid())
+            .fetch_one(&self.env.admin)
+            .await
+            .unwrap();
+            assert_eq!(n, 0, "{t}");
+        }
+        assert_eq!(self.nombre("ecriture_validee").await, ecritures_chargees);
+    }
+}
+
+/// Avis émis de `montant` à `reference` (le motif ne cite rien), passé avec une facture validée du
+/// fournisseur de `libelle`, `montant_facture` et du 2026-11-20.
+async fn avis_contre_une_facture(
+    pays: &str,
+    libelle: &str,
+    montant_facture: &str,
+    montant_avis: &str,
+    reference: &str,
+) -> (Banc, Uuid) {
+    let extraction = avis(
+        "Notre Societe",
+        NOM_FOURNISSEUR,
+        montant_avis,
+        "2026-12-08",
+        reference,
+    );
+    let b = passer_un_avis(pays, &extraction).await;
+    b.avec_banque().await;
+    let f = b.fournisseur().await;
+    let ecriture = b
+        .facture_validee(f, 1, libelle, montant_facture, "2026-11-20")
+        .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(b.etats().await.last().unwrap(), &etat("proposee", None));
+    (b, ecriture)
+}
+
+async fn une_reference_citee_est_certaine(pays: &str) {
+    let (b, ecriture) = avis_contre_une_facture(
+        pays,
+        &format!("{NOM_FOURNISSEUR} FA-2026-0042"),
+        "118000",
+        "30000",
+        REFERENCE_AVIS,
+    )
+    .await;
+    let brouillon = b.avis_inscrits().await[0].3.expect("mouvement provisoire");
+    let p = b.rapprochements(b.piece).await;
+    assert_eq!(p.len(), 1);
+    assert_eq!(
+        (p[0].0, p[0].1.as_str(), p[0].2.as_str(), p[0].3.as_deref()),
+        (1, "reglement", "certain", Some("reference"))
+    );
+    assert_eq!((p[0].4, p[0].6), (Some(ecriture), Some(brouillon)));
+    // Règlement partiel : le plus petit du montant de l'avis et du résiduel de la facture.
+    assert_eq!(
+        p[0].5.as_deref().map(|m| m.parse::<Decimal>().unwrap()),
+        Some(Decimal::from(30_000))
+    );
+    b.aucun_lettrage_ni_pointage(1).await;
+    // Audit : des codes seulement, jamais le libellé de la facture, la référence ni un montant.
+    let audit = b.audit().await.join("\n");
+    assert!(
+        audit.contains("donnee=rapprochement\nvaleur=certain"),
+        "{audit}"
+    );
+    for interdit in [REFERENCE_AVIS, NOM_FOURNISSEUR, "30000", "118000"] {
+        assert!(!audit.contains(interdit), "{interdit}");
+    }
+    // Rejeu complet : aucune proposition de plus.
+    b.tout_passer().await;
+    assert_eq!(b.rapprochements(b.piece).await.len(), 1);
+}
+
+#[tokio::test]
+async fn une_reference_citee_est_certaine_sn() {
+    une_reference_citee_est_certaine("SN").await;
+}
+
+#[tokio::test]
+async fn une_reference_citee_est_certaine_zz() {
+    une_reference_citee_est_certaine("ZZ").await;
+}
+
+#[tokio::test]
+async fn meme_montant_et_date_proche_sont_probables_sans_reference() {
+    let (b, ecriture) =
+        avis_contre_une_facture("SN", "Achat divers", "50000", "50000", "REGL-XYZ-77").await;
+    let p = b.rapprochements(b.piece).await;
+    assert_eq!(p.len(), 1);
+    assert_eq!(
+        (p[0].2.as_str(), p[0].3.as_deref(), p[0].4),
+        ("probable", Some("montant_date"), Some(ecriture))
+    );
+    b.aucun_lettrage_ni_pointage(1).await;
+}
+
+/// Facture de 120 000 payée 116 000 : 4 000 d'écart (3,3 %), au-delà de 1 %. `frais` : réglage du
+/// dossier (montants fixes de frais d'opérateur) posé avant le traitement.
+async fn ecart_de_4000(pays: &str, frais: Option<&str>) -> (Banc, Uuid) {
+    let extraction = avis(
+        "Notre Societe",
+        NOM_FOURNISSEUR,
+        "116000",
+        "2026-12-08",
+        "REGL-XYZ-77",
+    );
+    let b = passer_un_avis(pays, &extraction).await;
+    b.avec_banque().await;
+    let f = b.fournisseur().await;
+    let ecriture = b
+        .facture_validee(f, 1, "Achat divers", "120000", "2026-11-20")
+        .await;
+    if let Some(frais) = frais {
+        sqlx::query(
+            "UPDATE parametre_ia_dossier SET engagement_frais_montants = $3::text::numeric[] \
+             WHERE cabinet_id = $1 AND dossier_id = $2",
+        )
+        .bind(b.cabinet.cabinet.uuid())
+        .bind(b.cabinet.dossier.uuid())
+        .bind(frais)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    }
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    (b, ecriture)
+}
+
+async fn un_ecart_de_frais_declares_est_possible(pays: &str) {
+    let (b, ecriture) = ecart_de_4000(pays, Some("{4000, 100}")).await;
+    let p = b.rapprochements(b.piece).await;
+    assert_eq!(p.len(), 1);
+    assert_eq!(
+        (p[0].2.as_str(), p[0].3.as_deref(), p[0].4),
+        ("possible", Some("ecart_frais"), Some(ecriture))
+    );
+    // Montant à lettrer : le plus petit (le règlement) ; l'écart reste ouvert pour l'humain.
+    assert_eq!(
+        p[0].5.as_deref().map(|m| m.parse::<Decimal>().unwrap()),
+        Some(Decimal::from(116_000))
+    );
+    b.aucun_lettrage_ni_pointage(1).await;
+}
+
+async fn sans_frais_declares_le_meme_ecart_est_a_justifier(pays: &str) {
+    let (b, _) = ecart_de_4000(pays, None).await;
+    let p = b.rapprochements(b.piece).await;
+    assert_eq!((p.len(), p[0].2.as_str(), p[0].4), (1, "a_justifier", None));
+}
+
+#[tokio::test]
+async fn un_ecart_de_frais_declares_est_possible_sn() {
+    un_ecart_de_frais_declares_est_possible("SN").await;
+}
+
+#[tokio::test]
+async fn un_ecart_de_frais_declares_est_possible_zz() {
+    un_ecart_de_frais_declares_est_possible("ZZ").await;
+}
+
+#[tokio::test]
+async fn sans_frais_declares_le_meme_ecart_est_a_justifier_sn() {
+    sans_frais_declares_le_meme_ecart_est_a_justifier("SN").await;
+}
+
+#[tokio::test]
+async fn sans_frais_declares_le_meme_ecart_est_a_justifier_zz() {
+    sans_frais_declares_le_meme_ecart_est_a_justifier("ZZ").await;
+}
+
+#[tokio::test]
+async fn sans_engagement_ouvert_l_avis_est_a_justifier_avec_son_mouvement_provisoire() {
+    let b = passer_un_avis("SN", &avis_emis("50000", "2026-12-08")).await;
+    b.avec_banque().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let brouillon = b.avis_inscrits().await[0].3.expect("mouvement provisoire");
+    let p = b.rapprochements(b.piece).await;
+    assert_eq!(
+        p,
+        vec![(
+            1,
+            "reglement".to_owned(),
+            "a_justifier".to_owned(),
+            None,
+            None,
+            None,
+            Some(brouillon)
+        )]
+    );
+    b.aucun_lettrage_ni_pointage(0).await;
+}
+
+#[tokio::test]
+async fn un_engagement_deja_solde_ou_d_un_autre_sens_n_est_pas_propose() {
+    let extraction = avis_emis("50000", "2026-12-08");
+    let b = passer_un_avis("SN", &extraction).await;
+    b.avec_banque().await;
+    let f = b.fournisseur().await;
+    let compte = commun::referentiel::comptes().fournisseur.to_string();
+    // Un avoir fournisseur (débit du compte du fournisseur) n'est pas une dette à régler.
+    b.ecriture_du_tiers(
+        f,
+        &compte,
+        "debit",
+        1,
+        "Avoir FA-2026-0042",
+        "50000",
+        "2026-11-20",
+        None,
+    )
+    .await;
+    // Une dette entièrement lettrée n'est plus ouverte.
+    let (lettree, ligne) = {
+        let e = b
+            .ecriture_du_tiers(
+                f,
+                &compte,
+                "credit",
+                2,
+                "Facture FA-2026-0042",
+                "50000",
+                "2026-11-21",
+                None,
+            )
+            .await;
+        let c = b
+            .ecriture_du_tiers(
+                f,
+                &compte,
+                "debit",
+                3,
+                "Règlement",
+                "50000",
+                "2026-11-22",
+                None,
+            )
+            .await;
+        (e, c)
+    };
+    b.lettrer_a_la_main(&compte, lettree, ligne, 1, "50000")
+        .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let p = b.rapprochements(b.piece).await;
+    assert_eq!(p.len(), 1);
+    assert_eq!((p[0].2.as_str(), p[0].4), ("a_justifier", None));
+}
+
+#[tokio::test]
+async fn l_avis_dont_la_ligne_de_releve_existe_est_rapproche_sans_ecriture_proposee() {
+    let extraction = avis_emis("50000", "2026-12-08");
+    let b = passer_un_avis("SN", &extraction).await;
+    let (compte, import) = b.avec_banque().await;
+    b.ligne_de_releve(compte, import, "2026-12-09", "VIR EMIS", "-50000")
+        .await;
+    let f = b.fournisseur().await;
+    let ecriture = b
+        .facture_validee(
+            f,
+            1,
+            &format!("{NOM_FOURNISSEUR} FA-2026-0042"),
+            "50000",
+            "2026-11-20",
+        )
+        .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    // Lien de couche 3 proposé, aucun brouillon : une seule écriture de trésorerie (spec §9.3).
+    assert_eq!(b.brouillons_ia().await, 0);
+    let p = b.rapprochements(b.piece).await;
+    assert_eq!(p.len(), 1);
+    assert_eq!(
+        (p[0].2.as_str(), p[0].4, p[0].6),
+        ("certain", Some(ecriture), None)
+    );
+    b.aucun_lettrage_ni_pointage(1).await;
+}
+
+/// Avoir contre sa facture d'origine **validée** : proposition de lettrage (D6), jamais écrite.
+async fn un_avoir_est_propose_au_lettrage_avec_sa_facture_validee(
+    pays: &str,
+    taux: &str,
+    tva: &str,
+    ttc: &str,
+) {
+    un_avoir_face_a_une_facture_validee(pays, taux, tva, ttc, ttc).await;
+}
+
+/// Avoir de `ttc` ; la facture d'origine validée a un solde de `solde`.
+async fn un_avoir_face_a_une_facture_validee(
+    pays: &str,
+    taux: &str,
+    tva: &str,
+    ttc: &str,
+    solde: &str,
+) {
+    let compte = Banc::compte_de_charge();
+    let b = banc(
+        pays,
+        &[pays],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture(taux, tva, ttc)),
+            reponse(&Banc::imputation(Some(&compte))),
+            reponse(CLASSIFICATION_AVOIR),
+            reponse(&avoir(taux, tva, ttc, Some("F-001"))),
+            reponse(&Banc::imputation(Some(&compte))),
+        ],
+    )
+    .await;
+    let fournisseur = b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    // La facture est validée (chargée par le super-utilisateur) et liée à sa pièce.
+    let comptes = commun::referentiel::comptes();
+    let ecriture = b
+        .ecriture_du_tiers(
+            fournisseur,
+            &comptes.fournisseur.to_string(),
+            "credit",
+            1,
+            "Facture F-001",
+            solde,
+            "2026-12-01",
+            Some(b.piece),
+        )
+        .await;
+    let piece_avoir = commun::pieces::doter(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        b.cabinet.dossier,
+        b.cabinet.administrateur,
+    )
+    .await;
+    b.analysee_de(piece_avoir, &Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats_de(piece_avoir).await.last().unwrap(),
+        &etat("proposee", None)
+    );
+    let p = b.rapprochements(piece_avoir).await;
+    if solde.parse::<Decimal>().unwrap() < ttc.parse::<Decimal>().unwrap() {
+        // D6 à la lettre : un avoir supérieur au solde n'est pas proposé (l'humain lettre à la main).
+        assert_eq!(p.len(), 0);
+        b.aucun_lettrage_ni_pointage(1).await;
+        return;
+    }
+    let brouillon: Uuid = sqlx::query_scalar(
+        "SELECT brouillon_id FROM proposition_ia WHERE cabinet_id = $1 AND piece_id = $2",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(piece_avoir)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(p.len(), 1);
+    assert_eq!(
+        (
+            p[0].1.as_str(),
+            p[0].2.as_str(),
+            p[0].3.as_deref(),
+            p[0].4,
+            p[0].6
+        ),
+        (
+            "avoir",
+            "certain",
+            Some("facture_origine"),
+            Some(ecriture),
+            Some(brouillon)
+        )
+    );
+    assert_eq!(
+        p[0].5.as_deref().map(|m| m.parse::<Decimal>().unwrap()),
+        Some(ttc.parse::<Decimal>().unwrap())
+    );
+    // La facture elle-même n'a pas de proposition de lettrage.
+    assert_eq!(b.rapprochements(b.piece).await.len(), 0);
+    b.aucun_lettrage_ni_pointage(1).await;
+}
+
+#[tokio::test]
+async fn un_avoir_est_propose_au_lettrage_avec_sa_facture_validee_sn() {
+    un_avoir_est_propose_au_lettrage_avec_sa_facture_validee("SN", "18", "18000", "118000").await;
+}
+
+#[tokio::test]
+async fn un_avoir_est_propose_au_lettrage_avec_sa_facture_validee_zz() {
+    un_avoir_est_propose_au_lettrage_avec_sa_facture_validee("ZZ", "7", "7000", "107000").await;
+}
+
+#[tokio::test]
+async fn un_avoir_superieur_au_solde_de_la_facture_n_est_pas_propose_au_lettrage() {
+    // Avoir de 118 000 ; la facture n'a plus que 100 000 de solde.
+    un_avoir_face_a_une_facture_validee("SN", "18", "18000", "118000", "100000").await;
+    un_avoir_face_a_une_facture_validee("ZZ", "7", "7000", "107000", "100000").await;
+}
+
+#[tokio::test]
+async fn une_facture_d_origine_pas_encore_validee_ne_donne_aucune_proposition_de_lettrage() {
+    let compte = Banc::compte_de_charge();
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+            reponse(&Banc::imputation(Some(&compte))),
+            reponse(CLASSIFICATION_AVOIR),
+            reponse(&avoir("18", "18000", "118000", Some("F-001"))),
+            reponse(&Banc::imputation(Some(&compte))),
+        ],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let piece_avoir = commun::pieces::doter(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        b.cabinet.dossier,
+        b.cabinet.administrateur,
+    )
+    .await;
+    b.analysee_de(piece_avoir, &Banc::png(), false).await;
+    b.tout_passer().await;
+    // Lien d'origine proposé (D4), mais rien à lettrer tant que la facture n'est pas validée.
+    assert_eq!(b.rapprochements(piece_avoir).await.len(), 0);
+    b.aucun_lettrage_ni_pointage(0).await;
+}
+
+#[tokio::test]
+async fn un_numero_qui_n_est_que_le_debut_d_un_autre_ne_prouve_rien() {
+    // L'avis cite « FA-2026-001 » ; la facture ouverte est « FA-2026-0012 » : pas une référence.
+    let (b, _) = avis_contre_une_facture(
+        "SN",
+        &format!("{NOM_FOURNISSEUR} FA-2026-0012"),
+        "118000",
+        "30000",
+        "FA-2026-001",
+    )
+    .await;
+    let p = b.rapprochements(b.piece).await;
+    assert_eq!(p.len(), 1);
+    assert_eq!((p[0].2.as_str(), p[0].4), ("a_justifier", None));
+    b.aucun_lettrage_ni_pointage(1).await;
+}
+
+#[tokio::test]
+async fn un_meme_montant_hors_fenetre_est_possible_sous_son_vrai_critere() {
+    // Avis du 2026-12-08 ; facture du 2026-09-01, soit bien plus de 30 jours : même montant.
+    let extraction = avis_emis("50000", "2026-12-08");
+    let b = passer_un_avis("SN", &extraction).await;
+    b.avec_banque().await;
+    let f = b.fournisseur().await;
+    b.facture_validee(f, 1, "Achat divers", "50000", "2026-09-01")
+        .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let p = b.rapprochements(b.piece).await;
+    assert_eq!(p.len(), 1);
+    assert_eq!(
+        (p[0].2.as_str(), p[0].3.as_deref()),
+        ("possible", Some("montant_hors_fenetre"))
+    );
+}
+
+/// L'autre dossier du cabinet a le même fournisseur et une dette de même montant et de même
+/// libellé, qui cite la référence de l'avis ; le dossier du banc a la sienne si `propre`.
+async fn deux_dossiers_du_meme_cabinet(propre: bool) {
+    let b = passer_un_avis("SN", &avis_emis("50000", "2026-12-08")).await;
+    b.avec_banque().await;
+    let genre = api::base::referentiel::TypeTiers::Fournisseur;
+    let autre = b.cabinet.autre_dossier;
+    let libelle = format!("{NOM_FOURNISSEUR} {REFERENCE_AVIS}");
+    let compte = commun::referentiel::comptes().fournisseur.to_string();
+    let tiers_ailleurs = b.tiers_dans(autre, NOM_FOURNISSEUR, genre).await;
+    b.ecriture_du_tiers_dans(
+        autre,
+        tiers_ailleurs,
+        &compte,
+        "credit",
+        1,
+        &libelle,
+        "50000",
+        "2026-12-01",
+        None,
+    )
+    .await;
+    let ecriture = if propre {
+        let f = b.fournisseur().await;
+        Some(
+            b.facture_validee(f, 1, &libelle, "50000", "2026-12-01")
+                .await,
+        )
+    } else {
+        None
+    };
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let p = b.rapprochements(b.piece).await;
+    assert_eq!(p.len(), 1);
+    // Jamais la dette de l'autre dossier : soit la sienne, soit rien à proposer.
+    assert_eq!(p[0].4, ecriture);
+    assert_eq!(p[0].2, if propre { "certain" } else { "a_justifier" });
+}
+
+#[tokio::test]
+async fn l_engagement_d_un_autre_dossier_du_meme_cabinet_n_est_jamais_propose() {
+    deux_dossiers_du_meme_cabinet(false).await;
+}
+
+#[tokio::test]
+async fn avec_une_dette_identique_dans_l_autre_dossier_seule_la_sienne_est_proposee() {
+    deux_dossiers_du_meme_cabinet(true).await;
+}
+
+#[tokio::test]
+async fn une_ligne_lettree_apres_la_proposition_n_est_plus_proposee_et_la_proposition_reste() {
+    let a1 = avis(
+        "Notre Societe",
+        NOM_FOURNISSEUR,
+        "30000",
+        "2026-12-08",
+        "REGL-AAA-11",
+    );
+    let a2 = avis(
+        "Notre Societe",
+        NOM_FOURNISSEUR,
+        "30000",
+        "2026-12-09",
+        "REGL-BBB-22",
+    );
+    let b = passer_des_avis("SN", &[&a1, &a2]).await;
+    b.avec_banque().await;
+    let f = b.fournisseur().await;
+    let compte = commun::referentiel::comptes().fournisseur.to_string();
+    let facture = b
+        .ecriture_du_tiers(
+            f,
+            &compte,
+            "credit",
+            1,
+            &format!("{NOM_FOURNISSEUR} FA-2026-0042"),
+            "30000",
+            "2026-11-20",
+            None,
+        )
+        .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let p = b.rapprochements(b.piece).await;
+    assert_eq!((p[0].2.as_str(), p[0].4), ("probable", Some(facture)));
+    // Un humain lettre ensuite la facture (règlement chargé par le super-utilisateur) : la
+    // proposition déjà écrite ne change pas (ajout seul ; la file de validation, PR 16, et la route
+    // `Lettrer` recalculent le résiduel avant d'agir) ; un nouvel avis ne la reçoit plus.
+    let reglement = b
+        .ecriture_du_tiers(
+            f,
+            &compte,
+            "debit",
+            2,
+            "Règlement manuel",
+            "30000",
+            "2026-12-02",
+            None,
+        )
+        .await;
+    b.lettrer_a_la_main(&compte, facture, reglement, 1, "30000")
+        .await;
+    assert_eq!(b.rapprochements(b.piece).await, p);
+    let seconde: Uuid = commun::pieces::doter(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        b.cabinet.dossier,
+        b.cabinet.administrateur,
+    )
+    .await;
+    b.analysee_de(seconde, &Banc::png(), false).await;
+    b.tout_passer().await;
+    let p2 = b.rapprochements(seconde).await;
+    assert_eq!(p2.len(), 1);
+    assert_eq!((p2[0].2.as_str(), p2[0].4), ("a_justifier", None));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Un tableau de cas, une ligne par contrainte.
+async fn la_base_refuse_chaque_proposition_de_rapprochement_incoherente() {
+    let (b, _) =
+        avis_contre_une_facture("SN", "Achat divers", "50000", "50000", "REGL-XYZ-77").await;
+    // Contraintes de la table : chacune est exercée seule, sur une ligne par ailleurs valide, et la
+    // base refuse (23514), même pour le propriétaire. Colonnes : tentative, rang, nature, niveau,
+    // critère, écriture, position, montant (les clés étrangères ne sont jamais atteintes).
+    let valide = (
+        "9",
+        "1",
+        "'reglement'",
+        "'certain'",
+        "'reference'",
+        "gen_random_uuid()",
+        "1",
+        "10",
+    );
+    for (tentative, rang, nature, niveau, critere, ecriture, position, montant, motif) in [
+        (
+            "0",
+            valide.1,
+            valide.2,
+            valide.3,
+            valide.4,
+            valide.5,
+            valide.6,
+            valide.7,
+            "tentative 0",
+        ),
+        (
+            valide.0, "21", valide.2, valide.3, valide.4, valide.5, valide.6, valide.7, "rang 21",
+        ),
+        (
+            valide.0,
+            valide.1,
+            "'autre'",
+            valide.3,
+            valide.4,
+            valide.5,
+            valide.6,
+            valide.7,
+            "nature inconnue",
+        ),
+        (
+            valide.0,
+            valide.1,
+            valide.2,
+            "'fort'",
+            valide.4,
+            valide.5,
+            valide.6,
+            valide.7,
+            "niveau inconnu",
+        ),
+        (
+            valide.0,
+            valide.1,
+            valide.2,
+            valide.3,
+            "'ecart'",
+            valide.5,
+            valide.6,
+            valide.7,
+            "critère inconnu",
+        ),
+        (
+            valide.0,
+            valide.1,
+            valide.2,
+            valide.3,
+            valide.4,
+            valide.5,
+            valide.6,
+            "0",
+            "montant nul",
+        ),
+        (
+            valide.0,
+            valide.1,
+            valide.2,
+            valide.3,
+            valide.4,
+            valide.5,
+            valide.6,
+            "100000000000000000000",
+            "montant démesuré",
+        ),
+        (
+            valide.0,
+            valide.1,
+            valide.2,
+            "'certain'",
+            "NULL",
+            "NULL",
+            "NULL",
+            "NULL",
+            "certain sans cible",
+        ),
+        (
+            valide.0,
+            valide.1,
+            valide.2,
+            valide.3,
+            "NULL",
+            valide.5,
+            valide.6,
+            valide.7,
+            "cible sans critère",
+        ),
+        (
+            valide.0,
+            valide.1,
+            valide.2,
+            valide.3,
+            valide.4,
+            valide.5,
+            "NULL",
+            valide.7,
+            "cible sans position",
+        ),
+        (
+            valide.0,
+            valide.1,
+            valide.2,
+            valide.3,
+            valide.4,
+            valide.5,
+            valide.6,
+            "NULL",
+            "cible sans montant",
+        ),
+        (
+            valide.0,
+            valide.1,
+            valide.2,
+            "'a_justifier'",
+            valide.4,
+            "NULL",
+            "NULL",
+            "NULL",
+            "à justifier avec critère",
+        ),
+        (
+            valide.0,
+            valide.1,
+            valide.2,
+            "'a_justifier'",
+            "NULL",
+            valide.5,
+            valide.6,
+            valide.7,
+            "à justifier avec cible",
+        ),
+        (
+            valide.0,
+            "2",
+            valide.2,
+            "'a_justifier'",
+            "NULL",
+            "NULL",
+            "NULL",
+            "NULL",
+            "à justifier hors du rang 1",
+        ),
+        (
+            valide.0,
+            valide.1,
+            valide.2,
+            valide.3,
+            "'facture_origine'",
+            valide.5,
+            valide.6,
+            valide.7,
+            "règlement avec lien d'avoir",
+        ),
+        (
+            valide.0,
+            valide.1,
+            "'avoir'",
+            valide.3,
+            "'reference'",
+            valide.5,
+            valide.6,
+            valide.7,
+            "avoir sans lien d'origine",
+        ),
+        (
+            valide.0,
+            valide.1,
+            "'avoir'",
+            "'a_justifier'",
+            "NULL",
+            "NULL",
+            "NULL",
+            "NULL",
+            "avoir à justifier",
+        ),
+    ] {
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO proposition_rapprochement (cabinet_id, dossier_id, piece_id, tentative, \
+             rang, nature, niveau, critere, ecriture_id, position, montant, cree_le) \
+             SELECT cabinet_id, dossier_id, piece_id, {tentative}, {rang}, {nature}, {niveau}, \
+             {critere}, {ecriture}, {position}, {montant}, now() \
+             FROM proposition_rapprochement LIMIT 1"
+        )))
+        .execute(&b.env.admin)
+        .await
+        .expect_err(motif);
+        assert_eq!(commun::code_sql(&r).as_deref(), Some("23514"), "{motif}");
+    }
+}
+
+#[tokio::test]
+async fn les_propositions_de_rapprochement_sont_isolees_et_en_ajout_seul_pour_l_ia() {
+    let (b, _) =
+        avis_contre_une_facture("SN", "Achat divers", "50000", "50000", "REGL-XYZ-77").await;
+    assert_eq!(b.rapprochements(b.piece).await.len(), 1);
+    let autre = creer_cabinet(&b.env.admin, "Autre cabinet").await;
+    let pool = pool_sous_role(ROLE_IA).await;
+    // Autre cabinet : rien de visible ; écrire pour le dossier d'un autre est refusé (`WITH CHECK`).
+    let ctx = ContexteTenant::dossier(autre.cabinet, autre.dossier, autre.administrateur);
+    let mut tx = ouvrir_transaction(&pool, ctx).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM proposition_rapprochement")
+        .fetch_one(tx.connexion())
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    let r = sqlx::query(
+        "INSERT INTO proposition_rapprochement (cabinet_id, dossier_id, piece_id, tentative, rang, \
+         nature, niveau, cree_le) \
+         VALUES ($1, $2, $3, 2, 1, 'reglement', 'a_justifier', now())",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(b.cabinet.dossier.uuid())
+    .bind(b.piece)
+    .execute(tx.connexion())
+    .await
+    .unwrap_err();
+    assert_eq!(commun::code_sql(&r).as_deref(), Some("42501"));
+    tx.annuler().await.unwrap();
+    // Jamais de modification ni de suppression, aucun droit sur le lettrage ni le pointage (C18).
+    for requete in [
+        "UPDATE proposition_rapprochement SET niveau = 'certain'",
+        "DELETE FROM proposition_rapprochement",
+        "INSERT INTO lettrage (cabinet_id) VALUES (gen_random_uuid())",
+        "INSERT INTO lettrage_lien (cabinet_id) VALUES (gen_random_uuid())",
+        "INSERT INTO pointage (cabinet_id) VALUES (gen_random_uuid())",
+        "UPDATE parametre_ia_dossier SET engagement_ecart_pourcent = 50",
+    ] {
+        let mut tx = ouvrir_transaction(&pool, b.contexte).await.unwrap();
+        let e = sqlx::query(requete)
+            .execute(tx.connexion())
+            .await
+            .expect_err(requete);
+        assert_eq!(commun::code_sql(&e).as_deref(), Some("42501"), "{requete}");
+        let _ = tx.annuler().await;
+    }
+    // Rôle applicatif : aucun droit.
+    let mut tx = ouvrir_transaction(&b.env.application, b.contexte)
+        .await
+        .unwrap();
+    let e = sqlx::query("SELECT 1 FROM proposition_rapprochement")
+        .execute(tx.connexion())
+        .await
+        .unwrap_err();
+    assert_eq!(commun::code_sql(&e).as_deref(), Some("42501"));
+    let _ = tx.annuler().await;
 }
