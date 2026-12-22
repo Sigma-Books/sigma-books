@@ -20,3 +20,10 @@ minimumReleaseAgeExclude:
 auditConfig:
   ignoreGhsas:
     - GHSA-fc5q-39xc-vjpf
+
+# Correctif de sécurité : GHSA-67qx-9g9r-35qr et GHSA-42h4-gpjh-8xhf (domutils
+# <= 4.0.2, gravité élevée, corrigé en 4.1.0). Tirée par astro > svgo > css-select ;
+# svgo 4.1.0 (dernière version) exige encore css-select ^6, qui exige domutils 3.
+# css-select 7 dépend de domutils ^4.0.2. À retirer dès que svgo dépend de css-select ^7.
+overrides:
+  css-select@6: ^7.0.0
