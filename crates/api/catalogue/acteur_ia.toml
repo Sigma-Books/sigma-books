@@ -324,11 +324,10 @@ Quatre colonnes d'identifiants seulement (jamais le compte, l'auteur du dépôt 
 
 [[droit_ia]]
 nom = "proposition_rapprochement"
-a_venir = "PR 12"
 select = true
 insert = true
 justification = """
-Appariement §9.4 proposé : l'application passe par les routes de L3, par un humain. Créée par la PR 12 du lot, qui pose ses GRANT."""
+Appariement §9.4 proposé (avis de virement et ligne de tiers ouverte) ou lien d'un avoir avec sa facture d'origine (D6) : donnée dérivée, INSERT seul (SELECT pour la reprise), aucun droit pour le rôle applicatif ; jamais un lettrage ni un pointage (aucun droit sur `lettrage*` ni `pointage*`, C18) : l'application passe par les routes de L3, par un humain. Migration `0658` (PR 12b-2) ; ADR 0037 point 2 (liste déjà la table)."""
 
 # Politique de lecture des utilisateurs techniques (ADR 0037 point 4, `0600`). `utilisateur` est
 # déclarée dans `organisation.toml` ; l'exception de politique est portée par son entrée.
