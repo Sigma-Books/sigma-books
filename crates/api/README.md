@@ -1075,7 +1075,7 @@ pièce reste `analysee`).
   `POST …/pieces/{piece}/doublons/decision` (`DecideDoublon` : administrateur, valideur,
   collaborateur ; corps `{autre, couche, decision: fusion|lien|distinct, conservee?, motif}` ; 400 forme
   du corps, 404 paire absente ou d'un autre dossier (uniforme, F3.5), 409 `doublon_deja_decide` (une
-  autre décision existe ; le rejeu de la même rend la réponse initiale, 200), 409 `fusion_sans_effet`
+  autre décision existe ; le rejeu de la même rend la réponse initiale, 200), 409 `doublon_fusion_sans_effet`
   (rien où joindre l'autre pièce : rien n'est enregistré), 409 `piece_deja_absorbee`, 409 `piece_ecartee`
   ou `trop_de_pieces` si la fusion ne peut pas joindre la pièce ; une décision est définitive (choix
   Sigma) ; ADR 0040, amendement de la PR 10b-1).

@@ -19,7 +19,7 @@
 //!   proposition et sa décision, sans rien modifier. Aucune pièce n'est supprimée ni écartée ; le
 //!   brouillon créé pour l'autre pièce reste au cabinet, qui le rejette (ADR 0040). Une fusion qui
 //!   n'a **rien à joindre** (la pièce conservée n'est ni dans un brouillon ni dans une écriture
-//!   validée) est refusée (`409 fusion_sans_effet`, rien n'est écrit) : la décision, définitive,
+//!   validée) est refusée (`409 doublon_fusion_sans_effet`, rien n'est écrit) : la décision, définitive,
 //!   laisserait croire à une fusion qui n'a rien fait. Une pièce déjà **absorbée** par une fusion ne
 //!   se conserve plus (`409 piece_deja_absorbee`) ; la fusion n'est pas transitive (A absorbée par
 //!   B, B absorbée par C : A et C ne sont jamais reliées).
@@ -307,7 +307,7 @@ async fn appliquer_fusion(
         // Ni brouillon ni écriture où joindre l'autre pièce : la décision, définitive, laisserait
         // croire à une fusion qui n'a rien joint. Refusée, rien n'est écrit (`lien` et `distinct`
         // restent possibles).
-        Err(conflit(MotifConflit::FusionSansEffet))
+        Err(conflit(MotifConflit::DoublonFusionSansEffet))
     }
 }
 

@@ -655,7 +655,7 @@ async fn une_fusion_sans_effet_est_refusee_et_n_enregistre_rien() {
     let c = corps(autre, 2, "fusion", Some(conservee));
     let r = decider(&b, b.c.administrateur, conservee, &c).await;
     assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
-    assert_eq!(code(&r), "fusion_sans_effet");
+    assert_eq!(code(&r), "doublon_fusion_sans_effet");
     assert_eq!(nombre(&b, "decision_doublon").await, 0);
     // La décision n'est pas enregistrée : lien, distinct et une fusion ultérieure restent possibles.
     let l = decider(

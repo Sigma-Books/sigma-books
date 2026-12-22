@@ -351,7 +351,7 @@ pub enum MotifConflit {
     DoublonDejaDecide,
     /// Fusion sans effet : la pièce conservée n'est ni dans un brouillon ni dans une écriture
     /// validée où joindre l'autre pièce ; la décision n'est pas enregistrée (L4, PR 10b).
-    FusionSansEffet,
+    DoublonFusionSansEffet,
     /// La pièce à conserver a déjà été absorbée par une autre fusion (non transitive).
     PieceDejaAbsorbee,
 }
@@ -449,7 +449,7 @@ impl MotifConflit {
         Self::ReglesImputationMax,
         Self::RegleImputationEtat,
         Self::DoublonDejaDecide,
-        Self::FusionSansEffet,
+        Self::DoublonFusionSansEffet,
         Self::PieceDejaAbsorbee,
     ];
 
@@ -547,7 +547,7 @@ impl MotifConflit {
             Self::ReglesImputationMax => "regles_imputation_max",
             Self::RegleImputationEtat => "regle_imputation_etat",
             Self::DoublonDejaDecide => "doublon_deja_decide",
-            Self::FusionSansEffet => "fusion_sans_effet",
+            Self::DoublonFusionSansEffet => "doublon_fusion_sans_effet",
             Self::PieceDejaAbsorbee => "piece_deja_absorbee",
         }
     }
