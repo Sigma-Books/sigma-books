@@ -91,7 +91,10 @@ use crate::base::lettrage::{self as lettrage, LigneLue, RefLigne};
 use crate::base::rapprochement::{
     self as base, LigneEcritureLue, LigneReleveLue, NouveauPointage, NouvelleRupture, PointageLu,
 };
-use crate::base::releves::import::verrouiller_compte_tresorerie;
+use crate::base::releves::import::{
+    PROVISOIRES_MAX, fenetre_mouvement_provisoire, mouvements_provisoires_candidats,
+    verrouiller_compte_tresorerie,
+};
 use crate::base::tresorerie::{self, CompteTresorerieLu};
 use crate::base::validation::verrouiller_calendrier;
 use crate::pieces::interne;
@@ -1573,6 +1576,11 @@ struct VueSuggestion {
     /// Meilleur niveau, ou `a_justifier` sans candidat.
     niveau: &'static str,
     candidats: Vec<VueCandidat>,
+    /// Brouillons de **mouvement provisoire** (avis de virement reçu avant le relevé, L4 PR 12b-3)
+    /// qui décrivent déjà cette ligne : à valider puis pointer, jamais une seconde écriture de
+    /// trésorerie (spec §9.3). Absent sans avis correspondant (réponse inchangée). Un avertissement.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mouvements_provisoires: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1655,6 +1663,10 @@ async fn suggerer(
     let resolus = lettrage::tiers_resolus(tx, &tous).await?;
     let resoudre = |t: Option<Uuid>| t.map(|t| resolus.get(&t).copied().unwrap_or(t));
 
+    let fenetre_provisoire = fenetre_mouvement_provisoire(tx).await?;
+    let provisoires =
+        mouvements_provisoires_candidats(tx, &ids, fenetre_provisoire, PROVISOIRES_MAX).await?;
+
     let residuels: Vec<Decimal> = candidats
         .iter()
         .map(|c| decimal(&c.residuel))
@@ -1715,6 +1727,11 @@ async fn suggerer(
             tiers: tiers.map(|t| t.to_string()),
             niveau,
             candidats: candidats_vus,
+            mouvements_provisoires: provisoires
+                .iter()
+                .filter(|p| p.ligne == l.id)
+                .map(|p| p.brouillon.to_string())
+                .collect(),
         });
     }
     let suivant = if suite {

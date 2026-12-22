@@ -53,6 +53,15 @@
 //! période ouverte ou verrouillée), filtrées en SQL **avant** la limite : elles n'occupent pas
 //! les places d'un appel. Citées explicitement, elles sont ignorées avec leur code.
 //!
+//! **Mouvement provisoire** (L4, PR 12b-3 ; spec §9.3 : « confirmé au rapprochement avec le relevé,
+//! sans nouvelle écriture » ; ADR 0040, amendement de la PR 12b-3) : un brouillon `ia` d'alerte
+//! `mouvement_provisoire` encore au brouillard qui décrit déjà la ligne (même compte de trésorerie,
+//! même sens, même montant, date dans `rapprochement_fenetre_jours`) rend une **seconde** écriture de
+//! trésorerie contraire à la spec. La **sélection par défaut** écarte donc ces lignes (en SQL, avant
+//! la limite, comme les refus permanents) ; une ligne **citée** par l'humain est proposée quand même
+//! (il décide, l'appariement n'est qu'un indice) et la réponse porte l'avertissement
+//! `mouvement_provisoire`/`candidat` avec le brouillon candidat. Rien n'est modifié sur ce brouillon.
+//!
 //! Avertissements : un libellé de brouillon tiré d'une ligne qui porte une alerte de `formats`
 //! (`libelle_formule`, `caractere_bidirectionnel`) est rendu avec cette alerte ; la donnée n'est
 //! pas modifiée, l'export (L7, F7.6) doit la neutraliser.
@@ -119,6 +128,9 @@ struct VueAvertissement {
     brouillon: String,
     champ: String,
     code: String,
+    /// Brouillon de mouvement provisoire candidat (avertissement `mouvement_provisoire`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mouvement_provisoire: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -253,6 +265,7 @@ pub(super) async fn proposer(
     let compte = tresorerie::lire(tx, import.compte_tresorerie_id, false)
         .await?
         .ok_or_else(donnee)?;
+    let fenetre = base::fenetre_mouvement_provisoire(tx).await?;
     // Lignes visées (lues sans verrou : leurs dates fixent les verrous du calendrier).
     let visees: Vec<LigneLue> = if let Some(ids) = &corps.lignes {
         let lues = base::lignes_par_id(tx, ids).await?;
@@ -262,7 +275,14 @@ pub(super) async fn proposer(
         lues
     } else {
         let limite = i64::try_from(max).map_err(|_| donnee())?;
-        base::lignes_a_proposer(tx, import.id, &compte.devise.to_ascii_uppercase(), limite).await?
+        base::lignes_a_proposer(
+            tx,
+            import.id,
+            &compte.devise.to_ascii_uppercase(),
+            limite,
+            Some(fenetre),
+        )
+        .await?
     };
 
     // Verrous dans l'ordre unique de l'ADR 0032 point 8, avant toute écriture : calendrier des
@@ -293,6 +313,9 @@ pub(super) async fn proposer(
     // Relecture sous le compteur : l'état des propositions est celui de cet instant.
     let ids: Vec<Uuid> = visees.iter().map(|l| l.id).collect();
     let lignes = base::lignes_par_id(tx, &ids).await?;
+    // Mouvements provisoires non validés qui décrivent ces lignes, relus sous le même verrou.
+    let provisoires =
+        base::mouvements_provisoires_candidats(tx, &ids, fenetre, base::PROVISOIRES_MAX).await?;
     let regles = regles_actives(tx, requete).await?;
 
     // Choix des contreparties, avant toute écriture.
@@ -348,6 +371,11 @@ pub(super) async fn proposer(
         };
         if en_cours(l) {
             ignorees.push(ignorer("deja_proposee"));
+            continue;
+        }
+        let provisoire = provisoires.iter().find(|p| p.ligne == l.id);
+        if provisoire.is_some() && corps.lignes.is_none() {
+            ignorees.push(ignorer("mouvement_provisoire_candidat"));
             continue;
         }
         if m.is_zero() {
@@ -460,8 +488,19 @@ pub(super) async fn proposer(
                     brouillon: brouillon.to_string(),
                     champ: a.champ,
                     code: a.code,
+                    mouvement_provisoire: None,
                 });
             }
+        }
+        // Ligne citée par l'humain malgré un mouvement provisoire candidat : proposée, signalée.
+        if let Some(p) = provisoire {
+            avertissements.push(VueAvertissement {
+                ligne_releve: l.id.to_string(),
+                brouillon: brouillon.to_string(),
+                champ: "mouvement_provisoire".to_owned(),
+                code: "candidat".to_owned(),
+                mouvement_provisoire: Some(p.brouillon.to_string()),
+            });
         }
         propositions.push(VueProposee {
             ligne_releve: l.id.to_string(),

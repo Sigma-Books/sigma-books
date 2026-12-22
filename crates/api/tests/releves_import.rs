@@ -18,8 +18,11 @@ use axum::http::{Request, StatusCode};
 use commun::audit_valeurs::verifier_sans_valeur_metier;
 use commun::banc::{Banc, banc, code};
 use commun::code_sql;
-use commun::releves::{corps_compte_attente, corps_profil, corps_regle, releve_annee};
+use commun::releves::{
+    compte_contrepartie, corps_compte_attente, corps_profil, corps_regle, releve_annee,
+};
 use commun::serveur::{EN_TETE_UTILISATEUR, ORIGINE, Reponse, appeler, envoyer, lire};
+use commun::{ROLE_IA, pool_sous_role};
 use formats::releve::{ProfilBrut, ProfilReleve};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -163,6 +166,8 @@ async fn import_de_lignes_brutes_sans_aucune_ecriture() {
     assert_eq!(i["import"]["statut_probant"], "importe_non_certifie");
     assert_eq!(i["nombre_alertes"], 1);
     assert_eq!(i["avertissements"], json!([]));
+    // Relevé sans avis de virement : la réponse n'a aucun champ de mouvement provisoire.
+    assert!(i.get("mouvements_provisoires").is_none(), "{i}");
     // Règle absolue 6 : aucune écriture, ni brouillon ni écriture validée.
     assert_eq!(compter(b, "brouillon").await, brouillons);
     assert_eq!(compter(b, "ecriture_validee").await, ecritures);
@@ -1576,4 +1581,317 @@ async fn rupture_de_solde_ordre_inverse_doublon_au_milieu_et_vrai_ecart() {
     let r = importer_fichier(fichier(&[("08", "Recette D1", "5,00", "2350,00")])).await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
     assert_eq!(codes(&r), ["releve_rupture_solde"], "{}", r.texte());
+}
+
+// --- Confirmation du mouvement provisoire à l'import (L4, PR 12b-3 ; spec §9.3) -----------------------
+
+/// Brouillon de trésorerie sur la caisse `compte` (une ligne sur la caisse, sa contrepartie sur le
+/// sous-compte fixe), daté de décembre de l'année en cours. `ia` : écrit sous le rôle `sigma_ia`,
+/// seul admis à poser l'origine `ia`, avec l'alerte `mouvement_provisoire`.
+async fn brouillon_de_tresorerie(
+    b: &Banc,
+    compte: Uuid,
+    sens: &str,
+    montant: &str,
+    jour: u8,
+    ia: bool,
+) -> Uuid {
+    let annee = time::OffsetDateTime::now_utc().year();
+    let (journal, numero): (Uuid, String) = sqlx::query_as(
+        "SELECT t.journal_id, c.numero FROM compte_tresorerie t JOIN compte c \
+           ON c.cabinet_id = t.cabinet_id AND c.dossier_id = t.dossier_id AND c.id = t.compte_id \
+         WHERE t.id = $1",
+    )
+    .bind(compte)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    let id = Uuid::new_v4();
+    let pool = if ia {
+        pool_sous_role(ROLE_IA).await
+    } else {
+        b.env.admin.clone()
+    };
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true)",
+    )
+    .bind(b.c.cabinet.uuid().to_string())
+    .bind(b.c.dossier.uuid().to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO brouillon (cabinet_id, dossier_id, id, journal_id, date_comptable, libelle, \
+                                cree_par, cree_le, modifie_par, modifie_le, devise_tenue, \
+                                decimales_tenue, origine, confiance, alertes) \
+         VALUES ($1, $2, $3, $4, $5::date, 'Avis de virement', $6, now(), $6, now(), 'XOF', 0, \
+                 $7, CASE WHEN $8 THEN 'faible' END, \
+                 CASE WHEN $8 THEN ARRAY['mouvement_provisoire'] ELSE '{}' END)",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(id)
+    .bind(journal)
+    .bind(format!("{annee}-12-{jour:02}"))
+    .bind(b.c.administrateur.uuid())
+    .bind(if ia { "ia" } else { "manuelle" })
+    .bind(ia)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let contre = if sens == "debit" { "credit" } else { "debit" };
+    for (position, compte_numero, s) in [(1_i16, numero, sens), (2, compte_contrepartie(), contre)]
+    {
+        sqlx::query(
+            "INSERT INTO brouillon_ligne (cabinet_id, dossier_id, brouillon_id, position, \
+                                          compte_numero, sens, montant) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7::numeric)",
+        )
+        .bind(b.c.cabinet.uuid())
+        .bind(b.c.dossier.uuid())
+        .bind(id)
+        .bind(position)
+        .bind(compte_numero)
+        .bind(s)
+        .bind(montant)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    id
+}
+
+async fn ligne_du_fichier(b: &Banc, import: &str, ligne: i32) -> String {
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM ligne_releve WHERE import_id = $1 AND ligne = $2")
+        .bind(Uuid::parse_str(import).unwrap())
+        .bind(ligne)
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap()
+        .to_string()
+}
+
+async fn suggestions(b: &Banc, compte: Uuid) -> Value {
+    let r = lire(
+        &b.routeur,
+        &format!(
+            "/api/cabinets/{}/dossiers/{}/rapprochement/comptes/{compte}/suggestions",
+            b.c.cabinet, b.c.dossier
+        ),
+        Some(b.auditeur),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    r.json()
+}
+
+fn provisoires_de(suggestions: &Value, ligne: &str) -> Value {
+    let l = suggestions["lignes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["ligne"]["id"] == ligne)
+        .expect("ligne suggérée");
+    l.get("mouvements_provisoires")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// Avis avant relevé, puis relevé : la ligne importée est signalée avec le brouillon candidat
+/// (import et suggestions), la sélection par défaut des propositions ne crée **aucun** second
+/// brouillon de trésorerie, une ligne citée est proposée avec l'avertissement ; rien n'est modifié
+/// sur le brouillon `ia` ; seuls comptent le compte, le sens, le montant exact, l'origine `ia` et
+/// l'alerte.
+#[tokio::test]
+async fn un_mouvement_provisoire_est_signale_a_la_ligne_importee_sans_second_brouillon() {
+    #![allow(clippy::many_single_char_names)]
+    let banc_de_test = banc().await;
+    let b = &banc_de_test;
+    let (compte, profil, depot) = pret(b, "provisoire").await;
+    // Candidat : entrée de 150 000 (débit de la caisse) le 4 décembre, ligne du 2 (écart de 2 jours).
+    let candidat = brouillon_de_tresorerie(b, compte, "debit", "150000", 4, true).await;
+    // Ni candidats : mauvais sens, montant différent, brouillon humain de mêmes données.
+    brouillon_de_tresorerie(b, compte, "credit", "150000", 4, true).await;
+    brouillon_de_tresorerie(b, compte, "debit", "150001", 4, true).await;
+    brouillon_de_tresorerie(b, compte, "debit", "150000", 4, false).await;
+    let avant: (i32, String, i64) = sqlx::query_as(
+        "SELECT version, libelle, (SELECT count(*) FROM brouillon_ligne WHERE brouillon_id = $1) \
+           FROM brouillon WHERE id = $1",
+    )
+    .bind(candidat)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    let brouillons = compter(b, "brouillon").await;
+    let ecritures = compter(b, "ecriture_validee").await;
+
+    let r = importer(b, b.c.collaborateur, &depot, &profil, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let i = r.json();
+    let import = i["import"]["id"].as_str().unwrap().to_owned();
+    let versement = ligne_du_fichier(b, &import, 2).await;
+    assert_eq!(
+        i["mouvements_provisoires"],
+        json!([{"ligne_releve": versement, "brouillon": candidat.to_string()}]),
+        "{i}"
+    );
+    assert_eq!(
+        i["avertissements"],
+        json!([{"code": "mouvement_provisoire_candidat", "nombre": 1}])
+    );
+    // L'import n'écrit rien de comptable.
+    assert_eq!(compter(b, "brouillon").await, brouillons);
+    assert_eq!(compter(b, "ecriture_validee").await, ecritures);
+
+    // Suggestions de pointage : la même ligne porte le brouillon candidat, les autres rien.
+    let s = suggestions(b, compte).await;
+    assert_eq!(
+        provisoires_de(&s, &versement),
+        json!([candidat.to_string()]),
+        "{s}"
+    );
+    let frais = ligne_du_fichier(b, &import, 3).await;
+    assert_eq!(provisoires_de(&s, &frais), Value::Null);
+
+    // Propositions par défaut : compte d'attente désigné ; la ligne décrite par l'avis n'est pas
+    // proposée (aucun second brouillon de trésorerie), celle des frais l'est (comportement inchangé).
+    let r = poster(b, b.valideur, "/compte-attente", &corps_compte_attente()).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let r = proposer(b, b.c.collaborateur, &import, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let p = r.json();
+    let lignes: Vec<&str> = p["propositions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["ligne_releve"].as_str().unwrap())
+        .collect();
+    assert_eq!(lignes, [frais.as_str()], "{p}");
+    assert_eq!(compter(b, "brouillon").await, brouillons + 1);
+
+    // Ligne citée par l'humain : proposée, avec l'avertissement et le brouillon candidat ; le
+    // candidat lui-même n'est ni modifié ni supprimé (règle absolue 6).
+    let r = proposer(
+        b,
+        b.c.collaborateur,
+        &import,
+        &json!({"lignes": [versement]}).to_string(),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let p = r.json();
+    let nouveau = p["propositions"][0]["brouillon"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(nouveau, candidat.to_string());
+    assert_eq!(
+        p["avertissements"],
+        json!([{"ligne_releve": versement, "brouillon": nouveau, "champ": "mouvement_provisoire",
+                "code": "candidat", "mouvement_provisoire": candidat.to_string()}]),
+        "{p}"
+    );
+    let apres: (i32, String, i64) = sqlx::query_as(
+        "SELECT version, libelle, (SELECT count(*) FROM brouillon_ligne WHERE brouillon_id = $1) \
+           FROM brouillon WHERE id = $1",
+    )
+    .bind(candidat)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(apres, avant);
+    assert_eq!(compter(b, "ecriture_validee").await, ecritures);
+}
+
+/// La fenêtre de dates est le réglage du dossier (`rapprochement_fenetre_jours`), 30 jours à
+/// défaut ; un brouillon validé n'est plus un candidat ; un autre dossier ne voit rien.
+#[tokio::test]
+async fn la_fenetre_du_mouvement_provisoire_est_celle_du_dossier() {
+    let banc_de_test = banc().await;
+    let b = &banc_de_test;
+    let (compte, profil, depot) = pret(b, "fenetre").await;
+    let candidat = brouillon_de_tresorerie(b, compte, "debit", "150000", 12, true).await;
+    // Réglage du dossier : 5 jours ; la ligne du 2 est à 10 jours du brouillon du 12 : hors fenêtre.
+    sqlx::query(
+        "INSERT INTO parametre_ia_dossier (cabinet_id, dossier_id, modifie_par, modifie_le, \
+                                           rapprochement_fenetre_jours) \
+         VALUES ($1, $2, $3, now(), 5)",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(b.c.administrateur.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    let r = importer(b, b.c.collaborateur, &depot, &profil, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let i = r.json();
+    assert!(i.get("mouvements_provisoires").is_none(), "{i}");
+    assert_eq!(i["avertissements"], json!([]));
+    let import = i["import"]["id"].as_str().unwrap().to_owned();
+    let versement = ligne_du_fichier(b, &import, 2).await;
+    assert_eq!(
+        provisoires_de(&suggestions(b, compte).await, &versement),
+        Value::Null
+    );
+
+    // Fenêtre élargie à 10 jours : la ligne est décrite.
+    sqlx::query(
+        "UPDATE parametre_ia_dossier SET rapprochement_fenetre_jours = 10 WHERE dossier_id = $1",
+    )
+    .bind(b.c.dossier.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        provisoires_de(&suggestions(b, compte).await, &versement),
+        json!([candidat.to_string()])
+    );
+
+    // Un autre dossier du même cabinet ne voit ni la ligne ni le brouillon (isolation).
+    let ligne = Uuid::parse_str(&versement).unwrap();
+    let mut tx = ouvrir_transaction(
+        &b.env.application,
+        ContexteTenant::cabinet(b.c.cabinet, b.c.administrateur),
+    )
+    .await
+    .unwrap();
+    tx.restreindre_au_dossier(b.c.autre_dossier).await.unwrap();
+    let autre =
+        api::base::releves::import::mouvements_provisoires_candidats(&mut tx, &[ligne], 366, 100)
+            .await
+            .unwrap();
+    assert_eq!(autre.len(), 0);
+    drop(tx);
+    let mut tx = ouvrir_transaction(
+        &b.env.application,
+        ContexteTenant::cabinet(b.c.cabinet, b.c.administrateur),
+    )
+    .await
+    .unwrap();
+    tx.restreindre_au_dossier(b.c.dossier).await.unwrap();
+    let ici =
+        api::base::releves::import::mouvements_provisoires_candidats(&mut tx, &[ligne], 10, 100)
+            .await
+            .unwrap();
+    assert_eq!(ici.len(), 1);
+    drop(tx);
+
+    // Validé (le brouillon est supprimé, l'écriture validée reprend son identifiant) : plus candidat.
+    sqlx::query("DELETE FROM brouillon_ligne WHERE brouillon_id = $1")
+        .bind(candidat)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM brouillon WHERE id = $1")
+        .bind(candidat)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        provisoires_de(&suggestions(b, compte).await, &versement),
+        Value::Null
+    );
 }

@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT l.id AS \"ligne!\", b.id AS \"brouillon!\"\n             FROM ligne_releve l\n             JOIN compte_tresorerie t ON t.cabinet_id = l.cabinet_id AND t.dossier_id = l.dossier_id\n                                     AND t.id = l.compte_tresorerie_id\n             JOIN compte c ON c.cabinet_id = t.cabinet_id AND c.dossier_id = t.dossier_id\n                          AND c.id = t.compte_id\n             JOIN brouillon_ligne bl ON bl.cabinet_id = l.cabinet_id\n                                    AND bl.dossier_id = l.dossier_id\n                                    AND bl.compte_numero = c.numero\n             JOIN brouillon b ON b.cabinet_id = bl.cabinet_id AND b.dossier_id = bl.dossier_id\n                             AND b.id = bl.brouillon_id\n            WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.id = ANY($3::uuid[])\n              AND b.origine = 'ia' AND $5 = ANY(b.alertes)\n              AND bl.sens = CASE WHEN l.montant > 0 THEN 'debit' ELSE 'credit' END\n              AND bl.montant = abs(l.montant)\n              AND b.date_comptable BETWEEN l.date - $4::int AND l.date + $4::int\n            ORDER BY l.date, l.id, b.date_comptable, b.id\n            LIMIT $6",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ligne!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "brouillon!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "brouillon",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray",
+        "Int4",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "c485c28a2d5b3a51e9d2ed7ce40347c21bf18292024d43343958d3f147a6143c"
+}

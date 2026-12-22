@@ -640,12 +640,22 @@ struct VueAvertissement {
     import: Option<String>,
 }
 
+/// Ligne importée qu'un brouillon de mouvement provisoire décrit déjà (L4, PR 12b-3).
+#[derive(Debug, Serialize)]
+struct VueMouvementProvisoire {
+    ligne_releve: String,
+    brouillon: String,
+}
+
 #[derive(Debug, Serialize)]
 struct VueResultatImport {
     import: VueImport,
     ignorees: VueIgnorees,
     confirmees: Vec<VueConfirmee>,
     avertissements: Vec<VueAvertissement>,
+    /// Absent sans avis de virement correspondant (réponse inchangée).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mouvements_provisoires: Vec<VueMouvementProvisoire>,
     nombre_alertes: usize,
 }
 
@@ -997,6 +1007,17 @@ pub(super) async fn inscrire(
     }
     base::inserer_lignes(tx, id, compte.id, &nouvelles_lignes).await?;
     base::avancer_compteur(tx, compte.id, rang).await?;
+    // Spec §9.3 : un avis de virement reçu avant ce relevé a laissé un mouvement provisoire au
+    // brouillard ; la ligne qui le décrit se pointe (après validation de ce brouillon) au lieu de
+    // recevoir une seconde écriture de trésorerie (L4, PR 12b-3). Un avertissement, jamais une action.
+    let fenetre = base::fenetre_mouvement_provisoire(tx).await?;
+    let provisoires = base::mouvements_provisoires_candidats(
+        tx,
+        &nouvelles_lignes.id,
+        fenetre,
+        base::PROVISOIRES_MAX,
+    )
+    .await?;
 
     // Avertissements, jamais des refus.
     let mut avertissements = Vec::new();
@@ -1008,6 +1029,14 @@ pub(super) async fn inscrire(
         });
     }
     avertissements.extend(rupture);
+    let lignes_provisoires: BTreeSet<Uuid> = provisoires.iter().map(|p| p.ligne).collect();
+    if !lignes_provisoires.is_empty() {
+        avertissements.push(VueAvertissement {
+            code: "mouvement_provisoire_candidat",
+            nombre: Some(lignes_provisoires.len()),
+            import: None,
+        });
+    }
     // Soldes lus dont le sens du fichier est indéterminable : non retenus, signalés (précision
     // du 2026-11-29 de l'ADR 0034).
     if soldes_ambigus {
@@ -1068,6 +1097,13 @@ pub(super) async fn inscrire(
         },
         confirmees: vues_confirmees,
         avertissements,
+        mouvements_provisoires: provisoires
+            .iter()
+            .map(|p| VueMouvementProvisoire {
+                ligne_releve: p.ligne.to_string(),
+                brouillon: p.brouillon.to_string(),
+            })
+            .collect(),
         nombre_alertes: releve.alertes().len(),
     };
     Ok(Resultat {
