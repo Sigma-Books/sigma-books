@@ -5200,6 +5200,101 @@ async fn le_seuil_du_dossier_fait_d_une_reference_courte_une_preuve() {
 }
 
 #[tokio::test]
+async fn une_ligne_d_un_import_issu_d_un_releve_pdf_est_proposee_comme_une_autre() {
+    // Un import d'origine PDF ou image (`0654`) n'a pas de dépôt : sa pièce est `extrait_piece_id`.
+    // Ses lignes ne doivent pas être ignorées (sinon un mouvement déjà importé serait doublé).
+    let b = passer_un_avis("SN", &avis_emis("50000", "2026-12-08")).await;
+    let (compte, _import_csv) = b.avec_banque().await;
+    let piece_pdf = commun::releves::doter_extrait(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        b.cabinet.dossier,
+        b.cabinet.administrateur,
+    )
+    .await;
+    let import = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO releve_import (cabinet_id, dossier_id, id, compte_tresorerie_id, \
+         extrait_piece_id, extrait_tentative, empreinte_fichier, rang, lignes_lues, \
+         lignes_importees, lignes_ignorees, lignes_confirmees, importe_par, importe_le) \
+         VALUES ($1, $2, $3, $4, $5, 1, sha256($3::text::bytea), 2, 1, 1, 0, 0, $6, now())",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(b.cabinet.dossier.uuid())
+    .bind(import)
+    .bind(compte)
+    .bind(piece_pdf)
+    .bind(b.cabinet.administrateur.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    b.ligne_de_releve(
+        compte,
+        import,
+        "2026-12-09",
+        "VIR SEPA FA 2026 0042 ALPHA",
+        "-50000",
+    )
+    .await;
+    assert_eq!(
+        etats_apres(&b).await.last().unwrap(),
+        &etat("proposee", None)
+    );
+    // Proposition vers la pièce du relevé PDF, aucun mouvement provisoire.
+    assert_eq!(
+        b.avis_inscrits().await,
+        vec![(
+            "emis".to_owned(),
+            "lien_propose".to_owned(),
+            Some("reference".to_owned()),
+            None
+        )]
+    );
+    assert_eq!(
+        b.propositions_couche_3().await,
+        vec![(
+            paire(b.piece, piece_pdf),
+            "avis_reference".to_owned(),
+            "lien".to_owned()
+        )]
+    );
+    assert_eq!(b.brouillons_ia().await, 0);
+    b.aucun_effet_comptable().await;
+}
+
+#[tokio::test]
+async fn deux_traitements_du_meme_avis_par_le_pipeline_ne_donnent_qu_une_proposition() {
+    let b = passer_un_avis("SN", &avis_emis("50000", "2026-12-08")).await;
+    let (compte, import) = b.avec_banque().await;
+    b.ligne_de_releve(compte, import, "2026-12-09", "VIR EMIS", "-50000")
+        .await;
+    assert_eq!(
+        etats_apres(&b).await.last().unwrap(),
+        &etat("proposee", None)
+    );
+    let appels = b.fictif.nombre_appels();
+    let avant = b.etats().await;
+    // Les trois étapes sont planifiées une seconde fois (incident de file) et reprises par le pipeline.
+    let mut tx = ouvrir_transaction(&b.env.application, b.contexte)
+        .await
+        .unwrap();
+    for nature in [
+        NatureEtape::Classification,
+        NatureEtape::Extraction,
+        NatureEtape::Proposition,
+    ] {
+        planifier_etape(&mut tx, nature, b.piece).await.unwrap();
+    }
+    tx.confirmer().await.unwrap();
+    b.tout_passer().await;
+    assert_eq!(b.etats().await, avant);
+    assert_eq!(b.fictif.nombre_appels(), appels);
+    assert_eq!(b.avis_inscrits().await.len(), 1);
+    assert_eq!(b.propositions_couche_3().await.len(), 1);
+    assert_eq!(b.brouillons_ia().await, 0);
+}
+
+#[tokio::test]
 async fn la_ligne_d_un_autre_dossier_du_meme_cabinet_ne_propose_rien() {
     // Même montant, même date, même libellé, même compte du plan : dans le dossier voisin du même
     // cabinet. Aucune comparaison entre dossiers : mouvement provisoire, aucune proposition.
@@ -5390,6 +5485,10 @@ async fn les_avis_sont_isoles_par_cabinet_et_en_ajout_seul_pour_l_ia() {
         "SELECT solde_fin FROM releve_import",
         "SELECT depose_par FROM depot_releve",
         "UPDATE releve_import SET rang = 1",
+        "INSERT INTO releve_import (cabinet_id) VALUES (gen_random_uuid())",
+        "DELETE FROM releve_import",
+        "SELECT extrait_tentative FROM releve_import",
+        "INSERT INTO depot_releve (cabinet_id) VALUES (gen_random_uuid())",
         "DELETE FROM depot_releve",
     ] {
         let mut tx = ouvrir_transaction(&pool, b.contexte).await.unwrap();

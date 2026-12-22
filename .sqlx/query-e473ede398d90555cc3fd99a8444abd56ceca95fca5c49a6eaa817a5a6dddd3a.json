@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT l.id, l.date, l.montant::text AS \"montant!\", l.libelle, l.reference, d.piece_id FROM ligne_releve l JOIN releve_import i ON i.cabinet_id = l.cabinet_id AND i.dossier_id = l.dossier_id AND i.id = l.import_id JOIN depot_releve d ON d.cabinet_id = i.cabinet_id AND d.dossier_id = i.dossier_id AND d.id = i.depot_id WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.compte_tresorerie_id = $3 AND l.montant = $4::text::numeric AND l.date BETWEEN $5 AND $6 ORDER BY l.date, l.id LIMIT $7",
+  "query": "SELECT l.id, l.date, l.montant::text AS \"montant!\", l.libelle, l.reference, COALESCE(d.piece_id, i.extrait_piece_id) AS \"piece_id!\" FROM ligne_releve l JOIN releve_import i ON i.cabinet_id = l.cabinet_id AND i.dossier_id = l.dossier_id AND i.id = l.import_id LEFT JOIN depot_releve d ON d.cabinet_id = i.cabinet_id AND d.dossier_id = i.dossier_id AND d.id = i.depot_id WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.compte_tresorerie_id = $3 AND l.montant = $4::text::numeric AND l.date BETWEEN $5 AND $6 ORDER BY l.date, l.id LIMIT $7",
   "describe": {
     "columns": [
       {
@@ -55,14 +55,9 @@
       },
       {
         "ordinal": 5,
-        "name": "piece_id",
+        "name": "piece_id!",
         "type_info": "Uuid",
-        "origin": {
-          "Table": {
-            "table": "depot_releve",
-            "name": "piece_id"
-          }
-        }
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -82,8 +77,8 @@
       null,
       false,
       true,
-      false
+      null
     ]
   },
-  "hash": "904c9610e9c4765dce96536ebf9bdbfe416d482bc5f88e3d37caaecf3de8dc86"
+  "hash": "e473ede398d90555cc3fd99a8444abd56ceca95fca5c49a6eaa817a5a6dddd3a"
 }

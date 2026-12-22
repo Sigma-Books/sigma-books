@@ -100,7 +100,7 @@ pub async fn compte_collectif_actif(
 }
 
 /// Lignes de relevé du compte de trésorerie, **au montant signé exact** et dans la fenêtre de dates,
-/// avec la **pièce** de leur relevé (`ligne_releve` → `releve_import` → `depot_releve`). Aucune
+/// avec la **pièce** de leur relevé : celle du dépôt lu par un profil (`releve_import` → `depot_releve`, CSV) ou, pour un import issu d'un relevé PDF ou image lu par l'IA (`0654`, sans dépôt), la pièce du relevé extrait (`extrait_piece_id`). Aucune
 /// n'est « réclamée » : rien n'est lié avant la décision humaine. Au plus [`LIGNES_MAX`] ; l'ordre est celui de la date
 /// puis de l'identifiant. La lecture ne dépend que du dossier du contexte (aucune comparaison entre
 /// dossiers).
@@ -117,12 +117,12 @@ pub async fn lignes_candidates(
     let (cabinet, dossier) = tenant(tx)?;
     sqlx::query!(
         "SELECT l.id, l.date, l.montant::text AS \"montant!\", l.libelle, l.reference, \
-                d.piece_id \
+                COALESCE(d.piece_id, i.extrait_piece_id) AS \"piece_id!\" \
          FROM ligne_releve l \
          JOIN releve_import i ON i.cabinet_id = l.cabinet_id AND i.dossier_id = l.dossier_id \
                              AND i.id = l.import_id \
-         JOIN depot_releve d ON d.cabinet_id = i.cabinet_id AND d.dossier_id = i.dossier_id \
-                            AND d.id = i.depot_id \
+         LEFT JOIN depot_releve d ON d.cabinet_id = i.cabinet_id AND d.dossier_id = i.dossier_id \
+                                 AND d.id = i.depot_id \
          WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.compte_tresorerie_id = $3 \
            AND l.montant = $4::text::numeric AND l.date BETWEEN $5 AND $6 \
          ORDER BY l.date, l.id LIMIT $7",
