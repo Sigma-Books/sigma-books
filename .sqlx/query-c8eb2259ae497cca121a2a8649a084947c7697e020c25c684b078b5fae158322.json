@@ -1,0 +1,115 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id, v.version, v.tiers_id, v.mot_cle, v.mode_mot_cle, v.compte_numero,\n                  v.journal_code, v.tva_comptes\n             FROM regle_imputation r\n             JOIN regle_imputation_version v\n               ON v.cabinet_id = r.cabinet_id AND v.dossier_id = r.dossier_id\n              AND v.regle_id = r.id\n              AND v.version = (SELECT max(w.version) FROM regle_imputation_version w\n                                WHERE w.cabinet_id = r.cabinet_id AND w.dossier_id = r.dossier_id\n                                  AND w.regle_id = r.id)\n            WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.etat = 'active'\n              AND (v.tiers_id IS NULL OR v.tiers_id = $3)\n            ORDER BY r.rang, r.id\n            LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "regle_imputation",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "regle_imputation_version",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "tiers_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "regle_imputation_version",
+            "name": "tiers_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "mot_cle",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "regle_imputation_version",
+            "name": "mot_cle"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "mode_mot_cle",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "regle_imputation_version",
+            "name": "mode_mot_cle"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "compte_numero",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "regle_imputation_version",
+            "name": "compte_numero"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "journal_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "regle_imputation_version",
+            "name": "journal_code"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "tva_comptes",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "regle_imputation_version",
+            "name": "tva_comptes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "c8eb2259ae497cca121a2a8649a084947c7697e020c25c684b078b5fae158322"
+}

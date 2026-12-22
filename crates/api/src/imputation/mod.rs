@@ -7,9 +7,9 @@
 //! appel au modèle, écriture du brouillon) est dans [`crate::extraction`] (étape `proposition`).
 //!
 //! # Cascade d'imputation (spec §8.5)
-//! 1. **règle validée** du dossier : couture ([`Etage::Regle`]) ; les tables de règles existent
-//!    depuis la PR 11a (`0640`), mais **leur application** est la PR 11b : l'orchestrateur passe
-//!    encore « aucune règle » ;
+//! 1. **règle validée** du dossier ([`Etage::Regle`], [`application`]) : la première règle
+//!    **active** qui correspond (rang, identifiant), effet revérifié contre le plan à chaque
+//!    application ; sans appel au modèle ;
 //! 2. **historique** du même tiers ([`historique`]) : la dernière écriture validée du tiers dans un
 //!    journal du même type, si elle n'impute qu'**un** compte de charge ou de produit ;
 //! 3. **modèle** : il choisit **parmi des candidats** ([`candidats`]) et ne crée rien.
@@ -27,6 +27,7 @@
 //! compte d'écart de change du dossier (rôle `ecart_change`) ; les taux de TVA du document. Aucun
 //! numéro de compte n'est écrit dans ce module (règle absolue 9).
 
+pub mod application;
 pub mod assemblage;
 pub mod candidats;
 pub mod historique;
@@ -79,6 +80,13 @@ pub struct Donnees {
     /// données (`corrections_avant_regle` de `parametres-ia.toml`, spec §8.8) ; surchargé par le
     /// dossier (`parametre_ia_dossier.corrections_avant_regle`).
     pub corrections_avant_regle: Option<u32>,
+    /// Part d'applications corrigées, en pourcent, au-delà de laquelle une règle est suspendue
+    /// (`seuil_suspension_regle`, spec §8.8) ; surchargée par le dossier.
+    pub seuil_suspension: Option<u32>,
+    /// Fenêtre de mesure de la suspension, en jours (`fenetre_suspension_regle`, spec §8.8).
+    pub fenetre_suspension: Option<u32>,
+    /// Applications minimales avant toute suspension (`echantillon_minimal_suspension`, plan C5).
+    pub echantillon_suspension: Option<u32>,
 }
 
 impl Donnees {
@@ -97,6 +105,15 @@ impl Donnees {
             corrections_avant_regle: referentiel
                 .parametres_ia()?
                 .valeur("corrections_avant_regle"),
+            seuil_suspension: referentiel
+                .parametres_ia()?
+                .valeur("seuil_suspension_regle"),
+            fenetre_suspension: referentiel
+                .parametres_ia()?
+                .valeur("fenetre_suspension_regle"),
+            echantillon_suspension: referentiel
+                .parametres_ia()?
+                .valeur("echantillon_minimal_suspension"),
         })
     }
 }

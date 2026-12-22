@@ -265,13 +265,23 @@ insert = true
 justification = """
 Paire de pièces proposée comme doublon (fusion ou lien) : donnée dérivée, ajout seul (SELECT pour la reprise, INSERT pour écrire). Aucun effet comptable : la décision (fusion, lien, distinct) est un acte humain, ligne d'une autre table. Migrations `0630` et `0631` (PR 10) ; ADR 0037 point 2 liste déjà cette table."""
 
-# `regle_imputation` et `correction` (PR 11a) : ABSENTES de cette liste, donc **sans aucun droit** pour
-# `sigma_ia`. Le plan (ADR 0037 point 2) faisait écrire à l'IA la règle `proposee` et les corrections ;
-# la PR 11a les fait écrire par l'acteur « système » de la surveillance du dossier (rôle applicatif,
-# ADR 0041 amendé le 2026-12-21) : une correction se déduit de l'écriture **validée** par un humain,
-# sans modèle, et le test de catalogue garantit que `sigma_ia` ne peut ni créer ni activer de règle
-# (règle absolue 6, en profondeur : en plus, un déclencheur n'admet une règle apprise que `proposee`).
-# La PR 11b ajoutera ici la lecture (`SELECT`) des règles actives, pour les appliquer.
+# `correction`, `observation_proposition`, `regle_imputation_correction`, `correction_ecartee` (PR 11a) :
+# ABSENTES de cette liste, donc **sans aucun droit** pour `sigma_ia`. Le plan (ADR 0037 point 2) faisait
+# écrire à l'IA la règle `proposee` et les corrections ; la PR 11a les fait écrire par l'acteur « système »
+# de la surveillance du dossier (rôle applicatif, ADR 0041 amendé le 2026-12-21) : une correction se
+# déduit de l'écriture **validée** par un humain, sans modèle (règle absolue 6).
+
+[[droit_ia]]
+nom = "regle_imputation"
+select = true
+justification = """
+Règles du dossier : l'imputation applique la première règle **active** qui correspond, sans appel au modèle (spec §8.5 étage 1, ADR 0041 point 1). SELECT seul : aucun droit d'écriture, donc l'IA ne crée, n'active ni ne suspend jamais une règle (règle absolue 6 ; déclencheurs de `0640`, `0642` et `0644`). La RLS ne peut pas se limiter à l'état `active` (aucune politique par rôle, ADR 0037 point 2) : la requête filtre `etat = 'active'` et le déclencheur `proposition_ia_regle_active` (`0694`) refuse une proposition qui citerait une règle non active. Migration `0694` (PR 11b) ; amende l'ADR 0037 point 2."""
+
+[[droit_ia]]
+nom = "regle_imputation_version"
+select = true
+justification = """
+Critère et effet (version courante) des règles du dossier, lus avec `regle_imputation` pour les appliquer. SELECT seul. Migration `0694` (PR 11b)."""
 
 [[droit_ia]]
 nom = "releve_extrait"

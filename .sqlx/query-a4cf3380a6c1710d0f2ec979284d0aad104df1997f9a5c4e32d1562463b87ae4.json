@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT regle_seuil_suspension, regle_fenetre_suspension, regle_echantillon_suspension FROM parametre_ia_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "regle_seuil_suspension",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "regle_seuil_suspension"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "regle_fenetre_suspension",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "regle_fenetre_suspension"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "regle_echantillon_suspension",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "regle_echantillon_suspension"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "a4cf3380a6c1710d0f2ec979284d0aad104df1997f9a5c4e32d1562463b87ae4"
+}

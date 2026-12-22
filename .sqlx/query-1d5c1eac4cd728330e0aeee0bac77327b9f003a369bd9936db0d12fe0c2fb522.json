@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(\n                  (SELECT array_agg(DISTINCT k.auteur ORDER BY k.auteur)\n                     FROM regle_imputation_correction l\n                     JOIN correction k ON k.cabinet_id = l.cabinet_id\n                      AND k.dossier_id = l.dossier_id AND k.id = l.correction_id\n                    WHERE l.cabinet_id = r.cabinet_id AND l.dossier_id = r.dossier_id\n                      AND l.regle_id = r.id),\n                  '{}') AS \"auteurs!: Vec<Uuid>\"\n             FROM regle_imputation r\n            WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.id = $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "auteurs!: Vec<Uuid>",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1d5c1eac4cd728330e0aeee0bac77327b9f003a369bd9936db0d12fe0c2fb522"
+}

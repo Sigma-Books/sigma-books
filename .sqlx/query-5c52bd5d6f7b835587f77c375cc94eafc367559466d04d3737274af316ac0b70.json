@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id,\n                  count(*) AS \"applications!\",\n                  count(*) FILTER (WHERE o.corrigee) AS \"corrigees!\"\n             FROM regle_imputation r\n             JOIN proposition_ia pi\n               ON pi.cabinet_id = r.cabinet_id AND pi.dossier_id = r.dossier_id\n              AND pi.regle_id = r.id\n             JOIN observation_proposition o\n               ON o.cabinet_id = pi.cabinet_id AND o.dossier_id = pi.dossier_id\n              AND o.piece_id = pi.piece_id AND o.tentative = pi.tentative\n            WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.etat = 'active'\n              AND o.abandon IS NULL AND o.observee_le >= $3 AND pi.cree_le >= r.modifie_le\n            GROUP BY r.id\n           HAVING count(*) >= $4\n              AND count(*) FILTER (WHERE o.corrigee) * 100 > $5 * count(*)\n            ORDER BY r.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "regle_imputation",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "applications!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "corrigees!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "5c52bd5d6f7b835587f77c375cc94eafc367559466d04d3737274af316ac0b70"
+}

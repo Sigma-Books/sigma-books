@@ -117,6 +117,11 @@ pub enum Portee {
     /// visibilité du dossier (`AccederDossier`), puis l'action décidée sur l'**écriture
     /// validée**, lue en base sous RLS. Écriture absente du dossier : 404.
     EcritureValidee,
+    /// Une règle d'imputation d'un dossier (`{cabinet}`, `{dossier}`, `{regle_imputation}` ; L4
+    /// PR 11b) : visibilité du dossier (`AccederDossier`), puis l'action décidée sur la **règle**,
+    /// avec les auteurs de ses corrections d'origine lus en base sous RLS (séparation des tâches de
+    /// l'activation, ADR 0041 point 3). Règle absente du dossier : 404.
+    RegleImputation,
     /// Ressources propres de l'utilisateur authentifié, hors de tout cabinet (ses sessions, ses
     /// cabinets) : transaction au contexte du seul utilisateur ; session complète exigée.
     Utilisateur,
@@ -149,6 +154,7 @@ impl Portee {
                 | Self::Dossier
                 | Self::Brouillon
                 | Self::EcritureValidee
+                | Self::RegleImputation
                 | Self::Portail
         )
     }
@@ -166,6 +172,7 @@ impl Portee {
             | Self::Dossier
             | Self::Brouillon
             | Self::EcritureValidee
+            | Self::RegleImputation
             | Self::Portail
             | Self::Utilisateur => {
                 matches!(nature, NatureSession::Complete)
@@ -552,6 +559,7 @@ mod tests {
                 Portee::Dossier,
                 Portee::Brouillon,
                 Portee::EcritureValidee,
+                Portee::RegleImputation,
                 Portee::Utilisateur,
                 Portee::Anonyme,
                 Portee::Portail,

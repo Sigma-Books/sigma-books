@@ -99,6 +99,10 @@ identifiant!(
     IdEcriture
 );
 identifiant!(
+    /// Identifiant d'une règle d'imputation (L4, ADR 0041).
+    IdRegle
+);
+identifiant!(
     /// Identifiant public d'une session (ADR 0012).
     IdSession
 );
@@ -229,6 +233,22 @@ pub struct EcritureValidee {
     pub dossier: IdDossier,
 }
 
+/// Une règle d'imputation du dossier (L4, ADR 0041 point 3).
+///
+/// Séparation des tâches (B'8, menaces IA6) : quand le paramètre du cabinet est actif, l'utilisateur
+/// qui active une règle apprise n'est l'auteur d'aucune des corrections qui l'ont fait naître.
+/// `auteurs` est la liste de ces auteurs, lue en base par l'appelant ; elle est vide pour une règle
+/// saisie, qui ne vient d'aucune correction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegleImputation {
+    /// Identifiant.
+    pub id: IdRegle,
+    /// Son dossier.
+    pub dossier: IdDossier,
+    /// Auteurs des corrections d'origine (valideurs des écritures corrigées).
+    pub auteurs: Vec<IdUtilisateur>,
+}
+
 /// Une entité fournie à la décision, en plus du principal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entite {
@@ -245,6 +265,8 @@ pub enum Entite {
     EcritureBrouillon(EcritureBrouillon),
     /// Une écriture validée.
     EcritureValidee(EcritureValidee),
+    /// Une règle d'imputation.
+    RegleImputation(RegleImputation),
 }
 
 macro_rules! vers_entite {
@@ -262,7 +284,8 @@ vers_entite!(
     Dossier,
     AccesDossier,
     EcritureBrouillon,
-    EcritureValidee
+    EcritureValidee,
+    RegleImputation
 );
 
 /// Les entités utiles à une décision, hors principal : le cabinet, la
@@ -309,6 +332,8 @@ pub enum Ressource {
     EcritureBrouillon(IdEcriture),
     /// Une écriture validée.
     EcritureValidee(IdEcriture),
+    /// Une règle d'imputation.
+    RegleImputation(IdRegle),
 }
 
 /// La ressource d'une action de l'utilisateur sur lui-même, telle que l'API

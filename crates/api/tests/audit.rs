@@ -1285,6 +1285,19 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 None,
             )
             .await
+        } else if route.cas_usage
+            == CasUsage::ReglesImputation(api::serveur::routes::regles_imputation::Cas::Activer)
+        {
+            // Activation (PR 11b) : la règle saisie par la route précédente est active ; le système
+            // la suspend (acteur sans identité), puis un administrateur la réactive.
+            sqlx::query(
+                "UPDATE regle_imputation SET etat = 'suspendue', modifie_par = NULL WHERE id = $1",
+            )
+            .bind(regle_imputation)
+            .execute(&env.admin)
+            .await
+            .unwrap();
+            appeler_route(&routeur, route, &chemin, Some(c.administrateur)).await
         } else if route.cas_usage == CasUsage::Pieces(api::serveur::routes::pieces::Cas::Liberer) {
             // Libération (PR 4c) : la pièce doit être en quarantaine (reçue puis mise en
             // quarantaine par le superviseur, ici en ajout direct sous le rôle d'administration).

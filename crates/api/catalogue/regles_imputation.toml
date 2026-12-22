@@ -8,7 +8,8 @@
 #
 # `regle_imputation` n'est PAS en ajout seul : le rôle applicatif y a l'UPDATE des seules colonnes
 # `etat`, `modifie_par`, `modifie_le` (jamais DELETE), et les déclencheurs `regle_imputation_naissance`,
-# `regle_imputation_transition` et `regle_imputation_origine_requise` (fonctions ordinaires, sans
+# `regle_imputation_transition`, `regle_imputation_origine_requise` et `regle_imputation_activation_humaine`
+# (`0644` : activation par un acteur humain, séparation des tâches ; fonctions ordinaires, sans
 # SECURITY DEFINER, EXECUTE retiré à PUBLIC) imposent, quel que soit le rôle : une règle saisie naît
 # `active`, une règle apprise naît `proposee` et ne devient `active` que si elle porte ses corrections
 # d'origine, les transitions admises, l'immuabilité de l'identité et de l'origine. `sigma_ia` n'a aucun

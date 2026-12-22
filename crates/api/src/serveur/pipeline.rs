@@ -275,6 +275,8 @@ enum RessourceChemin {
     Brouillon(IdDossier, Uuid),
     /// Une écriture validée du dossier (PR 13c) : décidée sur l'écriture, non sur le dossier.
     EcritureValidee(IdDossier, Uuid),
+    /// Une règle d'imputation du dossier (PR 11b) : décidée sur la règle, non sur le dossier.
+    RegleImputation(IdDossier, Uuid),
 }
 
 /// Ressource du chemin selon la portée de la route. Une incohérence (portée de dossier sans
@@ -288,11 +290,22 @@ fn ressource_chemin(
         (Portee::DossiersDuCabinet, None) => Ok(RessourceChemin::DossiersDuCabinet),
         // Le brouillon du chemin est lu ensuite (étape 3) : il complète la ressource.
         (
-            Portee::Dossier | Portee::Brouillon | Portee::EcritureValidee | Portee::Portail,
+            Portee::Dossier
+            | Portee::Brouillon
+            | Portee::EcritureValidee
+            | Portee::RegleImputation
+            | Portee::Portail,
             Some(dossier),
         ) => Ok(RessourceChemin::Dossier(dossier)),
         (Portee::Cabinet | Portee::DossiersDuCabinet, Some(_))
-        | (Portee::Dossier | Portee::Brouillon | Portee::EcritureValidee | Portee::Portail, None)
+        | (
+            Portee::Dossier
+            | Portee::Brouillon
+            | Portee::EcritureValidee
+            | Portee::RegleImputation
+            | Portee::Portail,
+            None,
+        )
         | (Portee::Utilisateur | Portee::Session | Portee::Facteurs | Portee::Anonyme, _) => {
             Err(ErreurApi::Interne(CategorieErreur::Donnee))
         }
@@ -339,7 +352,8 @@ impl Garde {
             Some(
                 RessourceChemin::Dossier(id)
                 | RessourceChemin::Brouillon(id, _)
-                | RessourceChemin::EcritureValidee(id, _),
+                | RessourceChemin::EcritureValidee(id, _)
+                | RessourceChemin::RegleImputation(id, _),
             ) if id == dossier.id => Ok(DossierAutorise {
                 id,
                 nom: dossier.nom,
@@ -388,7 +402,8 @@ impl Garde {
             Some(
                 RessourceChemin::Dossier(dossier)
                 | RessourceChemin::Brouillon(dossier, _)
-                | RessourceChemin::EcritureValidee(dossier, _),
+                | RessourceChemin::EcritureValidee(dossier, _)
+                | RessourceChemin::RegleImputation(dossier, _),
             ) => Ok(PorteeAudit::Dossier(dossier)),
             Some(RessourceChemin::DossiersDuCabinet) | None => Err(ErreurApi::Introuvable),
         }
@@ -400,6 +415,16 @@ impl Garde {
     pub fn brouillon_du_chemin(&self) -> Option<Uuid> {
         match self.decidee {
             Some(RessourceChemin::Brouillon(_, id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// La règle d'imputation du chemin, sur laquelle l'action de la route a été autorisée (portée
+    /// [`Portee::RegleImputation`]) ; `None` sinon.
+    #[must_use]
+    pub fn regle_imputation_du_chemin(&self) -> Option<Uuid> {
+        match self.decidee {
+            Some(RessourceChemin::RegleImputation(_, id)) => Some(id),
             _ => None,
         }
     }
@@ -655,9 +680,11 @@ async fn traiter_requete(
         | Portee::Session
         | Portee::Facteurs
         | Portee::Anonyme => None,
-        Portee::Dossier | Portee::Brouillon | Portee::EcritureValidee | Portee::Portail => {
-            Some(IdDossier::depuis_uuid(id_chemin(&parametres, "dossier")?))
-        }
+        Portee::Dossier
+        | Portee::Brouillon
+        | Portee::EcritureValidee
+        | Portee::RegleImputation
+        | Portee::Portail => Some(IdDossier::depuis_uuid(id_chemin(&parametres, "dossier")?)),
     };
     let ressource_chemin = ressource_chemin(route.portee, dossier)?;
     let ActionRoute::Cabinet(action) = route.action else {
@@ -706,7 +733,9 @@ async fn traiter_requete(
         // Liste : chaque élément est décidé par [`Garde::filtrer`], seule voie vers une vue.
         RessourceChemin::DossiersDuCabinet => {}
         // Le brouillon ou l'écriture validée n'est lu qu'à l'étape 3, sous la ressource « dossier ».
-        RessourceChemin::Brouillon(..) | RessourceChemin::EcritureValidee(..) => {
+        RessourceChemin::Brouillon(..)
+        | RessourceChemin::EcritureValidee(..)
+        | RessourceChemin::RegleImputation(..) => {
             return Err(ErreurApi::Interne(CategorieErreur::Donnee));
         }
     }
@@ -809,6 +838,29 @@ async fn decider_dossier(
         let ressource = Ressource::EcritureValidee(id_ecriture);
         return if garde.decider_route(ressource, &entites, &contexte) {
             Ok(Some(RessourceChemin::EcritureValidee(dossier, id)))
+        } else {
+            Err(ErreurApi::Interdit)
+        };
+    }
+    if route.portee == Portee::RegleImputation {
+        // Règle du chemin, lue sous RLS : absente si elle est d'un autre dossier (404). Les auteurs
+        // de ses corrections d'origine fondent la séparation des tâches (ADR 0041 point 3).
+        let id = id_chemin(parametres, "regle_imputation")?;
+        let Some(auteurs) = crate::base::regles::auteurs_des_corrections(tx, id).await? else {
+            return Err(ErreurApi::Introuvable);
+        };
+        let id_regle = id_authz(id, authz::IdRegle::new)?;
+        entites.ajouter(authz::RegleImputation {
+            id: id_regle,
+            dossier: id_authz(dossier.uuid(), authz::IdDossier::new)?,
+            auteurs: auteurs
+                .into_iter()
+                .map(|u| id_authz(u, authz::IdUtilisateur::new))
+                .collect::<Result<Vec<_>, _>>()?,
+        });
+        let ressource = Ressource::RegleImputation(id_regle);
+        return if garde.decider_route(ressource, &entites, &contexte) {
+            Ok(Some(RessourceChemin::RegleImputation(dossier, id)))
         } else {
             Err(ErreurApi::Interdit)
         };
@@ -1070,8 +1122,8 @@ mod tests {
         // retraitement d'une pièce), et celles du portail (L4 PR 13a : invitation d'un client,
         // affectation d'un client, dépôt du client), et la revue et l'import d'un relevé PDF ou
         // image (L4 PR 12a-2 : correction, import), et les règles d'imputation (L4 PR 11a :
-        // création, désactivation).
-        assert_eq!(mutations.len(), 78);
+        // création, désactivation ; PR 11b : activation).
+        assert_eq!(mutations.len(), 79);
         for route in mutations {
             assert_eq!(
                 exiger_traces(route, &[]),

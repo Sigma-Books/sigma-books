@@ -1,6 +1,6 @@
-//! Règles d'imputation du dossier : lecture, saisie, désactivation (L4, PR 11a ; ADR 0041 ; spec §8.5
-//! et §20). L'**activation** d'une règle apprise, son application à l'imputation et sa suspension
-//! sont la PR 11b.
+//! Règles d'imputation du dossier : lecture, saisie, désactivation, activation (L4, PR 11a et 11b ;
+//! ADR 0041 ; spec §8.5, §8.8 et §20). L'application à l'imputation et la suspension sont la
+//! suite de la PR 11b.
 //!
 //! # Règles saisies (administrateur, valideur)
 //! Une règle est une **donnée** : un critère (un tiers du dossier, ou un mot-clé du libellé), un
@@ -25,8 +25,20 @@
 //! sont ceux du dossier. Le mot-clé « expression » passe par `formats::motif` (temps linéaire, programme
 //! borné, F11.4), mêmes bornes d'instance que les règles de relevé.
 //!
+//! # Activation (`ActiverRegleApprise`, administrateur et valideur)
+//! Une règle **apprise** naît `proposee` et n'a aucun effet : l'activation est l'acte humain qui la
+//! rend applicable (règle absolue 6 ; spec §8.8 « active uniquement après validation par un
+//! comptable »). Elle vaut aussi pour la **réactivation** d'une règle suspendue (humaine seulement,
+//! ADR 0041 point 4). Trois niveaux : Cedar décide sur la **règle** avec les auteurs de ses
+//! corrections d'origine (séparation des tâches du cabinet, `invariants.cedar`) ; l'API **relit** ces
+//! auteurs et le paramètre du cabinet sous le verrou de la règle ; un déclencheur (`0644`) les relit
+//! une dernière fois. Le compte cible, le journal et les comptes de TVA sont **revérifiés** contre
+//! le plan du dossier à l'activation : un compte archivé depuis la proposition (ou devenu
+//! collectif) refuse l'activation (422, mêmes codes qu'à la saisie). Pas de ré-authentification :
+//! ni la spec §21 ni l'ADR 0012 ne la prévoient pour cette action (ADR 0041 point 3, à confirmer).
+//!
 //! # Audit
-//! Création et désactivation sont inscrites à l'audit chaîné du dossier (identifiant, origine, rang,
+//! Création, désactivation et activation sont inscrites à l'audit chaîné du dossier (identifiant, origine, rang,
 //! état, compte ; **jamais le mot-clé**, qui peut contenir un nom de tiers).
 
 use std::sync::OnceLock;
@@ -47,7 +59,7 @@ use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, R
 use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
 use crate::base::brouillard::RefusSaisie;
-use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
+use crate::base::organisation::{lire_appartenance, lire_cabinet, lire_dossier_visible};
 use crate::base::referentiel::{ReferentielDossier, charger};
 use crate::base::regles::{self as base, NouvelleRegleSaisie, RegleLue};
 use crate::pieces::interne;
@@ -73,6 +85,8 @@ pub enum Cas {
     Creer,
     /// Désactivation d'une règle active ou suspendue (administrateur, valideur).
     Desactiver,
+    /// Activation (ou réactivation) d'une règle proposée ou suspendue : `ActiverRegleApprise`.
+    Activer,
 }
 
 /// Tranche du module.
@@ -93,8 +107,8 @@ const fn route(methode: Methode, chemin: &'static str, action: Action, cas: Cas)
 }
 
 /// Routes du module : lecture `ConsulterReglesImputation` (administrateur, valideur,
-/// collaborateur) ; saisie `CreerRegleImputation` et désactivation `DesactiverRegleImputation`
-/// (administrateur, valideur).
+/// collaborateur) ; saisie `CreerRegleImputation`, désactivation `DesactiverRegleImputation` et
+/// activation `ActiverRegleApprise` (administrateur, valideur).
 pub const ROUTES: &[Route] = &[
     route(
         Methode::Get,
@@ -114,6 +128,13 @@ pub const ROUTES: &[Route] = &[
         Action::ConsulterReglesImputation,
         Cas::Lire,
     ),
+    Route {
+        methode: Methode::Post,
+        chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/regles-imputation/{regle_imputation}/activation",
+        action: ActionRoute::Cabinet(Action::ActiverRegleApprise),
+        portee: Portee::RegleImputation,
+        cas_usage: CasUsage::ReglesImputation(Cas::Activer),
+    },
     route(
         Methode::Post,
         "/api/cabinets/{cabinet}/dossiers/{dossier}/regles-imputation/{regle_imputation}/desactivation",
@@ -279,6 +300,13 @@ pub(crate) async fn executer(
             exiger_role(tx, &[Role::Administrateur, Role::Valideur]).await?;
             desactiver(tx, &dossier, requete).await
         }
+        Cas::Activer => {
+            exiger_role(tx, &[Role::Administrateur, Role::Valideur]).await?;
+            let id = garde
+                .regle_imputation_du_chemin()
+                .ok_or(ErreurApi::Introuvable)?;
+            activer(tx, &dossier, id, requete).await
+        }
     }
 }
 
@@ -376,7 +404,18 @@ fn valider_effet(
     r: &ReferentielDossier,
     effet: &CorpsEffet,
 ) -> Result<(NumeroCompte, Option<CodeJournal>, Vec<String>), ErreurApi> {
-    let (_, compte) = compte_du_plan(r, numero_valide(&effet.compte)?)?;
+    revalider_effet(r, &effet.compte, effet.journal.as_deref(), &effet.tva)
+}
+
+/// Contrôle de l'effet d'une règle contre le plan du dossier, à la saisie **et** à l'activation (un
+/// compte peut avoir été archivé depuis : ADR 0041, « Pour la PR 11b »).
+fn revalider_effet(
+    r: &ReferentielDossier,
+    compte: &str,
+    journal: Option<&str>,
+    tva_comptes: &[String],
+) -> Result<(NumeroCompte, Option<CodeJournal>, Vec<String>), ErreurApi> {
+    let (_, compte) = compte_du_plan(r, numero_valide(compte)?)?;
     let tva_paquet = comptes_tva()?;
     // Le compte d'imputation n'est ni un compte de TVA ni un compte collectif de tiers.
     if tva_paquet.role(&compte).is_some()
@@ -387,9 +426,7 @@ fn valider_effet(
     {
         return Err(invalide());
     }
-    let journal = effet
-        .journal
-        .as_deref()
+    let journal = journal
         .map(|code| {
             let code = CodeJournal::parse(code).map_err(|_| invalide())?;
             r.etat().journaux.journal(&code).ok_or(ErreurApi::Saisie {
@@ -400,7 +437,7 @@ fn valider_effet(
         })
         .transpose()?;
     let mut tva: Vec<NumeroCompte> = Vec::new();
-    for numero in &effet.tva {
+    for numero in tva_comptes {
         let (_, n) = compte_du_plan(r, numero_valide(numero)?)?;
         if tva_paquet.role(&n).is_none() {
             return Err(invalide());
@@ -519,6 +556,66 @@ async fn desactiver(
     trace
         .champs
         .push(("etat", Some(etat), Some("archivee".to_owned())));
+    Ok(Resultat {
+        reponse: (StatusCode::OK, Json(vue(&lue))).into_response(),
+        traces: vec![trace],
+    })
+}
+
+/// Active (ou réactive) la règle `id`, décidée par Cedar avec les auteurs de ses corrections.
+async fn activer(
+    tx: &mut TransactionTenant,
+    dossier: &crate::serveur::pipeline::DossierAutorise,
+    id: Uuid,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    parametres(requete.parametres, &[])?;
+    // Verrou de la règle : l'état, les auteurs et le paramètre du cabinet relus sous le verrou ne
+    // changent pas pendant la transition.
+    let avant = base::verrouiller_regle(tx, id)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    if !matches!(avant.as_str(), "proposee" | "suspendue") {
+        return Err(ErreurApi::Conflit {
+            motif: MotifConflit::RegleImputationEtat,
+            nombre: None,
+        });
+    }
+    let par = tx.contexte().id_utilisateur().uuid();
+    // Séparation des tâches relue en base (Cedar l'a déjà décidée avant le verrou).
+    let cabinet = lire_cabinet(tx).await?.ok_or(ErreurApi::Introuvable)?;
+    let auteurs = base::auteurs_des_corrections(tx, id)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    if cabinet.separation_taches && auteurs.contains(&par) {
+        return Err(ErreurApi::Interdit);
+    }
+    // Effet revérifié contre le plan du dossier : compte actif, de mouvement, ni collectif ni de TVA.
+    let regle = base::lire_regle(tx, id)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    let r = charger(tx).await?.ok_or(ErreurApi::Introuvable)?;
+    revalider_effet(
+        &r,
+        &regle.compte,
+        regle.journal.as_deref(),
+        regle.tva.as_deref().unwrap_or_default(),
+    )?;
+    if !base::activer_regle(tx, id, par, instant(requete)).await? {
+        return Err(ErreurApi::Conflit {
+            motif: MotifConflit::RegleImputationEtat,
+            nombre: None,
+        });
+    }
+    let lue = base::lire_regle(tx, id).await?.ok_or_else(donnee)?;
+    let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "regle_imputation", id);
+    trace.donnees.push(("origine", lue.origine.clone()));
+    trace
+        .donnees
+        .push(("corrections", lue.corrections.to_string()));
+    trace
+        .champs
+        .push(("etat", Some(avant), Some("active".to_owned())));
     Ok(Resultat {
         reponse: (StatusCode::OK, Json(vue(&lue))).into_response(),
         traces: vec![trace],

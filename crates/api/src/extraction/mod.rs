@@ -53,6 +53,7 @@ use authz::{ActionIa, Autorisation, Decision, IdAgentIa, Verdict};
 use compta_core::controles_piece::Tolerance;
 use compta_core::{Devise, DeviseTenue};
 use fiscal::Registre;
+use formats::motif::BornesMotif;
 use ia::schema::{Etape, Extraction, TypeDocument, VERSION_SCHEMA};
 use ia::{
     ContexteSortie, Delimiteur, DeviseConnue, FournisseurModele, Frontiere, ImagePng,
@@ -233,6 +234,7 @@ struct Interne<F> {
     limites: LimitesSortie,
     horloge: Arc<dyn Horloge>,
     reglages: Reglages,
+    bornes_motif: BornesMotif,
 }
 
 /// Pipeline d'extraction : prend les tâches d'étape et les traite.
@@ -280,6 +282,9 @@ pub struct Composants<F> {
     pub horloge: Arc<dyn Horloge>,
     /// Réglages de la boucle.
     pub reglages: Reglages,
+    /// Bornes d'une expression de règle d'imputation (celles des règles de relevé, ADR 0034
+    /// point 8 : temps linéaire, programme borné).
+    pub bornes_motif: BornesMotif,
 }
 
 fn refus_cedar() -> ErreurBase {
@@ -334,6 +339,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             limites: c.limites,
             horloge: c.horloge,
             reglages: c.reglages,
+            bornes_motif: c.bornes_motif,
         }))
     }
 

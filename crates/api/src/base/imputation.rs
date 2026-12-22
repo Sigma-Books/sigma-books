@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use super::brouillard::{LigneStockee, inserer_lignes};
 use super::{ErreurBase, IdCabinet, IdDossier, TransactionTenant};
+use crate::imputation::application::{MotCle, RegleActive};
 use crate::imputation::regles::ImputationObservee;
 
 fn tenant(tx: &TransactionTenant) -> Result<(IdCabinet, IdDossier), ErreurBase> {
@@ -341,6 +342,11 @@ pub struct NouvelleProposition {
     pub alertes: Vec<String>,
     /// Étage de l'imputation : `regle`, `historique` ou `modele`.
     pub origine_imputation: &'static str,
+    /// Règle appliquée (identifiant, version) si, et seulement si, l'étage est `regle`.
+    pub regle: Option<(Uuid, i32)>,
+    /// Règle qui correspondait sans pouvoir s'appliquer : identifiant et motif stable
+    /// ([`crate::imputation::application::MotifEcarte::code`]).
+    pub regle_ecartee: Option<(Uuid, &'static str)>,
     /// Code de l'écriture type appliquée.
     pub ecriture_type: String,
     /// Imputation proposée, en codes et numéros de comptes (instantané de `0641`, base de la
@@ -449,9 +455,10 @@ pub async fn inserer_proposition(
                                      tiers_id, niveau, raisons, alertes, origine_imputation, \
                                      ecriture_type, fournisseur, modele, prompt_nom, \
                                      prompt_version, cree_le, facture_origine_piece_id, \
-                                     journal_code, comptes_imputation, comptes_tva) \
+                                     journal_code, comptes_imputation, comptes_tva, regle_id, \
+                                     regle_version, regle_ecartee_id, regle_ecartee_motif) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-                 $18, $19, $20)",
+                 $18, $19, $20, $21, $22, $23, $24)",
         cabinet.uuid(),
         dossier.uuid(),
         p.piece,
@@ -472,6 +479,10 @@ pub async fn inserer_proposition(
         p.imputation.journal,
         &p.imputation.comptes,
         &p.imputation.tva,
+        p.regle.map(|(id, _)| id),
+        p.regle.map(|(_, v)| v),
+        p.regle_ecartee.map(|(id, _)| id),
+        p.regle_ecartee.map(|(_, m)| m),
     )
     .execute(tx.connexion())
     .await?;
@@ -518,4 +529,60 @@ pub async fn factures_du_tiers(
     .fetch_all(tx.connexion())
     .await?;
     Ok(lignes.into_iter().map(|l| (l.piece_id, l.numero)).collect())
+}
+
+/// Règles **actives** du dossier qui visent `tiers` (ou aucun tiers : mot-clé seul), version courante,
+/// dans l'ordre d'application `(rang, identifiant)` ; au plus [`crate::base::regles::REGLES_MAX`].
+/// Lecture sous `sigma_ia` : seules les règles à l'état `active` sont lues, jamais une règle
+/// proposée, suspendue ou archivée (règle absolue 6 ; un déclencheur de `0694` refuse en plus une
+/// proposition qui citerait une règle non active).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, valeur illisible, ou erreur de PostgreSQL.
+pub async fn regles_actives(
+    tx: &mut TransactionTenant,
+    tiers: Uuid,
+) -> Result<Vec<RegleActive>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let lignes = sqlx::query!(
+        r#"SELECT r.id, v.version, v.tiers_id, v.mot_cle, v.mode_mot_cle, v.compte_numero,
+                  v.journal_code, v.tva_comptes
+             FROM regle_imputation r
+             JOIN regle_imputation_version v
+               ON v.cabinet_id = r.cabinet_id AND v.dossier_id = r.dossier_id
+              AND v.regle_id = r.id
+              AND v.version = (SELECT max(w.version) FROM regle_imputation_version w
+                                WHERE w.cabinet_id = r.cabinet_id AND w.dossier_id = r.dossier_id
+                                  AND w.regle_id = r.id)
+            WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.etat = 'active'
+              AND (v.tiers_id IS NULL OR v.tiers_id = $3)
+            ORDER BY r.rang, r.id
+            LIMIT $4"#,
+        cabinet.uuid(),
+        dossier.uuid(),
+        tiers,
+        super::regles::REGLES_MAX,
+    )
+    .fetch_all(tx.connexion())
+    .await?;
+    lignes
+        .into_iter()
+        .map(|l| {
+            let mot_cle = match (l.mot_cle, l.mode_mot_cle.as_deref()) {
+                (None, None) => None,
+                (Some(v), Some("contient")) => Some(MotCle::Contient(v)),
+                (Some(v), Some("expression")) => Some(MotCle::Expression(v)),
+                _ => return Err(ErreurBase::Donnee("mot-clé de règle illisible")),
+            };
+            Ok(RegleActive {
+                id: l.id,
+                version: l.version,
+                tiers: l.tiers_id,
+                mot_cle,
+                compte: l.compte_numero,
+                journal: l.journal_code,
+                tva: l.tva_comptes.unwrap_or_default(),
+            })
+        })
+        .collect()
 }

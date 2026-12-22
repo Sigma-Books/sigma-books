@@ -32,6 +32,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::audit::{PorteeAudit, inscrire};
+use super::taches::{SujetNotification, alerter};
 use super::{ErreurBase, IdCabinet, IdDossier, TransactionTenant};
 use crate::imputation::Donnees;
 use crate::imputation::regles::{
@@ -329,6 +330,67 @@ pub async fn archiver_regle(
     .await?
     .rows_affected()
         == 1)
+}
+
+/// Active une règle **proposée ou suspendue** (acte humain : `par` est l'utilisateur qui active ;
+/// L4 PR 11b, ADR 0041 point 3) ; rend faux si elle n'est pas dans un de ces états. Les
+/// déclencheurs de `0640` et `0644` refusent toute activation sans acteur humain, ou faite par
+/// l'auteur d'une correction d'origine quand la séparation des tâches est active.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL (dont `23514` d'un déclencheur).
+pub async fn activer_regle(
+    tx: &mut TransactionTenant,
+    id: Uuid,
+    par: Uuid,
+    instant: OffsetDateTime,
+) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query!(
+        "UPDATE regle_imputation SET etat = 'active', modifie_par = $4, modifie_le = $5 \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3 \
+           AND etat IN ('proposee', 'suspendue')",
+        cabinet.uuid(),
+        dossier.uuid(),
+        id,
+        par,
+        instant,
+    )
+    .execute(tx.connexion())
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Auteurs (valideurs des écritures corrigées) des corrections d'origine d'une règle, triés et sans
+/// doublon ; vide pour une règle saisie. `None` si la règle n'existe pas dans le dossier. Sert à la
+/// séparation des tâches de l'activation (Cedar, puis relu sous le verrou de la règle).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn auteurs_des_corrections(
+    tx: &mut TransactionTenant,
+    id: Uuid,
+) -> Result<Option<Vec<Uuid>>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let ligne = sqlx::query!(
+        r#"SELECT COALESCE(
+                  (SELECT array_agg(DISTINCT k.auteur ORDER BY k.auteur)
+                     FROM regle_imputation_correction l
+                     JOIN correction k ON k.cabinet_id = l.cabinet_id
+                      AND k.dossier_id = l.dossier_id AND k.id = l.correction_id
+                    WHERE l.cabinet_id = r.cabinet_id AND l.dossier_id = r.dossier_id
+                      AND l.regle_id = r.id),
+                  '{}') AS "auteurs!: Vec<Uuid>"
+             FROM regle_imputation r
+            WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.id = $3"#,
+        cabinet.uuid(),
+        dossier.uuid(),
+        id,
+    )
+    .fetch_optional(tx.connexion())
+    .await?;
+    Ok(ligne.map(|l| l.auteurs))
 }
 
 // --- Observation des corrections --------------------------------------------------------------
@@ -645,6 +707,8 @@ pub struct BilanObservation {
     pub regles_proposees: usize,
     /// Propositions abandonnées pour une donnée invalide (notées, auditées, non réessayées).
     pub abandonnees: usize,
+    /// Règles actives suspendues (taux de correction au-delà du seuil).
+    pub regles_suspendues: usize,
 }
 
 /// Nombre maximal de règles (tous états) d'un dossier : choix Sigma, borne la lecture des règles
@@ -891,7 +955,156 @@ pub async fn observer(
     }
 
     bilan.regles_proposees = proposer_les_regles(tx, bornes, instant, &mut bilan).await?;
+    bilan.regles_suspendues = suspendre_les_regles(tx, instant).await?;
     Ok(bilan)
+}
+
+/// Paramètres de la suspension : seuil en pourcent, fenêtre en jours, échantillon minimal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParametresSuspension {
+    seuil: u32,
+    fenetre: u32,
+    echantillon: u32,
+}
+
+/// Paramètres du dossier, sinon défauts du paquet (`parametres-ia.toml`) ; **aucune valeur en dur**.
+/// Une valeur absente des deux est une erreur de configuration, propagée.
+async fn parametres_suspension(
+    tx: &mut TransactionTenant,
+) -> Result<ParametresSuspension, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let l = sqlx::query!(
+        "SELECT regle_seuil_suspension, regle_fenetre_suspension, regle_echantillon_suspension \
+         FROM parametre_ia_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
+        cabinet.uuid(),
+        dossier.uuid(),
+    )
+    .fetch_optional(tx.connexion())
+    .await?;
+    let d = donnees()?;
+    let choisir = |dossier: Option<i32>, paquet: Option<u32>, nom: &'static str| match dossier {
+        Some(n) => u32::try_from(n).map_err(|_| ErreurBase::Donnee(nom)),
+        None => paquet.ok_or(ErreurBase::Donnee(nom)),
+    };
+    Ok(ParametresSuspension {
+        seuil: choisir(
+            l.as_ref().and_then(|l| l.regle_seuil_suspension),
+            d.seuil_suspension,
+            "seuil de suspension absent du paquet",
+        )?,
+        fenetre: choisir(
+            l.as_ref().and_then(|l| l.regle_fenetre_suspension),
+            d.fenetre_suspension,
+            "fenêtre de suspension absente du paquet",
+        )?,
+        echantillon: choisir(
+            l.as_ref().and_then(|l| l.regle_echantillon_suspension),
+            d.echantillon_suspension,
+            "échantillon de suspension absent du paquet",
+        )?,
+    })
+}
+
+/// **Suspend** les règles actives corrigées dans plus de `seuil` % de leurs applications sur la
+/// fenêtre (spec §8.8), si elles ont au moins `echantillon` applications observées (plan C5 : une
+/// correction sur une application ne fait pas 100 %). Acteur « système » : `modifie_par` reste NULL, donc
+/// la règle ne revient que par une réactivation humaine (`0644`).
+///
+/// Applications d'une règle = propositions qui la citent (`proposition_ia.regle_id`) **et dont
+/// l'observation est connue** (brouillon validé, `observation_proposition`, abandons exclus) ; fenêtre
+/// = date de l'observation. Seules comptent celles faites **depuis la dernière activation** de la règle
+/// (`modifie_le`) : après une réactivation humaine, les anciennes corrections ne la suspendent pas
+/// aussitôt (choix Sigma). Rien de tout ceci n'est absorbé : une erreur de base est propagée.
+///
+/// Les propositions citent **toutes** la règle active au moment de leur écriture (déclencheur `0694`).
+async fn suspendre_les_regles(
+    tx: &mut TransactionTenant,
+    instant: OffsetDateTime,
+) -> Result<usize, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let p = parametres_suspension(tx).await?;
+    let depuis = instant - time::Duration::days(i64::from(p.fenetre));
+    let a_suspendre = sqlx::query!(
+        r#"SELECT r.id,
+                  count(*) AS "applications!",
+                  count(*) FILTER (WHERE o.corrigee) AS "corrigees!"
+             FROM regle_imputation r
+             JOIN proposition_ia pi
+               ON pi.cabinet_id = r.cabinet_id AND pi.dossier_id = r.dossier_id
+              AND pi.regle_id = r.id
+             JOIN observation_proposition o
+               ON o.cabinet_id = pi.cabinet_id AND o.dossier_id = pi.dossier_id
+              AND o.piece_id = pi.piece_id AND o.tentative = pi.tentative
+            WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.etat = 'active'
+              AND o.abandon IS NULL AND o.observee_le >= $3 AND pi.cree_le >= r.modifie_le
+            GROUP BY r.id
+           HAVING count(*) >= $4
+              AND count(*) FILTER (WHERE o.corrigee) * 100 > $5 * count(*)
+            ORDER BY r.id"#,
+        cabinet.uuid(),
+        dossier.uuid(),
+        depuis,
+        i64::from(p.echantillon),
+        i64::from(p.seuil),
+    )
+    .fetch_all(tx.connexion())
+    .await?;
+    let mut suspendues = 0;
+    for r in &a_suspendre {
+        let n = sqlx::query!(
+            "UPDATE regle_imputation SET etat = 'suspendue', modifie_par = NULL, modifie_le = $4 \
+             WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3 AND etat = 'active'",
+            cabinet.uuid(),
+            dossier.uuid(),
+            r.id,
+            instant,
+        )
+        .execute(tx.connexion())
+        .await?
+        .rows_affected();
+        if n == 1 {
+            auditer_suspension(tx, dossier, r.id, r.applications, r.corrigees, instant).await?;
+            suspendues += 1;
+        }
+    }
+    if suspendues > 0 {
+        // Même transaction : l'alerte n'existe que si la suspension est écrite ; une par dossier tant
+        // qu'elle n'est pas traitée (index unique de `0695`).
+        alerter(tx, SujetNotification::RegleSuspendue, None, None).await?;
+    }
+    Ok(suspendues)
+}
+
+/// Audit chaîné de la suspension : acteur système, **nombres seulement** (aucun critère, aucun tiers).
+async fn auditer_suspension(
+    tx: &mut TransactionTenant,
+    dossier: IdDossier,
+    regle: Uuid,
+    applications: i64,
+    corrigees: i64,
+    instant: OffsetDateTime,
+) -> Result<(), ErreurBase> {
+    let invalide = || ErreurBase::Audit("événement de suspension invalide");
+    let evenement = Evenement::new(
+        Acteur::Systeme,
+        Symbole::parse("SuspendreRegleApprise").map_err(|_| invalide())?,
+        RessourceAudit {
+            genre: Symbole::parse("regle_imputation").map_err(|_| invalide())?,
+            id: integrite::audit::Uuid::depuis_octets(*regle.as_bytes()),
+        },
+    )
+    .avec_donnee(
+        Symbole::parse("applications").map_err(|_| invalide())?,
+        Texte::parse(&applications.to_string()).map_err(|_| invalide())?,
+    )
+    .map_err(|_| invalide())?
+    .avec_donnee(
+        Symbole::parse("corrigees").map_err(|_| invalide())?,
+        Texte::parse(&corrigees.to_string()).map_err(|_| invalide())?,
+    )
+    .map_err(|_| invalide())?;
+    inscrire(tx, PorteeAudit::Dossier(dossier), instant, evenement).await?;
+    Ok(())
 }
 
 /// Propose les règles qui naissent des corrections éligibles ; rend leur nombre.

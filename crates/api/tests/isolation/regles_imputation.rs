@@ -9,7 +9,7 @@
 //! placée sous un dossier de A, est absente (404 identique à un identifiant inexistant) ; la liste
 //! d'un dossier ne contient jamais la règle d'un autre dossier ni d'un autre cabinet. La
 //! désactivation est la dernière route du module : la première la fait aboutir (200), les suivantes
-//! rendent 409 (déjà archivée).
+//! rendent 409 (déjà archivée). L'activation la précède : la règle est déjà active, donc 409.
 
 use api::serveur::routes::regles_imputation::Cas;
 use api::serveur::routes::{CasUsage, Route};
@@ -32,6 +32,7 @@ fn regle_de(dossier: api::base::IdDossier) -> Uuid {
         .expect("règle d'imputation du dossier de test")
 }
 
+#[allow(clippy::too_many_lines)] // Une branche par cas de route.
 fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
     use Resultat::{Cree, ListeContient, Ressource, Statut};
     let (a, b) = (&m.a, &m.b);
@@ -108,6 +109,35 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             // Collaborateur dans B : la saisie lui est refusée.
             attendu(m.multi, b.cabinet, b.dossier, interdit()),
             attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+        ],
+        // Les règles du monde sont des règles saisies déjà actives (la route précède la
+        // désactivation) : un administrateur ou un valideur autorisé reçoit 409 (état), jamais 200.
+        Cas::Activer => vec![
+            attendu(
+                a.administrateur,
+                a.cabinet,
+                a.dossier,
+                Statut(StatusCode::CONFLICT),
+            ),
+            attendu(
+                m.valideur,
+                a.cabinet,
+                a.dossier,
+                Statut(StatusCode::CONFLICT),
+            ),
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(
+                m.multi,
+                a.cabinet,
+                a.autre_dossier,
+                Statut(StatusCode::CONFLICT),
+            ),
+            attendu(m.multi, b.cabinet, b.dossier, interdit()),
+            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+            // Règle du second dossier de A, sous le premier : absente.
+            croise(absent()),
         ],
         Cas::Desactiver => vec![
             attendu(

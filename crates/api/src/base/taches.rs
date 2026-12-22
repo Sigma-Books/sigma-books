@@ -108,6 +108,10 @@ pub enum SujetNotification {
     /// la pièce. Aucune donnée de la pièce : l'administrateur la consulte dans l'application. Une
     /// seule non terminée par dossier (index unique de `0692`).
     PieceEnQuarantaine,
+    /// Règle d'imputation suspendue automatiquement (corrigée au-delà du seuil du dossier, spec §8.8,
+    /// ADR 0041 point 4) ; dossier : celui de la règle. Aucune donnée de la règle (le critère peut
+    /// porter un nom de tiers). Une seule non terminée par dossier (index unique de `0695`).
+    RegleSuspendue,
 }
 
 impl SujetNotification {
@@ -137,6 +141,7 @@ impl SujetNotification {
             Self::ReleveLignesEnAttente => "releve_lignes_en_attente",
             Self::PointageFigeRompu => "pointage_fige_rompu",
             Self::PieceEnQuarantaine => "piece_en_quarantaine",
+            Self::RegleSuspendue => "regle_suspendue",
         }
     }
 
@@ -159,7 +164,7 @@ impl SujetNotification {
     }
 
     /// Tous les sujets.
-    pub const TOUS: [Self; 22] = [
+    pub const TOUS: [Self; 23] = [
         Self::ExportAuditCabinet,
         Self::ExportAuditDossier,
         Self::ExportIntegrite,
@@ -182,6 +187,7 @@ impl SujetNotification {
         Self::ReleveLignesEnAttente,
         Self::PointageFigeRompu,
         Self::PieceEnQuarantaine,
+        Self::RegleSuspendue,
     ];
 
     /// Relit un nom stocké.

@@ -68,8 +68,7 @@ namespace Sigma {
   // §20 « Créer un dossier, reprise de données » (reprise) : L8.
   action ReprendreDonnees appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // §20 « Lettrer / délettrer » : L3, déclarée dans `lettrage.cedarschema` avec sa politique.
-  // §20 « Activer une règle apprise » : L4 (politique `roles/ia.cedar`).
-  action ActiverRegleApprise appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  // §20 « Activer une règle apprise » : L4, déclarée dans `ia.cedarschema` (ressource : la règle).
   // §20 « Liquider la TVA, verrouiller une période » (liquidation) : L5.
   action LiquiderTva appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // §20 « Travaux de fin d'exercice » : L6.

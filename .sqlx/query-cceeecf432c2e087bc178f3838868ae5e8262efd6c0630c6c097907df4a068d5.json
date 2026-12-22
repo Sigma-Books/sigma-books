@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE regle_imputation SET etat = 'suspendue', modifie_par = NULL, modifie_le = $4 WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3 AND etat = 'active'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cceeecf432c2e087bc178f3838868ae5e8262efd6c0630c6c097907df4a068d5"
+}

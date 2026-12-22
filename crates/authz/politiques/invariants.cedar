@@ -61,6 +61,22 @@ when {
   resource.contributeurs.contains(principal.utilisateur)
 };
 
+// Séparation des tâches de l'activation d'une règle apprise (L4, B'8 ; ADR 0041 point 3 ; menaces
+// IA6, IA13). Même paramètre du cabinet que la validation d'une écriture : personne, administrateur
+// compris, n'active une règle dont il a lui-même fait une des corrections d'origine ; sans quoi il
+// suffirait de répéter une correction pour fabriquer puis activer une règle. Limite de sécurité,
+// non un contrôle comptable. Les auteurs sont relus en base par l'API sous le verrou de la règle.
+@id("invariant-separation-des-taches-regle")
+forbid (
+  principal is Sigma::Appartenance,
+  action == Sigma::Action::"ActiverRegleApprise",
+  resource is Sigma::RegleImputation
+)
+when {
+  principal.cabinet.separation_des_taches &&
+  resource.auteurs.contains(principal.utilisateur)
+};
+
 // Ré-authentification (spec §21 ; ADR 0012) : ces actions exigent une
 // session « fraîche » (facteur vérifié depuis moins de 5 minutes).
 @id("invariant-reauthentification")
