@@ -244,6 +244,7 @@ async fn preparer_extraction(
             limites: extraction.limites,
             horloge,
             reglages: extraction.reglages,
+            bornes_motif: api::serveur::routes::releves::ReglagesReleves::default().bornes_motif,
         },
     ))
 }

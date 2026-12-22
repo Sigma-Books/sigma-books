@@ -5,8 +5,8 @@
 //! 1. **lecture** sous `sigma_ia` (décision Cedar `LireContexteImputation`) : état, extraction
 //!    **revalidée** (jamais reprise telle que stockée), plan et journaux, tiers, historique validé du
 //!    tiers, compte d'écart de change et réglages du dossier ; **aucune écriture** ;
-//! 2. **cascade d'imputation** ([`crate::imputation`]) : règle validée (couture : aucune table avant
-//!    la PR 11a), historique du tiers, puis le modèle, qui choisit parmi des candidats ; l'appel
+//! 2. **cascade d'imputation** ([`crate::imputation`]) : première règle **active** du dossier qui
+//!    correspond (PR 11b, revérifiée à chaque application, sans appel au modèle), historique du tiers, puis le modèle, qui choisit parmi des candidats ; l'appel
 //!    passe par [`ServiceIa`](crate::ia::service::ServiceIa) (interrupteurs, localisation, plafonds,
 //!    réservation de coût **soldée sur tous les chemins**) ;
 //! 3. **construction** de l'écriture par `compta_core` (montants **recalculés**, équilibre par le
@@ -64,12 +64,15 @@ use crate::base::extraction::{brouillon_ia_existe, lire_classification, lire_ext
 use crate::base::imputation::{
     EcritureHistorique, NouveauBrouillonIa, NouvelleProposition, ProvenanceModele,
     ReglagesImputation, TiersLu, compte_du_role, coordonnees_du_tiers, factures_du_tiers,
-    historique_du_tiers, reglages_imputation, tiers_actifs, tiers_par_identifiant,
+    historique_du_tiers, reglages_imputation, regles_actives, tiers_actifs, tiers_par_identifiant,
 };
 use crate::base::referentiel::{charger_plan_et_journaux, nom_type_journal};
 use crate::base::traitement::EtatTraitement;
 use crate::base::{ErreurBase, TransactionTenant, ouvrir_transaction};
 use crate::doublon::{CANDIDATS_MAX, Doublons, cle_logique, proposer};
+use crate::imputation::application::{
+    MotifEcarte, Recherche, RegleActive, effet_applicable, premiere_qui_correspond,
+};
 use crate::imputation::assemblage::{
     Assemblee, Choix, Entree, EntreeScore, assembler, controles_prealables, evaluer, rapport,
 };
@@ -137,6 +140,8 @@ struct Preparation {
     journaux: Journaux,
     ids_journaux: BTreeMap<compta_core::CodeJournal, Uuid>,
     historique: Vec<EcritureHistorique>,
+    /// Règles **actives** du dossier visant ce tiers (ou aucun tiers), dans l'ordre d'application.
+    regles: Vec<RegleActive>,
     coordonnees_tiers: Vec<Coordonnee>,
     controles: Vec<ResultatControle>,
     champ_illisible: bool,
@@ -315,10 +320,15 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         if let Err(code) = self.controles_prealables(prep) {
             return manuel(code);
         }
-        // Étage 1 : règle validée. Aucune table avant la PR 11a : aucune règle ne s'applique.
+        // Étage 1 : la première règle active qui correspond (PR 11b) ; son effet est revérifié contre
+        // le plan à **chaque** application. Inapplicable : aucune règle ne s'applique, motif gardé.
         // Étage 2 : historique du même tiers.
         let mut modele: Option<ProvenanceModele> = None;
-        let mut decision = self.depuis_historique(prep);
+        let (par_regle, ecartee) = self.depuis_regle(prep);
+        let mut decision = match par_regle {
+            Some(d) => Some(d),
+            None => self.depuis_historique(prep),
+        };
         if let Some(Err(code)) = &decision
             && !matches!(*code, "imputation_incompatible" | "journal_indetermine")
         {
@@ -339,7 +349,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             Some(Err(code)) => return manuel(code),
             None => return manuel("imputation_absente"),
         };
-        match self.construire_ecriture(tache, prep, &choix, &assemblee, modele) {
+        match self.construire_ecriture(tache, prep, (&choix, ecartee), &assemblee, modele) {
             Ok(e) => Ok(Sortie::Ecrire(e)),
             Err(code) => manuel(code),
         }
@@ -497,6 +507,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             .await?
             .and_then(|n| NumeroCompte::parse(&n).ok());
         let version_parametres = self.version_des_parametres(&l, date);
+        let regles = regles_actives(tx, id).await?;
         Ok(Ok(Preparation {
             champ_illisible: alertes
                 .iter()
@@ -517,6 +528,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             journaux,
             ids_journaux,
             historique,
+            regles,
             coordonnees_tiers,
             controles,
             lecture,
@@ -735,6 +747,8 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             journal: None,
             comptes: Vec::new(),
             alertes_modele: Vec::new(),
+            compte_tva: None,
+            regle: None,
         };
         controles_prealables(&self.entree(prep, &vide))
     }
@@ -747,6 +761,58 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
     ) -> Result<(Choix, Assemblee), &'static str> {
         let assemblee = assembler(&self.entree(prep, &choix))?;
         Ok((choix, assemblee))
+    }
+
+    /// Étage 1 : la première règle **active** qui correspond à la pièce.
+    ///
+    /// Rend la décision (`None` : aucune règle n'a décidé) et, si une règle a correspondu (ou n'a pu
+    /// être évaluée) sans pouvoir s'appliquer, son identifiant et le motif **stable** (conservé avec
+    /// la proposition). Une règle qui correspond mais dont l'effet est refusé (compte archivé depuis,
+    /// devenu collectif, journal disparu, assemblage incompatible) n'est **pas** remplacée par la
+    /// suivante : l'historique, puis le modèle, prennent la suite (voir [`application`]). Toute autre
+    /// erreur de l'assemblage (devise, compte du tiers…) ne dépend pas de la règle : repli manuel
+    /// comme pour l'historique.
+    #[allow(clippy::type_complexity)] // Couple (décision, règle écartée), lu une seule fois.
+    fn depuis_regle(
+        &self,
+        prep: &Preparation,
+    ) -> (
+        Option<Result<(Choix, Assemblee), &'static str>>,
+        Option<(Uuid, MotifEcarte)>,
+    ) {
+        let i = &self.0;
+        let libelles: Vec<Option<&str>> =
+            prep.lignes.iter().map(|l| l.libelle.as_deref()).collect();
+        let mut illisible = None;
+        let Recherche::Trouvee(regle) = premiere_qui_correspond(
+            &prep.regles,
+            prep.tiers.id,
+            &libelles,
+            &i.bornes_motif,
+            &mut illisible,
+        ) else {
+            return (None, illisible.map(|id| (id, MotifEcarte::MotifInvalide)));
+        };
+        let ecartee = |m| (None, Some((regle.id, m)));
+        let effet =
+            match effet_applicable(regle, &prep.plan, &prep.journaux, &i.donnees.comptes_tva) {
+                Ok(e) => e,
+                Err(m) => return ecartee(m),
+            };
+        let choix = Choix {
+            etage: Etage::Regle,
+            journal: effet.journal,
+            comptes: vec![effet.compte; prep.lignes.len()],
+            alertes_modele: Vec::new(),
+            compte_tva: effet.compte_tva,
+            regle: Some((regle.id, regle.version)),
+        };
+        match self.assembler(prep, choix) {
+            Err("imputation_incompatible" | "journal_indetermine") => {
+                ecartee(MotifEcarte::EffetIncompatible)
+            }
+            autre => (Some(autre), None),
+        }
     }
 
     /// Étage 2 : imputation de la dernière écriture validée du tiers, si elle conclut.
@@ -762,6 +828,8 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             journal: compta_core::CodeJournal::parse(&r.journal).ok(),
             comptes: vec![r.compte; prep.lignes.len()],
             alertes_modele: Vec::new(),
+            compte_tva: None,
+            regle: None,
         };
         Some(self.assembler(prep, choix))
     }
@@ -856,6 +924,8 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                 .iter()
                 .map(|a| alerte_du_modele(*a))
                 .collect(),
+            compte_tva: None,
+            regle: None,
         })
     }
 
@@ -930,7 +1000,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         &self,
         tache: &crate::base::taches::AnalysePrise,
         prep: &Preparation,
-        choix: &Choix,
+        (choix, ecartee): (&Choix, Option<(Uuid, MotifEcarte)>),
         a: &Assemblee,
         modele: Option<ProvenanceModele>,
     ) -> Result<Ecriture, &'static str> {
@@ -1006,6 +1076,8 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             raisons,
             alertes,
             origine_imputation: choix.etage.code(),
+            regle: choix.regle,
+            regle_ecartee: ecartee.map(|(id, m)| (id, m.code())),
             ecriture_type: a.type_code.clone(),
             imputation: imputation_de_lignes(
                 &i.donnees.comptes_tva,

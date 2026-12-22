@@ -309,6 +309,7 @@ async fn assembler(
             relance: Duration::from_secs(1),
             delai_page: Duration::from_secs(5),
         },
+        bornes_motif: api::serveur::routes::releves::ReglagesReleves::default().bornes_motif,
     })
 }
 
@@ -2012,6 +2013,283 @@ async fn l_historique_du_tiers_impute_sans_appeler_le_modele() {
         b.nombre("ecriture_validee").await,
         1,
         "seule celle de l'historique"
+    );
+}
+
+// --- Étage 1 : règles d'imputation actives (L4, PR 11b) -----------------------------------------
+
+/// Critère d'une règle de test.
+struct CritereRegle<'a> {
+    tiers: Option<Uuid>,
+    mot_cle: Option<(&'a str, &'a str)>,
+}
+
+impl Banc {
+    /// Deuxième compte offert par l'écriture type d'achat de marchandises (autre que celui de
+    /// [`Banc::compte_de_charge`]) : un compte de charge de mouvement distinct.
+    fn autre_compte_de_charge() -> String {
+        let etat = api::base::referentiel::Modele::officiel().unwrap().etat();
+        let donnees = api::imputation::Donnees::officielles().unwrap();
+        let types =
+            api::imputation::candidats::types_du_document(&donnees.ecritures, "facture_achat");
+        let t = types
+            .iter()
+            .find(|t| t.code() == "achat_marchandises")
+            .expect("écriture type");
+        api::imputation::candidats::comptes_candidats(&etat.plan, &[*t])[1].to_string()
+    }
+
+    /// Règle saisie (naît active), rang `rang`, imputant vers `compte`. Écrite par le
+    /// super-utilisateur : le test de la saisie par l'API est dans `regles_imputation.rs`.
+    async fn regle(&self, rang: i32, critere: &CritereRegle<'_>, compte: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO regle_imputation (cabinet_id, dossier_id, id, origine, etat, rang, cree_par, \
+                                           cree_le, modifie_le) \
+             VALUES ($1, $2, $3, 'saisie', 'active', $4, $5, now(), now())",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .bind(self.cabinet.dossier.uuid())
+        .bind(id)
+        .bind(rang)
+        .bind(self.cabinet.administrateur.uuid())
+        .execute(&self.env.admin)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO regle_imputation_version (cabinet_id, dossier_id, regle_id, version, \
+                 tiers_id, mot_cle, mode_mot_cle, compte_numero, cree_par, cree_le) \
+             VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, now())",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .bind(self.cabinet.dossier.uuid())
+        .bind(id)
+        .bind(critere.tiers)
+        .bind(critere.mot_cle.map(|m| m.1))
+        .bind(critere.mot_cle.map(|m| m.0))
+        .bind(compte)
+        .bind(self.cabinet.administrateur.uuid())
+        .execute(&self.env.admin)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn etat_de_regle(&self, id: Uuid, etat: &str) {
+        sqlx::query("UPDATE regle_imputation SET etat = $2 WHERE id = $1")
+            .bind(id)
+            .bind(etat)
+            .execute(&self.env.admin)
+            .await
+            .unwrap();
+    }
+
+    /// Origine, règle appliquée, règle écartée et motif de l'unique proposition.
+    async fn trace_de_regle(&self) -> (String, Option<Uuid>, Option<Uuid>, Option<String>) {
+        sqlx::query_as(
+            "SELECT origine_imputation, regle_id, regle_ecartee_id, regle_ecartee_motif \
+             FROM proposition_ia WHERE cabinet_id = $1",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .fetch_one(&self.env.admin)
+        .await
+        .unwrap()
+    }
+}
+
+fn programmes_sans_imputation() -> Vec<Programme> {
+    vec![
+        reponse(CLASSIFICATION),
+        reponse(&facture("18", "18000", "118000")),
+    ]
+}
+
+#[tokio::test]
+async fn une_regle_active_impute_avant_l_historique_et_sans_appeler_le_modele() {
+    let charge = Banc::compte_de_charge();
+    let b = banc("SN", &["SN"], true, programmes_sans_imputation()).await;
+    let tiers = b.avec_fournisseur().await;
+    // L'historique reprendrait le même compte : la règle doit l'emporter et le dire.
+    b.achat_valide_du_tiers(tiers, &Banc::autre_compte_de_charge())
+        .await;
+    let regle = b
+        .regle(
+            1,
+            &CritereRegle {
+                tiers: Some(tiers),
+                mot_cle: Some(("contient", "FOURNITURES")),
+            },
+            &charge,
+        )
+        .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("proposee", None),
+        "{:?}",
+        b.etats().await
+    );
+    assert_eq!(b.fictif.nombre_appels(), 2, "aucun appel d'imputation");
+    assert_eq!(
+        b.trace_de_regle().await,
+        ("regle".to_owned(), Some(regle), None, None)
+    );
+    let comptes: Vec<String> =
+        sqlx::query_scalar("SELECT compte_numero FROM brouillon_ligne WHERE cabinet_id = $1")
+            .bind(b.cabinet.cabinet.uuid())
+            .fetch_all(&b.env.admin)
+            .await
+            .unwrap();
+    assert!(comptes.contains(&charge), "{comptes:?}");
+    assert_eq!(
+        b.nombre("brouillon").await,
+        1,
+        "toujours un brouillon (règle 6)"
+    );
+    assert_eq!(
+        b.nombre("ecriture_validee").await,
+        1,
+        "seule celle de l'historique"
+    );
+}
+
+#[tokio::test]
+async fn une_regle_non_active_ou_qui_ne_correspond_pas_n_est_jamais_appliquee() {
+    let charge = Banc::compte_de_charge();
+    let mut programmes = programmes_sans_imputation();
+    programmes.push(reponse(&Banc::imputation(Some(&charge))));
+    let b = banc("SN", &["SN"], true, programmes).await;
+    let tiers = b.avec_fournisseur().await;
+    let autre_tiers = b
+        .tiers_dans(
+            b.cabinet.dossier,
+            "Autre Societe",
+            api::base::referentiel::TypeTiers::Fournisseur,
+        )
+        .await;
+    let suspendue = b
+        .regle(
+            1,
+            &CritereRegle {
+                tiers: Some(tiers),
+                mot_cle: None,
+            },
+            &Banc::autre_compte_de_charge(),
+        )
+        .await;
+    b.etat_de_regle(suspendue, "suspendue").await;
+    // Autre tiers, mot-clé absent du libellé : ne correspondent pas.
+    b.regle(
+        2,
+        &CritereRegle {
+            tiers: Some(autre_tiers),
+            mot_cle: None,
+        },
+        &Banc::autre_compte_de_charge(),
+    )
+    .await;
+    b.regle(
+        3,
+        &CritereRegle {
+            tiers: None,
+            mot_cle: Some(("contient", "loyer")),
+        },
+        &Banc::autre_compte_de_charge(),
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(b.fictif.nombre_appels(), 3, "le modèle a imputé");
+    assert_eq!(
+        b.trace_de_regle().await,
+        ("modele".to_owned(), None, None, None)
+    );
+}
+
+#[tokio::test]
+async fn un_compte_archive_depuis_l_activation_ecarte_la_regle_sans_repli_sur_la_suivante() {
+    let charge = Banc::compte_de_charge();
+    let autre = Banc::autre_compte_de_charge();
+    let mut programmes = programmes_sans_imputation();
+    programmes.push(reponse(&Banc::imputation(Some(&autre))));
+    let b = banc("SN", &["SN"], true, programmes).await;
+    let tiers = b.avec_fournisseur().await;
+    let premiere = b
+        .regle(
+            1,
+            &CritereRegle {
+                tiers: Some(tiers),
+                mot_cle: None,
+            },
+            &charge,
+        )
+        .await;
+    // Une règle de rang plus bas, valide : elle ne passe pas devant la première qui correspond.
+    b.regle(
+        2,
+        &CritereRegle {
+            tiers: Some(tiers),
+            mot_cle: None,
+        },
+        &autre,
+    )
+    .await;
+    sqlx::query("UPDATE compte SET actif = false WHERE dossier_id = $1 AND numero = $2")
+        .bind(b.cabinet.dossier.uuid())
+        .bind(&charge)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(b.fictif.nombre_appels(), 3, "repli sur le modèle");
+    assert_eq!(
+        b.trace_de_regle().await,
+        (
+            "modele".to_owned(),
+            None,
+            Some(premiere),
+            Some("compte_inutilisable".to_owned())
+        )
+    );
+}
+
+#[tokio::test]
+async fn une_proposition_ne_cite_jamais_une_regle_qui_n_est_pas_active() {
+    let b = banc("SN", &["SN"], true, programmes_sans_imputation()).await;
+    let tiers = b.avec_fournisseur().await;
+    let regle = b
+        .regle(
+            1,
+            &CritereRegle {
+                tiers: Some(tiers),
+                mot_cle: None,
+            },
+            &Banc::compte_de_charge(),
+        )
+        .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(b.trace_de_regle().await.1, Some(regle));
+    // Copie de la proposition (tentative suivante), la règle ayant été suspendue entre-temps.
+    b.etat_de_regle(regle, "suspendue").await;
+    let mut c = b.env.admin.acquire().await.unwrap();
+    sqlx::query("CREATE TEMP TABLE copie AS SELECT * FROM proposition_ia")
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE copie SET tentative = tentative + 1, brouillon_id = gen_random_uuid()")
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    let e = sqlx::query("INSERT INTO proposition_ia SELECT * FROM copie")
+        .execute(&mut *c)
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("règle active"),
+        "refus attendu du déclencheur : {e}"
     );
 }
 

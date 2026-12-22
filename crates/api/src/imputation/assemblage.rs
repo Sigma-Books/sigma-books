@@ -41,6 +41,11 @@ pub struct Choix {
     pub comptes: Vec<NumeroCompte>,
     /// Alertes du modèle (consultatives).
     pub alertes_modele: Vec<AlerteModele>,
+    /// Compte de TVA imposé par une règle (il remplace celui de l'écriture type, pour tous les
+    /// taux de la pièce) ; `None` : le défaut de l'écriture type.
+    pub compte_tva: Option<NumeroCompte>,
+    /// Règle appliquée (identifiant, version) si, et seulement si, l'étage est [`Etage::Regle`].
+    pub regle: Option<(uuid::Uuid, i32)>,
 }
 
 /// Ce que l'assemblage reçoit du dossier et de la pièce.
@@ -184,6 +189,7 @@ fn comptes_de_tva(
     donnees: &Donnees,
     lignes: &[LigneALire],
     t: &EcritureType,
+    impose: Option<&NumeroCompte>,
 ) -> Result<Vec<CompteTaxe>, &'static str> {
     let mut taux: Vec<_> = lignes.iter().filter_map(|l| l.taux).collect();
     taux.sort_by_key(|t| t.valeur());
@@ -196,10 +202,13 @@ fn comptes_de_tva(
         .iter()
         .find(|l| l.categorie() == CategorieLigne::Tva)
         .ok_or("compte_tva_absent")?;
-    let compte = premier_compte_sous(plan, ligne_tva.troncs(), |c| {
-        donnees.comptes_tva.role(c).is_some()
-    })
-    .ok_or("compte_tva_absent")?;
+    let compte = match impose {
+        Some(c) => c.clone(),
+        None => premier_compte_sous(plan, ligne_tva.troncs(), |c| {
+            donnees.comptes_tva.role(c).is_some()
+        })
+        .ok_or("compte_tva_absent")?,
+    };
     Ok(taux
         .iter()
         .map(|t| CompteTaxe {
@@ -217,7 +226,9 @@ fn types_compatibles<'a>(e: &Entree<'a>) -> Result<Vec<&'a EcritureType>, &'stat
     let mut compatibles = Vec::new();
     for t in types_du_document(&e.donnees.ecritures, e.document) {
         let resultat = compte_du_tiers(e.plan, e.tiers, t)
-            .and_then(|_| comptes_de_tva(e.plan, e.donnees, e.lignes, t))
+            .and_then(|_| {
+                comptes_de_tva(e.plan, e.donnees, e.lignes, t, e.choix.compte_tva.as_ref())
+            })
             .and_then(|_| {
                 let genre = t.type_journal().ok_or("journal_indetermine")?;
                 if e.journaux.journaux().any(|j| j.genre() == genre) {
@@ -272,7 +283,7 @@ pub fn assembler(e: &Entree<'_>) -> Result<Assemblee, &'static str> {
     let journal = journal_de(e.journaux, genre, e.choix.journal.as_ref())?;
 
     let compte_tiers = compte_du_tiers(e.plan, e.tiers, t)?;
-    let taxes = comptes_de_tva(e.plan, e.donnees, e.lignes, t)?;
+    let taxes = comptes_de_tva(e.plan, e.donnees, e.lignes, t, e.choix.compte_tva.as_ref())?;
 
     let libelle = libelle(
         &e.tiers.nom,
@@ -610,6 +621,8 @@ mod tests {
             journal: None,
             comptes,
             alertes_modele: Vec::new(),
+            compte_tva: None,
+            regle: None,
         }
     }
 
