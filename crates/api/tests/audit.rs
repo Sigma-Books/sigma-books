@@ -1384,7 +1384,7 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             .await
             .unwrap();
             let corps = format!(
-                r#"{{"autre":"{autre}","couche":2,"decision":"fusion","conservee":"{conservee}","motif":"Même document"}}"#
+                r#"{{"autre":"{autre}","couche":2,"decision":"lien","motif":"Même mouvement"}}"#
             );
             commun::serveur::envoyer(
                 &routeur,

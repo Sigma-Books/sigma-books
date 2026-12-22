@@ -60,6 +60,10 @@ pub struct DecisionPrise {
     pub decision: String,
     /// Pièce conservée d'une fusion.
     pub piece_conservee: Option<Uuid>,
+    /// Effet : `brouillon_lie`, `ecriture_validee` ou `aucun` (jamais pour une fusion).
+    pub effet: String,
+    /// Brouillons où le lien est en place.
+    pub brouillons: Vec<Uuid>,
     /// Auteur de la décision.
     pub decide_par: Uuid,
     /// Instant de la décision.
@@ -91,50 +95,34 @@ pub fn paire_canonique(x: Uuid, y: Uuid) -> (Uuid, Uuid) {
     if x < y { (x, y) } else { (y, x) }
 }
 
-type Ligne = (
-    Uuid,
-    Uuid,
-    i16,
-    String,
-    String,
-    OffsetDateTime,
-    Option<String>,
-    Option<Uuid>,
-    Option<Uuid>,
-    Option<OffsetDateTime>,
-);
-
-macro_rules! select_proposition {
-    () => {
-        "SELECT d.piece_a, d.piece_b, d.couche, d.motif, d.proposition, d.cree_le, \
-                x.decision, x.piece_conservee, x.decide_par, x.decide_le \
-         FROM doublon_piece d \
-         LEFT JOIN decision_doublon x ON x.cabinet_id = d.cabinet_id \
-             AND x.dossier_id = d.dossier_id AND x.piece_a = d.piece_a \
-             AND x.piece_b = d.piece_b AND x.couche = d.couche "
-    };
-}
-
-fn proposition(l: Ligne) -> Result<PropositionDoublon, ErreurBase> {
-    let decision = match (l.6, l.8, l.9) {
-        (Some(decision), Some(decide_par), Some(decide_le)) => Some(DecisionPrise {
+/// Construit une [`PropositionDoublon`] depuis les colonnes d'une ligne (`Result`).
+macro_rules! construire {
+    ($l:expr) => {{
+        let l = $l;
+        let decision = match (l.decision, l.effet, l.brouillons, l.decide_par, l.decide_le) {
+            (Some(decision), Some(effet), Some(brouillons), Some(decide_par), Some(decide_le)) => {
+                Ok(Some(DecisionPrise {
+                    decision,
+                    piece_conservee: l.piece_conservee,
+                    effet,
+                    brouillons,
+                    decide_par,
+                    decide_le,
+                }))
+            }
+            (None, None, None, None, None) => Ok(None),
+            _ => Err(ErreurBase::Donnee("décision de doublon incomplète")),
+        };
+        decision.map(|decision| PropositionDoublon {
+            piece_a: l.piece_a,
+            piece_b: l.piece_b,
+            couche: l.couche,
+            motif: l.motif,
+            proposition: l.proposition,
+            cree_le: l.cree_le,
             decision,
-            piece_conservee: l.7,
-            decide_par,
-            decide_le,
-        }),
-        (None, None, None) => None,
-        _ => return Err(ErreurBase::Donnee("décision de doublon incomplète")),
-    };
-    Ok(PropositionDoublon {
-        piece_a: l.0,
-        piece_b: l.1,
-        couche: l.2,
-        motif: l.3,
-        proposition: l.4,
-        cree_le: l.5,
-        decision,
-    })
+        })
+    }};
 }
 
 /// Propositions de doublon **d'une pièce** du dossier du contexte (de l'un ou l'autre côté de la
@@ -148,19 +136,26 @@ pub async fn propositions_de_la_piece(
     limite: i64,
 ) -> Result<Vec<PropositionDoublon>, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
-    let lignes: Vec<Ligne> = sqlx::query_as(concat!(
-        select_proposition!(),
-        "WHERE d.cabinet_id = $1 AND d.dossier_id = $2 \
+    let lignes = sqlx::query!(
+        "SELECT d.piece_a, d.piece_b, d.couche, d.motif, d.proposition, d.cree_le, \
+                x.decision AS \"decision?\", x.piece_conservee AS \"piece_conservee?\", \
+                x.effet AS \"effet?\", x.brouillons AS \"brouillons?\", \
+                x.decide_par AS \"decide_par?\", x.decide_le AS \"decide_le?\" \
+         FROM doublon_piece d \
+         LEFT JOIN decision_doublon x ON x.cabinet_id = d.cabinet_id \
+             AND x.dossier_id = d.dossier_id AND x.piece_a = d.piece_a \
+             AND x.piece_b = d.piece_b AND x.couche = d.couche \
+         WHERE d.cabinet_id = $1 AND d.dossier_id = $2 \
            AND (d.piece_a = $3 OR d.piece_b = $3) \
-         ORDER BY d.cree_le, d.piece_a, d.piece_b, d.couche LIMIT $4"
-    ))
-    .bind(cabinet.uuid())
-    .bind(dossier.uuid())
-    .bind(piece)
-    .bind(limite)
+         ORDER BY d.cree_le, d.piece_a, d.piece_b, d.couche LIMIT $4",
+        cabinet.uuid(),
+        dossier.uuid(),
+        piece,
+        limite,
+    )
     .fetch_all(tx.connexion())
     .await?;
-    lignes.into_iter().map(proposition).collect()
+    lignes.into_iter().map(|l| construire!(l)).collect()
 }
 
 /// Une proposition du dossier du contexte, par sa clé (paire **canonique** et couche).
@@ -174,19 +169,26 @@ pub async fn lire_proposition(
     couche: i16,
 ) -> Result<Option<PropositionDoublon>, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
-    let ligne: Option<Ligne> = sqlx::query_as(concat!(
-        select_proposition!(),
-        "WHERE d.cabinet_id = $1 AND d.dossier_id = $2 AND d.piece_a = $3 \
-           AND d.piece_b = $4 AND d.couche = $5"
-    ))
-    .bind(cabinet.uuid())
-    .bind(dossier.uuid())
-    .bind(piece_a)
-    .bind(piece_b)
-    .bind(couche)
+    let ligne = sqlx::query!(
+        "SELECT d.piece_a, d.piece_b, d.couche, d.motif, d.proposition, d.cree_le, \
+                x.decision AS \"decision?\", x.piece_conservee AS \"piece_conservee?\", \
+                x.effet AS \"effet?\", x.brouillons AS \"brouillons?\", \
+                x.decide_par AS \"decide_par?\", x.decide_le AS \"decide_le?\" \
+         FROM doublon_piece d \
+         LEFT JOIN decision_doublon x ON x.cabinet_id = d.cabinet_id \
+             AND x.dossier_id = d.dossier_id AND x.piece_a = d.piece_a \
+             AND x.piece_b = d.piece_b AND x.couche = d.couche \
+         WHERE d.cabinet_id = $1 AND d.dossier_id = $2 AND d.piece_a = $3 \
+           AND d.piece_b = $4 AND d.couche = $5",
+        cabinet.uuid(),
+        dossier.uuid(),
+        piece_a,
+        piece_b,
+        couche,
+    )
     .fetch_optional(tx.connexion())
     .await?;
-    ligne.map(proposition).transpose()
+    ligne.map(|l| construire!(l)).transpose()
 }
 
 /// Inscrit la décision (ajout seul) de l'utilisateur du contexte. `false` si la proposition a déjà
@@ -203,6 +205,8 @@ pub async fn decider(
     couche: i16,
     decision: Decision,
     piece_conservee: Option<Uuid>,
+    effet: &str,
+    brouillons: &[Uuid],
     motif: &str,
     instant: OffsetDateTime,
 ) -> Result<bool, ErreurBase> {
@@ -210,8 +214,9 @@ pub async fn decider(
     let auteur = tx.contexte().id_utilisateur().uuid();
     let n = sqlx::query!(
         "INSERT INTO decision_doublon (cabinet_id, dossier_id, piece_a, piece_b, couche, decision, \
-                                       piece_conservee, motif, decide_par, decide_le) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+                                       piece_conservee, effet, brouillons, motif, decide_par, \
+                                       decide_le) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
          ON CONFLICT (cabinet_id, dossier_id, piece_a, piece_b, couche) DO NOTHING",
         cabinet.uuid(),
         dossier.uuid(),
@@ -220,6 +225,8 @@ pub async fn decider(
         couche,
         decision.nom(),
         piece_conservee,
+        effet,
+        brouillons,
         motif,
         auteur,
         instant,
@@ -228,6 +235,28 @@ pub async fn decider(
     .await?
     .rows_affected();
     Ok(n == 1)
+}
+
+/// Vrai si la pièce a déjà été **absorbée** par une fusion décidée (elle était l'autre pièce d'une
+/// fusion dont la pièce conservée est une autre) : elle ne peut plus être conservée, sinon la
+/// fusion d'une pièce déjà fondue dans une autre produirait deux pièces principales d'un même
+/// document. La fusion n'est pas transitive (ADR 0040, amendement de la PR 10b-1).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn deja_absorbee(tx: &mut TransactionTenant, piece: Uuid) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query_scalar!(
+        "SELECT EXISTS (SELECT 1 FROM decision_doublon \
+                         WHERE cabinet_id = $1 AND dossier_id = $2 AND decision = 'fusion' \
+                           AND piece_conservee <> $3 AND (piece_a = $3 OR piece_b = $3)) \
+             AS \"existe!\"",
+        cabinet.uuid(),
+        dossier.uuid(),
+        piece,
+    )
+    .fetch_one(tx.connexion())
+    .await?)
 }
 
 /// Brouillons du dossier dont la pièce est la pièce **principale**, par identifiant.

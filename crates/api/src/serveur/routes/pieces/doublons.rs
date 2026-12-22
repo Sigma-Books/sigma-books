@@ -5,7 +5,11 @@
 //! la **décision** est un acte humain autorisé (`DecideDoublon` : administrateur, valideur,
 //! collaborateur ; ni l'auditeur ni le client), une ligne de plus en ajout seul
 //! (`decision_doublon`), **une seule par proposition** : la seconde de deux décisions simultanées
-//! reçoit `409 doublon_deja_decide`, sans effet. Une décision est définitive.
+//! reçoit `409 doublon_deja_decide`, sans effet ; le **rejeu** de la même décision (même paire, même
+//! choix, même pièce conservée) rend la réponse initiale (200). Une décision est définitive (choix
+//! Sigma, comme le lettrage : la spec §9.3 et §20 n'en disent rien ; un chemin de correction en ajout
+//! seul, sur le modèle de la rupture d'une fusion de tiers, §20, est à rouvrir sur demande du
+//! mainteneur).
 //!
 //! - `fusion` : même document sous deux formes (spec §9.3 : « une écriture, deux pièces »). L'humain
 //!   désigne la pièce **conservée** ; l'autre devient pièce **complémentaire** de chaque brouillon
@@ -13,7 +17,12 @@
 //!   de lien du brouillon (version + 1, contributeur). Si la pièce conservée n'est que dans une
 //!   **écriture validée**, le lien est verrouillé (ADR 0015, C3) : la relation se **lit** par la
 //!   proposition et sa décision, sans rien modifier. Aucune pièce n'est supprimée ni écartée ; le
-//!   brouillon créé pour l'autre pièce reste au cabinet, qui le rejette (ADR 0040).
+//!   brouillon créé pour l'autre pièce reste au cabinet, qui le rejette (ADR 0040). Une fusion qui
+//!   n'a **rien à joindre** (la pièce conservée n'est ni dans un brouillon ni dans une écriture
+//!   validée) est refusée (`409 fusion_sans_effet`, rien n'est écrit) : la décision, définitive,
+//!   laisserait croire à une fusion qui n'a rien fait. Une pièce déjà **absorbée** par une fusion ne
+//!   se conserve plus (`409 piece_deja_absorbee`) ; la fusion n'est pas transitive (A absorbée par
+//!   B, B absorbée par C : A et C ne sont jamais reliées).
 //! - `lien` : deux documents d'un même mouvement ; la relation se lit, aucune écriture n'est
 //!   modifiée (le rapprochement L3 relie ensuite la ligne de relevé à l'écriture, sans nouvelle
 //!   écriture).
@@ -42,6 +51,7 @@ use crate::base::brouillard::{self, PIECES_MAX, PieceALier, RolePiece};
 use crate::base::decision_doublon::{
     self, Decision, DecisionPrise, PropositionDoublon, paire_canonique,
 };
+use crate::pieces::base::verrouiller_dossier;
 use crate::serveur::audit::Trace;
 use crate::serveur::erreur::{CategorieErreur, ErreurApi, MotifConflit};
 use crate::serveur::pipeline::DossierAutorise;
@@ -147,15 +157,32 @@ struct VueResultat {
     piece_a: String,
     piece_b: String,
     couche: i16,
-    decision: &'static str,
+    decision: String,
     piece_conservee: Option<String>,
     /// `brouillon_lie` (l'autre pièce est jointe au brouillon), `ecriture_validee` (lien verrouillé,
-    /// relation lue), `aucun` (aucune écriture à modifier).
-    effet: &'static str,
+    /// relation lue) ou `aucun` (`lien` et `distinct` seulement : une fusion sans effet est refusée).
+    effet: String,
     brouillons: Vec<String>,
 }
 
+fn vue_resultat(p: &PropositionDoublon, d: &DecisionPrise) -> VueResultat {
+    VueResultat {
+        piece_a: p.piece_a.to_string(),
+        piece_b: p.piece_b.to_string(),
+        couche: p.couche,
+        decision: d.decision.clone(),
+        piece_conservee: d.piece_conservee.map(|c| c.to_string()),
+        effet: d.effet.clone(),
+        brouillons: d.brouillons.iter().map(ToString::to_string).collect(),
+    }
+}
+
 /// Décision humaine sur une proposition de doublon de la pièce du chemin.
+///
+/// Les décisions d'un dossier sont **sérialisées** par le verrou du dossier (celui des dépôts : ordre
+/// des verrous de l'ADR 0014, puis le brouillon, puis la pièce) : une décision simultanée attend,
+/// puis relit la proposition. Une décision déjà prise est **rejouée** (même décision et même pièce
+/// conservée : la réponse initiale, 200, sans rien écrire) ou refusée (409, une autre décision).
 pub(super) async fn decider(
     tx: &mut TransactionTenant,
     dossier: &DossierAutorise,
@@ -184,42 +211,55 @@ pub(super) async fn decider(
     if conservee.is_some_and(|c| c != a && c != b) {
         return Err(ErreurApi::RequeteInvalide);
     }
+    if !verrouiller_dossier(tx).await? {
+        return Err(ErreurApi::Introuvable);
+    }
     // Proposition absente, d'un autre dossier ou d'un autre cabinet : le même 404.
     let proposition = decision_doublon::lire_proposition(tx, a, b, corps.couche)
         .await?
         .ok_or(ErreurApi::Introuvable)?;
+    let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "piece", piece.id);
+    trace.donnees.push(("autre", autre.to_string()));
+    trace.donnees.push(("couche", corps.couche.to_string()));
+    if let Some(prise) = &proposition.decision {
+        // Rejeu de la même décision : la réponse initiale ; toute autre décision : 409.
+        if prise.decision != decision.nom() || prise.piece_conservee != conservee {
+            return Err(conflit(MotifConflit::DoublonDejaDecide));
+        }
+        trace.donnees.push(("rejeu", "oui".to_owned()));
+        return Ok(Resultat {
+            reponse: Json(vue_resultat(&proposition, prise)).into_response(),
+            traces: vec![trace],
+        });
+    }
     // Une fusion n'a d'effet que sur une paire proposée en fusion : confirmer plus que la
     // proposition est refusé (confirmer moins, `lien` ou `distinct`, est toujours admis).
     if decision == Decision::Fusion && proposition.proposition != "fusion" {
         return Err(ErreurApi::RequeteInvalide);
     }
-    if proposition.decision.is_some() {
-        return Err(conflit(MotifConflit::DoublonDejaDecide));
-    }
     let instant = maintenant();
-    // Ajout d'abord : deux décisions simultanées s'attendent sur la clé de la proposition, la
-    // seconde n'ajoute rien et ne produit aucun effet.
-    if !decision_doublon::decider(tx, a, b, corps.couche, decision, conservee, &motif, instant)
-        .await?
+    let mut traces = Vec::new();
+    let (effet, brouillons) = match conservee {
+        Some(c) => appliquer_fusion(tx, dossier, c, (a, b), instant, &mut traces).await?,
+        None => ("aucun", Vec::new()),
+    };
+    // Ajout après l'effet : l'échec de l'un annule l'autre (même transaction).
+    if !decision_doublon::decider(
+        tx,
+        a,
+        b,
+        corps.couche,
+        decision,
+        conservee,
+        effet,
+        &brouillons,
+        &motif,
+        instant,
+    )
+    .await?
     {
         return Err(conflit(MotifConflit::DoublonDejaDecide));
     }
-    let mut traces = Vec::new();
-    let mut brouillons = Vec::new();
-    let mut effet = "aucun";
-    if let Some(conservee) = conservee {
-        let autre_piece = if conservee == a { b } else { a };
-        brouillons =
-            joindre_au_brouillon(tx, dossier, conservee, autre_piece, instant, &mut traces).await?;
-        if !brouillons.is_empty() {
-            effet = "brouillon_lie";
-        } else if decision_doublon::liee_a_une_ecriture_validee(tx, conservee).await? {
-            effet = "ecriture_validee";
-        }
-    }
-    let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "piece", piece.id);
-    trace.donnees.push(("autre", autre.to_string()));
-    trace.donnees.push(("couche", corps.couche.to_string()));
     trace
         .champs
         .push(("decision", None, Some(decision.nom().to_owned())));
@@ -228,26 +268,55 @@ pub(super) async fn decider(
         trace.donnees.push(("effet", effet.to_owned()));
     }
     traces.insert(0, trace);
+    let prise = DecisionPrise {
+        decision: decision.nom().to_owned(),
+        piece_conservee: conservee,
+        effet: effet.to_owned(),
+        brouillons,
+        decide_par: tx.contexte().id_utilisateur().uuid(),
+        decide_le: instant,
+    };
     Ok(Resultat {
-        reponse: Json(VueResultat {
-            piece_a: a.to_string(),
-            piece_b: b.to_string(),
-            couche: corps.couche,
-            decision: decision.nom(),
-            piece_conservee: conservee.map(|c| c.to_string()),
-            effet,
-            brouillons: brouillons.iter().map(ToString::to_string).collect(),
-        })
-        .into_response(),
+        reponse: Json(vue_resultat(&proposition, &prise)).into_response(),
         traces,
     })
 }
 
+/// Effet d'une fusion : refuse une pièce déjà absorbée, joint l'autre pièce aux brouillons de la
+/// pièce conservée, ou constate que son écriture est validée ; sinon la fusion n'a rien à joindre.
+async fn appliquer_fusion(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    conservee: Uuid,
+    (a, b): (Uuid, Uuid),
+    instant: OffsetDateTime,
+    traces: &mut Vec<Trace>,
+) -> Result<(&'static str, Vec<Uuid>), ErreurApi> {
+    // Une pièce déjà fondue dans une autre ne se conserve plus (la fusion n'est pas transitive).
+    if decision_doublon::deja_absorbee(tx, conservee).await? {
+        return Err(conflit(MotifConflit::PieceDejaAbsorbee));
+    }
+    let autre_piece = if conservee == a { b } else { a };
+    let brouillons =
+        joindre_au_brouillon(tx, dossier, conservee, autre_piece, instant, traces).await?;
+    if !brouillons.is_empty() {
+        Ok(("brouillon_lie", brouillons))
+    } else if decision_doublon::liee_a_une_ecriture_validee(tx, conservee).await? {
+        Ok(("ecriture_validee", brouillons))
+    } else {
+        // Ni brouillon ni écriture où joindre l'autre pièce : la décision, définitive, laisserait
+        // croire à une fusion qui n'a rien joint. Refusée, rien n'est écrit (`lien` et `distinct`
+        // restent possibles).
+        Err(conflit(MotifConflit::FusionSansEffet))
+    }
+}
+
 /// Joint `autre` comme pièce **complémentaire** de chaque brouillon dont `conservee` est la pièce
-/// principale (ordre des verrous de la route de lien : le brouillon, puis la pièce). Un brouillon
-/// disparu entre-temps (validé ou supprimé) est ignoré : le lien d'une écriture validée est
-/// verrouillé. Un brouillon plein ou une pièce écartée refuse toute la décision (409, rien n'est
-/// écrit : la transaction est annulée).
+/// principale (ordre des verrous de la route de lien : le brouillon, puis la pièce) ; rend les
+/// brouillons où le lien est **en place** (jointe ici, ou déjà jointe). Un brouillon disparu
+/// entre-temps (validé ou supprimé) est ignoré : le lien d'une écriture validée est verrouillé. Un
+/// brouillon plein ou une pièce écartée refuse toute la décision (409, rien n'est écrit : la
+/// transaction est annulée).
 async fn joindre_au_brouillon(
     tx: &mut TransactionTenant,
     dossier: &DossierAutorise,
@@ -265,7 +334,12 @@ async fn joindre_au_brouillon(
         let toujours_principale = existants
             .iter()
             .any(|l| l.piece == conservee && l.role == RolePiece::Principale);
-        if !toujours_principale || existants.iter().any(|l| l.piece == autre) {
+        if !toujours_principale {
+            continue;
+        }
+        if existants.iter().any(|l| l.piece == autre) {
+            // Déjà jointe (à la main, avant la décision) : la relation est en place.
+            joints.push(id);
             continue;
         }
         if existants.len() >= PIECES_MAX {

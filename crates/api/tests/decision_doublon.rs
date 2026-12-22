@@ -176,6 +176,29 @@ async fn une_fusion_joint_l_autre_piece_au_brouillon_sans_rien_supprimer() {
         b.c.collaborateur.uuid().to_string()
     );
 
+    // Rejeu de la même décision (depuis l'autre pièce de la paire) : la réponse initiale, sans rien
+    // écrire de plus.
+    let rejeu = decider(
+        &b,
+        b.valideur,
+        conservee,
+        &corps(autre, 2, "fusion", Some(conservee)),
+    )
+    .await;
+    assert_eq!(rejeu.statut, StatusCode::OK, "{}", rejeu.texte());
+    assert_eq!(rejeu.json(), r.json());
+    assert_eq!(nombre(&b, "decision_doublon").await, 1);
+    assert_eq!(liens(&b, brouillon).await.len(), 2);
+    // Une autre pièce conservée est une autre décision : refusée.
+    let autrement = decider(
+        &b,
+        b.valideur,
+        conservee,
+        &corps(autre, 2, "fusion", Some(autre)),
+    )
+    .await;
+    assert_eq!(autrement.statut, StatusCode::CONFLICT);
+    assert_eq!(code(&autrement), "doublon_deja_decide");
     // Une seule décision : la seconde est refusée, sans effet.
     let encore = decider(
         &b,
@@ -611,4 +634,96 @@ async fn droits_des_roles_et_isolation_des_decisions() {
         // La couche 3 n'a pas de proposition : la clé étrangère refuse avant même la contrainte.
         assert!(e.is_err(), "{decision} {conservee:?}");
     }
+}
+
+#[tokio::test]
+async fn une_fusion_sans_effet_est_refusee_et_n_enregistre_rien() {
+    let b = banc().await;
+    // La pièce conservée n'a ni brouillon ni écriture validée (proposition échouée, brouillon pas
+    // encore là) : la fusion ne joindrait rien.
+    let (conservee, autre) = (piece(&b).await, piece(&b).await);
+    proposer(
+        &b,
+        b.c.cabinet.uuid(),
+        b.c.dossier.uuid(),
+        conservee,
+        autre,
+        2,
+        "fusion",
+    )
+    .await;
+    let c = corps(autre, 2, "fusion", Some(conservee));
+    let r = decider(&b, b.c.administrateur, conservee, &c).await;
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    assert_eq!(code(&r), "fusion_sans_effet");
+    assert_eq!(nombre(&b, "decision_doublon").await, 0);
+    // La décision n'est pas enregistrée : lien, distinct et une fusion ultérieure restent possibles.
+    let l = decider(
+        &b,
+        b.c.administrateur,
+        conservee,
+        &corps(autre, 2, "lien", None),
+    )
+    .await;
+    assert_eq!(l.statut, StatusCode::OK, "{}", l.texte());
+    assert_eq!(l.json()["effet"], "aucun");
+    // La base refuse aussi une fusion sans effet (CHECK), quel que soit l'appelant.
+    let (a, z) = paire_canonique(conservee, autre);
+    let e = sqlx::query(
+        "INSERT INTO decision_doublon (cabinet_id, dossier_id, piece_a, piece_b, couche, decision, \
+         piece_conservee, effet, motif, decide_par, decide_le) \
+         VALUES ($1, $2, $3, $4, 2, 'fusion', $3, 'aucun', 'm', $5, now())",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(a)
+    .bind(z)
+    .bind(b.c.administrateur.uuid())
+    .execute(&b.env.admin)
+    .await;
+    assert!(e.is_err());
+}
+
+#[tokio::test]
+async fn la_fusion_n_est_pas_transitive_et_une_piece_absorbee_ne_se_conserve_plus() {
+    let b = banc().await;
+    let (cab, dos) = (b.c.cabinet.uuid(), b.c.dossier.uuid());
+    let (brouillon_a, _, a) = b.pret("Facture A").await;
+    let (brouillon_c, _, c) = b.pret("Facture C").await;
+    let bb = piece(&b).await;
+    proposer(&b, cab, dos, a, bb, 2, "fusion").await;
+    proposer(&b, cab, dos, bb, c, 2, "fusion").await;
+    // A absorbe B.
+    let r = decider(&b, b.c.administrateur, a, &corps(bb, 2, "fusion", Some(a))).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    // B est absorbée : elle ne se conserve plus, rien n'est écrit.
+    let r = decider(&b, b.c.administrateur, bb, &corps(c, 2, "fusion", Some(bb))).await;
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    assert_eq!(code(&r), "piece_deja_absorbee");
+    assert_eq!(nombre(&b, "decision_doublon").await, 1);
+    // C absorbe B : admis ; A et C ne sont jamais reliées (non transitive).
+    let r = decider(&b, b.c.administrateur, bb, &corps(c, 2, "fusion", Some(c))).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let jointes_a: Vec<Uuid> = liens(&b, brouillon_a)
+        .await
+        .into_iter()
+        .map(|l| l.0)
+        .collect();
+    let jointes_c: Vec<Uuid> = liens(&b, brouillon_c)
+        .await
+        .into_iter()
+        .map(|l| l.0)
+        .collect();
+    assert!(jointes_a.contains(&bb) && !jointes_a.contains(&c));
+    assert!(jointes_c.contains(&bb) && !jointes_c.contains(&a));
+    let reliees: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM doublon_piece WHERE dossier_id = $1 AND piece_a = $2 AND piece_b = $3",
+    )
+    .bind(dos)
+    .bind(paire_canonique(a, c).0)
+    .bind(paire_canonique(a, c).1)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(reliees, 0);
 }

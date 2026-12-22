@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM decision_doublon WHERE cabinet_id = $1 AND dossier_id = $2 AND decision = 'fusion' AND piece_conservee <> $3 AND (piece_a = $3 OR piece_b = $3)) AS \"existe!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "existe!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "99267fc94f67c18b94a66ff56b4e0d52c850647a9a9c9be168fde0c7a9af96b0"
+}

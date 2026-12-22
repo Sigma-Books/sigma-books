@@ -1,0 +1,163 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.piece_a, d.piece_b, d.couche, d.motif, d.proposition, d.cree_le, x.decision AS \"decision?\", x.piece_conservee AS \"piece_conservee?\", x.effet AS \"effet?\", x.brouillons AS \"brouillons?\", x.decide_par AS \"decide_par?\", x.decide_le AS \"decide_le?\" FROM doublon_piece d LEFT JOIN decision_doublon x ON x.cabinet_id = d.cabinet_id AND x.dossier_id = d.dossier_id AND x.piece_a = d.piece_a AND x.piece_b = d.piece_b AND x.couche = d.couche WHERE d.cabinet_id = $1 AND d.dossier_id = $2 AND (d.piece_a = $3 OR d.piece_b = $3) ORDER BY d.cree_le, d.piece_a, d.piece_b, d.couche LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "piece_a",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "doublon_piece",
+            "name": "piece_a"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "piece_b",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "doublon_piece",
+            "name": "piece_b"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "couche",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "doublon_piece",
+            "name": "couche"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "motif",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "doublon_piece",
+            "name": "motif"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "proposition",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "doublon_piece",
+            "name": "proposition"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "cree_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "doublon_piece",
+            "name": "cree_le"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "decision?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "decision_doublon",
+            "name": "decision"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "piece_conservee?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "decision_doublon",
+            "name": "piece_conservee"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "effet?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "decision_doublon",
+            "name": "effet"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "brouillons?",
+        "type_info": "UuidArray",
+        "origin": {
+          "Table": {
+            "table": "decision_doublon",
+            "name": "brouillons"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "decide_par?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "decision_doublon",
+            "name": "decide_par"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "decide_le?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "decision_doublon",
+            "name": "decide_le"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "b3002713846a2b99aa90b68d33a644531e11afd056c4465017eabd291809fe96"
+}
