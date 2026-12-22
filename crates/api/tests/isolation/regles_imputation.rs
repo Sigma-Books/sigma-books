@@ -32,6 +32,7 @@ fn regle_de(dossier: api::base::IdDossier) -> Uuid {
         .expect("règle d'imputation du dossier de test")
 }
 
+#[allow(clippy::too_many_lines)] // Une branche par cas de route.
 fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
     use Resultat::{Cree, ListeContient, Ressource, Statut};
     let (a, b) = (&m.a, &m.b);

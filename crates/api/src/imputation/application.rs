@@ -131,11 +131,10 @@ pub fn premiere_qui_correspond<'a>(
     for r in regles {
         match correspond(r, tiers, libelles, bornes) {
             Ok(true) => return Recherche::Trouvee(r),
-            Ok(false) => {}
             Err(MotifEcarte::MotifInvalide) => {
                 illisible.get_or_insert(r.id);
             }
-            Err(_) => {}
+            Ok(false) | Err(_) => {}
         }
     }
     Recherche::Aucune
@@ -199,7 +198,7 @@ pub fn effet_applicable(
                 .ok_or(MotifEcarte::JournalInconnu)
         })
         .transpose()?;
-    let compte_tva = match r.tva.as_slice() {
+    let taxe = match r.tva.as_slice() {
         [] => None,
         [un] => {
             let n = NumeroCompte::parse(un).map_err(|_| MotifEcarte::TvaNonApplicable)?;
@@ -215,11 +214,12 @@ pub fn effet_applicable(
     Ok(Effet {
         compte,
         journal,
-        compte_tva,
+        compte_tva: taxe,
     })
 }
 
 #[cfg(test)]
+#[allow(clippy::many_single_char_names)] // Bancs de test : plan, journaux, tva, etc.
 mod tests {
     use super::*;
     use crate::imputation::essais::{journaux, plan};
@@ -352,7 +352,7 @@ mod tests {
             Some(MotCle::Expression("^abonnement [0-9]+$".into())),
             &compte,
         );
-        assert!(chercher(&[bonne.clone()], t, &[Some("abonnement 12")]).is_some());
+        assert!(chercher(std::slice::from_ref(&bonne), t, &[Some("abonnement 12")]).is_some());
         assert!(chercher(&[bonne], t, &[Some("abonnement x")]).is_none());
         // Plus de lecture possible avec les bornes d'instance : la règle est signalée, jamais
         // supposée correspondante, et la suivante est évaluée.

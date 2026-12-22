@@ -1484,7 +1484,7 @@ async fn applications(
         let validee = if k - depuis < corrigees {
             comptes().banque.to_string()
         } else {
-            cible.to_string()
+            cible.clone()
         };
         let e = ecriture_validee_sur(env, c, f, k, &validee).await;
         proposition_origine(
@@ -1493,7 +1493,7 @@ async fn applications(
             f,
             e,
             &journal_de_saisie(),
-            &[cible.to_string()],
+            std::slice::from_ref(&cible),
             Some(regle),
         )
         .await;
