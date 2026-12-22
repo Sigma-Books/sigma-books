@@ -1122,8 +1122,8 @@ mod tests {
         // retraitement d'une pièce), et celles du portail (L4 PR 13a : invitation d'un client,
         // affectation d'un client, dépôt du client), et la revue et l'import d'un relevé PDF ou
         // image (L4 PR 12a-2 : correction, import), et les règles d'imputation (L4 PR 11a :
-        // création, désactivation ; PR 11b : activation).
-        assert_eq!(mutations.len(), 79);
+        // création, désactivation ; PR 11b : activation), et la décision sur un doublon (L4 PR 10b).
+        assert_eq!(mutations.len(), 80);
         for route in mutations {
             assert_eq!(
                 exiger_traces(route, &[]),

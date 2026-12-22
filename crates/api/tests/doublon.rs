@@ -10,7 +10,7 @@ mod commun;
 
 use std::time::Instant;
 
-use api::base::doublon::{SQL_CANDIDATS, candidats_du_dossier};
+use api::base::doublon::{candidats_du_dossier, sql_candidats};
 use api::base::{ContexteTenant, ouvrir_transaction};
 use commun::{ROLE_IA, creer_cabinet, env, pool_sous_role};
 use rust_decimal::Decimal;
@@ -71,7 +71,7 @@ async fn la_recherche_du_doublon_logique_passe_par_l_index_sur_un_gros_dossier()
     let mut tx = ouvrir_transaction(&pool, contexte).await.unwrap();
     // `EXPLAIN` de la requête **réelle** (la constante que la fonction exécute), mêmes paramètres.
     let plan: Vec<String> =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {SQL_CANDIDATS}")))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {}", sql_candidats())))
             .bind(c.cabinet.uuid())
             .bind(c.dossier.uuid())
             .bind(Uuid::new_v4())

@@ -4364,9 +4364,11 @@ async fn doublon_piece_est_en_ajout_seul_et_en_ordre_canonique() {
         assert_eq!(code.as_deref(), Some("42501"), "{requete}");
         let _ = tx.annuler().await;
     }
+    // Le rôle applicatif lit les propositions (`0635`, la décision humaine de la PR 10b) mais n'en
+    // écrit, n'en modifie ni n'en supprime aucune.
     for requete in [
-        "SELECT count(*) FROM doublon_piece",
         "INSERT INTO doublon_piece DEFAULT VALUES",
+        "UPDATE doublon_piece SET motif = 'logique_possible'",
         "DELETE FROM doublon_piece",
     ] {
         let mut tx = ouvrir_transaction(&b.env.application, b.contexte)

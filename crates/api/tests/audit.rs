@@ -1362,6 +1362,39 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             )
             .await
         } else if route.cas_usage
+            == CasUsage::Pieces(api::serveur::routes::pieces::Cas::DecideDoublon)
+        {
+            // Décision sur un doublon (PR 10b) : deux pièces neuves, une proposition de fusion
+            // écrite par le pipeline (ici en ajout direct sous le rôle d'administration).
+            let conservee =
+                commun::pieces::doter(&env.admin, c.cabinet, c.dossier, c.administrateur).await;
+            let autre =
+                commun::pieces::doter(&env.admin, c.cabinet, c.dossier, c.administrateur).await;
+            let (a, z) = api::base::decision_doublon::paire_canonique(conservee, autre);
+            sqlx::query(
+                "INSERT INTO doublon_piece (cabinet_id, dossier_id, piece_a, piece_b, couche, \
+                 motif, proposition, cree_le) \
+                 VALUES ($1, $2, $3, $4, 2, 'logique_probable', 'fusion', now())",
+            )
+            .bind(c.cabinet.uuid())
+            .bind(c.dossier.uuid())
+            .bind(a)
+            .bind(z)
+            .execute(&env.admin)
+            .await
+            .unwrap();
+            let corps = format!(
+                r#"{{"autre":"{autre}","couche":2,"decision":"lien","motif":"Même mouvement"}}"#
+            );
+            commun::serveur::envoyer(
+                &routeur,
+                &chemin.replace(&piece.to_string(), &conservee.to_string()),
+                Some(c.administrateur),
+                &corps,
+                None,
+            )
+            .await
+        } else if route.cas_usage
             == CasUsage::Organisation(api::serveur::routes::organisation::Cas::ModifierContexte)
         {
             // Une modification qui change vraiment le contexte (sinon : 409 « aucun changement »).

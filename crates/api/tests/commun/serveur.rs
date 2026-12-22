@@ -556,6 +556,10 @@ pub fn corps_de(route: &Route) -> &'static str {
         CasUsage::Pieces(pieces::Cas::Ecarter | pieces::Cas::Liberer | pieces::Cas::Retraiter) => {
             r#"{"motif":"Dépôt erroné"}"#
         }
+        // Décision sur un doublon (PR 10b) : une paire inexistante, refusée (404) sans rien écrire.
+        CasUsage::Pieces(pieces::Cas::DecideDoublon) => {
+            r#"{"autre":"00000000-0000-4000-8000-000000000001","couche":2,"decision":"distinct","motif":"Isolation"}"#
+        }
         // Voie administration (PR 9a).
         CasUsage::Administration(cas) => super::administration::corps(cas),
         // Voie comptabilité (PR 11, 13, 14).

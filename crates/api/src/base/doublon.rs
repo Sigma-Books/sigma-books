@@ -40,14 +40,14 @@ pub struct Candidat {
 /// Candidats lus, et si la lecture a été **bornée** (il y en avait davantage).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Candidats {
-    /// Les plus pertinents d'abord (voir [`SQL_CANDIDATS`]).
+    /// Les plus pertinents d'abord (voir [`sql_candidats`]).
     pub liste: Vec<Candidat>,
     /// Vrai si la borne a écarté des candidats : le signal est tracé à l'audit (sans valeur).
     pub tronque: bool,
 }
 
-/// **Une seule** constante pour la requête des candidats : la fonction l'exécute et le test de plan
-/// l'`EXPLAIN` (jamais une copie). Dernières extractions des autres pièces non écartées du dossier,
+/// **Un seul** texte pour la requête des candidats (la macro) : la fonction l'exécute et le test de
+/// plan l'`EXPLAIN` par [`sql_candidats`] (jamais une copie). Dernières extractions des autres pièces non écartées du dossier,
 /// du même type de document (donc de mêmes nature et nature de pièce), de la devise de tenue (ou sans
 /// devise lue) et dont la **partie entière** du total est à moins d'une unité de celle de la pièce
 /// (colonne entière `total_unite` : sous la RLS, seule une comparaison *leakproof* sert de condition
@@ -56,7 +56,10 @@ pub struct Candidats {
 /// le plus proche, puis identifiant. La date, facultative, n'entre pas dans l'ordre (la fenêtre
 /// est un filtre de `compta-core`). Paramètres : 1 cabinet, 2 dossier, 3 pièce exclue, 4 type, 5 partie
 /// entière du total, 6 devise, 7 numéro normalisé, 8 total, 9 limite.
-pub const SQL_CANDIDATS: &str = "SELECT e.piece_id, e.type_document, e.donnees::text \
+macro_rules! requete_candidats {
+    ($($arg:expr),* $(,)?) => {
+        sqlx::query!(
+            "SELECT e.piece_id, e.type_document, e.donnees::text AS \"donnees!\" \
     FROM extraction e \
     JOIN piece pc ON pc.cabinet_id = e.cabinet_id AND pc.dossier_id = e.dossier_id \
         AND pc.id = e.piece_id \
@@ -69,10 +72,36 @@ pub const SQL_CANDIDATS: &str = "SELECT e.piece_id, e.type_document, e.donnees::
             AND x.piece_id = e.piece_id AND x.etape = 'extraction') \
     ORDER BY (regexp_replace(lower(coalesce(e.donnees ->> 'numero', '')), '[^a-z0-9]', '', 'g') = $7) DESC, \
              abs(e.total_ttc - $8::text::numeric), e.piece_id \
-    LIMIT $9";
+    LIMIT $9",
+            $($arg),*
+        )
+    };
+}
+
+/// Le SQL de [`candidats_du_dossier`], **le même texte** que celui qu'elle exécute (la requête est
+/// vérifiée à la compilation par `query!` ; le test de plan l'`EXPLAIN`).
+#[doc(hidden)]
+#[must_use]
+pub fn sql_candidats() -> String {
+    use sqlx::Execute as _;
+    requete_candidats!(
+        Uuid::nil(),
+        Uuid::nil(),
+        Uuid::nil(),
+        "",
+        0_i64,
+        "",
+        "",
+        String::new(),
+        0_i64
+    )
+    .sql()
+    .as_str()
+    .to_owned()
+}
 
 /// Dernières extractions des **autres pièces non écartées du dossier du contexte** candidates au
-/// doublon de la pièce (`numero` : celui de la pièce, déjà normalisé), selon [`SQL_CANDIDATS`], au
+/// doublon de la pièce (`numero` : celui de la pièce, déjà normalisé), selon [`sql_candidats`], au
 /// plus `limite`. Une lecture bornée est **signalée** (`tronque`), jamais silencieuse.
 ///
 /// # Errors
@@ -91,25 +120,26 @@ pub async fn candidats_du_dossier(
     let Ok(unite) = i64::try_from(total.floor()) else {
         return Ok(Candidats::default());
     };
-    let lignes: Vec<(Uuid, String, String)> = sqlx::query_as(SQL_CANDIDATS)
-        .bind(cabinet.uuid())
-        .bind(dossier.uuid())
-        .bind(hors_piece)
-        .bind(type_document)
-        .bind(unite)
-        .bind(devise)
-        .bind(numero)
-        .bind(total.to_string())
-        .bind(limite.saturating_add(1))
-        .fetch_all(tx.connexion())
-        .await?;
+    let lignes = requete_candidats!(
+        cabinet.uuid(),
+        dossier.uuid(),
+        hors_piece,
+        type_document,
+        unite,
+        devise,
+        numero,
+        total.to_string(),
+        limite.saturating_add(1),
+    )
+    .fetch_all(tx.connexion())
+    .await?;
     let tronque = i64::try_from(lignes.len()).is_ok_and(|n| n > limite);
     let mut liste: Vec<Candidat> = lignes
         .into_iter()
-        .map(|(piece, type_document, donnees)| Candidat {
-            piece,
-            type_document,
-            donnees,
+        .map(|l| Candidat {
+            piece: l.piece_id,
+            type_document: l.type_document,
+            donnees: l.donnees,
         })
         .collect();
     liste.truncate(usize::try_from(limite).unwrap_or(usize::MAX));
