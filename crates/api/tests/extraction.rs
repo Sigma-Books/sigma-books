@@ -4614,8 +4614,16 @@ async fn plus_de_cinq_cents_candidats_laissent_le_signal_de_troncature_a_l_audit
         .filter(|c| c.contains("doublons_candidats_tronques"))
         .collect();
     assert_eq!(signaux.len(), 1, "un seul signal de troncature : {audit:?}");
-    assert!(
-        !signaux[0].contains("501") && !signaux[0].contains("118000"),
+    // Seule la ligne du signal est examinée : le reste de la trace porte des identifiants
+    // aléatoires, dont l'écriture hexadécimale peut contenir « 501 » par hasard.
+    let lignes: Vec<&str> = signaux[0].lines().collect();
+    let rang = lignes
+        .iter()
+        .position(|l| *l == "donnee=doublons_candidats_tronques")
+        .expect("ligne du signal");
+    assert_eq!(
+        lignes[rang + 1],
+        "valeur=1",
         "aucune valeur dans le signal : {}",
         signaux[0]
     );
