@@ -1,0 +1,55 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT e.piece_id, e.type_document, e.donnees::text AS \"donnees!\" FROM extraction e JOIN piece pc ON pc.cabinet_id = e.cabinet_id AND pc.dossier_id = e.dossier_id AND pc.id = e.piece_id WHERE e.cabinet_id = $1 AND e.dossier_id = $2 AND e.etape = 'extraction' AND e.piece_id <> $3 AND e.type_document = $4 AND e.total_unite BETWEEN ($5::bigint - 1) AND ($5::bigint + 1) AND (e.devise IS NULL OR e.devise = $6) AND pc.ecartee_le IS NULL AND e.tentative = (SELECT max(x.tentative) FROM extraction x WHERE x.cabinet_id = e.cabinet_id AND x.dossier_id = e.dossier_id AND x.piece_id = e.piece_id AND x.etape = 'extraction') ORDER BY (regexp_replace(lower(coalesce(e.donnees ->> 'numero', '')), '[^a-z0-9]', '', 'g') = $7) DESC, abs(e.total_ttc - $8::text::numeric), e.piece_id LIMIT $9",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "piece_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "extraction",
+            "name": "piece_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "type_document",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "extraction",
+            "name": "type_document"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "donnees!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "a096b13deedac9417540e96a341e7e91319884c778431a67906590601317d9a6"
+}
