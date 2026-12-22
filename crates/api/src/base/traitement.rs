@@ -137,7 +137,8 @@ impl CodeManuel {
 /// `imputation_absente`, et par celui de la PR 9 : `donnees_incompletes`, `tiers_inconnu`,
 /// `compte_a_creer`, `imputation_incompatible`, `journal_indetermine`, `compte_tiers_absent`,
 /// `compte_tva_absent`, `compte_hors_plan`, `devise_sans_cours`, `ecart_change_absent`,
-/// `ecart_change_refuse`, `proposition_refusee`, `contexte_invalide`). Une chaîne hors de cette liste n'est jamais
+/// `ecart_change_refuse`, `proposition_refusee`, `contexte_invalide`) et par celui de la PR 12b-1 :
+/// `sens_indetermine`, `tresorerie_indeterminee`, `rapprochement_ambigu`. Une chaîne hors de cette liste n'est jamais
 /// inscrite par le pipeline.
 pub const CODES_MANUELS_PIPELINE: &[&str] = &[
     "schema",
@@ -165,6 +166,9 @@ pub const CODES_MANUELS_PIPELINE: &[&str] = &[
     "ecart_change_refuse",
     "proposition_refusee",
     "contexte_invalide",
+    "sens_indetermine",
+    "tresorerie_indeterminee",
+    "rapprochement_ambigu",
 ];
 
 /// Verrouille la pièce pour la durée de la transaction par un verrou consultatif (`pg_advisory_xact_lock`),

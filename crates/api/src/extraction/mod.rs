@@ -41,6 +41,7 @@
 //! Journaux : identifiants de pièce et de tâche, étape, état, code ; ni champ extrait, ni libellé,
 //! ni nom de tiers, ni texte du modèle (F2.11, ADR 0039 point 7).
 
+mod avis_virement;
 pub mod config;
 pub mod controles;
 mod proposition;
@@ -68,6 +69,7 @@ use uuid::Uuid;
 use self::controles::{ParametresDossier, bloquant_en_echec, controler, encoder, total_et_devise};
 use crate::alertes::delai_de_rejeu;
 use crate::base::appel_ia::contexte_ia;
+use crate::base::avis::{NouvelAvis, inserer_avis};
 use crate::base::doublon::inserer_doublon;
 use crate::base::extraction::{
     NouvelleClassification, NouvelleExtraction, PageADeposer, Provenance, exercices_ouverts,
@@ -165,6 +167,9 @@ enum Ligne {
     Brouillon(Box<(NouveauBrouillonIa, NouvelleProposition)>),
     /// Relevé PDF ou image lu, en attente de revue (PR 12a) : en-tête et lignes.
     ReleveExtrait(Box<NouveauReleveExtrait>),
+    /// Avis de virement (PR 12b-1) : l'avis et, s'il n'y a pas de ligne de relevé, le brouillon du
+    /// mouvement provisoire (d'origine `ia`).
+    Avis(Box<(NouvelAvis, Option<NouveauBrouillonIa>)>),
     /// Doublon proposé entre deux pièces du dossier (PR 10) : une proposition, jamais une action.
     Doublon(DoublonPropose),
 }
@@ -1019,6 +1024,13 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                 }
                 Ligne::ReleveExtrait(r) => {
                     inserer_releve_extrait(&mut tx, r).await?;
+                    true
+                }
+                Ligne::Avis(a) => {
+                    if let Some(b) = &a.1 {
+                        inserer_brouillon_ia(&mut tx, b, instant).await?;
+                    }
+                    inserer_avis(&mut tx, &a.0).await?;
                     true
                 }
                 Ligne::Doublon(d) => inserer_doublon(&mut tx, d, instant).await?,

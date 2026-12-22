@@ -299,11 +299,16 @@ Lignes d'un relevé lu par IA, en attente de revue : mêmes règles que `releve_
 
 [[droit_ia]]
 nom = "avis_virement"
-a_venir = "PR 12"
 select = true
 insert = true
 justification = """
-Données d'un avis de virement lu par IA. Créée par la PR 12 du lot, qui pose ses GRANT."""
+Données d'un avis de virement lu par IA et issue décidée par le code (ligne de relevé déjà importée ou mouvement provisoire) : donnée dérivée, INSERT seul (SELECT pour la reprise), aucun droit pour le rôle applicatif. Migrations `0655` et `0656` (PR 12b-1) ; ADR 0037 point 2."""
+
+[[droit_ia]]
+nom = "compte_tresorerie"
+select = true
+justification = """
+Compte de trésorerie du dossier : désigne le compte et le journal du mouvement provisoire d'un avis de virement (jamais choisis par le modèle) et le compte que décrit une ligne de relevé ; lecture seule, l'IA n'en crée ni n'en modifie. Migration `0656` (PR 12b-1) ; amende l'ADR 0037 point 2 (liste des tables lues)."""
 
 [[droit_ia]]
 nom = "proposition_rapprochement"

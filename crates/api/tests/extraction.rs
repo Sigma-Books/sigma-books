@@ -4618,3 +4618,556 @@ async fn plus_de_cinq_cents_candidats_laissent_le_signal_de_troncature_a_l_audit
         signaux[0]
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// PR 12b-1 : avis de virement (spec §9.3) : ligne de relevé déjà importée ou mouvement provisoire.
+// ---------------------------------------------------------------------------------------------
+
+const CLASSIFICATION_AVIS: &str =
+    r#"{"version":1,"type_document":"avis_virement","qualite":"lisible"}"#;
+const NOM_CLIENT: &str = "Client Exemple Fictif";
+const REFERENCE_AVIS: &str = "FA-2026-0042";
+
+/// Avis lu : donneur d'ordre, bénéficiaire, montant, date et référence au choix du test.
+fn avis(donneur: &str, beneficiaire: &str, montant: &str, date: &str, reference: &str) -> String {
+    format!(
+        r#"{{"version":1,"type_document":"avis_virement","donneur_ordre":{{"nom":"{donneur}"}},
+        "beneficiaire":{{"nom":"{beneficiaire}"}},"montant":"{montant}","date":"{date}",
+        "reference":"{reference}","motif":"Règlement","devise":"XOF"}}"#
+    )
+}
+
+/// Avis émis vers le fournisseur de test (le dossier paie).
+fn avis_emis(montant: &str, date: &str) -> String {
+    avis(
+        "Notre Societe",
+        NOM_FOURNISSEUR,
+        montant,
+        date,
+        REFERENCE_AVIS,
+    )
+}
+
+impl Banc {
+    /// Compte de trésorerie **bancaire** (journal `BQT`, compte du référentiel de test) et un
+    /// relevé importé sans ligne de test : rend (compte de trésorerie, import). Le référentiel doit
+    /// déjà être instancié ([`Banc::avec_fournisseur`]).
+    async fn avec_banque(&self) -> (Uuid, Uuid) {
+        let numero = commun::referentiel::comptes().banque.to_string();
+        self.avec_banque_sur(&numero).await
+    }
+
+    /// Comme [`Banc::avec_banque`], sur le compte du plan `numero`.
+    async fn avec_banque_sur(&self, numero: &str) -> (Uuid, Uuid) {
+        let (admin, cab, dos, u) = (
+            &self.env.admin,
+            self.cabinet.cabinet,
+            self.cabinet.dossier,
+            self.cabinet.administrateur,
+        );
+        let journal = Uuid::new_v4();
+        let code = format!("B{}", &Uuid::new_v4().simple().to_string()[..6]).to_uppercase();
+        sqlx::query(
+            "INSERT INTO journal (cabinet_id, dossier_id, id, code, intitule, type, \
+             admis_en_cloture, compte_tresorerie) \
+             VALUES ($1, $2, $3, $4, 'Banque de test', 'tresorerie', false, $5)",
+        )
+        .bind(cab.uuid())
+        .bind(dos.uuid())
+        .bind(journal)
+        .bind(code)
+        .bind(numero)
+        .execute(admin)
+        .await
+        .unwrap();
+        let compte = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO compte_tresorerie (cabinet_id, dossier_id, id, type, nom, compte_id, \
+             journal_id, devise, cree_par, cree_le) \
+             SELECT $1, $2, $3, 'banque', 'Banque de test', c.id, $4, d.devise_tenue, $6, now() \
+             FROM compte c JOIN dossier d ON d.cabinet_id = c.cabinet_id AND d.id = c.dossier_id \
+             WHERE c.cabinet_id = $1 AND c.dossier_id = $2 AND c.numero = $5",
+        )
+        .bind(cab.uuid())
+        .bind(dos.uuid())
+        .bind(compte)
+        .bind(journal)
+        .bind(numero)
+        .bind(u.uuid())
+        .execute(admin)
+        .await
+        .unwrap();
+        let (profil, _) = commun::releves::doter(admin, cab, dos, u, compte).await;
+        let (import, _) = commun::releves::doter_import(admin, cab, dos, u, compte, profil).await;
+        (compte, import)
+    }
+
+    /// Ligne de relevé importée (super-utilisateur, comme un import humain) : date fixe de 2026.
+    async fn ligne_de_releve(
+        &self,
+        compte: Uuid,
+        import: Uuid,
+        date: &str,
+        libelle: &str,
+        montant: &str,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO ligne_releve (cabinet_id, dossier_id, id, import_id, \
+             compte_tresorerie_id, ligne, date, libelle, montant, brut, empreinte, rang, \
+             confirmee) \
+             VALUES ($1, $2, $3, $4, $5, 100 + (SELECT count(*) FROM ligne_releve \
+                     WHERE import_id = $4), $6::date, $7, $8::numeric, 'brut', $9, 1, false)",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .bind(self.cabinet.dossier.uuid())
+        .bind(id)
+        .bind(import)
+        .bind(compte)
+        .bind(date)
+        .bind(libelle)
+        .bind(montant)
+        .bind(id.as_bytes().repeat(2))
+        .execute(&self.env.admin)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// Avis du dossier : (sens, suite, niveau, ligne de relevé, brouillon).
+    async fn avis_inscrits(
+        &self,
+    ) -> Vec<(String, String, Option<String>, Option<Uuid>, Option<Uuid>)> {
+        sqlx::query_as(
+            "SELECT sens, suite, niveau, ligne_releve_id, brouillon_id FROM avis_virement \
+             WHERE cabinet_id = $1 ORDER BY cree_le",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .fetch_all(&self.env.admin)
+        .await
+        .unwrap()
+    }
+
+    async fn brouillons_ia(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM brouillon WHERE cabinet_id = $1 AND origine = 'ia'",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .fetch_one(&self.env.admin)
+        .await
+        .unwrap()
+    }
+
+    /// Aucun effet comptable : ni écriture validée, ni lettrage, ni pointage (règle absolue 6).
+    async fn aucun_effet_comptable(&self) {
+        for t in ["ecriture_validee", "lettrage", "pointage"] {
+            assert_eq!(self.nombre(t).await, 0, "{t}");
+        }
+    }
+}
+
+async fn passer_un_avis(pays: &str, extraction: &str) -> Banc {
+    passer_des_avis(pays, &[extraction]).await
+}
+
+/// Banc dont le modèle lit, dans l'ordre, un avis par extraction donnée (classification puis
+/// extraction de chaque pièce, une pièce à la fois).
+async fn passer_des_avis(pays: &str, extractions: &[&str]) -> Banc {
+    let programmes = extractions
+        .iter()
+        .flat_map(|e| [reponse(CLASSIFICATION_AVIS), reponse(e)])
+        .collect();
+    let b = banc(pays, &[pays], true, programmes).await;
+    b.avec_fournisseur().await;
+    b.tiers_dans(
+        b.cabinet.dossier,
+        NOM_CLIENT,
+        api::base::referentiel::TypeTiers::Client,
+    )
+    .await;
+    b
+}
+
+async fn un_avis_sans_ligne_propose_un_mouvement_provisoire(pays: &str) {
+    let b = passer_un_avis(pays, &avis_emis("50000", "2026-12-08")).await;
+    let (compte_tresorerie, _import) = b.avec_banque().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(b.etats().await.last().unwrap(), &etat("proposee", None));
+    // Classification et extraction seulement : l'étape ne rappelle pas le modèle.
+    assert_eq!(b.fictif.nombre_appels(), 2);
+    let a = b.avis_inscrits().await;
+    assert_eq!(a.len(), 1);
+    let (sens, suite, niveau, ligne, brouillon) = a[0].clone();
+    assert_eq!(
+        (sens.as_str(), suite.as_str()),
+        ("emis", "mouvement_provisoire")
+    );
+    assert!(niveau.is_none() && ligne.is_none());
+    let brouillon = brouillon.expect("brouillon du mouvement provisoire");
+    // Brouillon d'origine `ia`, niveau faible, alerte `mouvement_provisoire`, jamais validé.
+    let (origine, confiance, alertes, libelle): (String, String, Vec<String>, String) =
+        sqlx::query_as("SELECT origine, confiance, alertes, libelle FROM brouillon WHERE id = $1")
+            .bind(brouillon)
+            .fetch_one(&b.env.admin)
+            .await
+            .unwrap();
+    assert_eq!((origine.as_str(), confiance.as_str()), ("ia", "faible"));
+    assert_eq!(alertes, vec!["mouvement_provisoire".to_owned()]);
+    assert_eq!(libelle, format!("Avis de virement {REFERENCE_AVIS}"));
+    // Virement émis : débit du compte collectif du fournisseur (ligne de tiers), crédit de la
+    // banque désignée par le dossier ; mêmes montants (équilibre par le type).
+    let lignes: Vec<(String, String, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT compte_numero, sens, montant::text, tiers_id FROM brouillon_ligne \
+         WHERE brouillon_id = $1 ORDER BY position",
+    )
+    .bind(brouillon)
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap();
+    let comptes = commun::referentiel::comptes();
+    assert_eq!(lignes.len(), 2);
+    let tiers_ligne = lignes.iter().find(|l| l.3.is_some()).unwrap();
+    assert_eq!(
+        (
+            tiers_ligne.0.as_str(),
+            tiers_ligne.1.as_str(),
+            tiers_ligne.2.as_str()
+        ),
+        (comptes.fournisseur.as_str(), "debit", "50000")
+    );
+    let banque = lignes.iter().find(|l| l.3.is_none()).unwrap();
+    assert_eq!(
+        (banque.0.as_str(), banque.1.as_str(), banque.2.as_str()),
+        (comptes.banque.as_str(), "credit", "50000")
+    );
+    // Journal du compte de trésorerie, pièce de l'avis liée au brouillon.
+    let journal_ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM brouillon b JOIN compte_tresorerie t \
+                          ON t.cabinet_id = b.cabinet_id AND t.dossier_id = b.dossier_id \
+                         AND t.journal_id = b.journal_id \
+                         WHERE b.id = $1 AND t.id = $2)",
+    )
+    .bind(brouillon)
+    .bind(compte_tresorerie)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert!(journal_ok);
+    let liee: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM brouillon_piece WHERE brouillon_id = $1 AND piece_id = $2",
+    )
+    .bind(brouillon)
+    .bind(b.piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(liee, 1);
+    b.aucun_effet_comptable().await;
+    // Audit : des codes, jamais la référence, un nom ni un montant.
+    let audit = b.audit().await.join("\n");
+    assert!(audit.contains("mouvement_provisoire"), "{audit}");
+    for interdit in [REFERENCE_AVIS, NOM_FOURNISSEUR, "50000", "Règlement"] {
+        assert!(!audit.contains(interdit), "{interdit}");
+    }
+    // Rejeu complet : rien n'est écrit une seconde fois.
+    b.tout_passer().await;
+    assert_eq!(b.avis_inscrits().await.len(), 1);
+    assert_eq!(b.brouillons_ia().await, 1);
+}
+
+#[tokio::test]
+async fn un_avis_sans_ligne_propose_un_mouvement_provisoire_sn() {
+    un_avis_sans_ligne_propose_un_mouvement_provisoire("SN").await;
+}
+
+#[tokio::test]
+async fn un_avis_sans_ligne_propose_un_mouvement_provisoire_zz() {
+    un_avis_sans_ligne_propose_un_mouvement_provisoire("ZZ").await;
+}
+
+#[tokio::test]
+async fn un_avis_recu_d_un_client_debite_la_banque_et_credite_le_client() {
+    let b = passer_un_avis(
+        "SN",
+        &avis(NOM_CLIENT, "Notre Societe", "75000", "2026-12-08", "RG-9"),
+    )
+    .await;
+    b.avec_banque().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(b.etats().await.last().unwrap(), &etat("proposee", None));
+    let a = b.avis_inscrits().await;
+    assert_eq!(a[0].0, "recu");
+    let lignes: Vec<(String, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT compte_numero, sens, tiers_id FROM brouillon_ligne WHERE brouillon_id = $1",
+    )
+    .bind(a[0].4.unwrap())
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap();
+    let comptes = commun::referentiel::comptes();
+    let banque = lignes.iter().find(|l| l.2.is_none()).unwrap();
+    assert_eq!(
+        (banque.0.as_str(), banque.1.as_str()),
+        (comptes.banque.as_str(), "debit")
+    );
+    let client = lignes.iter().find(|l| l.2.is_some()).unwrap();
+    assert_eq!(
+        (client.0.as_str(), client.1.as_str()),
+        (comptes.collectif.as_str(), "credit")
+    );
+}
+
+#[tokio::test]
+async fn un_avis_dont_la_ligne_de_releve_existe_deja_n_ecrit_aucune_ecriture() {
+    let b = passer_un_avis("SN", &avis_emis("50000", "2026-12-08")).await;
+    let (compte, import) = b.avec_banque().await;
+    // La ligne du relevé cite la référence de l'avis (« FA 2026 0042 » : séparateurs sans effet) ;
+    // une autre ligne de même montant mais d'un autre sens ne compte pas.
+    let ligne = b
+        .ligne_de_releve(
+            compte,
+            import,
+            "2026-12-09",
+            "VIR SEPA FA 2026 0042 ALPHA",
+            "-50000",
+        )
+        .await;
+    b.ligne_de_releve(compte, import, "2026-12-09", "ENCAISSEMENT", "50000")
+        .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(b.etats().await.last().unwrap(), &etat("proposee", None));
+    let a = b.avis_inscrits().await;
+    assert_eq!(
+        a,
+        vec![(
+            "emis".to_owned(),
+            "ligne_releve".to_owned(),
+            Some("certain".to_owned()),
+            Some(ligne),
+            None
+        )]
+    );
+    // Une seule écriture de trésorerie (§9.3) : aucun brouillon de l'IA, rien de validé.
+    assert_eq!(b.brouillons_ia().await, 0);
+    assert_eq!(b.nombre("brouillon").await, 0);
+    b.aucun_effet_comptable().await;
+    let audit = b.audit().await.join("\n");
+    assert!(
+        audit.contains("ligne_releve") && audit.contains("certain"),
+        "{audit}"
+    );
+}
+
+#[tokio::test]
+async fn une_ligne_unique_sans_reference_est_probable_et_une_ligne_deja_prise_n_est_pas_reprise() {
+    let identique = avis_emis("50000", "2026-12-08");
+    let b = passer_des_avis("ZZ", &[&identique, &identique]).await;
+    let (compte, import) = b.avec_banque().await;
+    let ligne = b
+        .ligne_de_releve(compte, import, "2026-12-20", "VIR EMIS", "-50000")
+        .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let a = b.avis_inscrits().await;
+    assert_eq!(
+        (a[0].1.as_str(), a[0].2.as_deref(), a[0].3),
+        ("ligne_releve", Some("probable"), Some(ligne))
+    );
+    // Un second avis identique ne réclame pas la même ligne : sans autre ligne, mouvement provisoire.
+    let piece2 = commun::pieces::doter(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        b.cabinet.dossier,
+        b.cabinet.administrateur,
+    )
+    .await;
+    b.analysee_de(piece2, &Banc::png(), false).await;
+    b.tout_passer().await;
+    let a = b.avis_inscrits().await;
+    assert_eq!(a.len(), 2);
+    assert_eq!(a[1].1, "mouvement_provisoire");
+    assert_eq!(b.brouillons_ia().await, 1);
+    b.aucun_effet_comptable().await;
+}
+
+/// Passe un avis jusqu'au bout et rend les états de la pièce.
+async fn etats_apres(b: &Banc) -> Vec<(String, Option<String>)> {
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    b.etats().await
+}
+
+/// Cas où le code ne tranche pas : traitement manuel, **rien** écrit (ni avis, ni brouillon).
+async fn est_manuel(b: &Banc, code: &str) {
+    assert_eq!(
+        etats_apres(b).await.last().unwrap(),
+        &etat("manuelle", Some(code))
+    );
+    assert_eq!(b.avis_inscrits().await.len(), 0);
+    assert_eq!(b.nombre("brouillon").await, 0);
+    b.aucun_effet_comptable().await;
+}
+
+#[tokio::test]
+async fn un_avis_dont_aucun_cote_n_est_un_tiers_connu_passe_en_traitement_manuel() {
+    let b = passer_un_avis(
+        "SN",
+        &avis("Inconnu Un", "Inconnu Deux", "50000", "2026-12-08", "X1"),
+    )
+    .await;
+    b.avec_banque().await;
+    est_manuel(&b, "tiers_inconnu").await;
+}
+
+#[tokio::test]
+async fn un_avis_dont_les_deux_cotes_sont_connus_a_un_sens_indetermine() {
+    let b = passer_un_avis(
+        "SN",
+        &avis(NOM_CLIENT, NOM_FOURNISSEUR, "50000", "2026-12-08", "X1"),
+    )
+    .await;
+    b.avec_banque().await;
+    est_manuel(&b, "sens_indetermine").await;
+}
+
+#[tokio::test]
+async fn un_avis_sans_compte_bancaire_passe_en_traitement_manuel() {
+    // Aucun compte bancaire dans le dossier.
+    let b = passer_un_avis("SN", &avis_emis("50000", "2026-12-08")).await;
+    est_manuel(&b, "tresorerie_indeterminee").await;
+}
+
+#[tokio::test]
+async fn un_avis_avec_deux_comptes_bancaires_passe_en_traitement_manuel() {
+    // Le code ne choisit pas : l'avis ne porte aucun numéro de compte.
+    let b = passer_un_avis("SN", &avis_emis("50000", "2026-12-08")).await;
+    b.avec_banque().await;
+    b.avec_banque_sur(&commun::referentiel::comptes().caisse.to_string())
+        .await;
+    est_manuel(&b, "tresorerie_indeterminee").await;
+}
+
+#[tokio::test]
+async fn deux_lignes_possibles_sans_reference_discriminante_sont_ambigues() {
+    let b = passer_un_avis(
+        "SN",
+        &avis(
+            "Notre Societe",
+            NOM_FOURNISSEUR,
+            "50000",
+            "2026-12-08",
+            "SANSLIEN",
+        ),
+    )
+    .await;
+    let (compte, import) = b.avec_banque().await;
+    b.ligne_de_releve(compte, import, "2026-12-08", "VIR A", "-50000")
+        .await;
+    b.ligne_de_releve(compte, import, "2026-12-10", "VIR B", "-50000")
+        .await;
+    est_manuel(&b, "rapprochement_ambigu").await;
+}
+
+#[tokio::test]
+async fn la_fenetre_du_dossier_borne_l_appariement() {
+    // Ligne à 5 jours : appariée avec la fenêtre par défaut (30 jours), plus avec 2 jours.
+    let b = passer_un_avis("SN", &avis_emis("50000", "2026-12-08")).await;
+    let (compte, import) = b.avec_banque().await;
+    b.ligne_de_releve(compte, import, "2026-12-13", "VIR", "-50000")
+        .await;
+    sqlx::query(
+        "UPDATE parametre_ia_dossier SET rapprochement_fenetre_jours = 2 \
+         WHERE cabinet_id = $1 AND dossier_id = $2",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(b.cabinet.dossier.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        etats_apres(&b).await.last().unwrap(),
+        &etat("proposee", None)
+    );
+    let a = b.avis_inscrits().await;
+    assert_eq!(a[0].1, "mouvement_provisoire");
+    assert_eq!(b.brouillons_ia().await, 1);
+}
+
+#[tokio::test]
+async fn les_avis_sont_isoles_par_cabinet_et_en_ajout_seul_pour_l_ia() {
+    let b = passer_un_avis("SN", &avis_emis("50000", "2026-12-08")).await;
+    b.avec_banque().await;
+    assert_eq!(
+        etats_apres(&b).await.last().unwrap(),
+        &etat("proposee", None)
+    );
+    let autre = creer_cabinet(&b.env.admin, "Autre cabinet").await;
+    let pool = pool_sous_role(ROLE_IA).await;
+    // Autre cabinet : aucun avis visible ; écrire pour le dossier d'un autre est refusé (`WITH CHECK`).
+    let ctx = ContexteTenant::dossier(autre.cabinet, autre.dossier, autre.administrateur);
+    let mut tx = ouvrir_transaction(&pool, ctx).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM avis_virement")
+        .fetch_one(tx.connexion())
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    let r = sqlx::query(
+        "INSERT INTO avis_virement (cabinet_id, dossier_id, piece_id, tentative, sens, date, \
+         montant, devise, tiers_id, compte_tresorerie_id, suite, niveau, ligne_releve_id, cree_le) \
+         VALUES ($1, $2, $3, 2, 'emis', '2026-12-08', 1, 'XOF', gen_random_uuid(), \
+                 gen_random_uuid(), 'ligne_releve', 'certain', gen_random_uuid(), now())",
+    )
+    .bind(b.cabinet.cabinet.uuid())
+    .bind(b.cabinet.dossier.uuid())
+    .bind(b.piece)
+    .execute(tx.connexion())
+    .await
+    .unwrap_err();
+    assert_eq!(commun::code_sql(&r).as_deref(), Some("42501"));
+    tx.annuler().await.unwrap();
+    // Le bon dossier : jamais de modification ni de suppression, aucun droit sur le lettrage, le
+    // pointage ni les lignes de relevé (règle absolue 6) ; lecture seule des comptes de trésorerie.
+    for requete in [
+        "UPDATE avis_virement SET montant = 1",
+        "DELETE FROM avis_virement",
+        "UPDATE compte_tresorerie SET nom = 'x'",
+        "INSERT INTO compte_tresorerie (cabinet_id) VALUES (gen_random_uuid())",
+        "INSERT INTO ligne_releve (cabinet_id) VALUES (gen_random_uuid())",
+        "INSERT INTO lettrage (cabinet_id) VALUES (gen_random_uuid())",
+        "INSERT INTO pointage (cabinet_id) VALUES (gen_random_uuid())",
+        "SELECT 1 FROM releve_import",
+    ] {
+        let mut tx = ouvrir_transaction(&pool, b.contexte).await.unwrap();
+        let e = sqlx::query(requete)
+            .execute(tx.connexion())
+            .await
+            .expect_err(requete);
+        let code = e
+            .as_database_error()
+            .and_then(|d| d.code().map(|c| c.to_string()));
+        assert_eq!(code.as_deref(), Some("42501"), "{requete}");
+        let _ = tx.annuler().await;
+    }
+    // Rôle applicatif : aucun droit sur la table (la lecture par le cabinet viendra avec l'écran).
+    for requete in [
+        "SELECT 1 FROM avis_virement",
+        "INSERT INTO avis_virement DEFAULT VALUES",
+        "DELETE FROM avis_virement",
+    ] {
+        let mut tx = ouvrir_transaction(&b.env.application, b.contexte)
+            .await
+            .unwrap();
+        let e = sqlx::query(requete)
+            .execute(tx.connexion())
+            .await
+            .expect_err(requete);
+        let code = e
+            .as_database_error()
+            .and_then(|d| d.code().map(|c| c.to_string()));
+        assert_eq!(code.as_deref(), Some("42501"), "{requete}");
+        let _ = tx.annuler().await;
+    }
+}

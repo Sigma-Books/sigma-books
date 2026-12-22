@@ -401,11 +401,15 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                 type_releve,
             )?));
         }
+        // Avis de virement : sa propre voie (ligne de relevé ou mouvement provisoire, PR 12b-1).
+        if lue.type_document == "avis_virement" {
+            return Ok(Err(self.proposer_avis(tx, tache, &l, &lue.donnees).await?));
+        }
         let Some((type_document, nature, nature_piece, document)) =
             type_de_la_piece(lue.type_document.as_str())
         else {
-            // Reçu, avis de virement : aucune écriture type de facture ; la pièce se traite à la
-            // main (le relevé a sa voie, ci-dessus : PR 12a).
+            // Reçu : aucune écriture type de facture ; la pièce se traite à la main (le relevé et
+            // l'avis de virement ont leur voie, ci-dessus : PR 12a et 12b-1).
             return manuel("imputation_absente");
         };
         // La sortie stockée est **revalidée** : jamais reprise sans contrôle (ADR 0038 point 2).
@@ -630,7 +634,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
     /// Types d'identifiant légal que le paquet du pays définit (vide si le pays n'en définit aucun
     /// ou n'est pas dans le paquet). Le paquet embarqué illisible est une **erreur** (jamais un
     /// repli silencieux qui ferait ignorer l'identifiant).
-    fn types_identifiant(pays: &str) -> Result<Vec<String>, ErreurBase> {
+    pub(super) fn types_identifiant(pays: &str) -> Result<Vec<String>, ErreurBase> {
         let pack = syscohada::PackPays::officiel()
             .map_err(|_| ErreurBase::Donnee("paquet de pays illisible"))?;
         Ok(pack.pays_par_code(pays).map_or_else(Vec::new, |pays| {
@@ -710,7 +714,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             })
     }
 
-    fn devise_de_tenue(l: &Lecture) -> Result<DeviseTenue, ErreurBase> {
+    pub(super) fn devise_de_tenue(l: &Lecture) -> Result<DeviseTenue, ErreurBase> {
         let devise = compta_core::Devise::parse(&l.devise_tenue)
             .map_err(|_| ErreurBase::Donnee("devise de tenue du dossier"))?;
         let decimales = u8::try_from(l.decimales_tenue)
