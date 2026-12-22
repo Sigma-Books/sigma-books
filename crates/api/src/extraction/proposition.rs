@@ -60,6 +60,9 @@ use super::releve::construire as construire_releve;
 use super::{Ecriture, Lecture, Ligne, Pipeline, Sortie, Sortie2, frontiere, valider_sortie};
 use crate::base::brouillard::LigneStockee;
 use crate::base::doublon::candidats_du_dossier;
+use crate::base::engagement::{
+    Cible, NouvelleProposition as PropositionRapprochement, engagements_de_facture,
+};
 use crate::base::extraction::{brouillon_ia_existe, lire_classification, lire_extraction};
 use crate::base::imputation::{
     EcritureHistorique, NouveauBrouillonIa, NouvelleProposition, ProvenanceModele,
@@ -70,6 +73,7 @@ use crate::base::referentiel::{charger_plan_et_journaux, nom_type_journal};
 use crate::base::traitement::EtatTraitement;
 use crate::base::{ErreurBase, TransactionTenant, ouvrir_transaction};
 use crate::doublon::{CANDIDATS_MAX, Doublons, cle_logique, proposer};
+use crate::engagement::{Engagement, imputer_avoir};
 use crate::imputation::application::{
     MotifEcarte, Recherche, RegleActive, effet_applicable, premiere_qui_correspond,
 };
@@ -134,6 +138,9 @@ struct Preparation {
     avoir_deduit: bool,
     /// Lien proposé vers la facture d'origine (avoir seulement ; décision D4).
     lien: Lien,
+    /// Lignes de tiers ouvertes de la facture d'origine (avoir dont le lien est proposé et dont la
+    /// facture est validée), pour la proposition de lettrage (décision D6).
+    engagements_origine: Vec<Engagement>,
     lignes: Vec<LigneALire>,
     tiers: TiersLu,
     plan: PlanComptes,
@@ -512,6 +519,18 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             .and_then(|n| NumeroCompte::parse(&n).ok());
         let version_parametres = self.version_des_parametres(&l, date);
         let regles = regles_actives(tx, id).await?;
+        // Avoir : lignes ouvertes de sa facture d'origine, **si** elle est déjà validée (sinon rien à
+        // lettrer encore). La facture d'un achat est au crédit du tiers, celle d'une vente au débit.
+        let engagements_origine = match lien.piece() {
+            Some(facture) => {
+                let sens = match nature {
+                    NatureDocument::Achat => "credit",
+                    NatureDocument::Vente => "debit",
+                };
+                engagements_de_facture(tx, id, facture, sens).await?
+            }
+            None => Vec::new(),
+        };
         Ok(Ok(Preparation {
             champ_illisible: alertes
                 .iter()
@@ -526,6 +545,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                 .iter()
                 .any(|a| a.starts_with(ALERTE_TOTAL_NEGATIF)),
             lien,
+            engagements_origine,
             lignes,
             tiers,
             plan,
@@ -1110,11 +1130,46 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             imputation = choix.etage.code(),
             "écriture proposée au brouillard"
         );
+        // Décision D6 : l'avoir se **propose** au lettrage avec sa facture d'origine (jamais écrit : un
+        // humain lettre, une fois les deux écritures validées).
+        let montant_avoir: Decimal = a
+            .proposition
+            .ecriture()
+            .lignes()
+            .iter()
+            .filter(|l| l.tiers().is_some())
+            .map(|l| l.montant().valeur())
+            .sum();
+        let instant = i.horloge.maintenant();
+        let brouillon_id = brouillon.id;
+        let rapprochements: Vec<Ligne> = imputer_avoir(montant_avoir, &prep.engagements_origine)
+            .into_iter()
+            .zip(1_i16..)
+            .map(|(p, rang)| {
+                Ligne::Rapprochement(Box::new(PropositionRapprochement {
+                    piece: tache.piece,
+                    tentative: t,
+                    rang,
+                    nature: "avoir",
+                    niveau: p.niveau.code(),
+                    cible: Some(Cible {
+                        ecriture: p.ecriture,
+                        position: p.position,
+                        critere: p.critere.code(),
+                        montant: p.montant,
+                    }),
+                    brouillon: Some(brouillon_id),
+                    instant,
+                }))
+            })
+            .collect();
+        let mut lignes = vec![Ligne::Brouillon(Box::new((brouillon, proposition)))];
+        lignes.extend(rapprochements);
         Ok(Ecriture {
             attendu: EtatTraitement::Extraite,
             tentative: t,
             etape: "proposition",
-            lignes: vec![Ligne::Brouillon(Box::new((brouillon, proposition)))],
+            lignes,
             vers: vec![(EtatTraitement::Proposee, None)],
             suite: None,
             manuelle: false,

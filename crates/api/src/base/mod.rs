@@ -49,6 +49,7 @@ pub mod doublon;
 pub mod echeancier;
 pub mod editions;
 pub mod editions_tiers;
+pub mod engagement;
 pub mod evenement;
 pub mod extraction;
 pub mod facteurs;
