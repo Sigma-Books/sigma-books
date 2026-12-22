@@ -262,9 +262,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             "rapprochement",
             propositions
                 .first()
-                // Aucune proposition écrite : le tiers n'a pas de compte collectif, rien n'a été cherché
-                // (code distinct de « à justifier », qui est un résultat de la recherche).
-                .map_or("non_recherche", |p| p.niveau)
+                .map_or("a_justifier", |p| p.niveau)
                 .to_owned(),
         ));
         audit.push(("candidats", propositions.len().to_string()));
@@ -289,7 +287,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
 
     /// Propositions de rapprochement de l'avis avec les engagements du tiers (spec §9.4), du meilleur
     /// niveau au moins bon ; **une seule** proposition « à justifier » quand aucun candidat ne
-    /// convient. Rien si le tiers n'a pas de compte collectif (aucun engagement à chercher).
+    /// convient.
     #[allow(clippy::too_many_arguments)] // Les identifiants d'une même pièce et de son tiers.
     async fn proposer_rapprochements(
         &self,
@@ -301,9 +299,6 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         mouvement: &Mouvement<'_>,
         brouillon: Option<Uuid>,
     ) -> Result<Vec<NouvelleProposition>, ErreurBase> {
-        if tiers.compte_collectif.is_empty() {
-            return Ok(Vec::new());
-        }
         let criteres = criteres_du_dossier(tx).await?;
         // Un virement émis règle une dette : le règlement débite le compte du fournisseur, la ligne
         // à solder est au crédit ; un virement reçu, l'inverse.
