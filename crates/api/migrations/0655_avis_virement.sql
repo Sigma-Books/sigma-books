@@ -4,22 +4,26 @@
 -- **Donnée dérivée** de l'extraction d'une pièce, sans effet comptable (règle absolue 6, lecture
 -- C18) : écrite par l'acteur IA sous `sigma_ia` en **ajout seul**, dans la transaction qui fait
 -- passer la pièce de `extraite` à `proposee`. Une ligne n'existe que si le code a **tranché** (tiers
--- reconnu, sens, compte de trésorerie unique, appariement sans ambiguïté) ; sinon la pièce reste en
--- traitement manuel et rien n'est écrit ici.
+-- reconnu, sens, compte de trésorerie unique) ; sinon la pièce reste en traitement manuel et rien
+-- n'est écrit ici.
 --
--- Deux issues, jamais les deux (spec §9.3, « avis de virement ») :
---   `ligne_releve`          une ligne de relevé **déjà importée** décrit le même mouvement : aucune
---                           écriture de plus, l'avis devient pièce complémentaire (lien lu ici) ;
---   `mouvement_provisoire`  aucune ligne ne le décrit encore : un brouillon d'origine `ia`
---                           (alerte `mouvement_provisoire`) est proposé ; il est confirmé, au
---                           rapprochement avec le relevé, sans nouvelle écriture (PR 12b-2).
--- `niveau` : niveau d'appariement avec la ligne de relevé (`certain` : la référence de l'avis figure
--- dans le libellé ou la référence de la ligne ; `probable` : même montant, même sens, date dans la
--- fenêtre ; spec §9.4 par analogie, choix Sigma).
+-- **Aucun lien définitif avec une ligne de relevé n'est écrit ici** (plan L4 `:58` : le résultat est
+-- une proposition, la décision est humaine et journalisée ; C3 : l'avis n'est joint à une écriture que
+-- par décision). Deux issues, jamais les deux (spec §9.3) :
+--   `lien_propose`          au moins une ligne de relevé déjà importée a le même montant, le même sens
+--                           et une date voisine : **aucune écriture** n'est proposée (« une seule
+--                           écriture de trésorerie ») et le rapprochement est une **proposition de
+--                           couche 3** dans `doublon_piece` (une paire avis, pièce du relevé par pièce
+--                           concernée ; motif = force : `avis_reference` ou `avis_montant_date`, choix
+--                           Sigma) ; la décision humaine est la PR 10b ; `force_rapprochement` en garde
+--                           la meilleure force ;
+--   `mouvement_provisoire`  aucune ligne ne le décrit : un brouillon d'origine `ia` (alerte
+--                           `mouvement_provisoire`) est proposé ; sa confirmation avec le relevé qui
+--                           arrive ensuite est la PR 12b-2.
 --
 -- Aucune clé étrangère vers `brouillon` (comme `proposition_releve` et `proposition_ia`) : le
--- cabinet supprime ou valide un brouillon, la trace de l'origine reste. Le tiers, le compte de
--- trésorerie et la ligne de relevé sont du **même dossier** (clés composites).
+-- cabinet supprime ou valide un brouillon, la trace de l'origine reste. Le tiers et le compte de
+-- trésorerie sont du **même dossier** (clés composites).
 --
 -- Textes (`reference`, `motif`) : données non fiables (IA15), jamais rendues comme du balisage,
 -- jamais copiées dans l'audit (F2.11). Montant strictement positif : le sens le dit.
@@ -40,9 +44,8 @@ CREATE TABLE avis_virement (
     motif text CHECK (length(motif) <= 10000),
     tiers_id uuid NOT NULL,
     compte_tresorerie_id uuid NOT NULL,
-    suite text NOT NULL CHECK (suite IN ('ligne_releve', 'mouvement_provisoire')),
-    niveau text CHECK (niveau IN ('certain', 'probable')),
-    ligne_releve_id uuid,
+    suite text NOT NULL CHECK (suite IN ('lien_propose', 'mouvement_provisoire')),
+    force_rapprochement text CHECK (force_rapprochement IN ('reference', 'montant_date')),
     brouillon_id uuid,
     cree_le timestamptz NOT NULL,
     PRIMARY KEY (cabinet_id, dossier_id, piece_id, tentative),
@@ -51,20 +54,11 @@ CREATE TABLE avis_virement (
     FOREIGN KEY (cabinet_id, dossier_id, tiers_id) REFERENCES tiers (cabinet_id, dossier_id, id),
     FOREIGN KEY (cabinet_id, dossier_id, compte_tresorerie_id)
         REFERENCES compte_tresorerie (cabinet_id, dossier_id, id),
-    FOREIGN KEY (cabinet_id, dossier_id, ligne_releve_id)
-        REFERENCES ligne_releve (cabinet_id, dossier_id, id),
-    -- Chaque issue porte exactement ce qui la décrit.
-    CONSTRAINT avis_virement_issue CHECK (
-        (suite = 'ligne_releve' AND ligne_releve_id IS NOT NULL AND niveau IS NOT NULL
-             AND brouillon_id IS NULL)
-        OR (suite = 'mouvement_provisoire' AND brouillon_id IS NOT NULL
-             AND ligne_releve_id IS NULL AND niveau IS NULL)
-    )
+    -- Un brouillon si et seulement si mouvement provisoire ; une force si et seulement si lien proposé.
+    CONSTRAINT avis_virement_issue
+        CHECK ((suite = 'mouvement_provisoire') = (brouillon_id IS NOT NULL)
+               AND (suite = 'lien_propose') = (force_rapprochement IS NOT NULL))
 );
--- Une ligne de relevé n'est le mouvement que d'un seul avis (deux avis identiques ne la réclament
--- pas tous deux : le second cherche une autre ligne).
-CREATE UNIQUE INDEX avis_virement_ligne
-    ON avis_virement (cabinet_id, dossier_id, ligne_releve_id) WHERE ligne_releve_id IS NOT NULL;
 -- Un brouillon n'a qu'un seul avis pour origine.
 CREATE UNIQUE INDEX avis_virement_brouillon
     ON avis_virement (cabinet_id, dossier_id, brouillon_id) WHERE brouillon_id IS NOT NULL;

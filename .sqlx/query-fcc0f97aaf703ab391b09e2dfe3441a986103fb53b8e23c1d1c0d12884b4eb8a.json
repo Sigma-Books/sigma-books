@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO avis_virement (cabinet_id, dossier_id, piece_id, tentative, sens, date, montant, devise, reference, motif, tiers_id, compte_tresorerie_id, suite, force_rapprochement, brouillon_id, cree_le) VALUES ($1, $2, $3, $4, $5, $6, $7::text::numeric, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Text",
+        "Date",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fcc0f97aaf703ab391b09e2dfe3441a986103fb53b8e23c1d1c0d12884b4eb8a"
+}

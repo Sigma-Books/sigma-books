@@ -3,8 +3,8 @@
 //!
 //! Tout se passe sous le rôle `sigma_ia`, dans la transaction du contexte de tenant du dossier :
 //! **lecture** du compte de trésorerie bancaire du dossier, des lignes de relevé **déjà importées**
-//! (par un humain) et du compte collectif d'un tiers ; **ajout** d'un avis (`avis_virement`, ajout
-//! seul). Aucune requête ne modifie ni ne supprime, aucune n'écrit un lettrage, un pointage ni une
+//! (par un humain), de leur pièce et du compte collectif d'un tiers ; **ajout** d'un avis
+//! (`avis_virement`, ajout seul ; les propositions de couche 3 passent par [`super::doublon`]). Aucune requête ne modifie ni ne supprime, aucune n'écrit un lettrage, un pointage ni une
 //! ligne de relevé (règle absolue 6, catalogue `acteur_ia.toml`). Niveau « requête » de l'isolation
 //! (ADR 0011) : chaque requête filtre par le cabinet **et** le dossier du contexte, en plus de la RLS.
 
@@ -100,7 +100,8 @@ pub async fn compte_collectif_actif(
 }
 
 /// Lignes de relevé du compte de trésorerie, **au montant signé exact** et dans la fenêtre de dates,
-/// que **aucun autre avis** ne réclame déjà. Au plus [`LIGNES_MAX`] ; l'ordre est celui de la date
+/// avec la **pièce** de leur relevé (`ligne_releve` → `releve_import` → `depot_releve`). Aucune
+/// n'est « réclamée » : rien n'est lié avant la décision humaine. Au plus [`LIGNES_MAX`] ; l'ordre est celui de la date
 /// puis de l'identifiant. La lecture ne dépend que du dossier du contexte (aucune comparaison entre
 /// dossiers).
 ///
@@ -115,13 +116,15 @@ pub async fn lignes_candidates(
 ) -> Result<Vec<LigneCandidate>, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
     sqlx::query!(
-        "SELECT l.id, l.date, l.montant::text AS \"montant!\", l.libelle, l.reference \
+        "SELECT l.id, l.date, l.montant::text AS \"montant!\", l.libelle, l.reference, \
+                d.piece_id \
          FROM ligne_releve l \
+         JOIN releve_import i ON i.cabinet_id = l.cabinet_id AND i.dossier_id = l.dossier_id \
+                             AND i.id = l.import_id \
+         JOIN depot_releve d ON d.cabinet_id = i.cabinet_id AND d.dossier_id = i.dossier_id \
+                            AND d.id = i.depot_id \
          WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.compte_tresorerie_id = $3 \
            AND l.montant = $4::text::numeric AND l.date BETWEEN $5 AND $6 \
-           AND NOT EXISTS (SELECT 1 FROM avis_virement a \
-                           WHERE a.cabinet_id = l.cabinet_id AND a.dossier_id = l.dossier_id \
-                             AND a.ligne_releve_id = l.id) \
          ORDER BY l.date, l.id LIMIT $7",
         cabinet,
         dossier,
@@ -144,41 +147,61 @@ pub async fn lignes_candidates(
                 .map_err(|_| ErreurBase::Donnee("montant d'une ligne de relevé"))?,
             libelle: l.libelle,
             reference: l.reference,
+            piece_releve: l.piece_id,
         })
     })
     .collect()
 }
 
-/// Fenêtre de dates du rapprochement choisie par le dossier (jours), si elle en a une.
+/// Réglages du rapprochement choisis par le dossier (`None` : défaut du code, choix Sigma).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReglagesRapprochement {
+    /// Fenêtre de dates, en jours.
+    pub fenetre_jours: Option<u32>,
+    /// Longueur minimale d'une référence qui prouve, en caractères normalisés.
+    pub reference_min: Option<usize>,
+}
+
+/// Réglages du rapprochement du dossier (aucune route d'écriture avant la PR 17).
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, valeur négative, ou erreur de PostgreSQL.
-pub async fn fenetre_de_rapprochement(
+pub async fn reglages_de_rapprochement(
     tx: &mut TransactionTenant,
-) -> Result<Option<u32>, ErreurBase> {
+) -> Result<ReglagesRapprochement, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
-    sqlx::query_scalar!(
-        "SELECT rapprochement_fenetre_jours FROM parametre_ia_dossier \
-         WHERE cabinet_id = $1 AND dossier_id = $2",
+    let Some(l) = sqlx::query!(
+        "SELECT rapprochement_fenetre_jours, rapprochement_reference_min \
+         FROM parametre_ia_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
         cabinet,
         dossier,
     )
     .fetch_optional(tx.connexion())
     .await?
-    .flatten()
-    .map(|n| u32::try_from(n).map_err(|_| ErreurBase::Donnee("fenêtre de rapprochement")))
-    .transpose()
+    else {
+        return Ok(ReglagesRapprochement::default());
+    };
+    let erreur = || ErreurBase::Donnee("réglage du rapprochement");
+    Ok(ReglagesRapprochement {
+        fenetre_jours: l
+            .rapprochement_fenetre_jours
+            .map(|n| u32::try_from(n).map_err(|_| erreur()))
+            .transpose()?,
+        reference_min: l
+            .rapprochement_reference_min
+            .map(|n| usize::try_from(n).map_err(|_| erreur()))
+            .transpose()?,
+    })
 }
 
 /// Issue d'un avis, telle que stockée.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssueAvis {
-    /// Une ligne de relevé déjà importée décrit le mouvement : l'avis est sa pièce complémentaire.
-    Ligne {
-        /// Ligne de relevé.
-        ligne: Uuid,
-        /// `certain` ou `probable`.
-        niveau: &'static str,
+    /// Au moins une ligne de relevé déjà importée semble décrire le mouvement : aucune écriture ; le
+    /// rapprochement est proposé en couche 3 (`doublon_piece`), la décision est humaine.
+    LienPropose {
+        /// Force des propositions (`reference` ou `montant_date`).
+        force: &'static str,
     },
     /// Aucune ligne : mouvement provisoire, brouillon d'origine `ia`.
     Provisoire {
@@ -216,25 +239,24 @@ pub struct NouvelAvis {
     pub instant: OffsetDateTime,
 }
 
-/// Inscrit un avis (ajout seul ; la clé primaire interdit un second avis pour la même tentative).
+/// Inscrit un avis (ajout seul ; la clé primaire interdit un second avis pour la même tentative : la
+/// reprise d'une étape déjà écrite échoue sans doublon, l'état de la pièce en garde l'ordre).
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, valeur hors des bornes de la table, ou erreur de PostgreSQL.
 pub async fn inserer_avis(tx: &mut TransactionTenant, a: &NouvelAvis) -> Result<(), ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
-    let (suite, niveau, ligne, brouillon) = match &a.issue {
-        IssueAvis::Ligne { ligne, niveau } => ("ligne_releve", Some(*niveau), Some(*ligne), None),
-        IssueAvis::Provisoire { brouillon } => {
-            ("mouvement_provisoire", None, None, Some(*brouillon))
-        }
+    let (suite, force, brouillon) = match &a.issue {
+        IssueAvis::LienPropose { force } => ("lien_propose", Some(*force), None),
+        IssueAvis::Provisoire { brouillon } => ("mouvement_provisoire", None, Some(*brouillon)),
     };
     sqlx::query!(
         "INSERT INTO avis_virement (cabinet_id, dossier_id, piece_id, tentative, sens, date, \
                                     montant, devise, reference, motif, tiers_id, \
-                                    compte_tresorerie_id, suite, niveau, ligne_releve_id, \
+                                    compte_tresorerie_id, suite, force_rapprochement, \
                                     brouillon_id, cree_le) \
          VALUES ($1, $2, $3, $4, $5, $6, $7::text::numeric, $8, $9, $10, $11, $12, $13, $14, \
-                 $15, $16, $17)",
+                 $15, $16)",
         cabinet,
         dossier,
         a.piece,
@@ -248,8 +270,7 @@ pub async fn inserer_avis(tx: &mut TransactionTenant, a: &NouvelAvis) -> Result<
         a.tiers,
         a.compte_tresorerie,
         suite,
-        niveau,
-        ligne,
+        force,
         brouillon,
         a.instant,
     )

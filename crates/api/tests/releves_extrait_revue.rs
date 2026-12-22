@@ -848,14 +848,16 @@ async fn l_acteur_ia_n_ecrit_pas_apres_la_revue_et_n_a_aucune_route_ni_droit_d_i
         .expect_err("ligne ajoutée après la revue");
     assert_eq!(sqlstate(&e).as_deref(), Some("23514"));
     let _ = tx.annuler().await;
-    // Jamais de modification ni de suppression, aucun droit sur l'import et ses lignes.
+    // Jamais de modification ni de suppression, aucun droit d'écriture sur l'import et ses lignes.
     for requete in [
         "UPDATE releve_extrait SET etablissement = 'x'",
         "UPDATE releve_extrait_ligne SET libelle = 'x'",
         "DELETE FROM releve_extrait",
         "DELETE FROM releve_extrait_ligne",
-        "SELECT 1 FROM releve_import",
-        "SELECT 1 FROM depot_releve",
+        // Depuis la PR 12b-1 : quatre colonnes d'identifiants de chacune (pièce d'un relevé), jamais
+        // le reste.
+        "SELECT empreinte_fichier FROM releve_import",
+        "SELECT depose_par FROM depot_releve",
         "INSERT INTO ligne_releve DEFAULT VALUES",
         "INSERT INTO releve_import DEFAULT VALUES",
     ] {

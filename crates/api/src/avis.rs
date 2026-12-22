@@ -1,44 +1,54 @@
-//! Avis de virement : sens, rapprochement avec une ligne de relevé et mouvement provisoire
-//! (L4, PR 12b-1 ; spec §9.3 et §9.4 ; ADR 0040 point 1, couche 3 ; règle absolue 6).
+//! Avis de virement : sens, proposition de rapprochement avec un relevé et mouvement provisoire
+//! (L4, PR 12b-1 ; spec §9.3 ; ADR 0040 point 1, couche 3 ; règle absolue 6).
 //!
 //! Ce module est **pur** : il ne lit ni la base, ni l'horloge, ni le réseau. Ce que le code décide,
-//! jamais le modèle : le **sens** (émis ou reçu), le **tiers**, le **compte** et le **journal**, le
-//! **rapprochement**. Le modèle ne fournit que les données lues sur le document, validées avant.
+//! jamais le modèle : le **sens** (émis ou reçu), le **tiers**, le **compte** et le **journal**, la
+//! **proposition** de rapprochement. Le modèle ne fournit que les données lues sur le document,
+//! validées avant.
 //!
 //! # Ce que dit la spec (§9.3), rien de plus
 //! - « Avis de virement + ligne de relevé : une seule écriture de trésorerie ; l'avis devient pièce
-//!   complémentaire » : si une ligne de relevé **déjà importée** décrit le même mouvement, rien n'est
-//!   proposé à l'écriture ; l'avis est **lié** à la ligne ([`Appariement::Ligne`]).
+//!   complémentaire » : si une ligne de relevé **déjà importée** semble décrire le même mouvement,
+//!   **aucune écriture** n'est proposée et le rapprochement est une **proposition** de couche 3
+//!   (`doublon_piece`, ADR 0040) ; le lien n'existe qu'après **décision humaine** (plan L4 `:58` et
+//!   C3 `:196`, décisions = PR 10b) : tant qu'elle manque, l'avis reste une pièce sans lien.
 //! - « Avis de virement reçu avant le relevé : mouvement provisoire ; confirmé au rapprochement avec
 //!   le relevé, sans nouvelle écriture » : sans ligne, un **brouillon** d'origine `ia`, alerte
 //!   [`ALERTE_MOUVEMENT_PROVISOIRE`], niveau `faible` (jamais éligible à la validation par lot), sur le
 //!   compte de trésorerie du dossier ([`mouvement_provisoire`]). Ce n'est **pas** un mouvement
 //!   bancaire : c'est une proposition que le cabinet valide, corrige ou supprime (règle absolue 6).
 //!
-//! # Choix Sigma (la spec ne les chiffre pas)
-//! - **Appariement avis ↔ ligne** : même montant exact (décimal), signe attendu (une sortie pour un
-//!   virement émis), date de la ligne à `± fenêtre` jours de celle de l'avis (30 jours par défaut,
-//!   valeur du texte du §9.4, réglable par dossier) ; **certain** si la référence de l'avis figure dans
-//!   le libellé ou la référence de la ligne, **probable** sinon (§9.4, niveaux repris par analogie).
-//!   Plusieurs candidats au même niveau : **ambigu**, la pièce passe en traitement manuel (un
-//!   rapprochement faux est une erreur silencieuse ; un doublon de mouvement est visible).
+//! # Choix Sigma (la spec ne les chiffre pas ; le §9.4 vaut pour mouvement ↔ engagement)
+//! - **Critère avis ↔ ligne** : même montant exact (décimal), signe attendu (une sortie pour un
+//!   virement émis), date de la ligne à `± fenêtre` jours de celle de l'avis. Ni OCA ni Tryton n'ont ce
+//!   critère : leurs règles apparient un relevé à une **facture** (voir plus bas).
+//! - **Fenêtre** : 30 jours par défaut ([`FENETRE_PAR_DEFAUT_JOURS`]), réglable par dossier
+//!   (`parametre_ia_dossier.rapprochement_fenetre_jours`, **aucune route d'écriture avant la PR 17**).
+//! - **Force** de la proposition ([`Force`], sans prétendre aux niveaux du §9.4 : une ligne de relevé n'a
+//!   pas de tiers) : `avis_reference` si la référence de l'avis, **d'au moins
+//!   [`REFERENCE_MIN_PAR_DEFAUT`] caractères normalisés** (réglable : `rapprochement_reference_min`),
+//!   figure dans une seule des lignes candidates ; `avis_montant_date` sinon (une référence courte se
+//!   retrouve par hasard dans un libellé). Plusieurs candidates sans preuve : toutes sont proposées au
+//!   niveau `avis_montant_date`, l'humain tranche.
 //! - **Tiers et sens** : le bénéficiaire reconnu comme **fournisseur** fait un virement émis, le donneur
 //!   d'ordre reconnu comme **client** un virement reçu ; reconnaissance exacte et unique
 //!   ([`crate::imputation::reconnaissance::reconnaitre`]) ; les deux, ou aucun : traitement manuel.
 //!
 //! # Références ouvertes (2026-12-22)
-//! - OCA `account_reconcile_oca/models/account_bank_statement_line.py:980-1059` : rapprochement
-//!   automatique d'une ligne de relevé et d'une facture quand la référence figure dans le libellé, de
-//!   même signe, et que le candidat est **unique** (`HAVING COUNT(*) = 1`, `:1059`) : repris (référence,
-//!   signe, unicité) ;
+//! - OCA `account_reconcile_oca/models/account_bank_statement_line.py:980-1059` : rapprochement d'une
+//!   ligne de relevé et d'une **facture** quand la référence de la ligne figure dans celle de la
+//!   facture (sens inverse du nôtre), de même signe, candidat **unique** (`HAVING COUNT(*) = 1`,
+//!   `:1059`) : repris (référence, signe, unicité) ; ni montant ni date dans ce critère ;
 //! - Tryton `account_statement_rule/account.py:473-523` (`_get_invoice`) : candidat retenu seulement
-//!   s'il est **unique** (`len(invoices) == 1`), signe du montant contrôlé : repris (unicité, signe) ;
-//! - Tryton `account_payment_clearing/payment.py:289-345` et Odoo `account/models/account_payment.py:123-
-//!   128`, `:294` : un règlement connu avant le relevé est écrit sur un compte **intermédiaire**
-//!   (compte d'attente de règlement, paiement en cours) et lettré avec la ligne de relevé à son arrivée.
-//!   **Écart** : la spec §9.3 fixe un seul mouvement de trésorerie, confirmé sans nouvelle écriture, donc
-//!   le mouvement provisoire porte directement sur le compte de trésorerie, qui reste le compte désigné
-//!   par le dossier (aucun numéro en dur : règle absolue 9).
+//!   s'il est **unique** (`len(invoices) == 1`, `:521`), signe contrôlé ; relevé ↔ facture : repris
+//!   (unicité, signe) ;
+//! - Tryton `account_payment_clearing/payment.py:297-299` (compte d'attente de règlement utilisé
+//!   **seulement si** le journal en configure un) et Odoo `account/models/account_payment.py:623-627`
+//!   (compte « paiements en cours » issu de la méthode de paiement) : un règlement connu avant le
+//!   relevé passe par un compte **intermédiaire** quand il est configuré. **Écart conditionnel** : la
+//!   spec §9.3 ne mentionne aucun compte intermédiaire, elle dit « sans nouvelle écriture » ; le
+//!   mouvement provisoire porte donc directement sur le compte de trésorerie désigné par le dossier
+//!   (aucun numéro en dur : règle absolue 9).
 
 use compta_core::{
     CodeJournal, DeviseTenue, EcritureBrouillon, EcritureEquilibree, IdTiers, Ligne, Montant,
@@ -57,8 +67,13 @@ pub const ALERTE_MOUVEMENT_PROVISOIRE: &str = "mouvement_provisoire";
 /// Raison du niveau de confiance du mouvement provisoire.
 pub const RAISON_MOUVEMENT_PROVISOIRE: &str = "mouvement_provisoire";
 
-/// Fenêtre par défaut du rapprochement, en jours : « date ± 30 jours » du texte de la spec §9.4.
+/// Fenêtre par défaut du rapprochement, en jours. **Choix Sigma** : la spec ne donne « ± 30 jours »
+/// que pour le rapprochement mouvement ↔ engagement (§9.4).
 pub const FENETRE_PAR_DEFAUT_JOURS: u32 = 30;
+
+/// Longueur minimale par défaut, en caractères après normalisation, d'une référence d'avis pour
+/// qu'elle serve de preuve. **Choix Sigma** (réglable : `rapprochement_reference_min`).
+pub const REFERENCE_MIN_PAR_DEFAUT: usize = 6;
 
 /// Libellé du mouvement provisoire quand l'avis ne porte pas de référence.
 const LIBELLE_SANS_REFERENCE: &str = "Avis de virement";
@@ -142,37 +157,47 @@ pub struct LigneCandidate {
     pub libelle: String,
     /// Référence du relevé, si elle existe.
     pub reference: Option<String>,
+    /// Pièce du relevé dont la ligne est issue (le doublon proposé est une paire de pièces).
+    pub piece_releve: Uuid,
 }
 
-/// Niveau d'appariement (spec §9.4, par analogie).
+/// Force de la proposition avis ↔ relevé. Ce ne sont **pas** les niveaux du §9.4 (mouvement ↔
+/// engagement) : le code stocké est le `motif` de la proposition de couche 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Niveau {
-    /// La référence de l'avis figure dans le libellé ou la référence de la ligne.
-    Certain,
-    /// Même montant, même sens, date dans la fenêtre.
-    Probable,
+pub enum Force {
+    /// La référence de l'avis, assez longue, figure dans le libellé ou la référence d'une seule ligne.
+    Reference,
+    /// Même montant, même sens, date dans la fenêtre, sans preuve par la référence.
+    MontantDate,
 }
 
-impl Niveau {
-    /// Code stocké (`avis_virement.niveau`).
+impl Force {
+    /// Code stocké (`doublon_piece.motif`, `avis_virement.force_rapprochement`).
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
-            Self::Certain => "certain",
-            Self::Probable => "probable",
+            Self::Reference => "avis_reference",
+            Self::MontantDate => "avis_montant_date",
+        }
+    }
+
+    /// Valeur de la colonne `avis_virement.force_rapprochement`.
+    #[must_use]
+    pub const fn colonne(self) -> &'static str {
+        match self {
+            Self::Reference => "reference",
+            Self::MontantDate => "montant_date",
         }
     }
 }
 
-/// Issue de la recherche d'une ligne de relevé pour un avis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Issue de la recherche de lignes de relevé pour un avis.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Appariement {
     /// Aucune ligne ne décrit ce mouvement : mouvement provisoire.
     Aucun,
-    /// Une ligne et une seule, à ce niveau.
-    Ligne(Uuid, Niveau),
-    /// Plusieurs lignes au meilleur niveau : le code ne tranche pas.
-    Ambigu,
+    /// Une ou plusieurs lignes à proposer, toutes à la même force.
+    Lignes(Force, Vec<Uuid>),
 }
 
 /// Données de l'avis utiles à l'appariement.
@@ -203,14 +228,17 @@ fn contient_la_reference(reference_normalisee: &str, candidate: &LigneCandidate)
             .is_some_and(|r| normaliser_numero(r).contains(reference_normalisee))
 }
 
-/// Cherche, parmi les lignes de relevé **non réclamées par un autre avis**, celle qui décrit le même
-/// mouvement que l'avis. Une ligne retenue l'est **seule** à son niveau (unicité : OCA `:1059`, Tryton
-/// `:521`) ; au meilleur niveau atteint, plusieurs lignes donnent [`Appariement::Ambigu`].
+/// Cherche, parmi les lignes de relevé candidates, celles qui peuvent décrire le même mouvement que
+/// l'avis (montant signé exact, date dans la fenêtre). La force est [`Force::Reference`] quand la
+/// référence de l'avis (au moins `reference_min` caractères normalisés) figure dans **une seule**
+/// ligne (unicité : OCA `:1059`, Tryton `:521`) ; sinon [`Force::MontantDate`] avec **toutes** les
+/// lignes retenues : le code ne choisit jamais entre elles. Ordre des candidates sans effet.
 #[must_use]
 pub fn apparier(
     avis: &AvisAApparier<'_>,
     candidates: &[LigneCandidate],
     fenetre_jours: u32,
+    reference_min: usize,
 ) -> Appariement {
     let attendu = avis.sens.montant_releve(avis.montant);
     let fenetre = i64::from(fenetre_jours);
@@ -218,17 +246,22 @@ pub fn apparier(
         .iter()
         .filter(|c| c.montant == attendu && ecart_jours(c.date, avis.date) <= fenetre)
         .collect();
-    let reference = avis.reference.map_or_else(String::new, normaliser_numero);
-    let certaines: Vec<&&LigneCandidate> = retenues
-        .iter()
-        .filter(|c| contient_la_reference(&reference, c))
-        .collect();
-    match (certaines.as_slice(), retenues.as_slice()) {
-        ([une], _) => Appariement::Ligne(une.id, Niveau::Certain),
-        ([], []) => Appariement::Aucun,
-        ([], [une]) => Appariement::Ligne(une.id, Niveau::Probable),
-        _ => Appariement::Ambigu,
+    if retenues.is_empty() {
+        return Appariement::Aucun;
     }
+    let reference = avis.reference.map_or_else(String::new, normaliser_numero);
+    if reference.chars().count() >= reference_min.max(1) {
+        let prouvees: Vec<&&LigneCandidate> = retenues
+            .iter()
+            .filter(|c| contient_la_reference(&reference, c))
+            .collect();
+        if let [une] = prouvees.as_slice() {
+            return Appariement::Lignes(Force::Reference, vec![une.id]);
+        }
+    }
+    let mut ids: Vec<Uuid> = retenues.iter().map(|c| c.id).collect();
+    ids.sort();
+    Appariement::Lignes(Force::MontantDate, ids)
 }
 
 /// Ce qui manque pour écrire le mouvement provisoire : le code ne l'invente jamais.
@@ -344,6 +377,7 @@ mod tests {
             montant: d(montant),
             libelle: libelle.to_owned(),
             reference: None,
+            piece_releve: Uuid::from_u128(1000 + n),
         }
     }
 
@@ -355,6 +389,12 @@ mod tests {
             reference,
         }
     }
+
+    fn id(n: u128) -> Uuid {
+        Uuid::from_u128(n)
+    }
+
+    const MIN: usize = REFERENCE_MIN_PAR_DEFAUT;
 
     fn tenue() -> DeviseTenue {
         DeviseTenue::nouvelle(Devise::parse("XOF").unwrap(), 0).unwrap()
@@ -386,20 +426,20 @@ mod tests {
         let a = avis(SensAvis::Emis, None);
         // Même montant mais entrée d'argent : ce n'est pas le même mouvement.
         let c = [ligne(1, 10, 50_000, "VIR")];
-        assert_eq!(apparier(&a, &c, 30), Appariement::Aucun);
+        assert_eq!(apparier(&a, &c, 30, MIN), Appariement::Aucun);
         // Bon sens, autre montant.
         let c = [ligne(1, 10, -49_999, "VIR")];
-        assert_eq!(apparier(&a, &c, 30), Appariement::Aucun);
-        assert_eq!(apparier(&a, &[], 30), Appariement::Aucun);
+        assert_eq!(apparier(&a, &c, 30, MIN), Appariement::Aucun);
+        assert_eq!(apparier(&a, &[], 30, MIN), Appariement::Aucun);
     }
 
     #[test]
-    fn une_ligne_unique_dans_la_fenetre_est_probable() {
+    fn une_ligne_unique_sans_preuve_est_proposee_au_montant_et_a_la_date() {
         let a = avis(SensAvis::Emis, None);
         let c = [ligne(1, 12, -50_000, "VIR EMIS")];
         assert_eq!(
-            apparier(&a, &c, 30),
-            Appariement::Ligne(Uuid::from_u128(1), Niveau::Probable)
+            apparier(&a, &c, 30, MIN),
+            Appariement::Lignes(Force::MontantDate, vec![id(1)])
         );
     }
 
@@ -408,74 +448,99 @@ mod tests {
         let a = avis(SensAvis::Recu, None);
         let c = [ligne(1, 31, 50_000, "x")]; // 21 jours après le 10
         assert_eq!(
-            apparier(&a, &c, 21).clone(),
-            Appariement::Ligne(Uuid::from_u128(1), Niveau::Probable)
+            apparier(&a, &c, 21, MIN),
+            Appariement::Lignes(Force::MontantDate, vec![id(1)])
         );
-        assert_eq!(apparier(&a, &c, 20), Appariement::Aucun);
+        assert_eq!(apparier(&a, &c, 20, MIN), Appariement::Aucun);
         // Avant la date de l'avis aussi.
         let c = [ligne(1, 1, 50_000, "x")]; // 9 jours avant
         assert_eq!(
-            apparier(&a, &c, 9),
-            Appariement::Ligne(Uuid::from_u128(1), Niveau::Probable)
+            apparier(&a, &c, 9, MIN),
+            Appariement::Lignes(Force::MontantDate, vec![id(1)])
         );
-        assert_eq!(apparier(&a, &c, 8), Appariement::Aucun);
+        assert_eq!(apparier(&a, &c, 8, MIN), Appariement::Aucun);
     }
 
     #[test]
-    fn la_reference_dans_le_libelle_rend_certain_sans_casse_ni_separateurs() {
+    fn une_reference_assez_longue_dans_le_libelle_prouve_sans_casse_ni_separateurs() {
         let a = avis(SensAvis::Emis, Some("fa-2026/0042"));
         let c = [ligne(1, 10, -50_000, "VIR SEPA REF FA 2026 0042 ALPHA")];
         assert_eq!(
-            apparier(&a, &c, 30),
-            Appariement::Ligne(Uuid::from_u128(1), Niveau::Certain)
+            apparier(&a, &c, 30, MIN),
+            Appariement::Lignes(Force::Reference, vec![id(1)])
         );
     }
 
     #[test]
     fn la_reference_departage_deux_lignes_identiques() {
+        let a = avis(SensAvis::Emis, Some("REF-0009"));
+        let c = [
+            ligne(1, 10, -50_000, "VIR AUTRE"),
+            ligne(2, 11, -50_000, "VIR REF0009"),
+        ];
+        assert_eq!(
+            apparier(&a, &c, 30, MIN),
+            Appariement::Lignes(Force::Reference, vec![id(2)])
+        );
+    }
+
+    #[test]
+    fn une_reference_courte_ne_prouve_jamais_meme_si_elle_n_est_que_dans_une_ligne() {
         let a = avis(SensAvis::Emis, Some("REF9"));
         let c = [
             ligne(1, 10, -50_000, "VIR AUTRE"),
             ligne(2, 11, -50_000, "VIR REF9"),
         ];
+        // Les deux lignes sont proposées, au niveau le plus faible : le code ne choisit pas.
         assert_eq!(
-            apparier(&a, &c, 30),
-            Appariement::Ligne(Uuid::from_u128(2), Niveau::Certain)
+            apparier(&a, &c, 30, MIN),
+            Appariement::Lignes(Force::MontantDate, vec![id(1), id(2)])
+        );
+        // Réglée à 4 caractères, la même référence prouve.
+        assert_eq!(
+            apparier(&a, &c, 30, 4),
+            Appariement::Lignes(Force::Reference, vec![id(2)])
         );
     }
 
     #[test]
-    fn deux_lignes_sans_reference_discriminante_sont_ambigues() {
+    fn deux_lignes_sans_preuve_discriminante_sont_toutes_proposees_sans_ordre() {
         let a = avis(SensAvis::Emis, None);
-        let c = [ligne(1, 10, -50_000, "A"), ligne(2, 11, -50_000, "B")];
-        assert_eq!(apparier(&a, &c, 30), Appariement::Ambigu);
-        // Deux lignes qui citent la référence : toujours ambigu.
-        let a = avis(SensAvis::Emis, Some("REF9"));
+        let c = [ligne(2, 11, -50_000, "B"), ligne(1, 10, -50_000, "A")];
+        let attendu = Appariement::Lignes(Force::MontantDate, vec![id(1), id(2)]);
+        assert_eq!(apparier(&a, &c, 30, MIN), attendu);
+        let inverse = [c[1].clone(), c[0].clone()];
+        assert_eq!(apparier(&a, &inverse, 30, MIN), attendu);
+        // Deux lignes qui citent la référence : aucune preuve, les deux sont proposées.
+        let a = avis(SensAvis::Emis, Some("REF-0009"));
         let c = [
-            ligne(1, 10, -50_000, "VIR REF9"),
-            ligne(2, 11, -50_000, "REF9 bis"),
+            ligne(1, 10, -50_000, "VIR REF0009"),
+            ligne(2, 11, -50_000, "REF0009 bis"),
         ];
-        assert_eq!(apparier(&a, &c, 30), Appariement::Ambigu);
+        assert_eq!(
+            apparier(&a, &c, 30, MIN),
+            Appariement::Lignes(Force::MontantDate, vec![id(1), id(2)])
+        );
     }
 
     #[test]
     fn la_reference_cherchee_aussi_dans_la_reference_de_la_ligne() {
-        let a = avis(SensAvis::Recu, Some("ABC123"));
+        let a = avis(SensAvis::Recu, Some("ABC12345"));
         let mut l = ligne(1, 10, 50_000, "x");
-        l.reference = Some("abc-123".to_owned());
+        l.reference = Some("abc-12345".to_owned());
         assert_eq!(
-            apparier(&a, &[l], 30),
-            Appariement::Ligne(Uuid::from_u128(1), Niveau::Certain)
+            apparier(&a, &[l], 30, MIN),
+            Appariement::Lignes(Force::Reference, vec![id(1)])
         );
     }
 
     #[test]
-    fn une_reference_vide_apres_normalisation_ne_rend_jamais_certain() {
+    fn une_reference_vide_apres_normalisation_ne_prouve_jamais() {
         let a = avis(SensAvis::Recu, Some(" -/ "));
         let c = [ligne(1, 10, 50_000, "libellé")];
         assert_eq!(
-            apparier(&a, &c, 30),
-            Appariement::Ligne(Uuid::from_u128(1), Niveau::Probable)
+            apparier(&a, &c, 30, 1),
+            Appariement::Lignes(Force::MontantDate, vec![id(1)])
         );
     }
 

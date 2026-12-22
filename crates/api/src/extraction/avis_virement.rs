@@ -1,17 +1,20 @@
-//! Avis de virement : de la sortie validée du modèle à l'avis lié à une ligne de relevé ou au
-//! mouvement provisoire (L4, PR 12b-1 ; spec §9.3 ; ADR 0040 point 1, couche 3 ; règle absolue 6).
+//! Avis de virement : de la sortie validée du modèle à la proposition de rapprochement avec un relevé
+//! ou au mouvement provisoire (L4, PR 12b-1 ; spec §9.3 ; ADR 0040 point 1, couche 3 ; règle
+//! absolue 6).
 //!
 //! Étape `proposition` d'un avis : l'extraction est **revalidée** (jamais reprise telle que stockée),
 //! ses contrôles **recalculés**, puis le **code** décide (voir [`crate::avis`]) : sens et tiers,
-//! compte de trésorerie, appariement avec une ligne de relevé déjà importée. Aucun appel au modèle.
-//! Une ligne de relevé trouvée : l'avis est lié, **aucune écriture** (§9.3 : « une seule écriture de
-//! trésorerie »). Sinon un brouillon d'origine `ia` (mouvement provisoire) est proposé. Rien n'est
-//! validé, lettré ni pointé : le cabinet valide, corrige ou supprime le brouillon (règle absolue 6).
+//! compte de trésorerie, recherche de lignes de relevé déjà importées. Aucun appel au modèle.
+//! Au moins une ligne trouvée : **aucune écriture** (§9.3 : « une seule écriture de trésorerie ») et
+//! une **proposition de couche 3** par pièce de relevé concernée (`doublon_piece`, motif = force) ;
+//! **aucun lien** n'est écrit, il n'existe qu'après décision humaine (plan L4 `:58`, C3 ; PR 10b).
+//! Sinon un brouillon d'origine `ia` (mouvement provisoire) est proposé. Rien n'est validé, lettré ni
+//! pointé : le cabinet valide, corrige ou supprime le brouillon (règle absolue 6).
 //!
 //! Tout ce que le code ne peut pas trancher range la pièce en traitement manuel, sans rien écrire :
 //! `tiers_inconnu` (aucun côté reconnu), `sens_indetermine` (les deux côtés), `tresorerie_indeterminee`
-//! (zéro ou plusieurs comptes bancaires dans le dossier), `rapprochement_ambigu`, `compte_tiers_absent`,
-//! `donnees_incompletes` (montant, date ou sens manquant).
+//! (zéro ou plusieurs comptes bancaires dans le dossier), `compte_tiers_absent`, `donnees_incompletes`
+//! (montant, date ou sens manquant).
 
 use compta_core::DeviseTenue;
 use ia::schema::{Extraction, TypeDocument};
@@ -23,15 +26,17 @@ use super::controles::bloquant_en_echec;
 use super::{Ecriture, Lecture, Ligne, Pipeline, Sortie, valider_sortie};
 use crate::avis::{
     ALERTE_MOUVEMENT_PROVISOIRE, Appariement, AvisAApparier, FENETRE_PAR_DEFAUT_JOURS,
-    RAISON_MOUVEMENT_PROVISOIRE, Sens2, SensAvis, apparier, mouvement_provisoire, sens_et_tiers,
+    RAISON_MOUVEMENT_PROVISOIRE, REFERENCE_MIN_PAR_DEFAUT, Sens2, SensAvis, apparier,
+    mouvement_provisoire, sens_et_tiers,
 };
 use crate::base::avis::{
-    IssueAvis, NouvelAvis, compte_collectif_actif, fenetre_de_rapprochement, lignes_candidates,
+    IssueAvis, NouvelAvis, compte_collectif_actif, lignes_candidates, reglages_de_rapprochement,
     tresoreries_bancaires,
 };
 use crate::base::imputation::{NouveauBrouillonIa, TiersLu, tiers_actifs, tiers_par_identifiant};
 use crate::base::traitement::EtatTraitement;
 use crate::base::{ErreurBase, TransactionTenant};
+use crate::doublon::{COUCHE_AVIS_RELEVE, DoublonPropose, PROPOSITION_LIEN};
 use crate::imputation::reconnaissance::{identifiant_normalise, reconnaitre};
 use ia::FournisseurModele;
 
@@ -138,10 +143,11 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             return manuel("tresorerie_indeterminee");
         };
 
-        // Appariement avec une ligne de relevé déjà importée (§9.3), dans la fenêtre du dossier.
-        let fenetre = fenetre_de_rapprochement(tx)
-            .await?
-            .unwrap_or(FENETRE_PAR_DEFAUT_JOURS);
+        // Lignes de relevé déjà importées qui peuvent décrire le même mouvement (§9.3), dans la
+        // fenêtre du dossier (choix Sigma).
+        let reglages = reglages_de_rapprochement(tx).await?;
+        let fenetre = reglages.fenetre_jours.unwrap_or(FENETRE_PAR_DEFAUT_JOURS);
+        let reference_min = reglages.reference_min.unwrap_or(REFERENCE_MIN_PAR_DEFAUT);
         let ecart = time::Duration::days(i64::from(fenetre));
         let (Some(du), Some(au)) = (date.checked_sub(ecart), date.checked_add(ecart)) else {
             return manuel("donnees_incompletes");
@@ -155,26 +161,52 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             date,
             reference,
         };
-        let (issue, brouillon) = match apparier(&a_apparier, &candidates, fenetre) {
-            Appariement::Ambigu => return manuel("rapprochement_ambigu"),
-            Appariement::Ligne(ligne, niveau) => (
-                IssueAvis::Ligne {
-                    ligne,
-                    niveau: niveau.code(),
-                },
-                None,
-            ),
-            Appariement::Aucun => {
-                let b = match self
-                    .mouvement_provisoire_de(tx, tache, &a_apparier, tiers, &tenue, tresorerie)
-                    .await?
-                {
-                    Ok(b) => b,
-                    Err(code) => return manuel(code),
-                };
-                (IssueAvis::Provisoire { brouillon: b.id }, Some(b))
-            }
-        };
+        let (issue, brouillon, doublons) =
+            match apparier(&a_apparier, &candidates, fenetre, reference_min) {
+                Appariement::Lignes(force, lignes) => {
+                    // Une proposition par pièce de relevé distincte (paire en ordre canonique).
+                    let mut pieces: Vec<Uuid> = candidates
+                        .iter()
+                        .filter(|c| lignes.contains(&c.id))
+                        .map(|c| c.piece_releve)
+                        .collect();
+                    pieces.sort();
+                    pieces.dedup();
+                    let doublons = pieces
+                        .into_iter()
+                        .map(|p| {
+                            DoublonPropose::paire(
+                                tache.piece,
+                                p,
+                                COUCHE_AVIS_RELEVE,
+                                force.code(),
+                                PROPOSITION_LIEN,
+                            )
+                        })
+                        .collect();
+                    (
+                        IssueAvis::LienPropose {
+                            force: force.colonne(),
+                        },
+                        None,
+                        doublons,
+                    )
+                }
+                Appariement::Aucun => {
+                    let b = match self
+                        .mouvement_provisoire_de(tx, tache, &a_apparier, tiers, &tenue, tresorerie)
+                        .await?
+                    {
+                        Ok(b) => b,
+                        Err(code) => return manuel(code),
+                    };
+                    (
+                        IssueAvis::Provisoire { brouillon: b.id },
+                        Some(b),
+                        Vec::new(),
+                    )
+                }
+            };
         let nouvel = NouvelAvis {
             piece: tache.piece,
             tentative: t,
@@ -195,9 +227,10 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             ("sens", sens.code().to_owned()),
         ];
         match &nouvel.issue {
-            IssueAvis::Ligne { niveau, .. } => {
-                audit.push(("issue", "ligne_releve".to_owned()));
-                audit.push(("niveau", (*niveau).to_owned()));
+            IssueAvis::LienPropose { force } => {
+                audit.push(("issue", "lien_propose".to_owned()));
+                audit.push(("force", (*force).to_owned()));
+                audit.push(("propositions", doublons.len().to_string()));
             }
             IssueAvis::Provisoire { .. } => {
                 audit.push(("issue", "mouvement_provisoire".to_owned()));
@@ -207,7 +240,9 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             attendu: EtatTraitement::Extraite,
             tentative: t,
             etape: "proposition",
-            lignes: vec![Ligne::Avis(Box::new((nouvel, brouillon)))],
+            lignes: std::iter::once(Ligne::Avis(Box::new((nouvel, brouillon))))
+                .chain(doublons.into_iter().map(Ligne::Doublon))
+                .collect(),
             vers: vec![(EtatTraitement::Proposee, None)],
             suite: None,
             manuelle: false,

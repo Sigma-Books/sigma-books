@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT rapprochement_fenetre_jours, rapprochement_reference_min FROM parametre_ia_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "rapprochement_fenetre_jours",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "rapprochement_fenetre_jours"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "rapprochement_reference_min",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "rapprochement_reference_min"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "f2c3a41694be2a7ae1c0e09637d44379a5b44f56c2e36f7e339c5b2602f01e83"
+}
