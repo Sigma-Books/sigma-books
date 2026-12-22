@@ -50,4 +50,9 @@ namespace Sigma {
   action RejeterProposition appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // Créer une demande au client (lignes « à justifier »).
   action CreerDemandeClient appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  // Règles d'imputation du dossier (PR 11a, ADR 0041) : lire, saisir, désactiver. L'activation
+  // d'une règle apprise est `ActiverRegleApprise` (PR 11b) ; l'acteur IA n'en a aucune.
+  action ConsulterReglesImputation appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  action CreerRegleImputation appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  action DesactiverRegleImputation appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
 }

@@ -869,6 +869,9 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
     // de création, `{import}` celui que crée la route d'import (qui précède les propositions).
     let mut depot = uuid::Uuid::nil();
     let mut regle = uuid::Uuid::nil();
+    // L4, PR 11a : `{regle_imputation}` est celle que crée la route de création (avant sa
+    // désactivation).
+    let mut regle_imputation = uuid::Uuid::nil();
     let mut import = uuid::Uuid::nil();
     // L4, PR 12a-2 : `{extrait}` est un relevé PDF lu et relu, fixe (correction, puis import).
     let extrait =
@@ -912,6 +915,7 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 "profil" => profil,
                 "depot" => depot,
                 "regle" => regle,
+                "regle_imputation" => regle_imputation,
                 "import" => import,
                 "extrait" => extrait,
                 "condition" => condition,
@@ -1398,6 +1402,10 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             == CasUsage::Releves(api::serveur::routes::releves::Cas::CreerRegle)
         {
             regle = reponse.json()["id"].as_str().unwrap().parse().unwrap();
+        } else if route.cas_usage
+            == CasUsage::ReglesImputation(api::serveur::routes::regles_imputation::Cas::Creer)
+        {
+            regle_imputation = reponse.json()["id"].as_str().unwrap().parse().unwrap();
         } else if route.cas_usage == CasUsage::Releves(api::serveur::routes::releves::Cas::Importer)
         {
             import = reponse.json()["import"]["id"]

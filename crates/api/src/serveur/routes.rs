@@ -29,6 +29,7 @@ pub mod passkeys;
 pub mod pieces;
 pub mod portail;
 pub mod referentiel;
+pub mod regles_imputation;
 pub mod session;
 
 // Lot L3 (squelettes de la PR 6, L3-14) : un module par PR de voie, branché d'avance ici, dans
@@ -221,6 +222,8 @@ pub enum CasUsage {
     Prelevements(prelevements::Cas),
     /// Portail client : dépôt et suivi des pièces du client (L4 PR 13a, [`portail`]).
     Portail(portail::Cas),
+    /// Règles d'imputation du dossier (L4 PR 11a, [`regles_imputation`]).
+    ReglesImputation(regles_imputation::Cas),
 }
 
 impl CasUsage {
@@ -262,6 +265,7 @@ impl CasUsage {
             Self::Rapprochement(_) => rapprochement::MODULE.nom,
             Self::Prelevements(_) => prelevements::MODULE.nom,
             Self::Portail(_) => portail::MODULE.nom,
+            Self::ReglesImputation(_) => regles_imputation::MODULE.nom,
         }
     }
 }
@@ -343,6 +347,8 @@ pub const MODULES: &[Module] = &[
     prelevements::MODULE,
     // Lot L4, portail client (PR 13a).
     portail::MODULE,
+    // Lot L4, règles d'imputation (PR 11a).
+    regles_imputation::MODULE,
 ];
 
 /// Toutes les routes de l'API : les tranches de [`MODULES`], bout à bout.
@@ -492,6 +498,9 @@ pub(crate) async fn executer(
         CasUsage::Rapprochement(cas) => rapprochement::executer(cas, tx, garde, requete).await,
         CasUsage::Prelevements(cas) => prelevements::executer(cas, tx, garde, requete).await,
         CasUsage::Portail(cas) => portail::executer(cas, tx, garde, requete).await,
+        CasUsage::ReglesImputation(cas) => {
+            regles_imputation::executer(cas, tx, garde, requete).await
+        }
     }
 }
 

@@ -570,6 +570,7 @@ pub fn corps_de(route: &Route) -> &'static str {
         CasUsage::Releves(cas) => super::releves::corps(cas),
         CasUsage::Rapprochement(cas) => super::rapprochement::corps(cas),
         CasUsage::Prelevements(cas) => super::prelevements::corps(cas),
+        CasUsage::ReglesImputation(cas) => super::regles_imputation::corps(cas),
         _ => "",
     }
 }

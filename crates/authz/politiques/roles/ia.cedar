@@ -49,3 +49,29 @@ permit (principal, action == Sigma::Action::"ActiverRegleApprise", resource)
 when {
   [Sigma::Role::"administrateur", Sigma::Role::"valideur"].contains(principal.role)
 };
+
+// Règles d'imputation (PR 11a, ADR 0041) : les lire, comme « Saisir, corriger dans le brouillard » ;
+// les saisir et les désactiver, comme « Activer une règle apprise » (administrateur, valideur : la
+// règle saisie naît active, c'est l'acte de validation). L'acteur IA n'a aucune de ces actions.
+@id("adr0041-consulter-regles-imputation")
+permit (principal, action == Sigma::Action::"ConsulterReglesImputation", resource)
+when {
+  [
+    Sigma::Role::"administrateur",
+    Sigma::Role::"valideur",
+    Sigma::Role::"collaborateur"
+  ].contains(principal.role)
+};
+
+@id("adr0041-gerer-regles-imputation")
+permit (
+  principal,
+  action in [
+    Sigma::Action::"CreerRegleImputation",
+    Sigma::Action::"DesactiverRegleImputation"
+  ],
+  resource
+)
+when {
+  [Sigma::Role::"administrateur", Sigma::Role::"valideur"].contains(principal.role)
+};

@@ -7,8 +7,9 @@
 //! appel au modèle, écriture du brouillon) est dans [`crate::extraction`] (étape `proposition`).
 //!
 //! # Cascade d'imputation (spec §8.5)
-//! 1. **règle validée** du dossier : couture ([`Etage::Regle`]) ; aucune table de règles n'existe
-//!    avant la PR 11a, l'orchestrateur passe « aucune règle » ;
+//! 1. **règle validée** du dossier : couture ([`Etage::Regle`]) ; les tables de règles existent
+//!    depuis la PR 11a (`0640`), mais **leur application** est la PR 11b : l'orchestrateur passe
+//!    encore « aucune règle » ;
 //! 2. **historique** du même tiers ([`historique`]) : la dernière écriture validée du tiers dans un
 //!    journal du même type, si elle n'impute qu'**un** compte de charge ou de produit ;
 //! 3. **modèle** : il choisit **parmi des candidats** ([`candidats`]) et ne crée rien.
@@ -32,6 +33,7 @@ pub mod historique;
 pub mod lignes;
 pub mod origine;
 pub mod reconnaissance;
+pub mod regles;
 
 use syscohada::{ComptesTva, EcrituresTypes, ErreurReferentiel, Referentiel};
 
@@ -73,6 +75,10 @@ pub struct Donnees {
     /// Nombre d'exemples d'historique par défaut du paquet de données
     /// (`exemples_historique_maximum` de `parametres-ia.toml`) ; sans valeur, aucun exemple.
     pub exemples_par_defaut: Option<u32>,
+    /// Corrections identiques avant qu'une règle apprise soit proposée, par défaut du paquet de
+    /// données (`corrections_avant_regle` de `parametres-ia.toml`, spec §8.8) ; surchargé par le
+    /// dossier (`parametre_ia_dossier.corrections_avant_regle`).
+    pub corrections_avant_regle: Option<u32>,
 }
 
 impl Donnees {
@@ -88,6 +94,9 @@ impl Donnees {
             exemples_par_defaut: referentiel
                 .parametres_ia()?
                 .valeur("exemples_historique_maximum"),
+            corrections_avant_regle: referentiel
+                .parametres_ia()?
+                .valeur("corrections_avant_regle"),
         })
     }
 }

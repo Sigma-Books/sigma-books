@@ -104,6 +104,7 @@ pub(crate) async fn executer(
         | CasUsage::Administration(_)
         // Lot L3 : modules d'un dossier, jamais hors cabinet.
         | CasUsage::Portail(_)
+        | CasUsage::ReglesImputation(_)
         | CasUsage::Tiers(_)
         | CasUsage::Echeancier(_)
         | CasUsage::Lettrage(_)

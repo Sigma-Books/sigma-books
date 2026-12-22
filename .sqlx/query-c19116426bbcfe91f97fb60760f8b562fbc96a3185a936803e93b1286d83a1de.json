@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO correction_ecartee (cabinet_id, dossier_id, correction_id, motif, ecartee_le) SELECT $1, $2, c, $3, $4 FROM unnest($5::uuid[]) AS c",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Timestamptz",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c19116426bbcfe91f97fb60760f8b562fbc96a3185a936803e93b1286d83a1de"
+}

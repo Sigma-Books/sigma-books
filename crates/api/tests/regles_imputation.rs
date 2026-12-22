@@ -1,0 +1,1163 @@
+//! Règles d'imputation, corrections observées et propositions de règle (L4, PR 11a ; ADR 0041 ;
+//! spec §8.5 et §8.8 ; règle absolue 6).
+//!
+//! Ce que le fichier prouve : l'observation compare l'imputation proposée par l'IA (instantané de
+//! `proposition_ia`) à l'écriture validée, enregistre les corrections et **propose** une règle après
+//! `n` corrections identiques (paramètre du dossier, défaut du paquet), sans jamais l'activer ; une
+//! règle apprise ne devient active que par une transition d'état faite par un humain et porteuse de
+//! ses corrections d'origine ; `sigma_ia` n'a aucun droit sur les règles ; rien ne traverse les
+//! dossiers ni les cabinets (RLS forcée) ; la saisie d'une règle par l'API est contrôlée contre le
+//! plan du dossier et le paquet, sans mot-clé dans l'audit.
+//!
+//! Aucun numéro de compte écrit en dur : tous viennent du référentiel de test (`commun::referentiel`).
+#![cfg(feature = "tests-postgres")]
+// Fichier de test : les `expect`/`unwrap` y sont voulus.
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::many_single_char_names
+)]
+
+mod commun;
+
+use api::alertes::{Reglages, constater};
+use api::base::{ContexteTenant, ouvrir_transaction};
+use axum::http::StatusCode;
+use commun::banc::{Banc, banc, code};
+use commun::brouillard::journal_de_saisie;
+use commun::code_sql;
+use commun::referentiel::{Fixtures, comptes};
+use commun::serveur::{Reponse, envoyer, lire};
+use commun::{CabinetTest, Env, ROLE_IA, creer_cabinet, env, pool_sous_role};
+use serde_json::{Value, json};
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
+
+const CONTRAINTE: &str = "23514";
+const ACCES_REFUSE: &str = "42501";
+
+// --- Fixtures ----------------------------------------------------------------------------------
+
+/// Écriture validée de rang `k` : débit du compte de charge de test, crédit du collectif du tiers.
+async fn ecriture_validee(env: &Env, c: &CabinetTest, f: &Fixtures, k: i32) -> Uuid {
+    ecriture_validee_sur(env, c, f, k, comptes().base.as_str()).await
+}
+
+/// Écriture validée de rang `k` dont la charge est imputée au compte `charge`.
+async fn ecriture_validee_sur(
+    env: &Env,
+    c: &CabinetTest,
+    f: &Fixtures,
+    k: i32,
+    charge: &str,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    let code_journal = journal_de_saisie();
+    let journal: Uuid =
+        sqlx::query_scalar("SELECT id FROM journal WHERE dossier_id = $1 AND code = $2")
+            .bind(c.dossier.uuid())
+            .bind(&code_journal)
+            .fetch_one(&env.admin)
+            .await
+            .unwrap();
+    let (exercice, annee): (Uuid, String) = sqlx::query_as(
+        "SELECT id, code FROM exercice WHERE dossier_id = $1 ORDER BY debut LIMIT 1",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ecriture_validee (cabinet_id, dossier_id, id, journal_id, exercice_id, \
+         sequence, numero, date_comptable, libelle, format, contenu_canonique, empreinte, \
+         empreinte_precedente, rang, valide_par, date_validation, valide_le) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, current_date, 'Écriture validée', 1, 'fictif', $8, $9, \
+                 $6, $10, current_date, now())",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .bind(id)
+    .bind(journal)
+    .bind(exercice)
+    .bind(k)
+    .bind(format!("{code_journal}-{annee}-{k:06}"))
+    .bind(vec![1u8; 32])
+    .bind(vec![0u8; 32])
+    .bind(c.administrateur.uuid())
+    .execute(&env.admin)
+    .await
+    .unwrap();
+    let k_comptes = comptes();
+    for (position, compte, sens, tiers) in [
+        (1i16, charge, "debit", None),
+        (2, k_comptes.collectif.as_str(), "credit", Some(f.tiers)),
+    ] {
+        sqlx::query(
+            "INSERT INTO ecriture_validee_ligne (cabinet_id, dossier_id, ecriture_id, position, \
+             compte_numero, sens, montant, tiers_id) VALUES ($1, $2, $3, $4, $5, $6, 1000, $7)",
+        )
+        .bind(c.cabinet.uuid())
+        .bind(c.dossier.uuid())
+        .bind(id)
+        .bind(position)
+        .bind(compte)
+        .bind(sens)
+        .bind(tiers)
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    }
+    id
+}
+
+/// Proposition de l'IA pour une pièce, dont le brouillon est `ecriture` (l'écriture validée reprend
+/// son identifiant) ; imputation proposée : le compte `propose`, dans le journal de saisie.
+async fn proposition(env: &Env, c: &CabinetTest, f: &Fixtures, ecriture: Uuid, propose: &str) {
+    proposition_de(
+        env,
+        c,
+        f,
+        ecriture,
+        &journal_de_saisie(),
+        &[propose.to_owned()],
+    )
+    .await;
+}
+
+/// Proposition au journal `journal` et aux comptes `propose`.
+async fn proposition_de(
+    env: &Env,
+    c: &CabinetTest,
+    f: &Fixtures,
+    ecriture: Uuid,
+    journal: &str,
+    propose: &[String],
+) {
+    let piece = commun::pieces::doter(&env.admin, c.cabinet, c.dossier, c.administrateur).await;
+    sqlx::query(
+        "INSERT INTO extraction (cabinet_id, dossier_id, piece_id, tentative, etape, type_document, \
+         donnees, fournisseur, modele, prompt_nom, prompt_version, schema_version, cree_le) \
+         VALUES ($1, $2, $3, 1, 'extraction', 'facture_achat', '{}', 'modele_ouvert', \
+         'modele_ouvert_v1', 'extraction', 1, 1, now())",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .bind(piece)
+    .execute(&env.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO proposition_ia (cabinet_id, dossier_id, piece_id, tentative, brouillon_id, \
+         tiers_id, niveau, raisons, alertes, origine_imputation, ecriture_type, cree_le, \
+         journal_code, comptes_imputation, comptes_tva) \
+         VALUES ($1, $2, $3, 1, $4, $5, 'moyen', ARRAY['essai'], '{}', 'historique', 'essai', now(), \
+                 $6, $7, '{}')",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .bind(piece)
+    .bind(ecriture)
+    .bind(f.tiers)
+    .bind(journal)
+    .bind(propose)
+    .execute(&env.admin)
+    .await
+    .unwrap();
+}
+
+/// `n` propositions corrigées (compte proposé ≠ compte validé) à partir du rang `depuis`.
+async fn corrections(env: &Env, c: &CabinetTest, f: &Fixtures, depuis: i32, n: i32) {
+    for k in depuis..depuis + n {
+        let e = ecriture_validee(env, c, f, k).await;
+        proposition(env, c, f, e, comptes().banque.as_str()).await;
+    }
+}
+
+async fn compter(env: &Env, c: &CabinetTest, table: &'static str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {table} WHERE cabinet_id = $1 AND dossier_id = $2"
+    )))
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap()
+}
+
+/// Un passage de la surveillance du dossier (acteur système) : constat des alertes puis observation.
+async fn surveiller(env: &Env, c: &CabinetTest) {
+    let constat = constater(
+        &env.application,
+        &Reglages::default(),
+        c.cabinet.uuid(),
+        c.dossier.uuid(),
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    assert!(constat.is_some(), "dossier présent");
+}
+
+async fn seuil_du_dossier(env: &Env, c: &CabinetTest, n: i32) {
+    sqlx::query(
+        "INSERT INTO parametre_ia_dossier (cabinet_id, dossier_id, modifie_par, modifie_le, \
+         corrections_avant_regle) VALUES ($1, $2, $3, now(), $4) \
+         ON CONFLICT (cabinet_id, dossier_id) DO UPDATE SET corrections_avant_regle = $4",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .bind(c.administrateur.uuid())
+    .bind(n)
+    .execute(&env.admin)
+    .await
+    .unwrap();
+}
+
+// --- Observation et proposition ----------------------------------------------------------------
+
+#[tokio::test]
+async fn trois_corrections_identiques_proposent_une_regle_qui_n_a_aucun_effet() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet règles").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    // Deux corrections : pas encore de règle (défaut du paquet : 3, spec §8.8).
+    corrections(&env, &c, &f, 1, 2).await;
+    surveiller(&env, &c).await;
+    assert_eq!(compter(&env, &c, "observation_proposition").await, 2);
+    assert_eq!(compter(&env, &c, "correction").await, 2);
+    assert_eq!(compter(&env, &c, "regle_imputation").await, 0);
+    // La troisième : une règle apprise, proposée, avec ses trois corrections d'origine.
+    corrections(&env, &c, &f, 3, 1).await;
+    surveiller(&env, &c).await;
+    assert_eq!(compter(&env, &c, "correction").await, 3);
+    let (id, origine, etat): (Uuid, String, String) =
+        sqlx::query_as("SELECT id, origine, etat FROM regle_imputation WHERE dossier_id = $1")
+            .bind(c.dossier.uuid())
+            .fetch_one(&env.admin)
+            .await
+            .unwrap();
+    assert_eq!((origine.as_str(), etat.as_str()), ("apprise", "proposee"));
+    let (tiers, compte, cree_par): (Option<Uuid>, String, Option<Uuid>) = sqlx::query_as(
+        "SELECT tiers_id, compte_numero, cree_par FROM regle_imputation_version WHERE regle_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!(tiers, Some(f.tiers));
+    assert_eq!(
+        compte,
+        comptes().base.as_str(),
+        "le compte validé par le cabinet"
+    );
+    assert_eq!(cree_par, None, "acteur système, aucun humain");
+    assert_eq!(compter(&env, &c, "regle_imputation_correction").await, 3);
+    // Les corrections portent le valideur et seulement des codes.
+    let champs: Vec<String> =
+        sqlx::query_scalar("SELECT champs[1] FROM correction WHERE dossier_id = $1")
+            .bind(c.dossier.uuid())
+            .fetch_all(&env.admin)
+            .await
+            .unwrap();
+    assert_eq!(champs, ["compte", "compte", "compte"]);
+    // Aucun effet : la règle n'est pas active, donc lue par aucune imputation (PR 11b).
+    let actives: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM regle_imputation WHERE dossier_id = $1 AND etat = 'active'",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!(actives, 0);
+    // Idempotent : un nouveau passage n'ajoute ni observation, ni correction, ni règle.
+    surveiller(&env, &c).await;
+    assert_eq!(compter(&env, &c, "observation_proposition").await, 3);
+    assert_eq!(compter(&env, &c, "regle_imputation").await, 1);
+    // Audit chaîné de la proposition : acteur système, sans valeur personnelle.
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT contenu FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2 \
+         AND contenu LIKE '%ProposerRegleApprise%'",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .fetch_all(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!(audit.len(), 1, "une entrée d'audit pour la règle proposée");
+    assert!(audit[0].contains("acteur=systeme"), "{}", audit[0]);
+    assert!(audit[0].contains(&id.to_string()), "{}", audit[0]);
+}
+
+#[tokio::test]
+async fn une_proposition_validee_telle_quelle_n_est_pas_une_correction() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet conforme").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    for k in 1..=4 {
+        let e = ecriture_validee(&env, &c, &f, k).await;
+        proposition(&env, &c, &f, e, comptes().base.as_str()).await;
+    }
+    surveiller(&env, &c).await;
+    assert_eq!(compter(&env, &c, "observation_proposition").await, 4);
+    let corrigees: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM observation_proposition WHERE dossier_id = $1 AND corrigee",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!(corrigees, 0);
+    assert_eq!(compter(&env, &c, "correction").await, 0);
+    assert_eq!(compter(&env, &c, "regle_imputation").await, 0);
+}
+
+#[tokio::test]
+async fn le_seuil_est_celui_du_dossier_et_rien_ne_traverse_les_dossiers() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet seuil").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    // Second dossier du même cabinet, et dossier d'un autre cabinet : mêmes corrections.
+    let g = commun::referentiel::doter(
+        &env.application,
+        c.cabinet,
+        c.autre_dossier,
+        c.administrateur,
+    )
+    .await;
+    let autre = creer_cabinet(&env.admin, "Autre cabinet").await;
+    let h = commun::referentiel::doter(
+        &env.application,
+        autre.cabinet,
+        autre.dossier,
+        autre.administrateur,
+    )
+    .await;
+    // Seuil du dossier : 4. Trois corrections ici, deux dans le second dossier, deux ailleurs :
+    // aucune règle nulle part (aucune somme entre dossiers ni entre cabinets).
+    seuil_du_dossier(&env, &c, 4).await;
+    corrections(&env, &c, &f, 1, 3).await;
+    let c2 = CabinetTest {
+        dossier: c.autre_dossier,
+        ..c
+    };
+    corrections(&env, &c2, &g, 1, 2).await;
+    corrections(&env, &autre, &h, 1, 2).await;
+    surveiller(&env, &c).await;
+    surveiller(&env, &c2).await;
+    surveiller(&env, &autre).await;
+    for cible in [&c, &c2, &autre] {
+        assert_eq!(compter(&env, cible, "regle_imputation").await, 0);
+    }
+    // La quatrième correction du premier dossier suffit, et seulement pour lui.
+    corrections(&env, &c, &f, 4, 1).await;
+    surveiller(&env, &c).await;
+    surveiller(&env, &c2).await;
+    assert_eq!(compter(&env, &c, "regle_imputation").await, 1);
+    assert_eq!(compter(&env, &c2, "regle_imputation").await, 0);
+    assert_eq!(compter(&env, &autre, "regle_imputation").await, 0);
+    // Une règle est propre à son dossier : le rôle applicatif, au contexte d'un autre dossier ou
+    // d'un autre cabinet, n'en voit aucune et n'en peut écrire aucune (RLS forcée).
+    for contexte in [
+        ContexteTenant::dossier(c.cabinet, c.autre_dossier, c.administrateur),
+        ContexteTenant::dossier(autre.cabinet, autre.dossier, autre.administrateur),
+    ] {
+        let mut tx = ouvrir_transaction(&env.application, contexte)
+            .await
+            .unwrap();
+        for table in [
+            "regle_imputation",
+            "regle_imputation_version",
+            "correction",
+            "observation_proposition",
+            "regle_imputation_correction",
+            "correction_ecartee",
+        ] {
+            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM {table} WHERE cabinet_id = $1 AND dossier_id = $2"
+            )))
+            .bind(c.cabinet.uuid())
+            .bind(c.dossier.uuid())
+            .fetch_one(tx.connexion())
+            .await
+            .unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+        let e = sqlx::query(
+            "INSERT INTO regle_imputation (cabinet_id, dossier_id, id, origine, etat, rang, \
+             cree_par, cree_le, modifie_le) VALUES ($1, $2, gen_random_uuid(), 'saisie', 'active', \
+             1, $3, now(), now())",
+        )
+        .bind(c.cabinet.uuid())
+        .bind(c.dossier.uuid())
+        .bind(c.administrateur.uuid())
+        .execute(tx.connexion())
+        .await
+        .unwrap_err();
+        assert_eq!(code_sql(&e).as_deref(), Some(ACCES_REFUSE));
+        let _ = tx.annuler().await;
+    }
+}
+
+#[tokio::test]
+async fn une_imputation_a_plusieurs_comptes_ne_fonde_pas_de_regle() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet multi-comptes").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    for k in 1..=3 {
+        let e = ecriture_validee(&env, &c, &f, k).await;
+        // Une seconde ligne d'imputation sans tiers : l'écriture impute deux comptes.
+        sqlx::query(
+            "INSERT INTO ecriture_validee_ligne (cabinet_id, dossier_id, ecriture_id, position, \
+             compte_numero, sens, montant) VALUES ($1, $2, $3, 3, $4, 'debit', 1000)",
+        )
+        .bind(c.cabinet.uuid())
+        .bind(c.dossier.uuid())
+        .bind(e)
+        .bind(comptes().banque.as_str())
+        .execute(&env.admin)
+        .await
+        .unwrap();
+        proposition(&env, &c, &f, e, comptes().banque.as_str()).await;
+    }
+    surveiller(&env, &c).await;
+    assert_eq!(compter(&env, &c, "correction").await, 3);
+    assert_eq!(compter(&env, &c, "regle_imputation").await, 0);
+}
+
+// --- États, origine et droits ------------------------------------------------------------------
+
+async fn tx_tenant(env: &Env, c: &CabinetTest) -> Transaction<'static, Postgres> {
+    let mut tx = env.application.begin().await.unwrap();
+    sqlx::query(
+        "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true)",
+    )
+    .bind(c.cabinet.uuid().to_string())
+    .bind(c.dossier.uuid().to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx
+}
+
+async fn inserer_regle(
+    tx: &mut Transaction<'static, Postgres>,
+    c: &CabinetTest,
+    origine: &str,
+    etat: &str,
+) -> Result<Uuid, sqlx::Error> {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO regle_imputation (cabinet_id, dossier_id, id, origine, etat, rang, cree_par, \
+         cree_le, modifie_le) VALUES ($1, $2, $3, $4, $5, 1, $6, now(), now())",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .bind(id)
+    .bind(origine)
+    .bind(etat)
+    .bind((origine == "saisie").then(|| c.administrateur.uuid()))
+    .execute(&mut **tx)
+    .await?;
+    Ok(id)
+}
+
+#[tokio::test]
+async fn les_etats_d_une_regle_ne_se_forcent_pas_meme_en_sql() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet états").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    // Naissance : une règle apprise n'est jamais active d'emblée (règle absolue 6), une saisie ne
+    // naît ni proposée ni rejetée.
+    for (origine, etat) in [
+        ("apprise", "active"),
+        ("apprise", "suspendue"),
+        ("saisie", "proposee"),
+    ] {
+        let mut tx = tx_tenant(&env, &c).await;
+        let e = inserer_regle(&mut tx, &c, origine, etat).await.unwrap_err();
+        assert_eq!(
+            code_sql(&e).as_deref(),
+            Some(CONTRAINTE),
+            "{origine} {etat}"
+        );
+        let _ = tx.rollback().await;
+    }
+    // Une règle apprise proposée, sans corrections d'origine : jamais active.
+    let mut tx = tx_tenant(&env, &c).await;
+    let id = inserer_regle(&mut tx, &c, "apprise", "proposee")
+        .await
+        .unwrap();
+    let activer = sqlx::query(
+        "UPDATE regle_imputation SET etat = 'active', modifie_le = now() WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .unwrap_err();
+    assert_eq!(code_sql(&activer).as_deref(), Some(CONTRAINTE));
+    let _ = tx.rollback().await;
+    // Avec trois corrections d'origine (cycle complet de l'observation), l'activation par un humain
+    // (transition d'état du rôle applicatif, PR 11b) est admise, puis la suspension, puis la
+    // réactivation ; la règle archivée ne revient jamais.
+    corrections(&env, &c, &f, 1, 3).await;
+    surveiller(&env, &c).await;
+    let regle: Uuid = sqlx::query_scalar("SELECT id FROM regle_imputation WHERE dossier_id = $1")
+        .bind(c.dossier.uuid())
+        .fetch_one(&env.admin)
+        .await
+        .unwrap();
+    let mut tx = tx_tenant(&env, &c).await;
+    for (vers, attendu_ok) in [
+        ("suspendue", false),
+        ("active", true),
+        ("suspendue", true),
+        ("active", true),
+        ("archivee", true),
+        ("active", false),
+    ] {
+        let r = sqlx::query(
+            "UPDATE regle_imputation SET etat = $2, modifie_par = $3, modifie_le = now() \
+             WHERE id = $1",
+        )
+        .bind(regle)
+        .bind(vers)
+        .bind(c.administrateur.uuid())
+        .execute(&mut *tx)
+        .await;
+        if attendu_ok {
+            r.unwrap();
+        } else {
+            // Une instruction refusée annule la transaction : on la rouvre dans l'état courant.
+            assert_eq!(
+                code_sql(&r.unwrap_err()).as_deref(),
+                Some(CONTRAINTE),
+                "{vers}"
+            );
+            tx.rollback().await.unwrap();
+            tx = tx_tenant(&env, &c).await;
+            let courant: String =
+                sqlx::query_scalar("SELECT etat FROM regle_imputation WHERE id = $1")
+                    .bind(regle)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+            // Rejouer les transitions déjà admises pour rester sur la suite attendue.
+            assert!(
+                ["proposee", "archivee"].contains(&courant.as_str()),
+                "{courant}"
+            );
+            if courant == "archivee" {
+                break;
+            }
+            sqlx::query(
+                "UPDATE regle_imputation SET etat = 'active', modifie_le = now() WHERE id = $1",
+            )
+            .bind(regle)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+    }
+    let _ = tx.rollback().await;
+    // L'origine et l'identité sont immuables, DELETE n'est pas accordé.
+    let mut tx = tx_tenant(&env, &c).await;
+    let e = sqlx::query("UPDATE regle_imputation SET origine = 'saisie' WHERE id = $1")
+        .bind(regle)
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        code_sql(&e).as_deref(),
+        Some(ACCES_REFUSE),
+        "colonne non accordée"
+    );
+    let _ = tx.rollback().await;
+    let mut tx = tx_tenant(&env, &c).await;
+    let e = sqlx::query("DELETE FROM regle_imputation WHERE id = $1")
+        .bind(regle)
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(code_sql(&e).as_deref(), Some(ACCES_REFUSE));
+    let _ = tx.rollback().await;
+}
+
+#[tokio::test]
+async fn sigma_ia_n_a_aucun_droit_sur_les_regles_ni_les_corrections() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet droits IA").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    corrections(&env, &c, &f, 1, 3).await;
+    surveiller(&env, &c).await;
+    let ia = pool_sous_role(ROLE_IA).await;
+    for table in [
+        "regle_imputation",
+        "regle_imputation_version",
+        "correction",
+        "observation_proposition",
+        "regle_imputation_correction",
+        "correction_ecartee",
+    ] {
+        for requete in [
+            format!("SELECT count(*) FROM {table}"),
+            format!("INSERT INTO {table} SELECT * FROM {table} WHERE false"),
+            format!("UPDATE {table} SET cabinet_id = cabinet_id WHERE false"),
+            format!("DELETE FROM {table} WHERE false"),
+        ] {
+            let mut tx = ia.begin().await.unwrap();
+            let e = sqlx::query(sqlx::AssertSqlSafe(requete.clone()))
+                .execute(&mut *tx)
+                .await
+                .unwrap_err();
+            assert_eq!(code_sql(&e).as_deref(), Some(ACCES_REFUSE), "{requete}");
+        }
+    }
+}
+
+// --- Routes : saisie et désactivation ----------------------------------------------------------
+
+fn racine(b: &Banc) -> String {
+    format!(
+        "/api/cabinets/{}/dossiers/{}/regles-imputation",
+        b.c.cabinet, b.c.dossier
+    )
+}
+
+async fn poster(b: &Banc, chemin: &str, corps: &Value) -> Reponse {
+    envoyer(
+        &b.routeur,
+        &format!("{}{chemin}", racine(b)),
+        Some(b.valideur),
+        &corps.to_string(),
+        None,
+    )
+    .await
+}
+
+fn effet(compte: &str) -> Value {
+    json!({ "compte": compte })
+}
+
+#[tokio::test]
+async fn une_regle_saisie_est_controlee_contre_le_plan_du_dossier_et_le_paquet() {
+    let b = banc().await;
+    let sous_compte = commun::referentiel::sous_compte_fixe().to_string();
+    // Règle de tiers valide : active d'emblée (acte humain d'un valideur), rang à la suite.
+    let r = poster(
+        &b,
+        "",
+        &json!({ "tiers": b.f.tiers, "effet": effet(&sous_compte) }),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let v = r.json();
+    assert_eq!(v["etat"], "active");
+    assert_eq!(v["origine"], "saisie");
+    assert_eq!(v["rang"], 1);
+    assert_eq!(v["effet"]["compte"], sous_compte.as_str());
+    let id = v["id"].as_str().unwrap().to_owned();
+    // Mot-clé : le texte est une donnée, jamais une formule ; l'expression est bornée.
+    let ok = poster(
+        &b,
+        "",
+        &json!({ "mot_cle": { "mode": "contient", "valeur": "loyer-secret" },
+                 "effet": effet(&sous_compte), "rang": 5 }),
+    )
+    .await;
+    assert_eq!(ok.statut, StatusCode::CREATED, "{}", ok.texte());
+    let expression = poster(
+        &b,
+        "",
+        &json!({ "mot_cle": { "mode": "expression", "valeur": "^abonnement [0-9]+$" },
+                 "effet": effet(&sous_compte) }),
+    )
+    .await;
+    assert_eq!(
+        expression.statut,
+        StatusCode::CREATED,
+        "{}",
+        expression.texte()
+    );
+    let refus = [
+        // Ni tiers ni mot-clé.
+        (
+            json!({ "effet": effet(&sous_compte) }),
+            "regle_imputation_invalide",
+        ),
+        // Expression au programme trop grand (moteur borné, F11.4).
+        (
+            json!({ "mot_cle": { "mode": "expression", "valeur": r"\w{1000}\w{1000}" },
+                    "effet": effet(&sous_compte) }),
+            "regle_imputation_motif",
+        ),
+        (
+            json!({ "mot_cle": { "mode": "expression", "valeur": "(" }, "effet": effet(&sous_compte) }),
+            "regle_imputation_motif",
+        ),
+        // Mode inconnu.
+        (
+            json!({ "mot_cle": { "mode": "formule", "valeur": "1+1" }, "effet": effet(&sous_compte) }),
+            "regle_imputation_invalide",
+        ),
+        // Numéro mal formé, puis numéro bien formé mais hors du plan du dossier.
+        (
+            json!({ "tiers": b.f.tiers, "effet": effet("zz") }),
+            "regle_imputation_invalide",
+        ),
+        (
+            json!({ "tiers": b.f.tiers, "effet": effet(&format!("{}-ABSENT", comptes().base)) }),
+            "validation_compte_inconnu",
+        ),
+        // Compte collectif de tiers : pas un compte d'imputation.
+        (
+            json!({ "tiers": b.f.tiers, "effet": effet(comptes().collectif.as_str()) }),
+            "regle_imputation_invalide",
+        ),
+        // Tiers d'un autre dossier (inconnu ici).
+        (
+            json!({ "tiers": Uuid::new_v4(), "effet": effet(&sous_compte) }),
+            "tiers_inconnu",
+        ),
+        // Journal inconnu.
+        (
+            json!({ "tiers": b.f.tiers, "effet": { "compte": sous_compte, "journal": "ZZZZ" } }),
+            "journal_inconnu",
+        ),
+        // « Compte de TVA » qui n'en est pas un pour le paquet.
+        (
+            json!({ "tiers": b.f.tiers, "effet": { "compte": sous_compte, "tva": [sous_compte] } }),
+            "regle_imputation_invalide",
+        ),
+    ];
+    for (corps, attendu) in refus {
+        let r = poster(&b, "", &corps).await;
+        assert_eq!(code(&r), attendu, "{corps} : {}", r.texte());
+        assert!(r.statut == StatusCode::UNPROCESSABLE_ENTITY, "{corps}");
+    }
+    // Champ inconnu : refusé (aucune clé ignorée en silence).
+    let r = poster(
+        &b,
+        "",
+        &json!({ "tiers": b.f.tiers, "effet": effet(&sous_compte), "formule": "1" }),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::BAD_REQUEST);
+    // Liste dans l'ordre d'application, avec curseur.
+    let l = lire(&b.routeur, &racine(&b), Some(b.valideur)).await;
+    assert_eq!(l.statut, StatusCode::OK);
+    let rangs: Vec<i64> = l.json()["regles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["rang"].as_i64().unwrap())
+        .collect();
+    assert_eq!(rangs, [1, 5, 6]);
+    let p = lire(
+        &b.routeur,
+        &format!("{}?limite=1", racine(&b)),
+        Some(b.valideur),
+    )
+    .await;
+    assert!(p.json()["suivant"].is_string());
+    // Désactivation : une fois, puis 409 ; la règle reste lisible, archivée.
+    let d = poster(&b, &format!("/{id}/desactivation"), &json!({})).await;
+    assert_eq!(d.statut, StatusCode::OK, "{}", d.texte());
+    assert_eq!(d.json()["etat"], "archivee");
+    let encore = poster(&b, &format!("/{id}/desactivation"), &json!({})).await;
+    assert_eq!(encore.statut, StatusCode::CONFLICT);
+    assert_eq!(code(&encore), "regle_imputation_etat");
+    // Audit chaîné : création et désactivation, jamais le mot-clé (peut être un nom de tiers).
+    let entrees: Vec<String> = sqlx::query_scalar(
+        "SELECT contenu FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2 \
+         AND contenu LIKE '%regle_imputation%' ORDER BY rang",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap();
+    assert!(entrees.len() >= 4, "{entrees:?}");
+    for e in &entrees {
+        assert!(!e.contains("loyer-secret"), "{e}");
+    }
+    // Le collaborateur lit mais ne saisit ni ne désactive ; l'auditeur ne lit pas (Cedar).
+    let c = envoyer(
+        &b.routeur,
+        &racine(&b),
+        Some(b.c.collaborateur),
+        &json!({ "tiers": b.f.tiers, "effet": effet(&sous_compte) }).to_string(),
+        None,
+    )
+    .await;
+    assert_eq!(c.statut, StatusCode::FORBIDDEN);
+    let a = lire(&b.routeur, &racine(&b), Some(b.auditeur)).await;
+    assert_eq!(a.statut, StatusCode::FORBIDDEN);
+}
+
+// --- Robustesse de l'observation ---------------------------------------------------------------
+
+#[tokio::test]
+async fn une_ecriture_au_maximum_de_lignes_est_observee_sans_bloquer_la_surveillance() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet maximum").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    // Maximum atteignable : 200 lignes (`LIGNES_MAX`) sur 200 comptes distincts, sans ligne de
+    // tiers (le tiers de la proposition n'est pas porté par les lignes).
+    let plan: Vec<String> = sqlx::query_scalar(
+        "SELECT numero FROM compte WHERE dossier_id = $1 AND numero NOT LIKE '%-%' \
+         ORDER BY numero LIMIT 200",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_all(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        plan.len(),
+        200,
+        "le plan de test compte au moins 200 comptes"
+    );
+    let e = ecriture_validee(&env, &c, &f, 1).await;
+    sqlx::query("DELETE FROM ecriture_validee_ligne WHERE ecriture_id = $1")
+        .bind(e)
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    for (i, numero) in plan.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO ecriture_validee_ligne (cabinet_id, dossier_id, ecriture_id, position, \
+             compte_numero, sens, montant) VALUES ($1, $2, $3, $4, $5, 'debit', 1)",
+        )
+        .bind(c.cabinet.uuid())
+        .bind(c.dossier.uuid())
+        .bind(e)
+        .bind(i16::try_from(i + 1).unwrap())
+        .bind(numero)
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    }
+    // Proposition aux mêmes 200 comptes mais à un autre journal : le compte n'est pas corrigé, le
+    // journal l'est ; les deux tableaux de la correction portent 200 comptes.
+    let autre_journal: String = sqlx::query_scalar(
+        "SELECT code FROM journal WHERE dossier_id = $1 AND code <> $2 ORDER BY code LIMIT 1",
+    )
+    .bind(c.dossier.uuid())
+    .bind(journal_de_saisie())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap();
+    proposition_de(&env, &c, &f, e, &autre_journal, &plan).await;
+    surveiller(&env, &c).await;
+    assert_eq!(compter(&env, &c, "observation_proposition").await, 1);
+    let (finaux, proposes): (i32, i32) = sqlx::query_as(
+        "SELECT cardinality(comptes_finaux), cardinality(comptes_proposes) FROM correction \
+         WHERE dossier_id = $1",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!((finaux, proposes), (200, 200));
+}
+
+#[tokio::test]
+async fn une_erreur_de_donnee_est_absorbee_et_auditee_sans_bloquer_les_suivantes() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet donnée").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    // Proposition au journal inconnu du dossier : la clé étrangère de la correction échoue
+    // (SQLSTATE 23503, erreur de donnée propre à cette proposition).
+    let e1 = ecriture_validee(&env, &c, &f, 1).await;
+    proposition_de(
+        &env,
+        &c,
+        &f,
+        e1,
+        "ZZZZ",
+        &[comptes().banque.as_str().to_owned()],
+    )
+    .await;
+    let e2 = ecriture_validee(&env, &c, &f, 2).await;
+    proposition(&env, &c, &f, e2, comptes().banque.as_str()).await;
+    surveiller(&env, &c).await;
+    // Les deux sont notées examinées ; la première est abandonnée (motif constant, jamais
+    // réessayée), la seconde est une correction.
+    assert_eq!(compter(&env, &c, "observation_proposition").await, 2);
+    assert_eq!(compter(&env, &c, "correction").await, 1);
+    let abandons: Vec<String> = sqlx::query_scalar(
+        "SELECT abandon FROM observation_proposition WHERE dossier_id = $1 \
+         AND abandon IS NOT NULL AND ecriture_id = $2",
+    )
+    .bind(c.dossier.uuid())
+    .bind(e1)
+    .fetch_all(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!(abandons, ["donnee_invalide"]);
+    // Audit chaîné : code constant, aucune valeur (ni journal, ni compte).
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT contenu FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2 \
+         AND contenu LIKE '%AbandonnerObservation%'",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .fetch_all(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert!(audit[0].contains("donnee_invalide"), "{}", audit[0]);
+    assert!(!audit[0].contains("ZZZZ"), "{}", audit[0]);
+    assert!(
+        !audit[0].contains(comptes().banque.as_str()),
+        "{}",
+        audit[0]
+    );
+    // Un second passage ne réessaie pas et n'ajoute rien.
+    surveiller(&env, &c).await;
+    assert_eq!(compter(&env, &c, "observation_proposition").await, 2);
+}
+
+#[tokio::test]
+async fn les_refus_de_droit_survenus_dans_un_point_de_sauvegarde_sont_propages() {
+    let env = env().await;
+    // Rôle de test (créé par les seuls tests) : l'écriture de la correction (phase des
+    // propositions) ou de la règle (phase des règles), faite dans un point de sauvegarde, est
+    // refusée (42501).
+    sqlx::query(
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sigma_test_lecture') \
+         THEN CREATE ROLE sigma_test_lecture NOLOGIN; END IF; END $$",
+    )
+    .execute(&env.admin)
+    .await
+    .ok();
+    sqlx::query("GRANT USAGE ON SCHEMA public TO sigma_test_lecture")
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    // Tous les droits d'écriture **sauf** l'insertion dans `correction` et `regle_imputation` : le
+    // repli (`observation_proposition`, `correction_ecartee`, audit) reste possible, de sorte que
+    // seule la **propagation** du 42501 fait échouer l'observation (un repli élargi au 42501
+    // réussirait et masquerait le refus).
+    sqlx::query(
+        "GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO sigma_test_lecture",
+    )
+    .execute(&env.admin)
+    .await
+    .unwrap();
+    sqlx::query("REVOKE INSERT ON correction, regle_imputation FROM sigma_test_lecture")
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    let lecture = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|connexion, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE sigma_test_lecture")
+                    .execute(connexion)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&std::env::var("SIGMA_TEST_ADMIN_URL").unwrap())
+        .await
+        .unwrap();
+    let refus = |e: api::base::ErreurBase, table: &str| match e {
+        api::base::ErreurBase::Sqlx(sqlx::Error::Database(d)) => {
+            assert_eq!(d.code().as_deref(), Some(ACCES_REFUSE));
+            // C'est bien l'**écriture** (dans le point de sauvegarde) qui est refusée.
+            assert!(d.message().contains(table), "{}", d.message());
+        }
+        autre => panic!("le refus de droit doit être propagé, pas absorbé : {autre:?}"),
+    };
+
+    // Phase des propositions : une proposition à observer, première écriture refusée.
+    let c = creer_cabinet(&env.admin, "Cabinet droit propositions").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    let e = ecriture_validee(&env, &c, &f, 1).await;
+    proposition(&env, &c, &f, e, comptes().banque.as_str()).await;
+    let mut tx = ouvrir_transaction(
+        &lecture,
+        ContexteTenant::dossier(c.cabinet, c.dossier, c.administrateur),
+    )
+    .await
+    .unwrap();
+    let r = api::base::regles::observer(
+        &mut tx,
+        api::base::regles::BornesObservation::default(),
+        time::OffsetDateTime::now_utc(),
+    )
+    .await;
+    refus(r.unwrap_err(), "correction");
+    drop(tx);
+    assert_eq!(compter(&env, &c, "observation_proposition").await, 0);
+
+    // Phase des règles : trois corrections au-dessous du seuil, puis seuil atteint ; la première
+    // écriture de la règle est refusée.
+    let c = creer_cabinet(&env.admin, "Cabinet droit règles").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    seuil_du_dossier(&env, &c, 99).await;
+    corrections(&env, &c, &f, 1, 3).await;
+    surveiller(&env, &c).await;
+    seuil_du_dossier(&env, &c, 3).await;
+    let mut tx = ouvrir_transaction(
+        &lecture,
+        ContexteTenant::dossier(c.cabinet, c.dossier, c.administrateur),
+    )
+    .await
+    .unwrap();
+    let r = api::base::regles::observer(
+        &mut tx,
+        api::base::regles::BornesObservation::default(),
+        time::OffsetDateTime::now_utc(),
+    )
+    .await;
+    refus(r.unwrap_err(), "regle_imputation");
+    drop(tx);
+    assert_eq!(compter(&env, &c, "regle_imputation").await, 0);
+    assert_eq!(
+        compter(&env, &c, "correction_ecartee").await,
+        0,
+        "rien d'écarté à tort"
+    );
+}
+
+#[tokio::test]
+async fn une_erreur_de_donnee_de_la_phase_des_regles_ecarte_le_groupe_une_seule_fois() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet règle invalide").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    seuil_du_dossier(&env, &c, 99).await;
+    corrections(&env, &c, &f, 1, 3).await;
+    surveiller(&env, &c).await;
+    // Les trois corrections portent désormais un compte final hors du plan : la version de la
+    // règle viole la clé étrangère (23503), erreur de donnée propre au groupe.
+    sqlx::query("UPDATE correction SET comptes_finaux = $2 WHERE dossier_id = $1")
+        .bind(c.dossier.uuid())
+        .bind(vec![format!("{}-ABSENT", comptes().base)])
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    seuil_du_dossier(&env, &c, 3).await;
+    // Une autre proposition, plus tard : l'observation continue après l'abandon.
+    let e = ecriture_validee(&env, &c, &f, 10).await;
+    proposition(&env, &c, &f, e, comptes().banque.as_str()).await;
+    surveiller(&env, &c).await;
+    assert_eq!(compter(&env, &c, "regle_imputation").await, 0);
+    assert_eq!(compter(&env, &c, "correction_ecartee").await, 3);
+    assert_eq!(compter(&env, &c, "observation_proposition").await, 4);
+    let audit = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2 \
+             AND contenu LIKE '%AbandonnerObservation%'",
+        )
+        .bind(c.cabinet.uuid())
+        .bind(c.dossier.uuid())
+        .fetch_one(&env.admin)
+        .await
+        .unwrap()
+    };
+    assert_eq!(audit().await, 1, "une seule inscription pour le groupe");
+    // Pas de réessai ni de nouvelle inscription aux passages suivants.
+    surveiller(&env, &c).await;
+    surveiller(&env, &c).await;
+    assert_eq!(audit().await, 1);
+    assert_eq!(compter(&env, &c, "correction_ecartee").await, 3);
+}
+
+#[tokio::test]
+async fn des_corrections_sous_le_seuil_n_affament_pas_les_suivantes() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet famine").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    seuil_du_dossier(&env, &c, 5).await;
+    // Quatre corrections d'une clé (compte final : caisse), sous le seuil de 5, plus anciennes ;
+    // puis cinq d'une autre clé (compte final : base). Fenêtre de lecture : 5 corrections.
+    for k in 1..=4 {
+        let e = ecriture_validee_sur(&env, &c, &f, k, comptes().caisse.as_str()).await;
+        proposition(&env, &c, &f, e, comptes().banque.as_str()).await;
+    }
+    for k in 5..=9 {
+        let e = ecriture_validee_sur(&env, &c, &f, k, comptes().base.as_str()).await;
+        proposition(&env, &c, &f, e, comptes().banque.as_str()).await;
+    }
+    let reglages = Reglages {
+        observation: api::base::regles::BornesObservation {
+            propositions: 100,
+            corrections: 5,
+        },
+        ..Reglages::default()
+    };
+    let constat = constater(
+        &env.application,
+        &reglages,
+        c.cabinet.uuid(),
+        c.dossier.uuid(),
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    assert!(constat.is_some());
+    let compte: String = sqlx::query_scalar(
+        "SELECT v.compte_numero FROM regle_imputation r JOIN regle_imputation_version v \
+         ON v.regle_id = r.id WHERE r.dossier_id = $1",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!(compte, comptes().base.as_str());
+    // Ni règle répétée ni corrections relues pour la clé qui a déjà sa règle ouverte.
+    corrections_de_plus(&env, &c, &f, 10, 3).await;
+    surveiller(&env, &c).await;
+    assert_eq!(compter(&env, &c, "regle_imputation").await, 1);
+}
+
+async fn corrections_de_plus(env: &Env, c: &CabinetTest, f: &Fixtures, depuis: i32, n: i32) {
+    for k in depuis..depuis + n {
+        let e = ecriture_validee_sur(env, c, f, k, comptes().base.as_str()).await;
+        proposition(env, c, f, e, comptes().banque.as_str()).await;
+    }
+}
+
+#[tokio::test]
+async fn le_plafond_de_regles_du_dossier_vaut_aussi_pour_l_observation() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet plafond").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    for _ in 0..api::base::regles::REGLES_MAX {
+        commun::regles_imputation::doter(
+            &env.admin,
+            c.cabinet,
+            c.dossier,
+            c.administrateur,
+            f.tiers,
+        )
+        .await;
+    }
+    corrections(&env, &c, &f, 1, 3).await;
+    surveiller(&env, &c).await;
+    assert_eq!(
+        compter(&env, &c, "correction").await,
+        3,
+        "corrections enregistrées"
+    );
+    assert_eq!(
+        compter(&env, &c, "regle_imputation").await,
+        api::base::regles::REGLES_MAX,
+        "aucune règle proposée au-delà du plafond"
+    );
+}

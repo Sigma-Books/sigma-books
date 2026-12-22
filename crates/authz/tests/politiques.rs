@@ -193,6 +193,11 @@ const MATRICE_L4: &[(Action, [bool; 5])] = &[
     (Action::DecideDoublon, [OUI, OUI, OUI, NON, NON]),
     (Action::RejeterProposition, [OUI, OUI, OUI, NON, NON]),
     (Action::CreerDemandeClient, [OUI, OUI, OUI, NON, NON]),
+    // Règles d'imputation (PR 11a, ADR 0041) : lecture comme le brouillard, saisie et
+    // désactivation comme « activer une règle apprise ».
+    (Action::ConsulterReglesImputation, [OUI, OUI, OUI, NON, NON]),
+    (Action::CreerRegleImputation, [OUI, OUI, NON, NON, NON]),
+    (Action::DesactiverRegleImputation, [OUI, OUI, NON, NON, NON]),
     // Portail : le client seul (spec §20 amendée).
     (Action::DeposerFichierDonnees, [NON, NON, NON, NON, OUI]),
     (Action::ConsulterSesPieces, [NON, NON, NON, NON, OUI]),

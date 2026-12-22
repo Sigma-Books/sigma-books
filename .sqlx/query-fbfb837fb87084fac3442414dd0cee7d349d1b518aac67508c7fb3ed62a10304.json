@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT corrections_avant_regle FROM parametre_ia_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "corrections_avant_regle",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "corrections_avant_regle"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "fbfb837fb87084fac3442414dd0cee7d349d1b518aac67508c7fb3ed62a10304"
+}

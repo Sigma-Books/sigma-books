@@ -49,8 +49,8 @@ composites : aucune comparaison entre dossiers. Ne porte que des identifiants et
 [[ajout_seul]]
 nom = "proposition_ia"
 justification = """
-Proposition de l'IA pour une pièce (ADR 0039 points 2, 5 et 6) : INSERT et SELECT seuls pour `sigma_ia`, \
-aucun droit pour le rôle applicatif. Une ligne n'est jamais modifiée ni supprimée ; clé primaire \
+Proposition de l'IA pour une pièce (ADR 0039 points 2, 5 et 6) : INSERT et SELECT seuls pour `sigma_ia` ; \
+le rôle applicatif n'a que SELECT depuis la migration 0641 (observation des corrections, ADR 0041). Une ligne n'est jamais modifiée ni supprimée ; clé primaire \
 (cabinet, dossier, pièce, tentative), RLS forcée sur cabinet ET dossier ; pas de clé étrangère vers \
 `brouillon` (le cabinet peut le supprimer sans effacer la trace). Ne porte que des codes stables \
 (niveau, raisons, alertes, origine de l'imputation) et des identifiants."""

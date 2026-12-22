@@ -1,0 +1,49 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT ecriture_id, compte_numero, (tiers_id IS NOT NULL) AS \"a_tiers!\"\n           FROM ecriture_validee_ligne\n           WHERE cabinet_id = $1 AND dossier_id = $2 AND ecriture_id = ANY($3)\n           ORDER BY ecriture_id, position",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ecriture_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee_ligne",
+            "name": "ecriture_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "compte_numero",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ecriture_validee_ligne",
+            "name": "compte_numero"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "a_tiers!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "9f18d2bb493a92aa5e3e7e1268950c48fd9d90acbd6d3a7bccd0329057f224ac"
+}

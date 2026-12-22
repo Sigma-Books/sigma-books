@@ -341,11 +341,16 @@ pub enum MotifConflit {
     DoublonPortail,
     /// Le client est déjà affecté au dossier.
     ClientDejaAffecte,
+    /// Nombre maximal de règles d'imputation du dossier atteint (L4, PR 11a).
+    ReglesImputationMax,
+    /// Règle d'imputation qui n'est pas dans un état admis pour l'action (déjà archivée, ou pas
+    /// encore active : la désactivation ne vaut que pour une règle active ou suspendue).
+    RegleImputationEtat,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 87] = [
+    pub const TOUS: [Self; 89] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -433,6 +438,8 @@ impl MotifConflit {
         Self::CleDepotAutreContenu,
         Self::DoublonPortail,
         Self::ClientDejaAffecte,
+        Self::ReglesImputationMax,
+        Self::RegleImputationEtat,
     ];
 
     /// Code du corps de la réponse.
@@ -526,6 +533,8 @@ impl MotifConflit {
             Self::CleDepotAutreContenu => "cle_depot_autre_contenu",
             Self::DoublonPortail => "doublon_portail",
             Self::ClientDejaAffecte => "client_deja_affecte",
+            Self::ReglesImputationMax => "regles_imputation_max",
+            Self::RegleImputationEtat => "regle_imputation_etat",
         }
     }
 }

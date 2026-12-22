@@ -263,6 +263,12 @@ actions! {
     RejeterProposition => Dossier,
     /// Créer une demande au client (comme la ligne précédente).
     CreerDemandeClient => Dossier,
+    /// Lire les règles d'imputation du dossier (administrateur, valideur, collaborateur).
+    ConsulterReglesImputation => Dossier,
+    /// Saisir une règle d'imputation (administrateur, valideur : comme « activer une règle »).
+    CreerRegleImputation => Dossier,
+    /// Désactiver une règle d'imputation (administrateur, valideur).
+    DesactiverRegleImputation => Dossier,
 
     // ---------------------------------------------------------------------
     // Domaine « portail » (`schema/portail.cedarschema`, lot L4 ; ADR 0037 point 6, ADR 0042) :

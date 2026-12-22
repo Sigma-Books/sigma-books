@@ -64,6 +64,7 @@ use uuid::Uuid;
 
 use crate::base::alertes as constats;
 use crate::base::audit::{PorteeAudit, inscrire};
+use crate::base::regles::{BornesObservation, observer};
 use crate::base::taches::{
     SujetNotification, SurveillancePrise, ouvrir_transaction_travailleur, signaler_alerte_dossier,
 };
@@ -86,6 +87,8 @@ use crate::serveur::session::Horloge;
 /// | `SIGMA_ALERTES_FIN_DE_MOIS_DELAI_JOURS` | 0 | 0 à 366 | Jours après la fin d'un mois avant les alertes d'état absent et de lignes en attente |
 /// | `SIGMA_ALERTES_TENTATIVES_MAX` | 8 | 1 à 50 | Échecs consécutifs d'une surveillance avant son abandon |
 /// | `SIGMA_ALERTES_DELAI_REQUETE_SECONDES` | 30 | 1 à 600 | `statement_timeout` de la transaction du constat |
+/// | `SIGMA_REGLES_PROPOSITIONS_PAR_PASSAGE` | 100 | 1 à 1000 | Propositions de l'IA examinées par passage (corrections, ADR 0041) |
+/// | `SIGMA_REGLES_CORRECTIONS_PAR_PASSAGE` | 5000 | 1 à 50000 | Corrections libres lues par passage pour proposer des règles |
 ///
 /// Défauts : la surveillance quotidienne suit le passage quotidien de l'horodatage (ADR 0022) ;
 /// délais nuls, comme l'alerte de brouillard (`compta_core::alertes` : aucun délai de grâce
@@ -115,6 +118,8 @@ pub struct Reglages {
     pub delai_requete: Duration,
     /// Attente avant de relancer la boucle après son arrêt inattendu (panique).
     pub relance: Duration,
+    /// Bornes de l'observation des corrections d'imputation (L4, PR 11a, ADR 0041).
+    pub observation: BornesObservation,
 }
 
 impl Default for Reglages {
@@ -130,6 +135,7 @@ impl Default for Reglages {
             tentatives_max: 8,
             delai_requete: Duration::from_secs(30),
             relance: Duration::from_secs(5),
+            observation: BornesObservation::default(),
         }
     }
 }
@@ -173,6 +179,13 @@ pub fn configurer(env: &Environnement<'_>) -> Result<Reglages, ErreurConfigurati
     }
     if let Some(n) = entier(env, "SIGMA_ALERTES_DELAI_REQUETE_SECONDES", 1..=600)? {
         r.delai_requete = Duration::from_secs(u64::from(n.unsigned_abs()));
+    }
+    // Observation des corrections d'imputation (ADR 0041) : bornes d'un passage.
+    if let Some(n) = entier(env, "SIGMA_REGLES_PROPOSITIONS_PAR_PASSAGE", 1..=1000)? {
+        r.observation.propositions = i64::from(n);
+    }
+    if let Some(n) = entier(env, "SIGMA_REGLES_CORRECTIONS_PAR_PASSAGE", 1..=50_000)? {
+        r.observation.corrections = i64::from(n);
     }
     Ok(r)
 }
@@ -330,7 +343,9 @@ async fn auditer(
 
 /// **Constate** les situations du dossier et crée les alertes nouvelles (audit compris), dans
 /// une transaction de tenant au contexte du dossier, acteur « système ». `None` : dossier absent.
-/// N'écrit ni écriture, ni brouillon, ni pièce.
+/// N'écrit ni écriture, ni brouillon, ni pièce. Elle **observe** aussi les corrections humaines des
+/// propositions de l'IA et propose des règles d'imputation inactives (`base::regles::observer`,
+/// ADR 0041, règle absolue 6) : seules écritures de données d'imputation, sans effet.
 ///
 /// # Errors
 /// Erreur de PostgreSQL, donnée stockée illisible.
@@ -372,7 +387,13 @@ pub async fn constater(
             constat.creees.push(id);
         }
     }
-    constat.a_surveiller = !constat.presents.is_empty() || constats::a_surveiller(&mut tx).await?;
+    // Corrections d'imputation (ADR 0041) : lecture des écritures validées après coup, au passage
+    // de la surveillance ; aucun effet comptable (une règle proposée n'est lue par personne).
+    let observation = observer(&mut tx, reglages.observation, maintenant).await?;
+    let reste_a_observer =
+        i64::try_from(observation.examinees).is_ok_and(|n| n >= reglages.observation.propositions);
+    constat.a_surveiller =
+        reste_a_observer || !constat.presents.is_empty() || constats::a_surveiller(&mut tx).await?;
     tx.confirmer().await?;
     Ok(Some(constat))
 }
@@ -747,6 +768,8 @@ mod tests {
             ("SIGMA_ALERTES_FIN_DE_MOIS_DELAI_JOURS", "10"),
             ("SIGMA_ALERTES_TENTATIVES_MAX", "3"),
             ("SIGMA_ALERTES_DELAI_REQUETE_SECONDES", "5"),
+            ("SIGMA_REGLES_PROPOSITIONS_PAR_PASSAGE", "7"),
+            ("SIGMA_REGLES_CORRECTIONS_PAR_PASSAGE", "9"),
         ]);
         let r = configurer(&Environnement::new(&f)).unwrap();
         assert_eq!(r.frequence, time::Duration::hours(6));
@@ -755,6 +778,8 @@ mod tests {
         assert_eq!(r.delai_fin_de_mois_jours, 10);
         assert_eq!(r.tentatives_max, 3);
         assert_eq!(r.delai_requete, Duration::from_secs(5));
+        assert_eq!(r.observation.propositions, 7);
+        assert_eq!(r.observation.corrections, 9);
         for (nom, valeur) in [
             ("SIGMA_ALERTES_FREQUENCE_HEURES", "0"),
             ("SIGMA_ALERTES_RAPPEL_JOURS", "31"),
@@ -762,6 +787,8 @@ mod tests {
             ("SIGMA_ALERTES_FIN_DE_MOIS_DELAI_JOURS", "dix"),
             ("SIGMA_ALERTES_TENTATIVES_MAX", "0"),
             ("SIGMA_ALERTES_DELAI_REQUETE_SECONDES", "601"),
+            ("SIGMA_REGLES_PROPOSITIONS_PAR_PASSAGE", "0"),
+            ("SIGMA_REGLES_CORRECTIONS_PAR_PASSAGE", "50001"),
         ] {
             let f = lire(vec![(nom, valeur)]);
             assert!(

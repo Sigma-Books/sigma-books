@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO correction (cabinet_id, dossier_id, id, piece_id, tentative, ecriture_id, tiers_id, journal_propose, journal_final, comptes_proposes, comptes_finaux, tva_proposee, tva_finale, champs, auteur, cree_le) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7ce9fa659484951b3f3c55dd72950d0ae8d3786f4d7590bc3a6891b484f8df23"
+}
