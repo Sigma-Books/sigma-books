@@ -346,11 +346,14 @@ pub enum MotifConflit {
     /// Règle d'imputation qui n'est pas dans un état admis pour l'action (déjà archivée, ou pas
     /// encore active : la désactivation ne vaut que pour une règle active ou suspendue).
     RegleImputationEtat,
+    /// La proposition de doublon a déjà une décision humaine : une seule par proposition, la
+    /// seconde de deux décisions simultanées reçoit ce refus (L4, PR 10b).
+    DoublonDejaDecide,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 89] = [
+    pub const TOUS: [Self; 90] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -440,6 +443,7 @@ impl MotifConflit {
         Self::ClientDejaAffecte,
         Self::ReglesImputationMax,
         Self::RegleImputationEtat,
+        Self::DoublonDejaDecide,
     ];
 
     /// Code du corps de la réponse.
@@ -535,6 +539,7 @@ impl MotifConflit {
             Self::ClientDejaAffecte => "client_deja_affecte",
             Self::ReglesImputationMax => "regles_imputation_max",
             Self::RegleImputationEtat => "regle_imputation_etat",
+            Self::DoublonDejaDecide => "doublon_deja_decide",
         }
     }
 }

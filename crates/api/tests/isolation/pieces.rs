@@ -18,6 +18,9 @@ pub(super) const CAS: CasModule = CasModule {
 
 fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
     use Resultat::{Cree, Statut};
+    if let Some(attentes) = attentes_doublons(route, m) {
+        return Some(attentes);
+    }
     let (a, b) = (&m.a, &m.b);
     let ok = || Statut(StatusCode::OK);
     let interdit = || Statut(StatusCode::FORBIDDEN);
@@ -98,6 +101,51 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
         // manuel (ni analyse active en test) : 409 pour qui a le droit, jamais un effet.
         "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/retraitement" => vec![
             attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu_croise(m.multi, b.cabinet, b.dossier, a.dossier, absent()),
+            attendu_croise(
+                a.administrateur,
+                a.cabinet,
+                a.dossier,
+                a.autre_dossier,
+                absent(),
+            ),
+        ],
+        _ => return None,
+    })
+}
+
+/// Routes des doublons proposés d'une pièce et de leur décision (PR 10b).
+fn attentes_doublons(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
+    use Resultat::Statut;
+    let (a, b) = (&m.a, &m.b);
+    let ok = || Statut(StatusCode::OK);
+    let interdit = || Statut(StatusCode::FORBIDDEN);
+    let absent = || Statut(StatusCode::NOT_FOUND);
+    Some(match route.chemin {
+        // Doublons proposés (PR 10b) : lecture pour les rôles qui consultent ; pièce d'un autre
+        // dossier absente.
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/doublons" => vec![
+            attendu(a.administrateur, a.cabinet, a.dossier, ok()),
+            attendu(m.auditeur, a.cabinet, a.dossier, ok()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu_croise(m.multi, b.cabinet, b.dossier, a.dossier, absent()),
+            attendu_croise(
+                a.administrateur,
+                a.cabinet,
+                a.dossier,
+                a.autre_dossier,
+                absent(),
+            ),
+        ],
+        // Décision sur un doublon (PR 10b, `DecideDoublon`) : administrateur, valideur,
+        // collaborateur ; ni l'auditeur ni le client. La paire du corps d'exemple n'existe pas :
+        // 404 pour qui a le droit, jamais un effet. Décisions réelles : `tests/decision_doublon.rs`.
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/doublons/decision" => vec![
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.administrateur, a.cabinet, a.dossier, absent()),
+            attendu(m.valideur, a.cabinet, a.dossier, absent()),
+            attendu(a.collaborateur, a.cabinet, a.dossier, absent()),
             attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
             attendu_croise(m.multi, b.cabinet, b.dossier, a.dossier, absent()),
             attendu_croise(

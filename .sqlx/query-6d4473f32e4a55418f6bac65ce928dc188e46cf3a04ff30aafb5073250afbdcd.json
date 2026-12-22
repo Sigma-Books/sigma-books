@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT brouillon_id FROM brouillon_piece WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND role = 'principale' ORDER BY brouillon_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "brouillon_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "brouillon_piece",
+            "name": "brouillon_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6d4473f32e4a55418f6bac65ce928dc188e46cf3a04ff30aafb5073250afbdcd"
+}

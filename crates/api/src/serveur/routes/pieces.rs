@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+mod doublons;
+
 use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, Route};
 use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
@@ -59,6 +61,10 @@ pub enum Cas {
     Retraiter,
     /// Historique des états de traitement d'une pièce (ajout seul, PR 8).
     Traitement,
+    /// Doublons proposés d'une pièce et leur décision (PR 10b).
+    Doublons,
+    /// Décision humaine sur un doublon proposé : fusion, lien ou distinct (PR 10b, `DecideDoublon`).
+    DecideDoublon,
 }
 
 /// Tranche du module. Champ de journal propre : `alerte` (liste fermée : `piece_alteree`,
@@ -136,6 +142,22 @@ pub const ROUTES: &[Route] = &[
         portee: Portee::Dossier,
         cas_usage: CasUsage::Pieces(Cas::Traitement),
     },
+    // Doublons proposés d'une pièce (PR 10b) : les rôles qui consultent les éditions.
+    Route {
+        methode: Methode::Get,
+        chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/doublons",
+        action: ActionRoute::Cabinet(Action::ConsulterEditions),
+        portee: Portee::Dossier,
+        cas_usage: CasUsage::Pieces(Cas::Doublons),
+    },
+    // Décision humaine (PR 10b, spec §20 et plan C14) : administrateur, valideur, collaborateur.
+    Route {
+        methode: Methode::Post,
+        chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/doublons/decision",
+        action: ActionRoute::Cabinet(Action::DecideDoublon),
+        portee: Portee::Dossier,
+        cas_usage: CasUsage::Pieces(Cas::DecideDoublon),
+    },
 ];
 
 /// Limites propres d'une route du module (taille du corps, délai) : le dépôt reçoit une pièce
@@ -184,6 +206,8 @@ pub(crate) async fn executer(
             retraiter(tx, &dossier, requete).await
         }
         Cas::Traitement => traitement(tx, requete).await,
+        Cas::Doublons => doublons::lister(tx, requete).await,
+        Cas::DecideDoublon => doublons::decider(tx, &dossier, requete).await,
     }
 }
 

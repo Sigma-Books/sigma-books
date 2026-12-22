@@ -41,10 +41,19 @@ champs validés ; les alertes et contrôles sont des codes."""
 nom = "doublon_piece"
 justification = """
 Doublon proposé entre deux pièces du dossier (ADR 0040) : INSERT et SELECT seuls pour `sigma_ia`, \
-aucun droit pour le rôle applicatif. Une ligne n'est jamais modifiée ni supprimée (la décision humaine \
+SELECT seul pour le rôle applicatif (`0635`, qui lit la proposition qu'un humain décide). Une ligne n'est jamais modifiée ni supprimée (la décision humaine \
 est une ligne d'une autre table) ; clé primaire (cabinet, dossier, pièce a, pièce b, couche) avec la \
 paire en ordre canonique imposé par `CHECK`, RLS forcée sur cabinet ET dossier, clés étrangères \
 composites : aucune comparaison entre dossiers. Ne porte que des identifiants et des codes stables."""
+
+[[ajout_seul]]
+nom = "decision_doublon"
+justification = """
+Décision humaine sur un doublon proposé (ADR 0040 point 3, migrations 0634 et 0635) : une ligne de plus, \
+une seule par proposition (clé primaire de la paire et de la couche, clé étrangère composite vers \
+`doublon_piece`), écrite par le rôle applicatif sur ordre d'un humain autorisé (`DecideDoublon`) ; SELECT \
+et INSERT seuls, aucun droit pour `sigma_ia` (règle absolue 6). Une décision est définitive et ne supprime \
+aucune pièce ; RLS forcée sur cabinet ET dossier. Le motif est un texte saisi par l'humain, hors de l'audit."""
 
 [[ajout_seul]]
 nom = "avis_virement"
