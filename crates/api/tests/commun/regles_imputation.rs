@@ -65,8 +65,8 @@ pub async fn doter(
 }
 
 /// Corps d'exemple des mutations du module (`commun::serveur::corps_de`) : une règle de mot-clé
-/// vers [`compte_imputation`] (la création ajoute une règle à chaque appel) ; la désactivation n'a
-/// pas de corps.
+/// vers [`compte_imputation`] (la création ajoute une règle à chaque appel) ; la désactivation et
+/// l'activation n'ont pas de corps.
 pub fn corps(cas: api::serveur::routes::regles_imputation::Cas) -> &'static str {
     use api::serveur::routes::regles_imputation::Cas;
     use std::sync::OnceLock;
@@ -78,6 +78,6 @@ pub fn corps(cas: api::serveur::routes::regles_imputation::Cas) -> &'static str 
                 compte_imputation()
             )
         }),
-        Cas::Lister | Cas::Lire | Cas::Desactiver => "",
+        Cas::Lister | Cas::Lire | Cas::Desactiver | Cas::Activer => "",
     }
 }

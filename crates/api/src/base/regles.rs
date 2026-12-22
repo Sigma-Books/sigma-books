@@ -331,6 +331,67 @@ pub async fn archiver_regle(
         == 1)
 }
 
+/// Active une règle **proposée ou suspendue** (acte humain : `par` est l'utilisateur qui active ;
+/// L4 PR 11b, ADR 0041 point 3) ; rend faux si elle n'est pas dans un de ces états. Les
+/// déclencheurs de `0640` et `0644` refusent toute activation sans acteur humain, ou faite par
+/// l'auteur d'une correction d'origine quand la séparation des tâches est active.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL (dont `23514` d'un déclencheur).
+pub async fn activer_regle(
+    tx: &mut TransactionTenant,
+    id: Uuid,
+    par: Uuid,
+    instant: OffsetDateTime,
+) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query!(
+        "UPDATE regle_imputation SET etat = 'active', modifie_par = $4, modifie_le = $5 \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3 \
+           AND etat IN ('proposee', 'suspendue')",
+        cabinet.uuid(),
+        dossier.uuid(),
+        id,
+        par,
+        instant,
+    )
+    .execute(tx.connexion())
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Auteurs (valideurs des écritures corrigées) des corrections d'origine d'une règle, triés et sans
+/// doublon ; vide pour une règle saisie. `None` si la règle n'existe pas dans le dossier. Sert à la
+/// séparation des tâches de l'activation (Cedar, puis relu sous le verrou de la règle).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn auteurs_des_corrections(
+    tx: &mut TransactionTenant,
+    id: Uuid,
+) -> Result<Option<Vec<Uuid>>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let ligne = sqlx::query!(
+        r#"SELECT COALESCE(
+                  (SELECT array_agg(DISTINCT k.auteur ORDER BY k.auteur)
+                     FROM regle_imputation_correction l
+                     JOIN correction k ON k.cabinet_id = l.cabinet_id
+                      AND k.dossier_id = l.dossier_id AND k.id = l.correction_id
+                    WHERE l.cabinet_id = r.cabinet_id AND l.dossier_id = r.dossier_id
+                      AND l.regle_id = r.id),
+                  '{}') AS "auteurs!: Vec<Uuid>"
+             FROM regle_imputation r
+            WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.id = $3"#,
+        cabinet.uuid(),
+        dossier.uuid(),
+        id,
+    )
+    .fetch_optional(tx.connexion())
+    .await?;
+    Ok(ligne.map(|l| l.auteurs))
+}
+
 // --- Observation des corrections --------------------------------------------------------------
 
 /// Proposition de l'IA dont le brouillon a été validé et qui n'a pas encore été examinée.

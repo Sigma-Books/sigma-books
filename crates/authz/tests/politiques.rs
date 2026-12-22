@@ -11,8 +11,8 @@ use std::sync::LazyLock;
 use authz::{
     AccesDossier, Action, Appartenance, Autorisation, Cabinet, Contexte, DUREE_FRAICHEUR, Decision,
     Dossier, EcritureBrouillon, EcritureValidee, Entites, ErreurIdentifiant, IdAccesDossier,
-    IdAppartenance, IdCabinet, IdDossier, IdEcriture, IdUtilisateur, Ressource, Role, Session,
-    TypeRessource, Verdict,
+    IdAppartenance, IdCabinet, IdDossier, IdEcriture, IdRegle, IdUtilisateur, RegleImputation,
+    Ressource, Role, Session, TypeRessource, Verdict,
 };
 use proptest::prelude::*;
 use time::OffsetDateTime;
@@ -293,6 +293,9 @@ fn acc(nom: &str) -> IdAccesDossier {
 fn ecr(nom: &str) -> IdEcriture {
     IdEcriture::new(uuid(nom)).expect("UUID valide")
 }
+fn reg(nom: &str) -> IdRegle {
+    IdRegle::new(uuid(nom)).expect("UUID valide")
+}
 
 // ---------------------------------------------------------------------------
 // Sessions (ADR 0012)
@@ -354,6 +357,14 @@ fn brouillon(id: &str, dossier: &str, createur: &str, correcteurs: &[&str]) -> E
     }
 }
 
+fn regle(id: &str, dossier: &str, auteurs: &[&str]) -> RegleImputation {
+    RegleImputation {
+        id: reg(id),
+        dossier: dos(dossier),
+        auteurs: auteurs.iter().map(|a| ut(a)).collect(),
+    }
+}
+
 fn validee(id: &str, dossier: &str) -> EcritureValidee {
     EcritureValidee {
         id: ecr(id),
@@ -370,6 +381,7 @@ fn ressource_dans(action: Action, c: &str, d: &str) -> Ressource {
             Ressource::EcritureBrouillon(ecr(&format!("brouillon-{d}")))
         }
         TypeRessource::EcritureValidee => Ressource::EcritureValidee(ecr(&format!("validee-{d}"))),
+        TypeRessource::RegleImputation => Ressource::RegleImputation(reg(&format!("regle-{d}"))),
     }
 }
 
@@ -395,6 +407,7 @@ fn monde(separation_a: bool, separation_b: bool, createur: &str, correcteurs: &[
                 correcteurs,
             ));
             entites.ajouter(validee(&format!("validee-{d}"), &d));
+            entites.ajouter(regle(&format!("regle-{d}"), &d, &[]));
         }
     }
     entites
@@ -1215,6 +1228,64 @@ fn sans_l_entite_cabinet_la_validation_est_refusee() {
             ressource(Action::ValiderEcriture, "A"),
             &entites,
             &Contexte::new(fraiche()).avec_acces(acc("acces-moi-A1"))
+        ),
+        Decision::Refuse
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Activation d'une règle apprise : séparation des tâches (L4, ADR 0041 point 3)
+// ---------------------------------------------------------------------------
+
+/// Décision d'activer la règle de A1 par `moi`, avec les auteurs de ses corrections d'origine.
+fn activer(role: Role, separation: bool, auteurs: &[&str]) -> Decision {
+    let entites = Entites::new()
+        .avec(cabinet("A", separation))
+        .avec(dossier("A1", "A"))
+        .avec(regle("regle-A1", "A1", auteurs))
+        .avec(acces("acces-moi-A1", "moi@A", "A1", false));
+    AUTORISATION.decider(
+        &appartenance("moi@A", "moi", "A", role),
+        Action::ActiverRegleApprise,
+        Ressource::RegleImputation(reg("regle-A1")),
+        &entites,
+        &Contexte::new(fraiche()).avec_acces(acc("acces-moi-A1")),
+    )
+}
+
+#[test]
+fn l_auteur_d_une_correction_d_origine_n_active_pas_la_regle_quand_la_separation_est_active() {
+    for role in [Role::Administrateur, Role::Valideur] {
+        // Un autre auteur, ou aucun (règle saisie) : permis.
+        assert_eq!(activer(role, true, &["autre"]), Decision::Autorise);
+        assert_eq!(activer(role, true, &[]), Decision::Autorise);
+        // `moi` parmi les auteurs, même avec d'autres : refus, administrateur compris.
+        assert_eq!(activer(role, true, &["moi"]), Decision::Refuse);
+        assert_eq!(activer(role, true, &["autre", "moi"]), Decision::Refuse);
+        // Séparation désactivée par le cabinet : permis.
+        assert_eq!(activer(role, false, &["moi"]), Decision::Autorise);
+    }
+}
+
+#[test]
+fn les_autres_roles_n_activent_aucune_regle_meme_sans_correction() {
+    for role in [Role::Collaborateur, Role::Auditeur, Role::Client] {
+        assert_eq!(activer(role, false, &[]), Decision::Refuse, "{role:?}");
+    }
+}
+
+#[test]
+fn la_separation_de_la_regle_est_celle_du_cabinet_de_la_regle() {
+    // Une règle d'un dossier de B ne s'active pas depuis A, et l'invariant de cloisonnement
+    // l'emporte sur toute entité fournie.
+    let entites = monde(false, false, "autre", &[]);
+    assert_eq!(
+        AUTORISATION.decider(
+            &appartenance("moi@A", "moi", "A", Role::Administrateur),
+            Action::ActiverRegleApprise,
+            Ressource::RegleImputation(reg("regle-B1")),
+            &entites,
+            &Contexte::new(fraiche()),
         ),
         Decision::Refuse
     );

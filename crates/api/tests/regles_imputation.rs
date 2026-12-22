@@ -494,16 +494,19 @@ async fn les_etats_d_une_regle_ne_se_forcent_pas_meme_en_sql() {
         .await
         .unwrap();
     let activer = sqlx::query(
-        "UPDATE regle_imputation SET etat = 'active', modifie_le = now() WHERE id = $1",
+        "UPDATE regle_imputation SET etat = 'active', modifie_par = $2, modifie_le = now() \
+         WHERE id = $1",
     )
     .bind(id)
+    .bind(c.collaborateur.uuid())
     .execute(&mut *tx)
     .await
     .unwrap_err();
     assert_eq!(code_sql(&activer).as_deref(), Some(CONTRAINTE));
     let _ = tx.rollback().await;
     // Avec trois corrections d'origine (cycle complet de l'observation), l'activation par un humain
-    // (transition d'état du rôle applicatif, PR 11b) est admise, puis la suspension, puis la
+    // (transition d'état du rôle applicatif, PR 11b ; ici le collaborateur, qui n'a fait aucune
+    // correction) est admise, puis la suspension, puis la
     // réactivation ; la règle archivée ne revient jamais.
     corrections(&env, &c, &f, 1, 3).await;
     surveiller(&env, &c).await;
@@ -527,7 +530,8 @@ async fn les_etats_d_une_regle_ne_se_forcent_pas_meme_en_sql() {
         )
         .bind(regle)
         .bind(vers)
-        .bind(c.administrateur.uuid())
+        // Un humain qui n'est pas l'auteur des corrections (séparation des tâches, `0644`).
+        .bind(c.collaborateur.uuid())
         .execute(&mut *tx)
         .await;
         if attendu_ok {
@@ -556,9 +560,11 @@ async fn les_etats_d_une_regle_ne_se_forcent_pas_meme_en_sql() {
                 break;
             }
             sqlx::query(
-                "UPDATE regle_imputation SET etat = 'active', modifie_le = now() WHERE id = $1",
+                "UPDATE regle_imputation SET etat = 'active', modifie_par = $2, modifie_le = now() \
+                 WHERE id = $1",
             )
             .bind(regle)
+            .bind(c.collaborateur.uuid())
             .execute(&mut *tx)
             .await
             .unwrap();
@@ -1160,4 +1166,239 @@ async fn le_plafond_de_regles_du_dossier_vaut_aussi_pour_l_observation() {
         api::base::regles::REGLES_MAX,
         "aucune règle proposée au-delà du plafond"
     );
+}
+
+// --- Activation (PR 11b) -----------------------------------------------------------------------
+
+/// Règle apprise proposée : trois corrections validées par l'administrateur du cabinet de test,
+/// vers le sous-compte fixe du dossier (un compte de mouvement : le compte de base des autres tests
+/// est un compte de regroupement, que l'activation refuse).
+async fn regle_proposee(env: &Env, c: &CabinetTest, f: &Fixtures) -> Uuid {
+    let cible = commun::regles_imputation::compte_imputation();
+    for k in 1..=3 {
+        let e = ecriture_validee_sur(env, c, f, k, &cible).await;
+        proposition(env, c, f, e, comptes().banque.as_str()).await;
+    }
+    surveiller(env, c).await;
+    sqlx::query_scalar(
+        "SELECT id FROM regle_imputation WHERE dossier_id = $1 AND etat = 'proposee'",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap()
+}
+
+async fn etat_de(env: &Env, regle: Uuid) -> String {
+    sqlx::query_scalar("SELECT etat FROM regle_imputation WHERE id = $1")
+        .bind(regle)
+        .fetch_one(&env.admin)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn l_activation_est_un_acte_humain_et_separee_meme_en_sql() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet activation SQL").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    let regle = regle_proposee(&env, &c, &f).await;
+    let activer = |par: Option<Uuid>| {
+        let env = &env;
+        let c = &c;
+        async move {
+            let mut tx = tx_tenant(env, c).await;
+            let r = sqlx::query(
+                "UPDATE regle_imputation SET etat = 'active', modifie_par = $2, modifie_le = now() \
+                 WHERE id = $1",
+            )
+            .bind(regle)
+            .bind(par)
+            .execute(&mut *tx)
+            .await;
+            let _ = tx.rollback().await;
+            r.map(|_| ())
+        }
+    };
+    // Sans acteur humain : l'acteur système ne peut pas activer.
+    assert_eq!(
+        code_sql(&activer(None).await.unwrap_err()).as_deref(),
+        Some(CONTRAINTE)
+    );
+    // L'auteur des corrections, séparation des tâches active (défaut du cabinet) : refusé.
+    let e = activer(Some(c.administrateur.uuid())).await.unwrap_err();
+    assert_eq!(code_sql(&e).as_deref(), Some(CONTRAINTE));
+    assert!(e.to_string().contains("séparation des tâches"), "{e}");
+    // Un autre humain : admis.
+    activer(Some(c.collaborateur.uuid())).await.unwrap();
+    // Séparation désactivée par le cabinet : l'auteur peut activer (le déclencheur relit le réglage).
+    sqlx::query("UPDATE cabinet SET separation_taches = false WHERE id = $1")
+        .bind(c.cabinet.uuid())
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    activer(Some(c.administrateur.uuid())).await.unwrap();
+    // La réactivation d'une règle suspendue exige aussi un humain.
+    sqlx::query("UPDATE regle_imputation SET etat = 'active', modifie_par = $2 WHERE id = $1")
+        .bind(regle)
+        .bind(c.collaborateur.uuid())
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE regle_imputation SET etat = 'suspendue', modifie_par = NULL WHERE id = $1")
+        .bind(regle)
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        code_sql(&activer(None).await.unwrap_err()).as_deref(),
+        Some(CONTRAINTE)
+    );
+    activer(Some(c.collaborateur.uuid())).await.unwrap();
+}
+
+#[tokio::test]
+async fn une_regle_apprise_s_active_par_un_autre_que_l_auteur_des_corrections() {
+    let b = banc().await;
+    let regle = regle_proposee(&b.env, &b.c, &b.f).await;
+    let chemin = format!("/{regle}/activation");
+    // L'administrateur a fait les corrections (valideur des écritures) : séparation des tâches
+    // active par défaut, Cedar refuse (403) ; la règle reste proposée et n'a aucun effet.
+    let r = envoyer(
+        &b.routeur,
+        &format!("{}{chemin}", racine(&b)),
+        Some(b.c.administrateur),
+        "",
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::FORBIDDEN, "{}", r.texte());
+    assert_eq!(etat_de(&b.env, regle).await, "proposee");
+    // Le collaborateur et l'auditeur n'ont pas l'action (§20).
+    for u in [b.c.collaborateur, b.auditeur] {
+        let r = envoyer(
+            &b.routeur,
+            &format!("{}{chemin}", racine(&b)),
+            Some(u),
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(r.statut, StatusCode::FORBIDDEN);
+    }
+    // Un corps ou un paramètre superflu est refusé, sans rien activer.
+    let r = envoyer(
+        &b.routeur,
+        &format!("{}{chemin}?x=1", racine(&b)),
+        Some(b.valideur),
+        "",
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::BAD_REQUEST);
+    assert_eq!(etat_de(&b.env, regle).await, "proposee");
+    // Le valideur, qui n'est l'auteur d'aucune correction : activation, acte humain tracé.
+    let r = poster(&b, &chemin, &json!({})).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let v = r.json();
+    assert_eq!(
+        (v["etat"].as_str(), v["origine"].as_str()),
+        (Some("active"), Some("apprise"))
+    );
+    assert_eq!(v["corrections"], 3);
+    let (etat, par): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT etat, modifie_par FROM regle_imputation WHERE id = $1")
+            .bind(regle)
+            .fetch_one(&b.env.admin)
+            .await
+            .unwrap();
+    assert_eq!((etat.as_str(), par), ("active", Some(b.valideur.uuid())));
+    // Déjà active : 409, rien ne change.
+    let encore = poster(&b, &chemin, &json!({})).await;
+    assert_eq!(encore.statut, StatusCode::CONFLICT);
+    assert_eq!(code(&encore), "regle_imputation_etat");
+    // Audit chaîné : l'activation, avec l'acteur humain, sans critère ni mot-clé.
+    let entrees: Vec<String> = sqlx::query_scalar(
+        "SELECT contenu FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2 \
+         AND contenu LIKE $3 ORDER BY rang",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(format!("%{regle}%etat%active%"))
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(entrees.len(), 1, "{entrees:?}");
+    assert!(
+        entrees[0].contains(&b.valideur.uuid().to_string()),
+        "{}",
+        entrees[0]
+    );
+    assert!(entrees[0].contains("ActiverRegleApprise"), "{}", entrees[0]);
+    // Suspendue par le système, puis réactivée : humaine, et l'auteur des corrections reste exclu
+    // tant que le cabinet maintient la séparation ; il la désactive : l'auteur peut réactiver.
+    sqlx::query("UPDATE regle_imputation SET etat = 'suspendue', modifie_par = NULL WHERE id = $1")
+        .bind(regle)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    let r = envoyer(
+        &b.routeur,
+        &format!("{}{chemin}", racine(&b)),
+        Some(b.c.administrateur),
+        "",
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::FORBIDDEN);
+    sqlx::query("UPDATE cabinet SET separation_taches = false WHERE id = $1")
+        .bind(b.c.cabinet.uuid())
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    let r = envoyer(
+        &b.routeur,
+        &format!("{}{chemin}", racine(&b)),
+        Some(b.c.administrateur),
+        "",
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(etat_de(&b.env, regle).await, "active");
+}
+
+#[tokio::test]
+async fn le_compte_cible_est_reverifie_a_l_activation() {
+    let b = banc().await;
+    let regle = regle_proposee(&b.env, &b.c, &b.f).await;
+    let chemin = format!("/{regle}/activation");
+    let cible: String = sqlx::query_scalar(
+        "SELECT compte_numero FROM regle_imputation_version WHERE regle_id = $1",
+    )
+    .bind(regle)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    // Le compte a été archivé depuis la proposition : refus 422, la règle reste proposée.
+    sqlx::query("UPDATE compte SET actif = false WHERE dossier_id = $1 AND numero = $2")
+        .bind(b.c.dossier.uuid())
+        .bind(&cible)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    let r = poster(&b, &chemin, &json!({})).await;
+    assert_eq!(r.statut, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.texte());
+    assert_eq!(code(&r), "validation_compte_inactif");
+    assert_eq!(etat_de(&b.env, regle).await, "proposee");
+    // Compte réactivé : l'activation aboutit.
+    sqlx::query("UPDATE compte SET actif = true WHERE dossier_id = $1 AND numero = $2")
+        .bind(b.c.dossier.uuid())
+        .bind(&cible)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    let r = poster(&b, &chemin, &json!({})).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
 }

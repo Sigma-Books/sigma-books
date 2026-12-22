@@ -23,6 +23,8 @@ pub enum TypeRessource {
     EcritureBrouillon,
     /// Une écriture validée, définitive.
     EcritureValidee,
+    /// Une règle d'imputation du dossier (L4, ADR 0041 point 3).
+    RegleImputation,
 }
 
 impl TypeRessource {
@@ -34,6 +36,7 @@ impl TypeRessource {
             Self::Dossier => "Dossier",
             Self::EcritureBrouillon => "EcritureBrouillon",
             Self::EcritureValidee => "EcritureValidee",
+            Self::RegleImputation => "RegleImputation",
         }
     }
 }
@@ -153,8 +156,9 @@ actions! {
     ExporterIntegrite => Dossier,
     /// Reprise de données (§20) : L8, aucune politique.
     ReprendreDonnees => Dossier,
-    /// Activer une règle apprise (§20) : administrateur, valideur (`roles/ia.cedar`).
-    ActiverRegleApprise => Dossier,
+    /// Activer une règle apprise (§20) : administrateur, valideur (`roles/ia.cedar`) ; séparation
+    /// des tâches sur les auteurs des corrections d'origine (`invariants.cedar`, ADR 0041 point 3).
+    ActiverRegleApprise => RegleImputation,
     /// Liquider la TVA (§20) : L5, aucune politique.
     LiquiderTva => Dossier,
     /// Travaux de fin d'exercice (§20) : L6, aucune politique.

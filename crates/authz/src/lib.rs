@@ -16,7 +16,7 @@
 //!   (ADR 0011) ; une décision ne vaut que si la ressource descend de ce
 //!   cabinet (F1.14).
 //! - Les ressources forment une hiérarchie stricte : [`Cabinet`] ⊃
-//!   [`Dossier`] ⊃ [`EcritureBrouillon`] / [`EcritureValidee`].
+//!   [`Dossier`] ⊃ [`EcritureBrouillon`] / [`EcritureValidee`] / [`RegleImputation`].
 //! - L'affectation à un dossier ([`AccesDossier`], Q5.1) et la délégation de
 //!   validation (Q5.2) passent par le [`Contexte`] ; les politiques vérifient
 //!   qu'elle appartient bien au principal et au dossier de la ressource.
@@ -89,8 +89,8 @@ pub use action::{Action, ActionUtilisateur, TypeRessource, TypeRessourceUtilisat
 pub use entites::{
     AccesDossier, Appartenance, Cabinet, Contexte, DUREE_FRAICHEUR, Dossier, EcritureBrouillon,
     EcritureValidee, Entite, Entites, ErreurIdentifiant, IdAccesDossier, IdAgentIa, IdAppartenance,
-    IdCabinet, IdDossier, IdEcriture, IdSession, IdUtilisateur, Ressource, RessourceUtilisateur,
-    Role, Session,
+    IdCabinet, IdDossier, IdEcriture, IdRegle, IdSession, IdUtilisateur, RegleImputation,
+    Ressource, RessourceUtilisateur, Role, Session,
 };
 pub use facteurs::{
     ACTION_CONNEXION, ActionFacteur, ContexteFacteur, MethodeDeSession, NatureDeSession,
@@ -276,6 +276,7 @@ struct Types {
     acces: EntityTypeName,
     brouillon: EntityTypeName,
     validee: EntityTypeName,
+    regle: EntityTypeName,
     session: EntityTypeName,
 }
 
@@ -294,6 +295,7 @@ impl Types {
             acces: t("AccesDossier")?,
             brouillon: t(TypeRessource::EcritureBrouillon.nom())?,
             validee: t(TypeRessource::EcritureValidee.nom())?,
+            regle: t(TypeRessource::RegleImputation.nom())?,
             session: t(TypeRessourceUtilisateur::Session.nom())?,
         })
     }
@@ -304,6 +306,7 @@ impl Types {
             TypeRessource::Dossier => &self.dossier,
             TypeRessource::EcritureBrouillon => &self.brouillon,
             TypeRessource::EcritureValidee => &self.validee,
+            TypeRessource::RegleImputation => &self.regle,
         }
     }
 
@@ -488,6 +491,7 @@ impl Autorisation {
             TypeRessource::Dossier,
             TypeRessource::EcritureBrouillon,
             TypeRessource::EcritureValidee,
+            TypeRessource::RegleImputation,
         ]
         .into_iter()
         .map(|r| (&types.utilisateur, types.ressource(r)))
@@ -711,6 +715,7 @@ impl Autorisation {
             Ressource::Dossier(id) => uid(&t.dossier, id),
             Ressource::EcritureBrouillon(id) => uid(&t.brouillon, id),
             Ressource::EcritureValidee(id) => uid(&t.validee, id),
+            Ressource::RegleImputation(id) => uid(&t.regle, id),
         };
         let contexte = self.contexte(contexte)?;
         // Le schéma vérifie la requête : type du principal, type de la
@@ -803,6 +808,16 @@ impl Autorisation {
                 Entite::EcritureValidee(e) => (
                     uid(&t.validee, e.id),
                     vec![],
+                    vec![uid(&t.dossier, e.dossier)],
+                ),
+                Entite::RegleImputation(e) => (
+                    uid(&t.regle, e.id),
+                    vec![(
+                        "auteurs",
+                        RestrictedExpression::new_set(
+                            e.auteurs.iter().map(|u| reference(&t.utilisateur, *u)),
+                        ),
+                    )],
                     vec![uid(&t.dossier, e.dossier)],
                 ),
             };
@@ -1070,6 +1085,7 @@ mod tests {
                 TypeRessource::Dossier => uid(&t.dossier, uuid::Uuid::from_u128(4)),
                 TypeRessource::EcritureBrouillon => uid(&t.brouillon, uuid::Uuid::from_u128(5)),
                 TypeRessource::EcritureValidee => uid(&t.validee, uuid::Uuid::from_u128(6)),
+                TypeRessource::RegleImputation => uid(&t.regle, uuid::Uuid::from_u128(7)),
             };
             let id_action = a.actions[action].clone();
             assert!(
