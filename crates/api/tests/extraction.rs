@@ -2305,7 +2305,7 @@ impl Banc {
 }
 
 #[tokio::test]
-async fn un_compte_de_tva_impose_par_la_regle_remplace_le_defaut_s_il_a_le_meme_role() {
+async fn un_compte_de_tva_impose_par_la_regle_remplace_le_defaut() {
     let defaut = Banc::compte_de_tva();
     let autre = Banc::compte_de_tva_de_role(syscohada::RoleCompteTva::Recuperable, &defaut);
     let b = banc("SN", &["SN"], true, programmes_sans_imputation()).await;
@@ -2331,13 +2331,13 @@ async fn un_compte_de_tva_impose_par_la_regle_remplace_le_defaut_s_il_a_le_meme_
 }
 
 #[tokio::test]
-async fn un_compte_de_tva_de_sens_contraire_ecarte_la_regle() {
+async fn un_compte_de_tva_d_un_autre_role_n_est_pas_refuse_autoliquidation_possible() {
+    // Aucun contrôle de sens de la TVA au-delà de la présence d'un rôle (ADR 0026 §2, comme Odoo
+    // et Tryton) : une règle apprise d'une écriture humaine validée avec une taxe « facturée »
+    // (autoliquidation) reste applicable.
     let defaut = Banc::compte_de_tva();
     let facturee = Banc::compte_de_tva_de_role(syscohada::RoleCompteTva::Facturee, &defaut);
-    let charge = Banc::compte_de_charge();
-    let mut programmes = programmes_sans_imputation();
-    programmes.push(reponse(&Banc::imputation(Some(&charge))));
-    let b = banc("SN", &["SN"], true, programmes).await;
+    let b = banc("SN", &["SN"], true, programmes_sans_imputation()).await;
     let tiers = b.avec_fournisseur().await;
     let regle = b
         .regle(
@@ -2346,22 +2346,18 @@ async fn un_compte_de_tva_de_sens_contraire_ecarte_la_regle() {
                 tiers: Some(tiers),
                 mot_cle: None,
             },
-            &charge,
+            &Banc::compte_de_charge(),
         )
         .await;
     b.poser_tva(regle, &facturee).await;
     b.analysee(&Banc::png(), false).await;
     b.tout_passer().await;
+    assert_eq!(b.fictif.nombre_appels(), 2, "aucun appel d'imputation");
     assert_eq!(
         b.trace_de_regle().await,
-        (
-            "modele".to_owned(),
-            None,
-            Some(regle),
-            Some("effet_incompatible".to_owned())
-        )
+        ("regle".to_owned(), Some(regle), None, None)
     );
-    assert!(!b.comptes_du_brouillon().await.contains(&facturee));
+    assert!(b.comptes_du_brouillon().await.contains(&facturee));
 }
 
 #[tokio::test]
@@ -2424,54 +2420,54 @@ async fn une_regle_suspendue_entre_la_lecture_et_l_ecriture_rejoue_la_tache_sans
         )
         .await;
     // Course simulée : la règle est suspendue **après** sa lecture par le pipeline et **avant**
-    // l'écriture de la proposition (déclencheur de test, exécuté avant celui de `0694`).
+    // l'écriture de la proposition. Un déclencheur de test (nom propre à la pièce, limité à elle par
+    // `WHEN`, sans `SECURITY DEFINER`) refuse l'insertion avec l'erreur exacte du déclencheur de
+    // `0694` (`23514`) ; la suspension elle-même est posée à la main plus bas.
+    let nom = format!("course_regle_{}", b.piece.simple());
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE FUNCTION a_suspendre() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ \
-         BEGIN UPDATE regle_imputation SET etat = 'suspendue' WHERE id = '{regle}'; RETURN NEW; END $$"
+        "CREATE FUNCTION {nom}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'une proposition ne cite qu''une règle active' \
+               USING ERRCODE = '23514'; END $$"
     )))
     .execute(&b.env.admin)
     .await
     .unwrap();
-    sqlx::query(
-        "CREATE TRIGGER a_suspendre BEFORE INSERT ON proposition_ia \
-         FOR EACH ROW EXECUTE FUNCTION a_suspendre()",
-    )
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER {nom} BEFORE INSERT ON proposition_ia FOR EACH ROW \
+         WHEN (NEW.piece_id = '{}' AND NEW.regle_id IS NOT NULL) EXECUTE FUNCTION {nom}()",
+        b.piece
+    )))
     .execute(&b.env.admin)
     .await
     .unwrap();
     b.analysee(&Banc::png(), false).await;
     b.tout_passer().await;
+    // Observations prises avant toute assertion : le déclencheur de test est retiré dans tous les cas
+    // (il ne doit jamais rester dans la base partagée, `catalogue.rs` en inspecte les fonctions).
+    let brouillons = b.nombre("brouillon").await;
+    let propositions = b
+        .compter("SELECT count(*) FROM proposition_ia WHERE cabinet_id = $1")
+        .await;
+    let etats = b.etats().await;
+    let tache = tache_de(&b, "proposition").await.0;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {nom} ON proposition_ia"
+    )))
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP FUNCTION {nom}()")))
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
     // Rien d'écrit : ni proposition, ni brouillon, et la pièce n'est PAS rangée en manuel
     // (ce serait un repli trompeur : la règle n'a rien d'invalide, elle a été suspendue).
-    assert_eq!(b.nombre("brouillon").await, 0);
-    assert_eq!(
-        b.compter("SELECT count(*) FROM proposition_ia WHERE cabinet_id = $1")
-            .await,
-        0
-    );
-    assert_eq!(
-        b.etats().await.last().unwrap(),
-        &etat("extraite", None),
-        "{:?}",
-        b.etats().await
-    );
-    assert_eq!(
-        tache_de(&b, "proposition").await.0,
-        "en_cours",
-        "tâche ouverte, à rejouer"
-    );
-    // La suspension de la course est, elle, validée par sa propre transaction (celle du déclencheur de
-    // test a été annulée avec l'écriture refusée) ; la reprise ne lit donc plus la règle.
+    assert_eq!((brouillons, propositions), (0, 0));
+    assert_eq!(etats.last().unwrap(), &etat("extraite", None), "{etats:?}");
+    assert_eq!(tache, "en_cours", "tâche ouverte, à rejouer");
+    // La suspension de la course est posée ici à la main (la transaction refusée a été annulée) ;
+    // la reprise ne lit donc plus la règle : le modèle impute, sans la citer.
     b.etat_de_regle(regle, "suspendue").await;
-    // Reprise : la règle suspendue n'est plus lue ; le modèle impute, sans citer la règle.
-    sqlx::query("DROP TRIGGER a_suspendre ON proposition_ia")
-        .execute(&b.env.admin)
-        .await
-        .unwrap();
-    sqlx::query("DROP FUNCTION a_suspendre()")
-        .execute(&b.env.admin)
-        .await
-        .unwrap();
     expirer_les_baux(&b).await;
     b.tout_passer().await;
     assert_eq!(

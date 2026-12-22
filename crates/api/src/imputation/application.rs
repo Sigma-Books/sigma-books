@@ -29,8 +29,8 @@
 //!   devenu collectif, ou hors du plan n'est jamais imputé.
 //! - **Ventilation de TVA** : l'assemblage ne choisit qu'**un** compte de TVA pour tous les taux de la
 //!   pièce ; une règle porte donc **zéro** compte de TVA (le défaut de l'écriture type s'applique) ou
-//!   **un** (il remplace ce défaut, à condition d'avoir le même **rôle** : taxe récupérable pour un
-//!   achat, sinon `effet_incompatible`). Plusieurs comptes de TVA ne se rapportent à aucun taux : la
+//!   **un** (il remplace ce défaut ; il doit avoir un rôle de TVA du paquet, **aucun contrôle de sens**
+//!   au-delà : autoliquidation possible, comme ADR 0026 §2). Plusieurs comptes de TVA ne se rapportent à aucun taux : la
 //!   règle est écartée (`tva_non_applicable`).
 //!
 //! Aucun numéro de compte n'est écrit ici (règle absolue 9) : tout vient de la règle, du plan du
