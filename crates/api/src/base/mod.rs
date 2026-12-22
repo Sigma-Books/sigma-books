@@ -41,6 +41,7 @@ pub mod administration;
 pub mod alertes;
 pub mod appel_ia;
 pub mod audit;
+pub mod avis;
 pub mod brouillard;
 pub mod config;
 pub mod doublon;

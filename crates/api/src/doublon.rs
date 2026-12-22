@@ -59,6 +59,12 @@ pub const COUCHE_LOGIQUE: i16 = 2;
 /// Proposition : la seconde pièce est la même facture sous une autre forme.
 pub const PROPOSITION_FUSION: &str = "fusion";
 
+/// Couche 3 de l'ADR 0040 : avis de virement et relevé (PR 12b-1).
+pub const COUCHE_AVIS_RELEVE: i16 = 3;
+
+/// Proposition : les deux pièces sont deux documents d'un même mouvement (l'avis et le relevé).
+pub const PROPOSITION_LIEN: &str = "lien";
+
 /// Clé de comparaison d'une facture ou d'un avoir lu, ou `None` si elle ne peut pas être comparée :
 /// sans numéro lisible (Tryton `:2229` : pas de doublon sans référence ; ADR 0040 point 2) ou sans
 /// total TTC lu.
