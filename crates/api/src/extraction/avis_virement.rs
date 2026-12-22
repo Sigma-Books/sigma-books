@@ -45,7 +45,7 @@ use crate::imputation::reconnaissance::{identifiant_normalise, reconnaitre};
 use ia::FournisseurModele;
 
 /// Tiers reconnu pour une partie de l'avis, du genre attendu (`fournisseur` ou `client`).
-async fn reconnaitre_partie(
+pub(super) async fn reconnaitre_partie(
     tx: &mut TransactionTenant,
     tiers: &[TiersLu],
     types_identifiant: &[String],

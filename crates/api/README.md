@@ -1079,6 +1079,11 @@ pièce reste `analysee`).
   (rien où joindre l'autre pièce : rien n'est enregistré), 409 `piece_deja_absorbee`, 409 `piece_ecartee`
   ou `trop_de_pieces` si la fusion ne peut pas joindre la pièce ; une décision est définitive (choix
   Sigma) ; ADR 0040, amendement de la PR 10b-1).
+- **Couche 4 (PR 10b-2)** : un reçu (`type_document = recu`, toujours en traitement manuel) et une
+  facture d'achat du **même dossier** de même tiers connu, même TTC exact, même devise et dates à
+  `rapprochement_fenetre_jours` (30 par défaut) au plus sont proposés en **lien** (`doublon_piece`,
+  couche 4, motif `recu_facture_achat`), dans les deux ordres d'arrivée ; ni avoir ni vente ; aucune
+  migration (choix Sigma, à confirmer par l'expert-comptable : ADR 0040, amendement de la PR 10b-2).
 - **Tests** : `tests/extraction.rs` (PostgreSQL, fournisseur fictif : flux complet SN et ZZ, refus de
   localisation, IA désactivée, sorties hostiles, contrôle bloquant, page altérée, reprise, rejeu,
   droits de `sigma_ia`, isolation, routes) ; unitaires dans `src/extraction/*` ;

@@ -255,6 +255,94 @@ pub fn chercher_doublons<I: Ord + Copy>(
     trouves
 }
 
+/// Un achat vu par l'une de ses deux pièces, facture d'achat ou reçu, sous la forme que compare la
+/// couche 4 de l'ADR 0040 (reçu d'un achat déjà facturé, payé comptant).
+///
+/// **Choix Sigma par analogie avec la spec §9.4** (mouvement et engagement : même tiers, même
+/// montant, ± 30 jours), **à confirmer par l'expert-comptable** : la spec §9.3 dit seulement
+/// « écriture d'achat (facture) + écriture de caisse (reçu comme preuve du règlement), jamais deux
+/// achats » ; aucun critère n'y est donné. Aucun moteur ne compare un reçu à une facture : Odoo
+/// exige le même `move_type` (`account_move.py:2187`), Tryton le même `type`
+/// (`account_invoice/invoice.py:2237`) ; ils rapprochent un **règlement** d'une facture par le
+/// **même tiers** et la **même devise** (Odoo `account_payment_register.py:266-283`, Tryton
+/// `account_invoice/invoice.py:4054-4057`, `:1806-1830`).
+///
+/// Les quatre éléments sont **obligatoires** : un tiers inconnu, un montant nul, une devise ou une
+/// date absentes ne donnent pas de clé, donc aucune proposition (sans tiers connu, un montant
+/// voisin ne prouve rien). Le montant est comparé **exactement** (décimal, sans arrondi : la sortie
+/// du modèle est déjà validée à l'échelle de la devise).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleAchatPaye {
+    tiers: IdTiers,
+    montant: Decimal,
+    devise: Devise,
+    date: Date,
+}
+
+impl CleAchatPaye {
+    /// Construit la clé, ou `None` si le tiers (rapproché **avant** la recherche), la date ou un
+    /// montant strictement positif manquent.
+    #[must_use]
+    pub fn nouvelle(
+        tiers: Option<IdTiers>,
+        montant_ttc: Decimal,
+        devise: Devise,
+        date: Option<Date>,
+    ) -> Option<Self> {
+        if montant_ttc <= Decimal::ZERO {
+            return None;
+        }
+        Some(Self {
+            tiers: tiers?,
+            montant: montant_ttc.normalize(),
+            devise,
+            date: date?,
+        })
+    }
+
+    /// Montant TTC, positif.
+    #[must_use]
+    pub const fn montant(&self) -> Decimal {
+        self.montant
+    }
+
+    /// Devise du document.
+    #[must_use]
+    pub const fn devise(&self) -> Devise {
+        self.devise
+    }
+}
+
+/// Un reçu et une facture d'achat sont-ils le même achat payé comptant ? Même tiers connu, même
+/// TTC exact, même devise, dates à `fenetre_jours` jours au plus l'une de l'autre. La fonction est
+/// **symétrique**. L'appelant ne compare que **une facture d'achat** (jamais un avoir, D5 ; jamais
+/// une vente) et **un reçu**, tous **du même dossier**.
+#[must_use]
+pub fn meme_achat_paye(a: &CleAchatPaye, b: &CleAchatPaye, fenetre_jours: u32) -> bool {
+    a.tiers == b.tiers
+        && a.montant == b.montant
+        && a.devise == b.devise
+        && (a.date - b.date).whole_days().unsigned_abs() <= u64::from(fenetre_jours)
+}
+
+/// Identifiants des candidats qui sont le même achat que `cle`, par identifiant croissant, sans
+/// doublon : le résultat ne dépend ni de l'ordre des candidats ni de l'ordre de traitement.
+#[must_use]
+pub fn chercher_achats_payes<I: Ord + Copy>(
+    cle: &CleAchatPaye,
+    candidats: &[(I, CleAchatPaye)],
+    fenetre_jours: u32,
+) -> Vec<I> {
+    let mut trouves: Vec<I> = candidats
+        .iter()
+        .filter(|(_, autre)| meme_achat_paye(cle, autre, fenetre_jours))
+        .map(|(id, _)| *id)
+        .collect();
+    trouves.sort();
+    trouves.dedup();
+    trouves
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,6 +743,96 @@ mod tests {
             prop_assert_eq!(normaliser_nom(&n), n);
             let m = normaliser_numero(&texte);
             prop_assert_eq!(normaliser_numero(&m), m);
+        }
+    }
+
+    fn achat(
+        t: Option<&str>,
+        montant: &str,
+        devise: &str,
+        d: Option<Date>,
+    ) -> Option<CleAchatPaye> {
+        CleAchatPaye::nouvelle(
+            t.map(tiers),
+            dec(montant),
+            Devise::parse(devise).unwrap(),
+            d,
+        )
+    }
+
+    #[test]
+    fn achat_paye_meme_tiers_montant_devise_et_fenetre() {
+        let facture = achat(Some("T1"), "118.00", "ZZD", Some(date!(2026 - 12 - 01))).unwrap();
+        let recu = achat(Some("T1"), "118", "ZZD", Some(date!(2026 - 12 - 31))).unwrap();
+        assert!(meme_achat_paye(&facture, &recu, 30));
+        assert!(meme_achat_paye(&recu, &facture, 30));
+        // Un jour de plus que la fenêtre : plus le même achat ; la fenêtre est celle de l'appelant.
+        let tard = achat(Some("T1"), "118", "ZZD", Some(date!(2027 - 01 - 01))).unwrap();
+        assert!(!meme_achat_paye(&facture, &tard, 30));
+        assert!(meme_achat_paye(&facture, &tard, 31));
+        assert!(!meme_achat_paye(&facture, &recu, 29));
+    }
+
+    #[test]
+    fn achat_paye_exige_tiers_connu_date_et_montant_positif() {
+        let jour = Some(date!(2026 - 12 - 01));
+        assert!(achat(None, "118", "ZZD", jour).is_none());
+        assert!(achat(Some("T1"), "118", "ZZD", None).is_none());
+        assert!(achat(Some("T1"), "0", "ZZD", jour).is_none());
+        assert!(achat(Some("T1"), "-5", "ZZD", jour).is_none());
+    }
+
+    #[test]
+    fn achat_paye_differences_de_tiers_de_montant_ou_de_devise() {
+        let jour = Some(date!(2026 - 12 - 01));
+        let base = achat(Some("T1"), "118.50", "ZZD", jour).unwrap();
+        for autre in [
+            achat(Some("T2"), "118.50", "ZZD", jour),
+            achat(Some("T1"), "118.51", "ZZD", jour),
+            achat(Some("T1"), "118.50", "YYD", jour),
+        ] {
+            assert!(!meme_achat_paye(&base, &autre.unwrap(), 30));
+        }
+        // Fenêtre nulle : le même jour seulement.
+        assert!(meme_achat_paye(&base, &base.clone(), 0));
+    }
+
+    #[test]
+    fn chercher_achats_payes_est_trie_et_sans_doublon() {
+        let jour = Some(date!(2026 - 12 - 01));
+        let cle = achat(Some("T1"), "10", "ZZD", jour).unwrap();
+        let bon = achat(Some("T1"), "10", "ZZD", jour).unwrap();
+        let mauvais = achat(Some("T2"), "10", "ZZD", jour).unwrap();
+        let trouves = chercher_achats_payes(
+            &cle,
+            &[(3, bon.clone()), (1, mauvais), (2, bon.clone()), (3, bon)],
+            30,
+        );
+        assert_eq!(trouves, vec![2, 3]);
+    }
+
+    proptest! {
+        #[test]
+        fn achat_paye_symetrique(
+            ma in 1_i64..1000, mb in 1_i64..1000, ja in 0_i64..120, jb in 0_i64..120,
+            ta in 0_u8..3, tb in 0_u8..3, fenetre in 0_u32..90,
+        ) {
+            let base = date!(2026 - 01 - 01);
+            let cle = |m: i64, j: i64, t: u8| {
+                CleAchatPaye::nouvelle(
+                    Some(tiers(&format!("T{t}"))),
+                    Decimal::from(m),
+                    Devise::parse("ZZD").unwrap(),
+                    Some(base + time::Duration::days(j)),
+                )
+                .unwrap()
+            };
+            let (a, b) = (cle(ma, ja, ta), cle(mb, jb, tb));
+            prop_assert_eq!(meme_achat_paye(&a, &b, fenetre), meme_achat_paye(&b, &a, fenetre));
+            prop_assert_eq!(
+                meme_achat_paye(&a, &b, fenetre),
+                ta == tb && ma == mb && (ja - jb).unsigned_abs() <= u64::from(fenetre)
+            );
         }
     }
 }
