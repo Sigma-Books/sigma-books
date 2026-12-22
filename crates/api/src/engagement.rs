@@ -20,18 +20,24 @@
 //!   (OCA `account_reconcile_oca/models/account_bank_statement_line.py:980-1059`, `COUNT(*) = 1`
 //!   à `:1059` ; Tryton `account_statement_rule/account.py:473-523`, `len(invoices) == 1` à `:521`),
 //!   de **même sens** (OCA `:994-995` ; Tryton `:501-512`), la référence étant cherchée sans casse
-//!   dans le libellé et le nom de l'écriture (OCA `:1035-1054`). Deux candidats qui citent la
+//!   dans le libellé et le nom de l'écriture (OCA `:1035-1054` : la référence **du mouvement** est
+//!   cherchée dans la facture, comme ici pour la référence de l'avis). Deux candidats qui citent la
 //!   référence ne prouvent rien : chacun retombe à son niveau de montant (précédent de L3,
 //!   `serveur/routes/rapprochement/suggestions.rs`).
 //! - **Montant et date** (niveaux 2 et 3) : **choix Sigma**, la spec les chiffre et **aucun moteur
 //!   lu** ne les applique : OCA et Tryton n'apparient que par référence ; Odoo, dans ce clone, n'a pas
 //!   d'appariement de facture (celui de `account.reconcile.model` est réservé à l'édition Enterprise ;
 //!   `account_reconcile_model.py:95-150` ne porte que des conditions de libellé et de montant sur la
-//!   ligne de relevé). Les écarts de paiement sont laissés ouverts ou soldés **par un humain** (Odoo
+//!   ligne de relevé). Les écarts de paiement restent ouverts ou sont soldés **par un humain** (Odoo
 //!   `account/wizard/account_payment_register.py:134-142`, `payment_difference_handling` = « garder
 //!   ouvert » ou « marquer payé » ; Tryton `account_statement/statement.py:1219-1223`,
-//!   `pending_amount` = montant moins les lignes déjà affectées) : ce module propose donc le **plus
-//!   petit** du montant et du résiduel (règlement partiel), jamais un solde forcé.
+//!   `pending_amount`) : ces lignes montrent seulement qu'un écart n'est jamais soldé par le code.
+//!   **Choix Sigma** (aucun des deux ne le fonde) : le montant proposé est le **plus petit** du montant
+//!   de l'avis et du résiduel ; la spec §10.1 admet le lettrage partiel (« acompte, règlement partiel »).
+//! - **Une référence occupe des mots entiers** : « FA-2026-001 » n'est pas trouvée dans
+//!   « FA-2026-0012 » (le chiffre qui suit n'est pas séparé), mais l'est dans « FA2026001 » ou
+//!   « fa 2026 001 » (casse, accents et séparateurs ignorés). Même règle pour le numéro d'écriture
+//!   cité dans le texte de l'avis (**sens inverse** de celui d'OCA, repris de L3 : choix Sigma).
 //! - **Une référence prouve par un jeton**, pas par un mot : la référence de l'avis (au moins
 //!   `reference_min` caractères normalisés) ou chaque mot du motif **qui contient un chiffre** (un
 //!   mot comme « facture » se retrouve dans tout libellé), contenu dans le libellé normalisé de
@@ -94,6 +100,8 @@ pub enum Critere {
     Reference,
     /// Montant égal, date dans la fenêtre.
     MontantDate,
+    /// Montant égal, date **hors** de la fenêtre (niveau « possible » : seule la date manque).
+    MontantHorsFenetre,
     /// Écart de montant dans la tolérance en pour cent du dossier.
     EcartPourcentage,
     /// Écart de montant égal à des frais d'opérateur déclarés.
@@ -109,6 +117,7 @@ impl Critere {
         match self {
             Self::Reference => "reference",
             Self::MontantDate => "montant_date",
+            Self::MontantHorsFenetre => "montant_hors_fenetre",
             Self::EcartPourcentage => "ecart_pourcentage",
             Self::EcartFrais => "ecart_frais",
             Self::FactureOrigine => "facture_origine",
@@ -190,10 +199,48 @@ fn ecart_jours(a: Date, b: Date) -> i64 {
     (a - b).whole_days().abs()
 }
 
-/// Textes de l'avis, normalisés une seule fois : tout le texte collé (pour y chercher un numéro
-/// d'écriture) et les jetons qui peuvent prouver une référence.
-struct Textes {
+/// Texte normalisé **avec ses frontières de mots** : la suite des lettres et chiffres (sans casse,
+/// accents ni séparateurs, comme [`normaliser_numero`]) et les décalages où un mot d'origine
+/// commence ou finit. Une référence ne prouve que si elle occupe des mots **entiers** : « FA-2026-001 »
+/// ne se retrouve pas dans « FA-2026-0012 » (le chiffre qui suit n'est pas séparé), tout en restant
+/// retrouvée dans « FA2026001 » ou « fa 2026 001 » (les séparateurs ne comptent pas).
+struct Normalise {
     colle: String,
+    bornes: std::collections::BTreeSet<usize>,
+}
+
+impl Normalise {
+    fn de(texte: &str) -> Self {
+        let mut colle = String::new();
+        let mut bornes = std::collections::BTreeSet::from([0]);
+        for mot in texte.split(|c: char| !c.is_alphanumeric()) {
+            let n = normaliser_numero(mot);
+            if n.is_empty() {
+                continue;
+            }
+            colle.push_str(&n);
+            bornes.insert(colle.len());
+        }
+        Self { colle, bornes }
+    }
+
+    /// `motif` (déjà normalisé) occupe des mots entiers du texte.
+    fn contient(&self, motif: &str) -> bool {
+        if motif.is_empty() {
+            return false;
+        }
+        self.colle.char_indices().any(|(debut, _)| {
+            self.colle[debut..].starts_with(motif)
+                && self.bornes.contains(&debut)
+                && self.bornes.contains(&(debut + motif.len()))
+        })
+    }
+}
+
+/// Textes de l'avis, normalisés une seule fois : tout le texte (pour y chercher un numéro d'écriture)
+/// et les jetons qui peuvent prouver une référence.
+struct Textes {
+    tout: Normalise,
     jetons: Vec<String>,
 }
 
@@ -218,21 +265,21 @@ fn textes(m: &Mouvement<'_>, reference_min: usize) -> Textes {
     }
     jetons.sort();
     jetons.dedup();
-    let colle = normaliser_numero(&format!(
+    let tout = Normalise::de(&format!(
         "{} {}",
         m.reference.unwrap_or_default(),
         m.motif.unwrap_or_default()
     ));
-    Textes { colle, jetons }
+    Textes { tout, jetons }
 }
 
 fn reference_trouvee(t: &Textes, e: &Engagement, reference_min: usize) -> bool {
-    let libelle = normaliser_numero(&e.libelle);
-    if t.jetons.iter().any(|j| libelle.contains(j.as_str())) {
+    let libelle = Normalise::de(&e.libelle);
+    if t.jetons.iter().any(|j| libelle.contient(j)) {
         return true;
     }
     let numero = normaliser_numero(&e.numero);
-    numero.chars().count() >= reference_min.max(1) && t.colle.contains(&numero)
+    numero.chars().count() >= reference_min.max(1) && t.tout.contient(&numero)
 }
 
 /// Niveau d'un candidat d'après le seul montant et la date (sans la référence).
@@ -241,8 +288,14 @@ fn niveau_de_montant(m: &Mouvement<'_>, e: &Engagement, k: &Criteres) -> Option<
         return None;
     }
     let ecart = (e.residuel - m.montant).abs();
-    if ecart.is_zero() && ecart_jours(m.date, e.date) <= i64::from(k.jours) {
-        return Some((Niveau::Probable, Critere::MontantDate));
+    if ecart.is_zero() {
+        // Même montant : probable dans la fenêtre, sinon possible, **étiqueté comme tel** (seule la
+        // date manque ; ce n'est pas un écart toléré).
+        return Some(if ecart_jours(m.date, e.date) <= i64::from(k.jours) {
+            (Niveau::Probable, Critere::MontantDate)
+        } else {
+            (Niveau::Possible, Critere::MontantHorsFenetre)
+        });
     }
     if k.frais.contains(&ecart) {
         return Some((Niveau::Possible, Critere::EcartFrais));
@@ -304,32 +357,29 @@ pub fn rapprocher(m: &Mouvement<'_>, candidats: &[Engagement], k: &Criteres) -> 
 }
 
 /// Propositions d'imputation d'un **avoir** de `montant` sur les lignes ouvertes de sa facture
-/// d'origine (décision D6 du plan L4 : même tiers, montant au plus égal au solde ; les candidats sont
-/// déjà ceux de la facture citée, du même tiers et de la devise de tenue). **Certain** si le solde
-/// couvre l'avoir ; **possible** s'il est inférieur : l'avoir supérieur à sa facture reste proposé,
-/// pour le solde seulement, sans contrôle bloquant (D7 : ni Odoo ni Tryton n'en ont). Les moteurs
-/// lettrent l'avoir avec sa facture d'origine quand le lien existe (Odoo `account_move.py:5777`,
-/// Tryton `account_invoice/invoice.py:1973-1993`) : ici, un humain valide, par la voie de L3.
+/// d'origine, **littéralement** la décision D6 du plan L4 : même tiers, même devise, **montant au plus
+/// égal au solde** (les candidats sont déjà ceux de la facture citée, du même tiers et de la devise de
+/// tenue). **Certain** : le lien vient d'un numéro de facture cité et exact. Un avoir qui dépasse le
+/// solde n'est **pas** proposé : l'humain lettre à la main ; D7 (« aucun contrôle bloquant, au plus une
+/// alerte d'information ») ne vaut que pour la **création** de l'avoir. Le montant proposé est celui de
+/// l'avoir. Les moteurs lettrent l'avoir avec sa facture d'origine quand le lien existe (Odoo
+/// `account_move.py:5777`, Tryton `account_invoice/invoice.py:1973-1993`) : ici, un humain valide, par
+/// la voie de L3.
 #[must_use]
 pub fn imputer_avoir(montant: Decimal, candidats: &[Engagement]) -> Vec<Proposition> {
-    let mut v: Vec<&Engagement> = candidats
-        .iter()
-        .filter(|e| e.residuel > Decimal::ZERO)
-        .collect();
+    if montant <= Decimal::ZERO {
+        return Vec::new();
+    }
+    let mut v: Vec<&Engagement> = candidats.iter().filter(|e| e.residuel >= montant).collect();
     v.sort_by_key(|e| (e.ecriture, e.position));
     v.into_iter()
         .take(PROPOSITIONS_MAX)
-        .filter(|_| montant > Decimal::ZERO)
         .map(|e| Proposition {
             ecriture: e.ecriture,
             position: e.position,
-            niveau: if montant <= e.residuel {
-                Niveau::Certain
-            } else {
-                Niveau::Possible
-            },
+            niveau: Niveau::Certain,
             critere: Critere::FactureOrigine,
-            montant: montant.min(e.residuel),
+            montant,
         })
         .collect()
 }
@@ -464,8 +514,11 @@ mod tests {
             &k,
         );
         assert_eq!((p[0].ecriture, p[0].niveau), (id(1), Niveau::Probable));
-        // Hors fenêtre, un montant égal reste « possible » (écart nul, dans la tolérance).
-        assert_eq!((p[1].ecriture, p[1].niveau), (id(2), Niveau::Possible));
+        // Hors fenêtre, un montant égal reste « possible », sous son vrai nom : seule la date manque.
+        assert_eq!(
+            (p[1].ecriture, p[1].niveau, p[1].critere),
+            (id(2), Niveau::Possible, Critere::MontantHorsFenetre)
+        );
         // La fenêtre est celle du dossier.
         let large = Criteres { jours: 31, ..k };
         let p = rapprocher(&avis("250", None, None), &[loin], &large);
@@ -554,22 +607,56 @@ mod tests {
     }
 
     #[test]
-    fn un_avoir_s_impute_sur_sa_facture_au_plus_du_solde() {
+    fn un_avoir_s_impute_sur_sa_facture_dans_la_limite_du_solde() {
         let c = [facture(1, "Alpha FA-1", date!(2026 - 03 - 01), "1000")];
-        let p = imputer_avoir(d("400"), &c);
-        assert_eq!(
-            (p[0].niveau, p[0].critere, p[0].montant),
-            (Niveau::Certain, Critere::FactureOrigine, d("400"))
-        );
-        // Avoir supérieur au solde : proposé pour le solde, jamais refusé (D7).
-        let p = imputer_avoir(d("1500"), &c);
-        assert_eq!((p[0].niveau, p[0].montant), (Niveau::Possible, d("1000")));
+        for montant in ["400", "1000"] {
+            let p = imputer_avoir(d(montant), &c);
+            assert_eq!(
+                (p[0].niveau, p[0].critere, p[0].montant),
+                (Niveau::Certain, Critere::FactureOrigine, d(montant))
+            );
+        }
+        // D6 à la lettre : un avoir supérieur au solde n'est pas proposé (l'humain lettre à la main).
+        assert_eq!(imputer_avoir(d("1000.01"), &c).len(), 0);
         // Facture soldée ou avoir nul : rien.
         assert_eq!(
             imputer_avoir(d("1"), &[facture(2, "x", date!(2026 - 03 - 01), "0")]).len(),
             0
         );
         assert_eq!(imputer_avoir(Decimal::ZERO, &c).len(), 0);
+    }
+
+    #[test]
+    fn une_reference_est_un_mot_entier_pas_un_debut_de_numero() {
+        let c = [facture(
+            1,
+            "Alpha FA-2026-0012",
+            date!(2026 - 03 - 01),
+            "1000",
+        )];
+        let k = Criteres::default();
+        // « FA-2026-001 » n'est pas « FA-2026-0012 » : aucune preuve (et aucun montant ne convient).
+        for reference in ["FA-2026-001", "FA2026001"] {
+            let p = rapprocher(&avis("10", Some(reference), None), &c, &k);
+            assert_eq!(p.len(), 0, "{reference}");
+        }
+        // Dans le motif aussi.
+        let p = rapprocher(&avis("10", None, Some("solde FA-2026-001 merci")), &c, &k);
+        assert_eq!(p.len(), 0);
+        // Le numéro exact se retrouve, avec ou sans séparateurs, en fin ou au milieu du libellé.
+        for (libelle, reference) in [
+            ("Alpha FA-2026-001", "FA2026001"),
+            ("Alpha FA-2026-001 solde", "FA-2026-001"),
+            ("Alpha FA2026001", "fa 2026 001"),
+        ] {
+            let c = [facture(1, libelle, date!(2026 - 03 - 01), "1000")];
+            let p = rapprocher(&avis("10", Some(reference), None), &c, &k);
+            assert_eq!(p[0].niveau, Niveau::Certain, "{libelle} / {reference}");
+        }
+        // Le numéro d'écriture cité dans l'avis suit la même règle.
+        let c = [facture(7, "x", date!(2026 - 01 - 01), "42")];
+        let p = rapprocher(&avis("10", Some("règlement AC-2026-0000071"), None), &c, &k);
+        assert_eq!(p.len(), 0);
     }
 
     proptest! {

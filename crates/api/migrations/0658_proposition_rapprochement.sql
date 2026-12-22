@@ -17,7 +17,8 @@
 --                sa facture d'origine (décision D6).
 --
 -- Niveaux (§9.4) : `certain` (référence de facture présente), `probable` (même montant, même tiers,
--- date à ± la fenêtre du dossier), `possible` (écart de montant dans la tolérance du dossier ou égal
+-- date à ± la fenêtre du dossier), `possible` (même montant hors de la fenêtre de dates : critère
+-- `montant_hors_fenetre` ; écart de montant dans la tolérance du dossier ou égal
 -- à des frais d'opérateur déclarés par le dossier), `a_justifier` (aucun candidat : la ligne n'a ni
 -- engagement ni écriture ; aucune cible). `rang` ordonne la présentation (le meilleur d'abord) ; le
 -- code ne choisit jamais entre plusieurs candidats de même niveau.
@@ -35,10 +36,12 @@ CREATE TABLE proposition_rapprochement (
     niveau text NOT NULL CHECK (niveau IN ('certain', 'probable', 'possible', 'a_justifier')),
     -- Ce qui fonde le niveau (code stable) ; absent sans cible.
     critere text CHECK (critere IN (
-        'reference', 'montant_date', 'ecart_pourcentage', 'ecart_frais', 'facture_origine')),
+        'reference', 'montant_date', 'montant_hors_fenetre', 'ecart_pourcentage', 'ecart_frais',
+        'facture_origine')),
     ecriture_id uuid,
     position smallint,
-    -- Montant à lettrer : le plus petit du montant du mouvement et du résiduel de la cible.
+    -- Montant à lettrer : règlement, le plus petit du montant du mouvement et du résiduel de la cible
+    -- (choix Sigma) ; avoir, son montant (D6 : jamais au-delà du solde).
     montant numeric CHECK (montant > 0 AND montant < 100000000000000000000),
     brouillon_id uuid,
     cree_le timestamptz NOT NULL,

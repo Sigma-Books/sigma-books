@@ -262,7 +262,9 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             "rapprochement",
             propositions
                 .first()
-                .map_or("a_justifier", |p| p.niveau)
+                // Aucune proposition écrite : le tiers n'a pas de compte collectif, rien n'a été cherché
+                // (code distinct de « à justifier », qui est un résultat de la recherche).
+                .map_or("non_recherche", |p| p.niveau)
                 .to_owned(),
         ));
         audit.push(("candidats", propositions.len().to_string()));
