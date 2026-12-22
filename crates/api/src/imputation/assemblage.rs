@@ -202,12 +202,17 @@ fn comptes_de_tva(
         .iter()
         .find(|l| l.categorie() == CategorieLigne::Tva)
         .ok_or("compte_tva_absent")?;
-    let compte = match impose {
-        Some(c) => c.clone(),
-        None => premier_compte_sous(plan, ligne_tva.troncs(), |c| {
-            donnees.comptes_tva.role(c).is_some()
-        })
-        .ok_or("compte_tva_absent")?,
+    let defaut = premier_compte_sous(plan, ligne_tva.troncs(), |c| {
+        donnees.comptes_tva.role(c).is_some()
+    });
+    let compte = match (impose, defaut) {
+        // Un compte imposé par une règle doit avoir le **rôle** de celui de l'écriture type
+        // (taxe récupérable d'un achat, facturée d'une vente…) : jamais une taxe de sens contraire.
+        (Some(c), Some(d)) if donnees.comptes_tva.role(c) == donnees.comptes_tva.role(&d) => {
+            c.clone()
+        }
+        (Some(_), _) => return Err("imputation_incompatible"),
+        (None, d) => d.ok_or("compte_tva_absent")?,
     };
     Ok(taux
         .iter()

@@ -783,15 +783,16 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         let i = &self.0;
         let libelles: Vec<Option<&str>> =
             prep.lignes.iter().map(|l| l.libelle.as_deref()).collect();
-        let mut illisible = None;
-        let Recherche::Trouvee(regle) = premiere_qui_correspond(
+        let regle = match premiere_qui_correspond(
             &prep.regles,
             prep.tiers.id,
             &libelles,
             &i.bornes_motif,
-            &mut illisible,
-        ) else {
-            return (None, illisible.map(|id| (id, MotifEcarte::MotifInvalide)));
+        ) {
+            Recherche::Trouvee(r) => r,
+            Recherche::Aucune => return (None, None),
+            // Règle non évaluable : aucune autre ne passe devant elle (voir `application`).
+            Recherche::Illisible(id) => return (None, Some((id, MotifEcarte::MotifInvalide))),
         };
         let ecartee = |m| (None, Some((regle.id, m)));
         let effet =

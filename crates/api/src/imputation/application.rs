@@ -11,7 +11,10 @@
 //!   seule. Tryton sort de la boucle (`break`, `:55`) même si `apply` ne produit aucune ligne
 //!   (`:141-148`). Si son effet est inapplicable (compte archivé depuis…), aucune règle ne s'applique et
 //!   l'historique, puis le modèle, prennent la suite : une règle de rang plus bas ne passe jamais devant
-//!   une règle de rang plus haut. Le motif est gardé (`proposition_ia.regle_ecartee_*`).
+//!   une règle de rang plus haut. Le motif est gardé (`proposition_ia.regle_ecartee_*`). Il en va de
+//!   même d'une règle de rang plus haut dont le mot-clé **ne peut plus être évalué** (expression qui ne
+//!   se compile plus avec les bornes de l'instance) : on ne sait pas si elle correspondrait ; le
+//!   balayage s'arrête et `motif_invalide` est gardé (choix Sigma : refuser plutôt que supposer).
 //! - **Critères en ET** (Tryton `:116-139` : chaque critère qui échoue rend `False` ; Odoo combine
 //!   libellé, tiers et montant) : le tiers, s'il est donné, et le mot-clé, s'il est donné.
 //! - **Désactivation** : seules les règles `active` sont lues (Odoo `:102` `active`, OCA `:176`
@@ -26,7 +29,8 @@
 //!   devenu collectif, ou hors du plan n'est jamais imputé.
 //! - **Ventilation de TVA** : l'assemblage ne choisit qu'**un** compte de TVA pour tous les taux de la
 //!   pièce ; une règle porte donc **zéro** compte de TVA (le défaut de l'écriture type s'applique) ou
-//!   **un** (il remplace ce défaut). Plusieurs comptes de TVA ne se rapportent à aucun taux : la
+//!   **un** (il remplace ce défaut, à condition d'avoir le même **rôle** : taxe récupérable pour un
+//!   achat, sinon `effet_incompatible`). Plusieurs comptes de TVA ne se rapportent à aucun taux : la
 //!   règle est écartée (`tva_non_applicable`).
 //!
 //! Aucun numéro de compte n'est écrit ici (règle absolue 9) : tout vient de la règle, du plan du
@@ -115,26 +119,27 @@ pub enum Recherche<'a> {
     Aucune,
     /// La première qui correspond.
     Trouvee(&'a RegleActive),
+    /// Une règle, avant toute autre qui correspondrait, n'est pas évaluable (mot-clé illisible) :
+    /// le balayage s'arrête, aucune règle ne s'applique.
+    Illisible(Uuid),
 }
 
 /// Première règle qui correspond, dans l'ordre donné. `libelles` : le libellé de chaque ligne de la
-/// pièce (`None` : la ligne n'en a pas). Une règle dont le mot-clé n'est pas évaluable est notée dans
-/// `illisible` (la première seulement) et n'est pas retenue : on ne sait pas si elle correspondrait.
+/// pièce (`None` : la ligne n'en a pas). Une règle dont le mot-clé n'est pas évaluable arrête le
+/// balayage ([`Recherche::Illisible`]) : on ne sait pas si elle correspondrait, une règle de rang plus
+/// bas ne doit pas passer devant.
 #[must_use]
 pub fn premiere_qui_correspond<'a>(
     regles: &'a [RegleActive],
     tiers: Uuid,
     libelles: &[Option<&str>],
     bornes: &BornesMotif,
-    illisible: &mut Option<Uuid>,
 ) -> Recherche<'a> {
     for r in regles {
         match correspond(r, tiers, libelles, bornes) {
             Ok(true) => return Recherche::Trouvee(r),
-            Err(MotifEcarte::MotifInvalide) => {
-                illisible.get_or_insert(r.id);
-            }
-            Ok(false) | Err(_) => {}
+            Err(_) => return Recherche::Illisible(r.id),
+            Ok(false) => {}
         }
     }
     Recherche::Aucune
@@ -287,10 +292,9 @@ mod tests {
     }
 
     fn chercher(regles: &[RegleActive], tiers: Uuid, l: &[Option<&str>]) -> Option<Uuid> {
-        let mut illisible = None;
-        match premiere_qui_correspond(regles, tiers, l, &bornes(), &mut illisible) {
+        match premiere_qui_correspond(regles, tiers, l, &bornes()) {
             Recherche::Trouvee(r) => Some(r.id),
-            Recherche::Aucune => None,
+            Recherche::Aucune | Recherche::Illisible(_) => None,
         }
     }
 
@@ -342,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn une_expression_est_bornee_et_une_expression_illisible_n_est_pas_retenue() {
+    fn une_expression_est_bornee_et_une_expression_illisible_arrete_le_balayage() {
         let p = plan();
         let (compte, _, _) = numeros(&p);
         let t = Uuid::from_u128(7);
@@ -354,15 +358,13 @@ mod tests {
         );
         assert!(chercher(std::slice::from_ref(&bonne), t, &[Some("abonnement 12")]).is_some());
         assert!(chercher(&[bonne], t, &[Some("abonnement x")]).is_none());
-        // Plus de lecture possible avec les bornes d'instance : la règle est signalée, jamais
-        // supposée correspondante, et la suivante est évaluée.
+        // Plus de lecture possible avec les bornes d'instance : la règle n'est jamais supposée
+        // correspondante ni sautée ; celle de rang plus bas ne passe pas devant.
         let trop_longue = regle(2, None, Some(MotCle::Expression("a".repeat(300))), &compte);
         let suivante = regle(3, Some(t), None, &compte);
-        let mut illisible = None;
         let regles = [trop_longue, suivante];
-        let r = premiere_qui_correspond(&regles, t, &[Some("a")], &bornes(), &mut illisible);
-        assert_eq!(illisible, Some(Uuid::from_u128(2)));
-        assert!(matches!(r, Recherche::Trouvee(x) if x.id == Uuid::from_u128(3)));
+        let r = premiere_qui_correspond(&regles, t, &[Some("a")], &bornes());
+        assert_eq!(r, Recherche::Illisible(Uuid::from_u128(2)));
     }
 
     #[test]

@@ -2104,10 +2104,9 @@ fn programmes_sans_imputation() -> Vec<Programme> {
     ]
 }
 
-#[tokio::test]
-async fn une_regle_active_impute_avant_l_historique_et_sans_appeler_le_modele() {
+async fn une_regle_active_impute_avant_l_historique(pays: &str) {
     let charge = Banc::compte_de_charge();
-    let b = banc("SN", &["SN"], true, programmes_sans_imputation()).await;
+    let b = banc(pays, &[pays], true, programmes_sans_imputation()).await;
     let tiers = b.avec_fournisseur().await;
     // L'historique reprendrait le même compte : la règle doit l'emporter et le dire.
     b.achat_valide_du_tiers(tiers, &Banc::autre_compte_de_charge())
@@ -2152,6 +2151,16 @@ async fn une_regle_active_impute_avant_l_historique_et_sans_appeler_le_modele() 
         1,
         "seule celle de l'historique"
     );
+}
+
+#[tokio::test]
+async fn une_regle_active_impute_avant_l_historique_et_sans_appeler_le_modele_sn() {
+    une_regle_active_impute_avant_l_historique("SN").await;
+}
+
+#[tokio::test]
+async fn une_regle_active_impute_avant_l_historique_et_sans_appeler_le_modele_zz() {
+    une_regle_active_impute_avant_l_historique("ZZ").await;
 }
 
 #[tokio::test]
@@ -2252,6 +2261,228 @@ async fn un_compte_archive_depuis_l_activation_ecarte_la_regle_sans_repli_sur_la
             Some(premiere),
             Some("compte_inutilisable".to_owned())
         )
+    );
+}
+
+impl Banc {
+    /// Un compte de TVA de mouvement du plan, de rôle `role`, autre que `sauf`.
+    fn compte_de_tva_de_role(role: syscohada::RoleCompteTva, sauf: &str) -> String {
+        let etat = api::base::referentiel::Modele::officiel().unwrap().etat();
+        let donnees = api::imputation::Donnees::officielles().unwrap();
+        etat.plan
+            .comptes()
+            .map(|c| c.numero().clone())
+            .find(|n| {
+                donnees.comptes_tva.role(n) == Some(role)
+                    && n.as_str() != sauf
+                    && etat
+                        .plan
+                        .compte_de_mouvement_actif(n)
+                        .is_ok_and(|c| !c.est_collectif())
+            })
+            .expect("autre compte de TVA")
+            .to_string()
+    }
+
+    async fn poser_tva(&self, regle: Uuid, compte: &str) {
+        sqlx::query(
+            "UPDATE regle_imputation_version SET tva_comptes = ARRAY[$2] WHERE regle_id = $1",
+        )
+        .bind(regle)
+        .bind(compte)
+        .execute(&self.env.admin)
+        .await
+        .unwrap();
+    }
+
+    async fn comptes_du_brouillon(&self) -> Vec<String> {
+        sqlx::query_scalar("SELECT compte_numero FROM brouillon_ligne WHERE cabinet_id = $1")
+            .bind(self.cabinet.cabinet.uuid())
+            .fetch_all(&self.env.admin)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn un_compte_de_tva_impose_par_la_regle_remplace_le_defaut_s_il_a_le_meme_role() {
+    let defaut = Banc::compte_de_tva();
+    let autre = Banc::compte_de_tva_de_role(syscohada::RoleCompteTva::Recuperable, &defaut);
+    let b = banc("SN", &["SN"], true, programmes_sans_imputation()).await;
+    let tiers = b.avec_fournisseur().await;
+    let regle = b
+        .regle(
+            1,
+            &CritereRegle {
+                tiers: Some(tiers),
+                mot_cle: None,
+            },
+            &Banc::compte_de_charge(),
+        )
+        .await;
+    b.poser_tva(regle, &autre).await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(b.fictif.nombre_appels(), 2, "aucun appel d'imputation");
+    assert_eq!(b.trace_de_regle().await.1, Some(regle));
+    let comptes = b.comptes_du_brouillon().await;
+    assert!(comptes.contains(&autre), "{comptes:?}");
+    assert!(!comptes.contains(&defaut), "{comptes:?}");
+}
+
+#[tokio::test]
+async fn un_compte_de_tva_de_sens_contraire_ecarte_la_regle() {
+    let defaut = Banc::compte_de_tva();
+    let facturee = Banc::compte_de_tva_de_role(syscohada::RoleCompteTva::Facturee, &defaut);
+    let charge = Banc::compte_de_charge();
+    let mut programmes = programmes_sans_imputation();
+    programmes.push(reponse(&Banc::imputation(Some(&charge))));
+    let b = banc("SN", &["SN"], true, programmes).await;
+    let tiers = b.avec_fournisseur().await;
+    let regle = b
+        .regle(
+            1,
+            &CritereRegle {
+                tiers: Some(tiers),
+                mot_cle: None,
+            },
+            &charge,
+        )
+        .await;
+    b.poser_tva(regle, &facturee).await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.trace_de_regle().await,
+        (
+            "modele".to_owned(),
+            None,
+            Some(regle),
+            Some("effet_incompatible".to_owned())
+        )
+    );
+    assert!(!b.comptes_du_brouillon().await.contains(&facturee));
+}
+
+#[tokio::test]
+async fn une_expression_illisible_arrete_le_balayage_et_le_motif_reste_visible() {
+    let charge = Banc::compte_de_charge();
+    let autre = Banc::autre_compte_de_charge();
+    let mut programmes = programmes_sans_imputation();
+    programmes.push(reponse(&Banc::imputation(Some(&autre))));
+    let b = banc("SN", &["SN"], true, programmes).await;
+    let tiers = b.avec_fournisseur().await;
+    // Expression qui ne se compile pas (la base ne valide pas la syntaxe ; l'API, si).
+    let illisible = b
+        .regle(
+            1,
+            &CritereRegle {
+                tiers: Some(tiers),
+                mot_cle: Some(("expression", "(")),
+            },
+            &charge,
+        )
+        .await;
+    // Une règle valide de rang plus bas : elle ne doit pas passer devant.
+    b.regle(
+        2,
+        &CritereRegle {
+            tiers: Some(tiers),
+            mot_cle: None,
+        },
+        &charge,
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.trace_de_regle().await,
+        (
+            "modele".to_owned(),
+            None,
+            Some(illisible),
+            Some("motif_invalide".to_owned())
+        )
+    );
+}
+
+#[tokio::test]
+async fn une_regle_suspendue_entre_la_lecture_et_l_ecriture_rejoue_la_tache_sans_repli_trompeur() {
+    let charge = Banc::compte_de_charge();
+    let mut programmes = programmes_sans_imputation();
+    programmes.push(reponse(&Banc::imputation(Some(&charge))));
+    let b = banc("SN", &["SN"], true, programmes).await;
+    let tiers = b.avec_fournisseur().await;
+    let regle = b
+        .regle(
+            1,
+            &CritereRegle {
+                tiers: Some(tiers),
+                mot_cle: None,
+            },
+            &charge,
+        )
+        .await;
+    // Course simulée : la règle est suspendue **après** sa lecture par le pipeline et **avant**
+    // l'écriture de la proposition (déclencheur de test, exécuté avant celui de `0694`).
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION a_suspendre() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ \
+         BEGIN UPDATE regle_imputation SET etat = 'suspendue' WHERE id = '{regle}'; RETURN NEW; END $$"
+    )))
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER a_suspendre BEFORE INSERT ON proposition_ia \
+         FOR EACH ROW EXECUTE FUNCTION a_suspendre()",
+    )
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    // Rien d'écrit : ni proposition, ni brouillon, et la pièce n'est PAS rangée en manuel
+    // (ce serait un repli trompeur : la règle n'a rien d'invalide, elle a été suspendue).
+    assert_eq!(b.nombre("brouillon").await, 0);
+    assert_eq!(
+        b.compter("SELECT count(*) FROM proposition_ia WHERE cabinet_id = $1")
+            .await,
+        0
+    );
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("extraite", None),
+        "{:?}",
+        b.etats().await
+    );
+    assert_eq!(
+        tache_de(&b, "proposition").await.0,
+        "en_cours",
+        "tâche ouverte, à rejouer"
+    );
+    // La suspension de la course est, elle, validée par sa propre transaction (celle du déclencheur de
+    // test a été annulée avec l'écriture refusée) ; la reprise ne lit donc plus la règle.
+    b.etat_de_regle(regle, "suspendue").await;
+    // Reprise : la règle suspendue n'est plus lue ; le modèle impute, sans citer la règle.
+    sqlx::query("DROP TRIGGER a_suspendre ON proposition_ia")
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    sqlx::query("DROP FUNCTION a_suspendre()")
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    expirer_les_baux(&b).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("proposee", None),
+        "{:?}",
+        b.etats().await
+    );
+    assert_eq!(
+        b.trace_de_regle().await,
+        ("modele".to_owned(), None, None, None)
     );
 }
 
