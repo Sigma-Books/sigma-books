@@ -134,6 +134,19 @@ async fn proposition_de(
     journal: &str,
     propose: &[String],
 ) {
+    proposition_origine(env, c, f, ecriture, journal, propose, None).await;
+}
+
+/// Proposition issue d'une règle **active** (`regle`) ou, sans règle, de l'historique.
+async fn proposition_origine(
+    env: &Env,
+    c: &CabinetTest,
+    f: &Fixtures,
+    ecriture: Uuid,
+    journal: &str,
+    propose: &[String],
+    regle: Option<Uuid>,
+) {
     let piece = commun::pieces::doter(&env.admin, c.cabinet, c.dossier, c.administrateur).await;
     sqlx::query(
         "INSERT INTO extraction (cabinet_id, dossier_id, piece_id, tentative, etape, type_document, \
@@ -150,9 +163,10 @@ async fn proposition_de(
     sqlx::query(
         "INSERT INTO proposition_ia (cabinet_id, dossier_id, piece_id, tentative, brouillon_id, \
          tiers_id, niveau, raisons, alertes, origine_imputation, ecriture_type, cree_le, \
-         journal_code, comptes_imputation, comptes_tva) \
-         VALUES ($1, $2, $3, 1, $4, $5, 'moyen', ARRAY['essai'], '{}', 'historique', 'essai', now(), \
-                 $6, $7, '{}')",
+         journal_code, comptes_imputation, comptes_tva, regle_id, regle_version) \
+         VALUES ($1, $2, $3, 1, $4, $5, 'moyen', ARRAY['essai'], '{}', \
+                 CASE WHEN $8::uuid IS NULL THEN 'historique' ELSE 'regle' END, 'essai', now(), \
+                 $6, $7, '{}', $8, CASE WHEN $8::uuid IS NULL THEN NULL ELSE 1 END)",
     )
     .bind(c.cabinet.uuid())
     .bind(c.dossier.uuid())
@@ -161,6 +175,7 @@ async fn proposition_de(
     .bind(f.tiers)
     .bind(journal)
     .bind(propose)
+    .bind(regle)
     .execute(&env.admin)
     .await
     .unwrap();
@@ -595,7 +610,7 @@ async fn les_etats_d_une_regle_ne_se_forcent_pas_meme_en_sql() {
 }
 
 #[tokio::test]
-async fn sigma_ia_n_a_aucun_droit_sur_les_regles_ni_les_corrections() {
+async fn sigma_ia_ne_peut_que_lire_les_regles_et_n_a_aucun_droit_sur_les_corrections() {
     let env = env().await;
     let c = creer_cabinet(&env.admin, "Cabinet droits IA").await;
     let f =
@@ -603,9 +618,27 @@ async fn sigma_ia_n_a_aucun_droit_sur_les_regles_ni_les_corrections() {
     corrections(&env, &c, &f, 1, 3).await;
     surveiller(&env, &c).await;
     let ia = pool_sous_role(ROLE_IA).await;
+    // Les règles : lecture seule (PR 11b, application) ; ni création, ni activation, ni suppression.
+    for table in ["regle_imputation", "regle_imputation_version"] {
+        let mut tx = ia.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for requete in [
+            format!("INSERT INTO {table} SELECT * FROM {table} WHERE false"),
+            format!("UPDATE {table} SET cabinet_id = cabinet_id WHERE false"),
+            format!("DELETE FROM {table} WHERE false"),
+        ] {
+            let mut tx = ia.begin().await.unwrap();
+            let e = sqlx::query(sqlx::AssertSqlSafe(requete.clone()))
+                .execute(&mut *tx)
+                .await
+                .unwrap_err();
+            assert_eq!(code_sql(&e).as_deref(), Some(ACCES_REFUSE), "{requete}");
+        }
+    }
     for table in [
-        "regle_imputation",
-        "regle_imputation_version",
         "correction",
         "observation_proposition",
         "regle_imputation_correction",
@@ -1401,4 +1434,201 @@ async fn le_compte_cible_est_reverifie_a_l_activation() {
         .unwrap();
     let r = poster(&b, &chemin, &json!({})).await;
     assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+}
+
+// --- Suspension automatique et alerte (PR 11b, spec §8.8) ---------------------------------------
+
+/// Règle saisie (naît active) vers le compte d'imputation de test.
+async fn regle_active(env: &Env, c: &CabinetTest) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO regle_imputation (cabinet_id, dossier_id, id, origine, etat, rang, cree_par, \
+                                       cree_le, modifie_le) \
+         VALUES ($1, $2, $3, 'saisie', 'active', 1, $4, now(), now())",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .bind(id)
+    .bind(c.administrateur.uuid())
+    .execute(&env.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO regle_imputation_version (cabinet_id, dossier_id, regle_id, version, mot_cle, \
+             mode_mot_cle, compte_numero, cree_par, cree_le) \
+         VALUES ($1, $2, $3, 1, 'loyer', 'contient', $4, $5, now())",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .bind(id)
+    .bind(commun::regles_imputation::compte_imputation().as_str())
+    .bind(c.administrateur.uuid())
+    .execute(&env.admin)
+    .await
+    .unwrap();
+    id
+}
+
+/// `n` applications de `regle` dont `corrigees` sont corrigées à la validation, à partir du rang
+/// `depuis` ; les autres sont validées telles quelles.
+async fn applications(
+    env: &Env,
+    c: &CabinetTest,
+    f: &Fixtures,
+    regle: Uuid,
+    depuis: i32,
+    (n, corrigees): (i32, i32),
+) {
+    let cible = commun::regles_imputation::compte_imputation();
+    for k in depuis..depuis + n {
+        let validee = if k - depuis < corrigees {
+            comptes().banque.to_string()
+        } else {
+            cible.to_string()
+        };
+        let e = ecriture_validee_sur(env, c, f, k, &validee).await;
+        proposition_origine(
+            env,
+            c,
+            f,
+            e,
+            &journal_de_saisie(),
+            &[cible.to_string()],
+            Some(regle),
+        )
+        .await;
+    }
+}
+
+async fn parametre_suspension(env: &Env, c: &CabinetTest, colonne: &'static str, n: i32) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO parametre_ia_dossier (cabinet_id, dossier_id, modifie_par, modifie_le, {colonne}) \
+         VALUES ($1, $2, $3, now(), $4) \
+         ON CONFLICT (cabinet_id, dossier_id) DO UPDATE SET {colonne} = $4"
+    )))
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .bind(c.administrateur.uuid())
+    .bind(n)
+    .execute(&env.admin)
+    .await
+    .unwrap();
+}
+
+async fn alertes_de_suspension(env: &Env, c: &CabinetTest) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM tache WHERE sujet = 'regle_suspendue' AND dossier_cible = $1",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn une_regle_corrigee_au_dela_du_seuil_est_suspendue_auditee_et_alertee_une_fois() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "regle-suspension").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    // Évite la proposition d'une règle apprise à partir de ces corrections : seul l'effet de la
+    // suspension est mesuré.
+    seuil_du_dossier(&env, &c, 100).await;
+    let regle = regle_active(&env, &c).await;
+    // 2 corrigées sur 6 : 33 % > 20 % (seuil du paquet), échantillon de 5 atteint.
+    applications(&env, &c, &f, regle, 1, (6, 2)).await;
+    surveiller(&env, &c).await;
+    assert_eq!(etat_de(&env, regle).await, "suspendue");
+    let (par, le): (Option<Uuid>, time::OffsetDateTime) =
+        sqlx::query_as("SELECT modifie_par, modifie_le FROM regle_imputation WHERE id = $1")
+            .bind(regle)
+            .fetch_one(&env.admin)
+            .await
+            .unwrap();
+    assert!(par.is_none(), "acteur système : jamais un humain");
+    assert!(le > time::OffsetDateTime::now_utc() - time::Duration::minutes(5));
+    assert_eq!(alertes_de_suspension(&env, &c).await, 1);
+    // Audit chaîné : acteur système, nombres seulement.
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT contenu FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2 \
+         AND contenu LIKE '%SuspendreRegleApprise%'",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .fetch_all(&env.admin)
+    .await
+    .unwrap();
+    assert_eq!(audit.len(), 1);
+    assert!(audit[0].contains("acteur=systeme"), "{}", audit[0]);
+    assert!(audit[0].contains(&regle.to_string()), "{}", audit[0]);
+    assert!(!audit[0].contains("loyer"), "aucun critère dans l'audit");
+    // Un autre passage ne suspend ni n'alerte de nouveau.
+    surveiller(&env, &c).await;
+    assert_eq!(alertes_de_suspension(&env, &c).await, 1);
+    // La règle suspendue n'est plus lue pour l'application.
+    let ia = pool_sous_role(ROLE_IA).await;
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM regle_imputation WHERE etat = 'active'")
+        .fetch_one(&ia)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn le_seuil_strict_l_echantillon_minimal_et_la_surcharge_du_dossier_sont_respectes() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "regle-seuil").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    seuil_du_dossier(&env, &c, 100).await;
+    // Échantillon insuffisant (4 < 5) : toutes corrigées, mais la règle reste active.
+    let petite = regle_active(&env, &c).await;
+    applications(&env, &c, &f, petite, 1, (4, 4)).await;
+    surveiller(&env, &c).await;
+    assert_eq!(etat_de(&env, petite).await, "active", "échantillon minimal");
+    // Exactement 20 % (1 sur 5) : « plus de 20 % » est strict.
+    sqlx::query("UPDATE regle_imputation SET etat = 'archivee' WHERE id = $1")
+        .bind(petite)
+        .execute(&env.admin)
+        .await
+        .unwrap();
+    let pile = regle_active(&env, &c).await;
+    applications(&env, &c, &f, pile, 10, (5, 1)).await;
+    surveiller(&env, &c).await;
+    assert_eq!(etat_de(&env, pile).await, "active", "20 % exactement");
+    // Le seuil du dossier (50 %) prime sur celui du paquet : 2 sur 6 (33 %) ne suspend pas.
+    parametre_suspension(&env, &c, "regle_seuil_suspension", 50).await;
+    applications(&env, &c, &f, pile, 20, (6, 2)).await;
+    surveiller(&env, &c).await;
+    assert_eq!(etat_de(&env, pile).await, "active", "seuil du dossier");
+    // Remis à 10 % : 3 corrigées sur 11 ; la règle est suspendue.
+    parametre_suspension(&env, &c, "regle_seuil_suspension", 10).await;
+    surveiller(&env, &c).await;
+    assert_eq!(etat_de(&env, pile).await, "suspendue");
+    assert_eq!(alertes_de_suspension(&env, &c).await, 1);
+}
+
+#[tokio::test]
+async fn apres_une_reactivation_les_anciennes_corrections_ne_comptent_plus() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "regle-reprise").await;
+    let f =
+        commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    seuil_du_dossier(&env, &c, 100).await;
+    let regle = regle_active(&env, &c).await;
+    applications(&env, &c, &f, regle, 1, (6, 3)).await;
+    surveiller(&env, &c).await;
+    assert_eq!(etat_de(&env, regle).await, "suspendue");
+    // Réactivation humaine (un autre que l'administrateur auteur de la règle saisie).
+    sqlx::query(
+        "UPDATE regle_imputation SET etat = 'active', modifie_par = $2, \
+         modifie_le = now() + interval '1 minute' WHERE id = $1",
+    )
+    .bind(regle)
+    .bind(c.collaborateur.uuid())
+    .execute(&env.admin)
+    .await
+    .unwrap();
+    surveiller(&env, &c).await;
+    assert_eq!(etat_de(&env, regle).await, "active", "repart à zéro");
 }

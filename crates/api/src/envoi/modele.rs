@@ -244,6 +244,15 @@ pub fn alerte(
                  les pièces du dossier ; ne la rouvrez pas hors de Sigma Books.{dossier_texte}"
             ),
         ),
+        (S::RegleSuspendue, _) => (
+            "Sigma Books : règle d'imputation suspendue",
+            format!(
+                "Une règle d'imputation apprise d'un dossier de votre cabinet a été suspendue \
+                 automatiquement : trop de ses imputations ont été corrigées. Elle n'est plus \
+                 appliquée ; consultez les règles du dossier pour la réactiver ou la désactiver.\
+                 {dossier_texte}"
+            ),
+        ),
         (S::CodeRecuperationUtilise, _) => (
             "Sigma Books : code de récupération utilisé",
             "Un membre de votre cabinet vient d'utiliser un code de récupération. Si ce n'était \
