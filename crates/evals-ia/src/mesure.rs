@@ -1,6 +1,10 @@
 //! Mesures : chaque métrique est documentée par (numérateur, dénominateur, jeu) (ADR 0043
 //! point 2). Aucun flottant : le taux est un `Decimal` en pourcent.
 //!
+//! **Un rapport d'oracle ou de rejeu d'une cassette d'oracle ne mesure aucun modèle** : ses
+//! scores valident la plomberie (générateur, harnais, mesures), pas la qualité de l'IA. Le
+//! rapport porte donc le nom du fournisseur mesuré ([`Rapport::fournisseur`]).
+//!
 //! Les seuils sont ceux de la **spec §22.2** (tableau repris dans `docs/lots/L4.md`,
 //! « Évaluations »). Cette PR ne les complète d'aucun chiffre : le protocole statistique des
 //! métriques critiques (borne de Clopper-Pearson, B'13) et la comparaison aux tailles de jeu
@@ -45,7 +49,7 @@ pub struct Seuil {
 }
 
 /// Seuils de la spec §22.2 pour les métriques de la PR 15a.
-pub const SEUILS: [Seuil; 6] = [
+pub const SEUILS: [Seuil; 5] = [
     Seuil {
         domaine: "Extraction",
         metrique: "Champs corrects",
@@ -71,16 +75,14 @@ pub const SEUILS: [Seuil; 6] = [
         metrique: "Journal correct",
         minimum: 95,
     },
-    Seuil {
-        domaine: "Équilibre",
-        metrique: "Écritures équilibrées",
-        minimum: 100,
-    },
 ];
 
 /// Résultat d'une exécution complète du jeu.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Rapport {
+    /// Fournisseur mesuré : `oracle-fictif`, `rejeu:<fournisseur de la cassette>`, ou l'identifiant
+    /// (modèle et version) d'un vrai modèle. Un score d'oracle ne passe pas pour celui d'un modèle.
+    pub fournisseur: String,
     /// Documents évalués.
     pub documents: u64,
     /// Documents repliés en traitement manuel (aucune proposition) : comptés **faux** dans les
@@ -97,27 +99,41 @@ pub struct Rapport {
     pub compte_tronc: Mesure,
     /// Ventilation de TVA correcte : bases par taux et TVA totale recalculée identiques à la vérité.
     pub tva: Mesure,
-    /// Journal correct : par document.
+    /// Journal correct : par document ; ne compte que le journal **nommé par le modèle** (sans
+    /// journal dans sa réponse, la pièce est fausse même si le dossier n'en a qu'un).
     pub journal: Mesure,
-    /// Écritures équilibrées, parmi les écritures proposées.
-    pub equilibre: Mesure,
+    /// Sens débit/crédit correct : la ligne du tiers est du sens de l'écriture type (crédit pour
+    /// une facture d'achat, débit pour un avoir d'achat…) et les lignes d'imputation du sens
+    /// opposé. Détecte un avoir lu comme une facture. Aucun seuil dans la spec §22.2 : mesure
+    /// rapportée seulement (plan « Avoirs », critère 2).
+    ///
+    /// L'équilibre débit = crédit n'est **pas** mesuré ici : il est garanti par le type
+    /// `EcritureEquilibree` (une mesure de 100 % serait une tautologie). La ligne « Équilibre »
+    /// du §22.2 (propriété + toutes les écritures du jeu) est celle de la PR 15b.
+    pub sens: Mesure,
 }
 
 impl Rapport {
+    /// Vrai si le fournisseur est un vrai modèle, faux pour l'oracle et son rejeu.
+    #[must_use]
+    pub fn mesure_un_modele(&self) -> bool {
+        !self.fournisseur.contains("oracle")
+    }
+
     /// Mesures dans l'ordre de [`SEUILS`].
     #[must_use]
-    pub const fn mesures_seuillees(&self) -> [Mesure; 6] {
+    pub const fn mesures_seuillees(&self) -> [Mesure; 5] {
         [
             self.champs,
             self.montants,
             self.compte_tronc,
             self.tva,
             self.journal,
-            self.equilibre,
         ]
     }
 
     /// Métriques sous leur seuil (estimation) ; une métrique sans cas n'est pas atteinte.
+    /// **Sur un oracle, « atteint » ne prouve rien** : voir [`Self::mesure_un_modele`].
     #[must_use]
     pub fn sous_le_seuil(&self) -> Vec<&'static str> {
         SEUILS
@@ -145,6 +161,6 @@ mod tests {
 
     #[test]
     fn une_metrique_sans_cas_n_est_pas_atteinte() {
-        assert_eq!(Rapport::default().sous_le_seuil().len(), 6);
+        assert_eq!(Rapport::default().sous_le_seuil().len(), 5);
     }
 }

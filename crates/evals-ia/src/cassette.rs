@@ -212,6 +212,12 @@ impl FichierCassette {
         Ok(())
     }
 
+    /// Nom à porter par le rapport d'un rejeu : un rejeu d'oracle n'est pas une mesure de modèle.
+    #[must_use]
+    pub fn nom_de_mesure(&self) -> String {
+        format!("rejeu:{}", self.fournisseur)
+    }
+
     /// Fournisseur qui rejoue ce fichier.
     #[must_use]
     pub fn rejoueur(&self) -> Rejoueur {
@@ -231,7 +237,7 @@ pub async fn enregistrer_le_jeu_de_reference(
     let documents = generer_jeu(dossier, GRAINE_DE_REFERENCE, DOCUMENTS_DE_REFERENCE)?;
     let enregistreur = Enregistreur::new(Oracle::new(dossier, &documents, Vec::new())?);
     Harnais::new(dossier)
-        .executer(&enregistreur, &documents)
+        .executer(&enregistreur, ORACLE, &documents)
         .await?;
     FichierCassette::nouveau(
         enregistreur.cassette(),

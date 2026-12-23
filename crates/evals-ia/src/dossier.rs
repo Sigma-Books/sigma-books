@@ -18,6 +18,12 @@ use time::Date;
 
 use crate::erreur::ErreurEvals;
 
+/// Devise du pays factice (celle des tests de `api`, deux décimales).
+pub const ZZ_DEVISE: &str = "ZZD";
+/// Taux du pays factice : normal et réduit, de `crates/fiscal/tests/fixtures/zz/2026.1/version.toml`
+/// (`tests/pays_zz.rs` vérifie l'alignement).
+pub const ZZ_TAUX: [&str; 2] = ["16", "5"];
+
 /// Pays d'un dossier d'évaluation.
 pub struct ParametresPays {
     code: String,
@@ -53,13 +59,13 @@ impl ParametresPays {
         })
     }
 
-    /// Pays **factice `ZZ`** : devise `ZZD` à deux décimales, taux 16 et 5 (inventés).
+    /// Pays **factice `ZZ`** : [`ZZ_DEVISE`] à deux décimales, taux [`ZZ_TAUX`] (inventés).
     ///
     /// # Errors
     /// [`ErreurEvals::Reference`] si une valeur inventée est refusée (ne se produit pas).
     pub fn zz() -> Result<Self, ErreurEvals> {
-        let devise = Devise::parse("ZZD").map_err(ErreurEvals::reference)?;
-        let taux = ["16", "5"]
+        let devise = Devise::parse(ZZ_DEVISE).map_err(ErreurEvals::reference)?;
+        let taux = ZZ_TAUX
             .iter()
             .map(|t| TauxTva::parse(t).map_err(ErreurEvals::reference))
             .collect::<Result<_, _>>()?;

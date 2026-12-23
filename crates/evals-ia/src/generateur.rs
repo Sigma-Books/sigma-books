@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 
 use api::imputation::candidats::{comptes_imputables, premier_compte_sous, types_du_document};
-use compta_core::{CodeJournal, Compte, NumeroCompte};
+use compta_core::{CodeJournal, Compte, NumeroCompte, Sens};
 use ia::{ImagePng, TypeDocument};
 use rust_decimal::Decimal;
 use syscohada::CategorieLigne;
@@ -89,6 +89,10 @@ pub struct Verite {
     pub rang_tiers: usize,
     /// Compte collectif du tiers (d'après l'écriture type).
     pub compte_tiers: NumeroCompte,
+    /// Sens attendu de la ligne du tiers (d'après la ligne de tiers de l'écriture type : crédit
+    /// pour une facture d'achat ou un avoir de vente, débit pour les deux autres). Les lignes
+    /// d'imputation sont au sens opposé.
+    pub sens_tiers: Sens,
     /// Lignes.
     pub lignes: Vec<LigneVraie>,
     /// Total hors taxes.
@@ -219,6 +223,12 @@ pub fn generer(
     })
     .ok_or_else(|| manque("compte collectif du tiers"))?;
 
+    let sens_tiers = t
+        .lignes()
+        .iter()
+        .find(|l| l.categorie() == CategorieLigne::Tiers)
+        .map(syscohada::LigneType::sens)
+        .ok_or_else(|| manque("ligne de tiers de l'écriture type"))?;
     let lignes = lignes_vraies(dossier, &mut alea, &choix, a_tva.then_some(&taux_pays[..]))?;
     let (total_ht, tva, total_ttc) = totaux(dossier, &lignes);
 
@@ -253,6 +263,7 @@ pub fn generer(
         contrepartie,
         rang_tiers,
         compte_tiers,
+        sens_tiers,
         lignes,
         total_ht,
         tva,

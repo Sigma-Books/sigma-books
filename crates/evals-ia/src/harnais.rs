@@ -42,6 +42,7 @@ use crate::dossier::Dossier;
 use crate::erreur::ErreurEvals;
 use crate::generateur::{DocumentSynthetique, Verite};
 use crate::mesure::Rapport;
+use crate::rendu::normaliser_texte;
 
 /// Frontière de délimitation fixe : en évaluation, l'empreinte de la requête la neutralise
 /// (`RequeteModele::empreinte`), et rien ici n'est secret. En production elle est tirée au hasard.
@@ -132,9 +133,13 @@ impl<'a> Harnais<'a> {
     pub async fn executer<F: FournisseurModele>(
         &self,
         fournisseur: &F,
+        nom_du_fournisseur: &str,
         documents: &[DocumentSynthetique],
     ) -> Result<Rapport, ErreurEvals> {
-        let mut rapport = Rapport::default();
+        let mut rapport = Rapport {
+            fournisseur: nom_du_fournisseur.to_owned(),
+            ..Rapport::default()
+        };
         for document in documents {
             self.traiter(fournisseur, document, &mut rapport).await?;
         }
@@ -193,6 +198,7 @@ impl<'a> Harnais<'a> {
         }
         rapport.tva.ajouter(false);
         rapport.journal.ajouter(false);
+        rapport.sens.ajouter(false);
     }
 
     async fn classer<F: FournisseurModele>(
@@ -352,11 +358,19 @@ impl<'a> Harnais<'a> {
                 .is_some_and(|c| comptes_sous_tronc(&dossier.plan, &vraie.tronc).contains(c));
             rapport.compte_tronc.ajouter(bon);
         }
+        // Journal : seulement celui que le modèle **nomme** ; le repli sur le journal unique du
+        // genre (utilisé plus bas, comme le pipeline) ne doit pas faire passer pour juste une
+        // réponse sans journal.
+        let journal_nomme = imputation
+            .journal
+            .as_deref()
+            .and_then(|j| CodeJournal::parse(j).ok());
         rapport
             .journal
-            .ajouter(choix.as_ref().and_then(|c| c.journal.as_ref()) == Some(&v.journal));
+            .ajouter(journal_nomme.as_ref() == Some(&v.journal));
         let Some(choix) = choix else {
             rapport.tva.ajouter(false);
+            rapport.sens.ajouter(false);
             return Ok(Issue::Refusee);
         };
 
@@ -395,26 +409,21 @@ impl<'a> Harnais<'a> {
         });
         let Ok(assemblee) = assemblee else {
             rapport.tva.ajouter(false);
+            rapport.sens.ajouter(false);
             return Ok(Issue::Refusee);
         };
         rapport
             .tva
             .ajouter(tva_correcte(v, &lignes, assemblee.proposition.totaux().tva));
-        let (debit, credit) = assemblee
-            .proposition
-            .ecriture()
-            .lignes()
-            .iter()
-            .fold((Decimal::ZERO, Decimal::ZERO), |(d, c), l| {
-                (d + l.debit(), c + l.credit())
-            });
-        rapport.equilibre.ajouter(debit == credit);
+        rapport
+            .sens
+            .ajouter(sens_correct(v, &assemblee.proposition, &choix.comptes));
         Ok(Issue::Propose)
     }
 }
 
 /// Un compte par ligne du document, parmi ceux que le modèle a choisis ; journal du modèle, sinon
-/// le journal unique du type (comme `Pipeline::choix_du_modele` et `journal_de`). `None` : ligne
+/// le journal unique du type (pour construire l'écriture seulement : la mesure du journal ne s'en sert pas) (comme `Pipeline::choix_du_modele` et `journal_de`). `None` : ligne
 /// absente ou « aucun compte ne convient » (la pièce passe en traitement manuel).
 fn choix_du_modele(i: &Imputation, lignes: usize, journaux: &[Candidat]) -> Option<Choix> {
     let par_ligne: BTreeMap<u32, Option<NumeroCompte>> = i
@@ -454,6 +463,24 @@ fn choix_du_modele(i: &Imputation, lignes: usize, journaux: &[Candidat]) -> Opti
     })
 }
 
+/// Sens débit/crédit : la ligne du tiers est du sens attendu (celui de la ligne de tiers de
+/// l'écriture type de la vérité) et chaque ligne imputée est du sens opposé. Un avoir lu comme une
+/// facture donne l'écriture « à l'endroit » d'une facture : faux.
+fn sens_correct(
+    v: &Verite,
+    proposition: &compta_core::PropositionEcriture,
+    comptes: &[NumeroCompte],
+) -> bool {
+    let lignes = proposition.ecriture().lignes();
+    let du_tiers: Vec<_> = lignes.iter().filter(|l| l.tiers().is_some()).collect();
+    !du_tiers.is_empty()
+        && du_tiers.iter().all(|l| l.sens() == v.sens_tiers)
+        && lignes
+            .iter()
+            .filter(|l| comptes.contains(l.compte()))
+            .all(|l| l.sens() == v.sens_tiers.inverse())
+}
+
 /// Ventilation de TVA : bases hors taxes par taux lues identiques à la vérité, et TVA totale
 /// recalculée par le constructeur égale à la somme des TVA vraies.
 fn tva_correcte(v: &Verite, lues: &[LigneALire], tva_recalculee: Decimal) -> bool {
@@ -481,8 +508,10 @@ fn nom(p: Option<&ia::schema::Partie>) -> Option<&ia::valeurs::TexteCourt> {
 /// champ et chaque montant de la vérité : le dénominateur ne dépend jamais du modèle.
 fn mesurer_extraction(v: &Verite, facture: Option<&Facture>, rapport: &mut Rapport) {
     let (champs, montants) = (&mut rapport.champs, &mut rapport.montants);
+    // Les textes se comparent sous la forme lisible sur la page (majuscules, sans accent) : un
+    // modèle qui répond en minuscules accentuées n'est pas fautif (ADR 0043, limite de lisibilité).
     let texte = |c: Option<&ia::valeurs::TexteCourt>, attendu: &str| {
-        c.is_some_and(|t| t.as_str() == attendu)
+        c.is_some_and(|t| normaliser_texte(t.as_str()) == normaliser_texte(attendu))
     };
     let nombre = |c: Option<Decimal>, attendu: Decimal| c == Some(attendu);
     let f = facture;

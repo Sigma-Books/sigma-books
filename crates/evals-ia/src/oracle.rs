@@ -17,9 +17,10 @@ use std::time::Duration;
 use api::imputation::candidats::{comptes_candidats, comptes_sous_tronc, types_du_document};
 use compta_core::NumeroCompte;
 use ia::{
-    ErreurFournisseur, Etape, FournisseurModele, ReponseBrute, RequeteModele,
+    ErreurFournisseur, Etape, FournisseurModele, ReponseBrute, RequeteModele, TypeDocument,
     schema::VERSION_SCHEMA,
 };
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 use crate::dossier::Dossier;
@@ -33,6 +34,18 @@ pub enum Defaut {
     NumeroFaux,
     /// Chaque compte choisi est hors du tronc attendu.
     CompteFaux,
+    /// Le total toutes taxes comprises est faux (un montant).
+    MontantFaux,
+    /// Le taux de TVA de chaque ligne est faux (ventilation de TVA).
+    TauxFaux,
+    /// Le modèle ne nomme aucun journal.
+    JournalOmis,
+    /// Le type de document est faux : une facture lue comme un avoir et inversement (donc un
+    /// avoir traité avec le sens d'une facture).
+    TypeFaux,
+    /// Les textes sont rendus en minuscules : ce que la page ne distingue pas (casse, accents)
+    /// ne doit pas coûter de point (réponse **juste** : aucune baisse attendue).
+    Minuscules,
 }
 
 /// Un défaut appliqué aux documents dont l'index est multiple de `un_sur`.
@@ -101,10 +114,25 @@ impl Oracle {
             .any(|d| d.defaut == defaut && d.un_sur > 0 && index.is_multiple_of(d.un_sur))
     }
 
+    /// Type que le modèle répond : le vrai, ou son contraire sous `TypeFaux`.
+    fn type_repondu(&self, i: usize) -> TypeDocument {
+        let d = &self.documents[i];
+        let vrai = d.verite.type_document;
+        if !self.a_le_defaut(Defaut::TypeFaux, d.index) {
+            return vrai;
+        }
+        match vrai {
+            TypeDocument::FactureAchat => TypeDocument::AvoirAchat,
+            TypeDocument::AvoirAchat => TypeDocument::FactureAchat,
+            TypeDocument::FactureVente => TypeDocument::AvoirVente,
+            _ => TypeDocument::FactureVente,
+        }
+    }
+
     fn classification(&self, i: usize) -> Value {
         json!({
             "version": VERSION_SCHEMA,
-            "type_document": self.documents[i].verite.type_document.code(),
+            "type_document": self.type_repondu(i).code(),
             "qualite": "lisible",
         })
     }
@@ -112,21 +140,32 @@ impl Oracle {
     fn extraction(&self, i: usize) -> Value {
         let d = &self.documents[i];
         let v = &d.verite;
-        let numero = if self.a_le_defaut(Defaut::NumeroFaux, d.index) {
-            format!("{}X", v.numero)
+        let index = d.index;
+        let a = |defaut| self.a_le_defaut(defaut, index);
+        let casse = |t: &str| {
+            if a(Defaut::Minuscules) {
+                t.to_lowercase()
+            } else {
+                t.to_owned()
+            }
+        };
+        let numero = if a(Defaut::NumeroFaux) {
+            format!("{}X", casse(&v.numero))
         } else {
-            v.numero.clone()
+            casse(&v.numero)
         };
         let lignes: Vec<Value> = v
             .lignes
             .iter()
             .map(|l| {
                 json!({
-                    "designation": l.designation,
+                    "designation": casse(&l.designation),
                     "quantite": l.quantite.to_string(),
                     "prix_unitaire": l.prix_unitaire.to_string(),
                     "montant_ht": l.montant_ht.to_string(),
-                    "taux_tva": l.taux.map(|t| t.to_string()),
+                    "taux_tva": l.taux.map(|t| {
+                        if a(Defaut::TauxFaux) { (t + Decimal::ONE).to_string() } else { t.to_string() }
+                    }),
                 })
             })
             .collect();
@@ -137,17 +176,17 @@ impl Oracle {
             .collect();
         json!({
             "version": VERSION_SCHEMA,
-            "type_document": v.type_document.code(),
+            "type_document": self.type_repondu(i).code(),
             "numero": numero,
             "facture_origine": v.facture_origine,
             "date": v.date.to_string(),
             "echeance": v.echeance.to_string(),
-            "emetteur": {"nom": v.emetteur, "identifiant_fiscal": v.identifiant_emetteur},
-            "destinataire": {"nom": v.destinataire},
+            "emetteur": {"nom": casse(&v.emetteur), "identifiant_fiscal": casse(&v.identifiant_emetteur)},
+            "destinataire": {"nom": casse(&v.destinataire)},
             "lignes": lignes,
             "total_ht": v.total_ht.to_string(),
             "tva": tva,
-            "total_ttc": v.total_ttc.to_string(),
+            "total_ttc": if a(Defaut::MontantFaux) { (v.total_ttc + Decimal::ONE).to_string() } else { v.total_ttc.to_string() },
             "devise": v.devise,
         })
     }
@@ -171,7 +210,7 @@ impl Oracle {
             .collect();
         json!({
             "version": VERSION_SCHEMA,
-            "journal": d.verite.journal.as_str(),
+            "journal": (!self.a_le_defaut(Defaut::JournalOmis, d.index)).then(|| d.verite.journal.as_str()),
             "lignes": lignes,
             "justification": "Imputation de référence du jeu synthétique.",
             "alertes": [],

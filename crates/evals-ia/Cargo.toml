@@ -35,3 +35,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+# Lecture de la fixture du pays factice (`tests/pays_zz.rs`) : déjà au workspace.
+toml.workspace = true

@@ -40,9 +40,11 @@ async fn la_cassette_versionnee_se_rejoue_sans_reseau_et_donne_cent_pour_cent() 
         // Trois exécutions rejouées : la même cassette sert chaque passe.
         for _ in 0..3 {
             let r = Harnais::new(dossier)
-                .executer(&f.rejoueur(), &jeu)
+                .executer(&f.rejoueur(), &f.nom_de_mesure(), &jeu)
                 .await
                 .unwrap();
+            assert_eq!(r.fournisseur, "rejeu:oracle-fictif");
+            assert!(!r.mesure_un_modele());
             assert_eq!(r.documents, DOCUMENTS_DE_REFERENCE);
             assert_eq!(r.replis_manuels, 0, "{r:?}");
             assert_eq!(r.sous_le_seuil(), Vec::<&str>::new(), "{r:?}");
@@ -70,7 +72,7 @@ async fn un_rejeu_sur_un_autre_jeu_est_une_cassette_perimee_pas_un_echec_du_mode
     let f = FichierCassette::lire(&fs::read(fichier("ZZ")).unwrap()).unwrap();
     let autre = generer_jeu(&ZZ, f.graine + 1, 3).unwrap();
     let e = Harnais::new(&ZZ)
-        .executer(&f.rejoueur(), &autre)
+        .executer(&f.rejoueur(), &f.nom_de_mesure(), &autre)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -85,7 +87,7 @@ async fn le_bruit_change_les_images_donc_les_empreintes() {
     let jeu = generer_jeu(&ZZ, f.graine, f.documents).unwrap();
     let e = Harnais::new(&ZZ)
         .avec_bruit(10)
-        .executer(&f.rejoueur(), &jeu)
+        .executer(&f.rejoueur(), &f.nom_de_mesure(), &jeu)
         .await
         .unwrap_err();
     assert!(matches!(

@@ -1,5 +1,8 @@
 //! Harnais d'évaluation de l'IA (L4 PR 15a, ADR 0043, spec §22.2).
 //!
+//! **Un score d'oracle (ou du rejeu de ses cassettes) ne mesure aucun modèle** : il valide la
+//! plomberie. Chaque [`mesure::Rapport`] porte le nom du fournisseur mesuré.
+//!
 //! Crate de **développement** : un générateur **déterministe** de documents factices avec vérité
 //! terrain exacte ([`generateur`]), un rendu en pages PNG ([`rendu`]), un fournisseur fictif
 //! « oracle » dégradable ([`oracle`]), le harnais qui fait passer chaque document par les mêmes
