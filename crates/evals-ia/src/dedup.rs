@@ -10,12 +10,16 @@
 //! `api::imputation::reconnaissance::reconnaitre`. Seule la recherche des candidats (une requête
 //! SQL dans le pipeline) est remplacée par la paire elle-même.
 //! - **Doublon non détecté** : une paire qui est le même document (ou le même mouvement, ou le
-//!   même achat) sans la proposition **attendue** (couche 3 : la ligne exacte, ni plus ni moins).
+//!   même achat) sans la proposition **attendue**. Couche 3 : le lien vers la bonne ligne du
+//!   relevé existe, **quelle que soit la force** (la production écrit un lien dès qu'une ligne est
+//!   retenue : `liens_proposes`) ; la **force** rendue par `apparier` (référence prouvée, ou
+//!   montant et date seuls) est une mesure **séparée** (`force_avis`), sans seuil.
 //! - **Fusion à tort** : une paire **distincte** pour laquelle une proposition est faite.
-//! - Une paire **ambiguë** (deux lignes de relevé de même montant et de même date, aucune
-//!   référence) est proposée **vers toutes les lignes** : le code ne tranche jamais (doc de
-//!   `api::avis::apparier`). Elle est comptée à part, hors des deux seuils (choix Sigma :
-//!   la proposition multiple est le comportement voulu, pas une fusion à tort).
+//! - Une paire **ambiguë** (deux lignes de relevé de même montant, toutes deux dans la fenêtre de
+//!   dates de l'avis, aucune référence) est proposée **vers toutes les lignes** : le code ne
+//!   tranche jamais (doc de `api::avis::apparier`). Elle est comptée à part, hors des deux
+//!   seuils (choix Sigma : la proposition multiple est le comportement voulu, pas une fusion à
+//!   tort), et sa **part** dans le jeu est plafonnée ([`AMBIGUS_MAX`], choix Sigma).
 //!
 //! # Limites déclarées
 //! - **Paire isolée** : un seul candidat par pièce ; la sélection des candidats dans un dossier
@@ -29,16 +33,21 @@
 //! - **Un oracle ne mesure aucun modèle** : voir `docs/adr/0043` (amendement).
 //!
 //! # Sources de la règle (lues le 2026-12-23)
-//! Les paires « presque identiques » suivent les critères de l'ADR 0040 point 2 : Tryton exige même
-//! tiers et même **référence**, sans comparer le montant (`account_invoice/invoice.py:2226-2250`) ;
-//! Odoo : même type, même devise, même tiers et soit même référence, soit **même montant et même
-//! date** (`account/models/account_move.py:2160-2191`). Sigma est plus étroit qu'Odoo (le numéro
-//! est exigé) : la paire « même tiers, même montant, même date, numéros différents » est donc
-//! **distincte** ici (variante `numero_different`), et Odoo la signalerait.
-
+//! La clé de la couche 2 est « émetteur normalisé + numéro normalisé + **montant** » (spec §9.3,
+//! `docs/lots/L4.md:58`, ADR 0040 point 2). Les paires « presque identiques » en découlent :
+//! - **`montant_voisin`** (même numéro, montant décalé) : **distincte** ici parce que le montant
+//!   fait partie de la clé de la spec. **Écart assumé avec les deux moteurs, qui la signalent** :
+//!   Odoo (même référence et même année, `account/models/account_move.py:2155-2165`) et Tryton
+//!   (même tiers et même référence, montant non comparé, `account_invoice/invoice.py:2226-2250`).
+//!   Les deux convergent, mais la spec tranche : un numéro réutilisé pour un autre montant est une
+//!   autre pièce (ou une erreur à corriger à la main), pas la même facture sous deux formes ;
+//! - **`numero_different`** (même tiers, même montant, même date, numéros différents) : distincte
+//!   ici (le numéro est exigé) ; Odoo la signale (`:2166-2176`), Tryton non (la référence doit être
+//!   la même, `:2239`).
+//!
 use api::avis::{
-    Appariement, AvisAApparier, FENETRE_PAR_DEFAUT_JOURS, LigneCandidate, REFERENCE_MIN_PAR_DEFAUT,
-    Sens2, apparier, sens_et_tiers,
+    Appariement, AvisAApparier, FENETRE_PAR_DEFAUT_JOURS, Force, LigneCandidate,
+    REFERENCE_MIN_PAR_DEFAUT, Sens2, apparier, liens_proposes, montant_et_date_lus, sens_et_tiers,
 };
 use api::base::imputation::TiersLu;
 use api::doublon::{
@@ -48,7 +57,7 @@ use api::extraction::releve::construire;
 use api::imputation::reconnaissance::reconnaitre;
 use compta_core::{NatureDocument, NaturePiece};
 use ia::schema::{Extraction, Partie};
-use ia::valeurs::{AvecDecimal, DateIso, TexteCourt};
+use ia::valeurs::TexteCourt;
 use ia::{FournisseurModele, TypeDocument};
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -70,6 +79,10 @@ use crate::pieces::{Piece, avis_de_reglement, generer_releve, recu_de_la_facture
 pub const NON_DETECTES_MAX: u32 = 1;
 /// Seuil de la spec §22.2 : fusions à tort, au plus, en pourcent.
 pub const FUSIONS_A_TORT_MAX: u32 = 2;
+/// Plafond de la part de paires ambiguës dans le jeu, en pourcent : **choix Sigma**, sans source
+/// (ni spec ni plan). Les paires ambiguës sont hors des deux seuils ci-dessus ; sans plafond, un
+/// jeu pourrait y ranger ses cas difficiles. Au-delà, le rapport l'indique en tête.
+pub const AMBIGUS_MAX: u32 = 5;
 
 /// Couche de l'ADR 0040 mesurée ici.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +121,9 @@ pub struct Cas {
     pub b: usize,
     /// Couche 3 : rangs des lignes du relevé qui doivent être proposées (vide hors couche 3).
     pub lignes: Vec<usize>,
+    /// Couche 3, paires doublons et ambiguës : force que `apparier` doit rendre (la référence de
+    /// l'avis figure dans une seule ligne, ou seulement montant et date).
+    pub force: Option<Force>,
 }
 
 /// Jeu de paires : toutes les pièces à plat (l'ordre est celui de l'évaluation, l'oracle le suit)
@@ -157,6 +173,11 @@ pub struct RapportDedup {
     pub recu_facture: MesureCouche,
     /// Paires ambiguës : `reussis` = toutes les lignes plausibles proposées, aucune choisie.
     pub ambigus: Mesure,
+    /// Couche 3, parmi les liens **détectés** (doublons et ambiguës) : `reussis` = la force
+    /// rendue par `apparier` est celle attendue (référence prouvée, ou montant et date seuls).
+    /// Mesure rapportée à part : sans seuil dans la spec §22.2 (le lien est proposé quelle que
+    /// soit la force).
+    pub force_avis: Mesure,
 }
 
 impl RapportDedup {
@@ -172,6 +193,21 @@ impl RapportDedup {
     #[must_use]
     pub fn mesure_un_modele(&self) -> bool {
         self.nature == NatureFournisseur::ModeleReel
+    }
+
+    /// Paires du rapport, ambiguës comprises.
+    #[must_use]
+    pub fn paires(&self) -> u64 {
+        let t = self.total();
+        t.doublons.total + t.distincts.total + self.ambigus.total
+    }
+
+    /// Part des paires ambiguës dans le jeu, en pourcent ; `None` sans aucune paire.
+    #[must_use]
+    pub fn part_ambigus(&self) -> Option<Decimal> {
+        (self.paires() > 0).then(|| {
+            Decimal::from(self.ambigus.total) * Decimal::ONE_HUNDRED / Decimal::from(self.paires())
+        })
     }
 
     /// Seuils du §22.2 dépassés (estimation seulement : le protocole statistique est celui de la
@@ -191,6 +227,12 @@ impl RapportDedup {
             .is_none_or(|p| p > Decimal::from(FUSIONS_A_TORT_MAX))
         {
             v.push("Fusions à tort");
+        }
+        if self
+            .part_ambigus()
+            .is_some_and(|p| p > Decimal::from(AMBIGUS_MAX))
+        {
+            v.push("Part de paires ambiguës (plafond choix Sigma)");
         }
         v
     }
@@ -215,7 +257,7 @@ pub const VARIANTES_LOGIQUE: [(&str, Attendu); 11] = [
     ("achat_et_vente", Attendu::Distinct),
 ];
 /// Variantes de la couche 3.
-pub const VARIANTES_AVIS: [(&str, Attendu); 9] = [
+pub const VARIANTES_AVIS: [(&str, Attendu); 10] = [
     ("reference_unique", Attendu::Doublon),
     ("reference_avec_leurre", Attendu::Doublon),
     ("montant_date", Attendu::Doublon),
@@ -223,9 +265,20 @@ pub const VARIANTES_AVIS: [(&str, Attendu); 9] = [
     ("ambigu", Attendu::Ambigu),
     ("date_hors_fenetre", Attendu::Distinct),
     ("montant_voisin", Attendu::Distinct),
+    ("montant_plus_un", Attendu::Distinct),
     ("sens_inverse", Attendu::Distinct),
     ("autre_releve", Attendu::Distinct),
 ];
+/// Force attendue d'une variante de la couche 3 : la référence de l'avis est dans **une seule**
+/// ligne, ou seulement le montant et la date concordent.
+fn force_attendue(variante: &str) -> Option<Force> {
+    match variante {
+        "reference_unique" | "reference_avec_leurre" | "avis_recu" => Some(Force::Reference),
+        "montant_date" | "ambigu" => Some(Force::MontantDate),
+        _ => None,
+    }
+}
+
 /// Variantes de la couche 4.
 pub const VARIANTES_RECU: [(&str, Attendu); 7] = [
     ("meme_jour", Attendu::Doublon),
@@ -334,7 +387,7 @@ fn paire_logique(
 
 /// Jeu de paires : chaque variante des trois couches, `par_variante` fois. Déterministe (graine
 /// explicite). Taille de mise en production : `par_variante = 25` donne 300 paires doublons et
-/// 350 paires distinctes (couches 2 à 4 représentées, ADR 0043 point 2).
+/// 375 paires distinctes (couches 2 à 4 représentées, ADR 0043 point 2).
 ///
 /// # Errors
 /// [`ErreurEvals`] si les données du dépôt ne permettent pas de bâtir une paire.
@@ -361,6 +414,11 @@ pub fn jeu_dedup(
             a: ia,
             b: ib,
             lignes,
+            force: if couche == Couche::AvisReleve && attendu != Attendu::Distinct {
+                force_attendue(variante)
+            } else {
+                None
+            },
         });
     };
     for (v, (nom, attendu)) in VARIANTES_LOGIQUE.iter().enumerate() {
@@ -502,6 +560,12 @@ fn paire_avis(
             vec![montant, montant + unite(dossier)],
             vec![],
         ),
+        // Une unité entière de la devise (`Decimal::ONE`) : l'écart du défaut `MontantFaux`.
+        "montant_plus_un" => (
+            vec![ligne(1, avec_ref, montant + Decimal::ONE)],
+            vec![montant, montant + Decimal::ONE],
+            vec![],
+        ),
         "sens_inverse" => (
             vec![(jour(d0, 1), avec_ref, -signe * montant)],
             vec![montant],
@@ -616,34 +680,31 @@ fn propose_recu(c: &Contexte, recu: &Lu, facture: &Lu) -> bool {
     .is_empty()
 }
 
-/// Couche 3 : rangs des lignes du relevé proposées pour cet avis (vide : mouvement provisoire).
-fn lignes_proposees(h: &Harnais<'_>, c: &Contexte, avis: &Lu, releve: &Lu) -> Vec<usize> {
+/// Couche 3 : force et rangs des lignes du relevé proposées pour cet avis ; `None` : aucun lien
+/// (garde-fou refusé, aucune ligne : mouvement provisoire). Les gardes et les liens écrits sont
+/// ceux de la production (`montant_et_date_lus`, `liens_proposes`).
+fn lignes_proposees(
+    h: &Harnais<'_>,
+    c: &Contexte,
+    avis: &Lu,
+    releve: &Lu,
+) -> Option<(Force, Vec<usize>)> {
     let (Some(ext_avis @ Extraction::AvisVirement(a)), Some(Extraction::Releve(r))) =
         (&avis.1, &releve.1)
     else {
-        return Vec::new();
+        return None;
     };
-    // Mêmes garde-fous que `proposer_avis` : contrôle bloquant, montant positif, date lue.
+    // Contrôles bloquants du pipeline (`controler` sur l'extraction), puis montant et date lus.
     if !h.controles_passent(ext_avis) {
-        return Vec::new();
+        return None;
     }
-    let (Some(montant), Some(date)) = (
-        a.montant.valeur().map(AvecDecimal::decimal),
-        a.date.valeur().map(DateIso::date),
-    ) else {
-        return Vec::new();
-    };
-    if montant <= Decimal::ZERO {
-        return Vec::new();
-    }
+    let (montant, date) = montant_et_date_lus(a)?;
     let fournisseur = c.tiers_de(a.beneficiaire.as_ref(), "fournisseur");
     let client = c.tiers_de(a.donneur_ordre.as_ref(), "client");
     let Sens2::Decide(sens, _) = sens_et_tiers(fournisseur, client) else {
-        return Vec::new();
+        return None;
     };
-    let Ok(extrait) = construire(r, Uuid::from_u128(2), 1, OffsetDateTime::UNIX_EPOCH) else {
-        return Vec::new();
-    };
+    let extrait = construire(r, Uuid::from_u128(2), 1, OffsetDateTime::UNIX_EPOCH).ok()?;
     let candidates: Vec<LigneCandidate> = extrait
         .lignes
         .iter()
@@ -660,7 +721,7 @@ fn lignes_proposees(h: &Harnais<'_>, c: &Contexte, avis: &Lu, releve: &Lu) -> Ve
         })
         .collect();
     let reference = a.reference.as_ref().map(TexteCourt::as_str);
-    match apparier(
+    let Appariement::Lignes(force, ids) = apparier(
         &AvisAApparier {
             sens,
             montant,
@@ -670,17 +731,19 @@ fn lignes_proposees(h: &Harnais<'_>, c: &Contexte, avis: &Lu, releve: &Lu) -> Ve
         &candidates,
         FENETRE_PAR_DEFAUT_JOURS,
         REFERENCE_MIN_PAR_DEFAUT,
-    ) {
-        Appariement::Aucun => Vec::new(),
-        Appariement::Lignes(_, ids) => {
-            let mut rangs: Vec<usize> = ids
-                .iter()
-                .filter_map(|id| usize::try_from(id.as_u128()).ok().map(|n| n - 1))
-                .collect();
-            rangs.sort_unstable();
-            rangs
-        }
+    ) else {
+        return None;
+    };
+    // Un lien par pièce de relevé : aucun si aucune ligne n'est retenue.
+    if liens_proposes(Uuid::from_u128(1), &candidates, &ids, force).is_empty() {
+        return None;
     }
+    let mut rangs: Vec<usize> = ids
+        .iter()
+        .filter_map(|id| usize::try_from(id.as_u128()).ok().map(|n| n - 1))
+        .collect();
+    rangs.sort_unstable();
+    Some((force, rangs))
 }
 
 impl Harnais<'_> {
@@ -716,21 +779,27 @@ impl Harnais<'_> {
         };
         for cas in &jeu.cas {
             let (a, b) = (&lus[cas.a], &lus[cas.b]);
-            let proposees: Vec<usize> = match cas.couche {
-                Couche::Logique => vec![0; usize::from(propose_logique(&contexte, a, b))],
-                Couche::RecuFacture => vec![0; usize::from(propose_recu(&contexte, a, b))],
-                Couche::AvisReleve => lignes_proposees(self, &contexte, a, b),
+            // Lignes proposées (couche 3) ou 0 = « proposée » (couches 2 et 4), et la force lue.
+            let (proposees, force): (Vec<usize>, Option<Force>) = match cas.couche {
+                Couche::Logique => (vec![0; usize::from(propose_logique(&contexte, a, b))], None),
+                Couche::RecuFacture => (vec![0; usize::from(propose_recu(&contexte, a, b))], None),
+                Couche::AvisReleve => lignes_proposees(self, &contexte, a, b)
+                    .map_or((Vec::new(), None), |(f, r)| (r, Some(f))),
             };
-            let attendues = match (cas.couche, cas.attendu) {
-                (_, Attendu::Distinct) => Vec::new(),
-                (Couche::AvisReleve, _) => cas.lignes.clone(),
-                _ => vec![0],
+            // Doublon : la proposition vers la bonne ligne existe, peu importe la force (la
+            // production écrit un lien dès qu'une ligne est retenue ; la force se mesure à part).
+            // Ambigu : toutes les lignes plausibles, aucune choisie. Distinct : aucune proposition.
+            let ok = match (cas.couche, cas.attendu) {
+                (_, Attendu::Distinct) => proposees.is_empty(),
+                (Couche::AvisReleve, Attendu::Doublon) => {
+                    cas.lignes.iter().all(|l| proposees.contains(l))
+                }
+                (Couche::AvisReleve, Attendu::Ambigu) => proposees == cas.lignes,
+                _ => proposees == [0],
             };
-            let ok = {
-                let mut attendues = attendues;
-                attendues.sort_unstable();
-                proposees == attendues
-            };
+            if cas.couche == Couche::AvisReleve && ok && cas.attendu != Attendu::Distinct {
+                rapport.force_avis.ajouter(force == cas.force);
+            }
             let couche = match cas.couche {
                 Couche::Logique => &mut rapport.logique,
                 Couche::AvisReleve => &mut rapport.avis_releve,

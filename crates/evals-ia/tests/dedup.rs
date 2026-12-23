@@ -8,13 +8,14 @@ use std::collections::BTreeSet;
 
 use commun::{ZZ, dossiers};
 use evals_ia::dedup::{
-    Attendu, Couche, JeuDedup, RapportDedup, VARIANTES_AVIS, VARIANTES_LOGIQUE, VARIANTES_RECU,
-    jeu_dedup,
+    AMBIGUS_MAX, Attendu, Couche, JeuDedup, RapportDedup, VARIANTES_AVIS, VARIANTES_LOGIQUE,
+    VARIANTES_RECU, jeu_dedup,
 };
 use evals_ia::dossier::Dossier;
 use evals_ia::harnais::Harnais;
-use evals_ia::mesure::NatureFournisseur;
+use evals_ia::mesure::{Mesure, NatureFournisseur};
 use evals_ia::oracle::{Defaut, DefautProgramme, Oracle};
+use rust_decimal::Decimal;
 
 const GRAINE: u64 = 31;
 
@@ -83,6 +84,9 @@ async fn un_modele_parfait_n_a_ni_doublon_manque_ni_fusion_a_tort() {
         }
         assert!(r.ambigus.total > 0);
         assert_eq!(r.ambigus.echecs(), 0, "{r:?}");
+        // La force est lue juste sur chaque lien détecté, et il y en a.
+        assert!(r.force_avis.total > 0);
+        assert_eq!(r.force_avis.echecs(), 0, "{r:?}");
         assert_eq!(r.seuils_depasses(), Vec::<&str>::new());
         assert!(!r.mesure_un_modele());
     }
@@ -95,6 +99,28 @@ async fn l_echelle_de_mise_en_production_se_mesure_aussi() {
     let t = r.total();
     assert!(t.doublons.total >= 300 && t.distincts.total >= 300);
     assert_eq!((t.doublons.echecs(), t.distincts.echecs()), (0, 0));
+    // Part des paires ambiguës : 25 sur 700, sous le plafond (choix Sigma).
+    assert_eq!((r.ambigus.total, r.paires()), (25, 700));
+    assert!(r.part_ambigus().unwrap() < Decimal::from(AMBIGUS_MAX));
+    assert!(!r.seuils_depasses().iter().any(|s| s.contains("ambiguës")));
+}
+
+#[test]
+fn trop_de_paires_ambiguees_sont_signalees() {
+    let mut r = RapportDedup::default();
+    r.logique.doublons = Mesure {
+        reussis: 90,
+        total: 90,
+    };
+    r.logique.distincts = Mesure {
+        reussis: 90,
+        total: 90,
+    };
+    r.ambigus = Mesure {
+        reussis: 20,
+        total: 20,
+    }; // 20 sur 200 = 10 %
+    assert!(r.seuils_depasses().iter().any(|s| s.contains("ambiguës")));
 }
 
 #[tokio::test]
@@ -110,6 +136,13 @@ async fn une_somme_fausse_fait_manquer_des_doublons_dans_chaque_couche() {
         );
         assert!(r.recu_facture.doublons.echecs() > 0, "{r:?}");
         assert!(r.avis_releve.doublons.echecs() > 0, "{r:?}");
+        // Un avis lu avec un montant décalé de une unité rejoint la ligne de montant voisin
+        // (fusion à tort, couche 3) et ne trouve plus les deux lignes ambiguës.
+        assert!(
+            r.avis_releve.distincts.echecs() > base.avis_releve.distincts.echecs(),
+            "{r:?}"
+        );
+        assert!(r.ambigus.echecs() > base.ambigus.echecs(), "{r:?}");
         assert!(r.seuils_depasses().contains(&"Doublons non détectés"));
     }
 }
@@ -135,14 +168,18 @@ async fn un_avoir_lu_comme_une_facture_provoque_des_fusions_a_tort() {
 }
 
 #[tokio::test]
-async fn une_reference_fausse_fait_perdre_la_preuve_du_virement() {
+async fn une_reference_fausse_fait_baisser_la_force_pas_la_detection() {
     for dossier in dossiers() {
         let jeu = jeu_dedup(dossier, GRAINE, 8).unwrap();
-        // La référence de l'avis lue avec une lettre en trop ne figure plus dans le libellé du
-        // relevé : le leurre de même montant est proposé avec la bonne ligne (jamais tranché).
+        let base = mesurer(dossier, &jeu, &[]).await;
+        // La référence de l'avis, lue avec une lettre en trop, ne figure plus dans le libellé du
+        // relevé : l'avis reste proposé en lien vers la bonne ligne (montant et date), mais plus
+        // avec la preuve de la référence ; le leurre de même montant est proposé avec elle.
         let r = mesurer(dossier, &jeu, &[(Defaut::NumeroFaux, 1)]).await;
-        assert!(r.avis_releve.doublons.echecs() > 0, "{r:?}");
-        assert_eq!(r.avis_releve.distincts.echecs(), 0);
+        assert_eq!(base.force_avis.echecs(), 0);
+        assert!(r.force_avis.echecs() > 0, "{r:?}");
+        assert_eq!(r.avis_releve.doublons.echecs(), 0, "{r:?}");
+        assert_eq!(r.avis_releve.distincts.echecs(), 0, "{r:?}");
     }
 }
 
