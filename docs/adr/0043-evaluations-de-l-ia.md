@@ -62,6 +62,20 @@ Chaque seuil est une **métrique calculée par le harnais**, documentée par (nu
 `cargo run -p evals-ia -- enregistrer SN crates/ia/evals/cassettes/synthetique-sn-v1.json`, puis `… enregistrer ZZ crates/ia/evals/cassettes/synthetique-zz-v1.json`.
 Ce test ne vaut **que pour les cassettes d'oracle** (réenregistrement gratuit). Une cassette de vrai modèle exige une clé et coûte de l'argent : on ne la réenregistre pas à chaque changement de plan ; la vérification de l'empreinte des prompts contre le **fichier de résultats** (`L4.md`, section « Évaluations », reproductibilité) et la politique pour ces cassettes (quelles dérives les périment, qui les réenregistre) sont **à trancher en PR 15b**.
 
+## Amendement (PR 15b-1, 2026-12-23) : reçus, relevés, avis de virement et déduplication
+**Types ajoutés** (`crates/evals-ia/src/pieces.rs`) : reçus, relevés (bancaire et mobile money) et avis de virement, mêmes règles que les factures (graine explicite, `… SYNTH`, `SYNTH-nnnnnn`, `Decimal`, taux lu du paquet du pays, SN et ZZ). Leur **extraction** alimente les métriques « champs » et « montants » (classification comprise) ; ils n'ont **pas d'imputation** (compteur `documents_non_imputes`). **Reste pour la 15b-2 et 15b-3** : dégradations d'image autres que le bruit (rotation, flou, ombre, compression), texte caché et cas hostiles (injection), calibration de la confiance, ligne « Équilibre » du §22.2, protocole statistique (Clopper-Pearson), job de vérification en CI (B5).
+
+**Déduplication** (`crates/evals-ia/src/dedup.rs`). L'unité est la **paire de pièces**. Chaque pièce passe par le modèle (classification, extraction), puis la proposition est calculée par **les fonctions du pipeline** (`cle_logique`/`proposer`, `cle_achat_recu`/`cle_achat_facture`/`proposer_achats_payes`, `apparier`, `construire`, `reconnaitre`). « Doublon non détecté » = paire identique sans la proposition **attendue** (couche 3 : la ligne exacte, ni plus ni moins) ; « fusion à tort » = paire distincte avec une proposition. 27 variantes (dont une ambiguë), dont des paires presque identiques (numéro voisin, montant voisin, même tiers et même montant avec un autre numéro, facture et son avoir, achat et vente, reçu d'une autre date, ligne de relevé de signe opposé ou de montant voisin). À 25 paires par variante : 300 paires doublons et 350 paires distinctes, couches 2 à 4 représentées. Seuils du §22.2 repris tels quels (≤ 1 % et ≤ 2 %), estimation seulement.
+
+**Limites déclarées.**
+- **Un oracle ne mesure aucun modèle** : le rapport (`RapportDedup`) porte le fournisseur et sa nature, comme `Rapport`.
+- **Paire isolée** : un candidat par pièce ; la sélection dans un dossier plein (borne de 500 candidats, tri par pertinence) n'est pas évaluée (testée dans `api`).
+- **Tiers reconnus par le nom** (correspondance exacte normalisée) : la recherche par identifiant légal est une requête SQL de `api`, non rejouée.
+- **Couche 1** (SHA-256 du fichier, ADR 0015) non mesurée : l'égalité de hachage de deux fichiers identiques serait une tautologie. Le « même fichier deux fois » est mesuré comme doublon logique.
+- **Paires ambiguës** de la couche 3 (deux lignes de relevé de même montant et de même date, sans référence) : le code les propose toutes, sans en choisir une (`api::avis::apparier`) ; elles sont comptées à part (`ambigus`), hors des deux seuils (choix Sigma).
+- **Règle plus étroite qu'Odoo** : la paire « même tiers, même montant, même date, numéros différents » est **distincte** (l'ADR 0040 exige le numéro ; Odoo la signalerait, `account/models/account_move.py:2160-2176`).
+- **Cassettes** : celles du jeu de rejeu de la 15a sont inchangées ; ces jeux ne sont rejoués qu'avec l'oracle (aucune cassette nouvelle).
+
 ## Alternatives écartées
 - **Évaluer d'emblée sur des pièces réelles anonymisées** : transfert de données personnelles (ADR 0036), anonymisation incomplète.
 - **Seuils sans protocole statistique** : un 100 % sur 20 cas ne prouve rien ; la borne de Clopper-Pearson le dit.
