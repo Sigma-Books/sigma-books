@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE adresse_depot SET revoquee_le = $3, revoquee_par = $4, motif_revocation = $5 WHERE cabinet_id = $1 AND dossier_id = $2 AND revoquee_le IS NULL RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "adresse_depot",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dae8e3ca04f8347690480cf8b849a80183971015e0d9cc1b01c83c11c3031f13"
+}

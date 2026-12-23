@@ -128,6 +128,8 @@ pub struct Reglages {
     /// Portail client (L4 PR 13a, ADR 0042) : taille, vie des clés d'idempotence, débits des
     /// dépôts.
     pub portail: routes::portail::ReglagesPortail,
+    /// Dépôt par courriel (L4 PR 14b-1, ADR 0044) : domaine des adresses de dépôt.
+    pub depot_courriel: routes::depot_courriel::ReglagesDepotCourriel,
 }
 
 impl Reglages {
@@ -160,6 +162,7 @@ impl Reglages {
             lettrage: routes::lettrage::ReglagesLettrage::default(),
             rapprochement: routes::rapprochement::ReglagesRapprochement::default(),
             portail: routes::portail::ReglagesPortail::default(),
+            depot_courriel: routes::depot_courriel::ReglagesDepotCourriel::default(),
         }
     }
 }

@@ -45,6 +45,7 @@ pub mod avis;
 pub mod brouillard;
 pub mod config;
 pub mod decision_doublon;
+pub mod depot_courriel;
 pub mod doublon;
 pub mod echeancier;
 pub mod editions;

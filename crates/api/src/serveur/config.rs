@@ -184,6 +184,8 @@ impl Configuration {
         let extraction = crate::extraction::config::configurer(&env, ia.as_ref())?;
         // Voie L4, portail client (PR 13a) : limites des dépôts et URL du rôle `sigma_portail`.
         let url_portail = super::routes::portail::configurer(&env, &mut reglages.portail)?;
+        // Voie L4, dépôt par courriel (PR 14b-1) : domaine des adresses de dépôt.
+        super::routes::depot_courriel::configurer(&env, &mut reglages.depot_courriel)?;
         let mut lettrage_evenements =
             crate::serveur::routes::lettrage::evenements::configurer(&env)?;
         lettrage_evenements.calcul = reglages.lettrage;
