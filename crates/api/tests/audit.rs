@@ -57,6 +57,7 @@ fn routeur_sans_limite_analyse_active(env: &Env) -> Router {
     let mut reglages = Reglages::new(ORIGINE.to_owned());
     reglages.debit_utilisateur.capacite = 100_000;
     reglages.debit_adresse.capacite = 100_000;
+    reglages.depot_courriel.domaine = Some("depot.exemple.invalid".to_owned());
     routeur(&commun::serveur::application_base_analyse_active(
         env, reglages,
     ))

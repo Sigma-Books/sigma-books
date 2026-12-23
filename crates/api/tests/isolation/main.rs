@@ -34,6 +34,7 @@ mod commun;
 mod administration;
 mod audit;
 mod brouillard;
+mod depot_courriel;
 mod editions;
 mod facteurs;
 mod integrite;
@@ -92,6 +93,8 @@ fn reglages() -> Reglages {
     let mut r = Reglages::new(ORIGINE.to_owned());
     r.debit_adresse.capacite = 20_000;
     r.debit_utilisateur.capacite = 20_000;
+    // Dépôt par courriel (PR 14b-1) : domaine d'exemple (`.invalid`, RFC 2606).
+    r.depot_courriel.domaine = Some("depot.exemple.invalid".to_owned());
     r
 }
 
@@ -379,6 +382,7 @@ fn cas_du_module(nom: &str) -> Option<&'static CasModule> {
         "rapprochement" => &rapprochement::CAS,
         "prelevements" => &prelevements::CAS,
         "regles_imputation" => &regles_imputation::CAS,
+        "depot_courriel" => &depot_courriel::CAS,
         _ => return None,
     })
 }
