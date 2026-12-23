@@ -3,6 +3,8 @@
 - **Statut :** proposée
 - **Date :** 2026-12-08
 
+> **À lire d'abord (amendement PR 15a).** Les scores obtenus avec l'**oracle** fictif ou en **rejouant ses cassettes** ne mesurent **aucun modèle** : ils valident la plomberie (générateur, harnais, mesures) et ne valent rien comme preuve des seuils du §22.2. Chaque rapport porte le nom du fournisseur mesuré (`oracle-fictif`, `rejeu:<fournisseur>`, ou modèle et version) ; « seuils atteints » n'a de sens que pour un vrai modèle (B1) sur le jeu de mise en production.
+
 ## Contexte
 Critère de fin du lot L4 (spec §24) : **« seuils du §22.2 atteints »**. Spec §22.2 : dix métriques et seuils ; « toute modification de prompt, de modèle ou de règle relance la suite ; une régression bloque la mise en production ; les jeux de données réels restent privés (Fondations §7) ». La spec ne dit ni la **taille** des jeux, ni la définition d'un échantillon, ni le protocole de répétition (C7), et « compte correct au **tronc** » renvoie au compte officiel parent (§5.1). Menaces IA11 (prompts modifiés en silence), IA12 (données réelles publiées), nouvelle IA16 (données réelles dans le dépôt). Décisions du mainteneur du 2026-12-08 : **B1** (au moins deux candidats mesurés sur la même suite, dont un modèle ouvert hébergeable), **B3** (aucun chiffre inventé : plafonds de coût posés à la mesure), **B4** (synthétique d'abord ; réel seulement dans le cadre de la politique de localisation de l'ADR 0036 et avec l'accord des cabinets), **B5** (un workflow ne se modifie que sur autorisation de l'issue de la PR concernée).
 
@@ -47,8 +49,18 @@ Chaque seuil est une **métrique calculée par le harnais**, documentée par (nu
 - Les prompts sont **publics et versionnés** (`crates/ia/prompts/`) ; un test cherche dans les prompts et le code toute valeur propre à un pays et échoue s'il en trouve (multi-pays).
 - Coût d'une suite complète : **mesuré** (rapport de la PR 19), cible posée avec B3.
 
-## Amendement (PR 15a, 2026-12-23) : où vit le harnais
-Le harnais est la crate de développement **`crates/evals-ia`** (aucune autre crate n'en dépend) ; les **données** (cassettes) restent sous `crates/ia/evals/`. Raison : `ia` est pure à liste de dépendances fermée (règle absolue 3) alors que le harnais appelle les fonctions de `api` (contrôles, imputation) et lit `syscohada` et `fiscal`. Aucune dépendance nouvelle dans l'arbre. La 15a ne produit que des cassettes de l'**oracle** fictif (logique en aval) ; celles de vrais modèles (B1) s'enregistrent hors CI avec le même harnais. Le générateur couvre factures et avoirs d'achat et de vente ; reçus, relevés, avis, cas hostiles et dégradations d'image autres que le bruit viennent ensuite.
+## Amendement (PR 15a, 2026-12-23)
+**Où vit le harnais.** Crate de développement **`crates/evals-ia`** (aucune autre crate n'en dépend) ; les **données** (cassettes) restent sous `crates/ia/evals/`. Raison : `ia` est pure à liste de dépendances fermée (règle absolue 3) alors que le harnais appelle `api` (contrôles, imputation) et lit `syscohada` et `fiscal`. Aucune dépendance nouvelle dans l'arbre.
+
+**Périmètre de la 15a.** Factures et avoirs d'achat et de vente ; cassettes de l'**oracle** seulement (celles de vrais modèles, B1, s'enregistrent hors CI avec le même harnais). Reçus, relevés, avis de virement, cas hostiles, dégradations d'image autres que le bruit, ligne « Équilibre » du §22.2 : **PR 15b** (`L4.md`, ligne 15b). L'équilibre débit = crédit n'est pas mesuré en 15a : le type `EcritureEquilibree` le garantit, une mesure de 100 % serait une tautologie ; la 15a mesure à la place le **sens** débit/crédit (avoir lu comme facture, plan « Avoirs », critère 2).
+
+**Limite de lisibilité.** La page est rendue en majuscules sans accent (apostrophe en espace, caractère inconnu en `?`). Les textes (noms, désignations, numéros) se comparent donc **après la même normalisation des deux côtés** : la mesure ne départage ni la casse ni les accents (test : un modèle qui répond en minuscules accentuées réussit). Le rendu ne dit rien de la lisibilité réelle pour un modèle : première évaluation réelle.
+
+**Journal.** Seul compte le journal **nommé par le modèle** ; le dossier de test n'a qu'un journal par genre, la métrique vérifie donc que le modèle nomme le bon, pas qu'il départage deux journaux.
+
+**Cassettes périmées : déclencheurs exacts.** Le test `la_cassette_versionnee_est_celle_que_l_on_enregistrerait_aujourd_hui` (identité d'octets) devient rouge dès que change : un prompt (`crates/ia/prompts/`) ou son versionnage ; la sérialisation d'une requête ou le calcul de l'empreinte dans `ia` ; le plan ou les troncs (`crates/syscohada/data/comptes.toml`, `ecritures-types.toml`, `comptes-tva.toml`, `journaux.toml`) ; la devise d'un pays (`pays.toml`) ; les taux d'un paquet fiscal (SN 2026 : `crates/fiscal/data/pays/sn/`) ; le générateur (`VERSION_GENERATEUR`, tirages) ; le rendu (`rendu.rs`) ; les limites ou bornes du harnais. **Commande de réenregistrement** (une par pays, `ZZ` pour le pays factice) :
+`cargo run -p evals-ia -- enregistrer SN crates/ia/evals/cassettes/synthetique-sn-v1.json`, puis `… enregistrer ZZ crates/ia/evals/cassettes/synthetique-zz-v1.json`.
+Ce test ne vaut **que pour les cassettes d'oracle** (réenregistrement gratuit). Une cassette de vrai modèle exige une clé et coûte de l'argent : on ne la réenregistre pas à chaque changement de plan ; la vérification de l'empreinte des prompts contre le **fichier de résultats** (`L4.md`, section « Évaluations », reproductibilité) et la politique pour ces cassettes (quelles dérives les périment, qui les réenregistre) sont **à trancher en PR 15b**.
 
 ## Alternatives écartées
 - **Évaluer d'emblée sur des pièces réelles anonymisées** : transfert de données personnelles (ADR 0036), anonymisation incomplète.
