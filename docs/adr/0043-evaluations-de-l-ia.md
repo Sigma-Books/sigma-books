@@ -47,6 +47,9 @@ Chaque seuil est une **métrique calculée par le harnais**, documentée par (nu
 - Les prompts sont **publics et versionnés** (`crates/ia/prompts/`) ; un test cherche dans les prompts et le code toute valeur propre à un pays et échoue s'il en trouve (multi-pays).
 - Coût d'une suite complète : **mesuré** (rapport de la PR 19), cible posée avec B3.
 
+## Amendement (PR 15a, 2026-12-23) : où vit le harnais
+Le harnais est la crate de développement **`crates/evals-ia`** (aucune autre crate n'en dépend) ; les **données** (cassettes) restent sous `crates/ia/evals/`. Raison : `ia` est pure à liste de dépendances fermée (règle absolue 3) alors que le harnais appelle les fonctions de `api` (contrôles, imputation) et lit `syscohada` et `fiscal`. Aucune dépendance nouvelle dans l'arbre. La 15a ne produit que des cassettes de l'**oracle** fictif (logique en aval) ; celles de vrais modèles (B1) s'enregistrent hors CI avec le même harnais. Le générateur couvre factures et avoirs d'achat et de vente ; reçus, relevés, avis, cas hostiles et dégradations d'image autres que le bruit viennent ensuite.
+
 ## Alternatives écartées
 - **Évaluer d'emblée sur des pièces réelles anonymisées** : transfert de données personnelles (ADR 0036), anonymisation incomplète.
 - **Seuils sans protocole statistique** : un 100 % sur 20 cas ne prouve rien ; la borne de Clopper-Pearson le dit.

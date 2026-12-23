@@ -1,0 +1,267 @@
+{
+  "format": 1,
+  "generateur": 1,
+  "graine": 20261223,
+  "documents": 12,
+  "pays": "ZZ",
+  "fournisseur": "oracle-fictif",
+  "empreinte_prompts": "edfa04e401e0463e976afa6e4fb62634190af27745d340efbf5e899a6b51ff30",
+  "empreinte_contenu": "156e4a6cfeef725a8421c2dd5c99c7a46ebe3793c69ca23e5952d2f27567a021",
+  "cassette": {
+    "version": 1,
+    "entrees": [
+      {
+        "etape": "classification",
+        "empreinte": "b9d482e7351d08c70ab35564b2502de47da7a00779940bab23e7f50866b05c36",
+        "reponse": "{\"version\":1,\"type_document\":\"facture_achat\",\"qualite\":\"lisible\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "extraction",
+        "empreinte": "5647aa0fe5451f55fdf9a473671efc0cb28c2801ba38fc8dce714e824b59a3ec",
+        "reponse": "{\"version\":1,\"type_document\":\"facture_achat\",\"numero\":\"F-05843\",\"facture_origine\":null,\"date\":\"2026-05-28\",\"echeance\":\"2026-06-12\",\"emetteur\":{\"nom\":\"Fjord Societe SYNTH\",\"identifiant_fiscal\":\"SYNTH-100023\"},\"destinataire\":{\"nom\":\"DOSSIER ZZ SYNTH\"},\"lignes\":[{\"designation\":\"ACHATS DE MATIÈRES PREMIÈRES ET FOURNITURES LIÉES\",\"quantite\":\"1\",\"prix_unitaire\":\"4991.36\",\"montant_ht\":\"4991.36\",\"taux_tva\":\"5\"},{\"designation\":\"AUTRES ACHATS\",\"quantite\":\"4\",\"prix_unitaire\":\"4769.08\",\"montant_ht\":\"19076.32\",\"taux_tva\":\"16\"},{\"designation\":\"AUTRES ACHATS\",\"quantite\":\"5\",\"prix_unitaire\":\"4877.96\",\"montant_ht\":\"24389.80\",\"taux_tva\":\"16\"}],\"total_ht\":\"48457.48\",\"tva\":[{\"taux\":\"5\",\"montant\":\"249.57\"},{\"taux\":\"16\",\"montant\":\"6954.58\"}],\"total_ttc\":\"55661.63\",\"devise\":\"ZZD\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "imputation",
+        "empreinte": "fad131355c31ec4b799379cde1f7a063e0217577887b683b9ccb8e941c0fcc8e",
+        "reponse": "{\"version\":1,\"journal\":\"AC\",\"lignes\":[{\"ligne\":0,\"compte\":\"6023\",\"etiquette_tva\":null},{\"ligne\":1,\"compte\":\"6056\",\"etiquette_tva\":null},{\"ligne\":2,\"compte\":\"6051\",\"etiquette_tva\":null}],\"justification\":\"Imputation de référence du jeu synthétique.\",\"alertes\":[]}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "classification",
+        "empreinte": "dec497b77d32ef6c6c20578739f296239d349bd7fd2798f9bbf6068b3965e961",
+        "reponse": "{\"version\":1,\"type_document\":\"facture_vente\",\"qualite\":\"lisible\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "extraction",
+        "empreinte": "02aa136459edc93378965d96308dec32490dc34dc7e919ef1058be7879676ed1",
+        "reponse": "{\"version\":1,\"type_document\":\"facture_vente\",\"numero\":\"F-25190\",\"facture_origine\":null,\"date\":\"2026-02-15\",\"echeance\":\"2026-03-02\",\"emetteur\":{\"nom\":\"DOSSIER ZZ SYNTH\",\"identifiant_fiscal\":\"SYNTH-000001\"},\"destinataire\":{\"nom\":\"Alpha Atelier SYNTH\"},\"lignes\":[{\"designation\":\"SERVICES VENDUS\",\"quantite\":\"2\",\"prix_unitaire\":\"84.61\",\"montant_ht\":\"169.22\",\"taux_tva\":null},{\"designation\":\"SERVICES VENDUS\",\"quantite\":\"5\",\"prix_unitaire\":\"4111.91\",\"montant_ht\":\"20559.55\",\"taux_tva\":\"5\"}],\"total_ht\":\"20728.77\",\"tva\":[{\"taux\":\"5\",\"montant\":\"1027.98\"}],\"total_ttc\":\"21756.75\",\"devise\":\"ZZD\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "imputation",
+        "empreinte": "6f5c03406e2e161a6dd0cd83ccc645dffb7a1630b589987c1834674da4e29ea1",
+        "reponse": "{\"version\":1,\"journal\":\"VT\",\"lignes\":[{\"ligne\":0,\"compte\":\"7065\",\"etiquette_tva\":null},{\"ligne\":1,\"compte\":\"7062\",\"etiquette_tva\":null}],\"justification\":\"Imputation de référence du jeu synthétique.\",\"alertes\":[]}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "classification",
+        "empreinte": "38bb383aed19ae31bd1beb32c05949668bd08f00aa5d6b9b39ecea26636a7395",
+        "reponse": "{\"version\":1,\"type_document\":\"avoir_achat\",\"qualite\":\"lisible\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "extraction",
+        "empreinte": "51e64a7bb222a9097597435f50864e1f032aee5af120daf6c9e82ada7c6f6b82",
+        "reponse": "{\"version\":1,\"type_document\":\"avoir_achat\",\"numero\":\"A-08113\",\"facture_origine\":\"F-11540\",\"date\":\"2026-01-09\",\"echeance\":\"2026-02-23\",\"emetteur\":{\"nom\":\"Alpha Atelier SYNTH\",\"identifiant_fiscal\":\"SYNTH-100000\"},\"destinataire\":{\"nom\":\"DOSSIER ZZ SYNTH\"},\"lignes\":[{\"designation\":\"SERVICES EXTÉRIEURS\",\"quantite\":\"4\",\"prix_unitaire\":\"742.98\",\"montant_ht\":\"2971.92\",\"taux_tva\":\"16\"},{\"designation\":\"AUTRES SERVICES EXTÉRIEURS\",\"quantite\":\"2\",\"prix_unitaire\":\"2813.35\",\"montant_ht\":\"5626.70\",\"taux_tva\":\"5\"}],\"total_ht\":\"8598.62\",\"tva\":[{\"taux\":\"5\",\"montant\":\"281.34\"},{\"taux\":\"16\",\"montant\":\"475.51\"}],\"total_ttc\":\"9355.47\",\"devise\":\"ZZD\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "imputation",
+        "empreinte": "5e9374ba907835276b28774b3026d33d718dc6b2f5e2f9215a3b320eefed5fb2",
+        "reponse": "{\"version\":1,\"journal\":\"AC\",\"lignes\":[{\"ligne\":0,\"compte\":\"6274\",\"etiquette_tva\":null},{\"ligne\":1,\"compte\":\"6312\",\"etiquette_tva\":null}],\"justification\":\"Imputation de référence du jeu synthétique.\",\"alertes\":[]}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "classification",
+        "empreinte": "69d7073bfd090d6b1d7ea23672503057c857ba444fb438e927cb592e4fc1fa6f",
+        "reponse": "{\"version\":1,\"type_document\":\"avoir_vente\",\"qualite\":\"lisible\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "extraction",
+        "empreinte": "a563c0130a38b00da72d478d4bcf4a884aecda5845bc477335e9c3ebb4ce2d1b",
+        "reponse": "{\"version\":1,\"type_document\":\"avoir_vente\",\"numero\":\"A-48764\",\"facture_origine\":\"F-90105\",\"date\":\"2026-02-26\",\"echeance\":\"2026-03-28\",\"emetteur\":{\"nom\":\"DOSSIER ZZ SYNTH\",\"identifiant_fiscal\":\"SYNTH-000001\"},\"destinataire\":{\"nom\":\"Alpha Comptoir SYNTH\"},\"lignes\":[{\"designation\":\"Rabais, remises, ristournes accordés (non ventilés)\",\"quantite\":\"2\",\"prix_unitaire\":\"4942.61\",\"montant_ht\":\"9885.22\",\"taux_tva\":\"16\"},{\"designation\":\"Rabais, remises, ristournes accordés (non ventilés)\",\"quantite\":\"1\",\"prix_unitaire\":\"2192.40\",\"montant_ht\":\"2192.40\",\"taux_tva\":\"5\"}],\"total_ht\":\"12077.62\",\"tva\":[{\"taux\":\"5\",\"montant\":\"109.62\"},{\"taux\":\"16\",\"montant\":\"1581.64\"}],\"total_ttc\":\"13768.88\",\"devise\":\"ZZD\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "imputation",
+        "empreinte": "908870f17cf9714e858cb965213e5b66b82960ff2e83197b2f163ffa9eff9765",
+        "reponse": "{\"version\":1,\"journal\":\"VT\",\"lignes\":[{\"ligne\":0,\"compte\":\"7019\",\"etiquette_tva\":null},{\"ligne\":1,\"compte\":\"7019\",\"etiquette_tva\":null}],\"justification\":\"Imputation de référence du jeu synthétique.\",\"alertes\":[]}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "classification",
+        "empreinte": "a9e0f8da646013872fb155e33c006a6110dbcf9a2399fa2c3c0f6508f8dff72c",
+        "reponse": "{\"version\":1,\"type_document\":\"facture_achat\",\"qualite\":\"lisible\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "extraction",
+        "empreinte": "fc737774204839978b159de7e57daceb0bd88aef56ed2f8e6017f072774d0200",
+        "reponse": "{\"version\":1,\"type_document\":\"facture_achat\",\"numero\":\"F-59600\",\"facture_origine\":null,\"date\":\"2026-05-28\",\"echeance\":\"2026-06-12\",\"emetteur\":{\"nom\":\"Fjord Comptoir SYNTH\",\"identifiant_fiscal\":\"SYNTH-100011\"},\"destinataire\":{\"nom\":\"DOSSIER ZZ SYNTH\"},\"lignes\":[{\"designation\":\"ACHATS DE MATIÈRES PREMIÈRES ET FOURNITURES LIÉES\",\"quantite\":\"2\",\"prix_unitaire\":\"4561.05\",\"montant_ht\":\"9122.10\",\"taux_tva\":\"16\"},{\"designation\":\"ACHATS STOCKÉS DE MATIÈRES ET FOURNITURES CONSOMMABLES\",\"quantite\":\"2\",\"prix_unitaire\":\"3286.14\",\"montant_ht\":\"6572.28\",\"taux_tva\":\"16\"},{\"designation\":\"AUTRES ACHATS\",\"quantite\":\"3\",\"prix_unitaire\":\"2625.37\",\"montant_ht\":\"7876.11\",\"taux_tva\":\"16\"}],\"total_ht\":\"23570.49\",\"tva\":[{\"taux\":\"16\",\"montant\":\"3771.28\"}],\"total_ttc\":\"27341.77\",\"devise\":\"ZZD\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "imputation",
+        "empreinte": "e710cf8d2341d55a6eb522dde835ad46edac07e03d58a1194b78e51d1e30b3fb",
+        "reponse": "{\"version\":1,\"journal\":\"AC\",\"lignes\":[{\"ligne\":0,\"compte\":\"6021\",\"etiquette_tva\":null},{\"ligne\":1,\"compte\":\"6046\",\"etiquette_tva\":null},{\"ligne\":2,\"compte\":\"6055\",\"etiquette_tva\":null}],\"justification\":\"Imputation de référence du jeu synthétique.\",\"alertes\":[]}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "classification",
+        "empreinte": "a522725e3f6fd5f920d4c408de382277cb2a39311001026553347769b9b44925",
+        "reponse": "{\"version\":1,\"type_document\":\"facture_vente\",\"qualite\":\"lisible\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "extraction",
+        "empreinte": "eaab444b0176d22547f72eee98d17a06ef5cdd3aaf421dd8d4c1bc03114ec6bd",
+        "reponse": "{\"version\":1,\"type_document\":\"facture_vente\",\"numero\":\"F-95998\",\"facture_origine\":null,\"date\":\"2026-01-02\",\"echeance\":\"2026-02-16\",\"emetteur\":{\"nom\":\"DOSSIER ZZ SYNTH\",\"identifiant_fiscal\":\"SYNTH-000001\"},\"destinataire\":{\"nom\":\"Alpha Maison SYNTH\"},\"lignes\":[{\"designation\":\"SERVICES VENDUS\",\"quantite\":\"3\",\"prix_unitaire\":\"3344.36\",\"montant_ht\":\"10033.08\",\"taux_tva\":\"16\"},{\"designation\":\"SERVICES VENDUS\",\"quantite\":\"3\",\"prix_unitaire\":\"1947.33\",\"montant_ht\":\"5841.99\",\"taux_tva\":\"16\"}],\"total_ht\":\"15875.07\",\"tva\":[{\"taux\":\"16\",\"montant\":\"2540.01\"}],\"total_ttc\":\"18415.08\",\"devise\":\"ZZD\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "imputation",
+        "empreinte": "580d25673f102d72e11f54b5828e9445deb603f1b4bf432a78a07644f5e1c47b",
+        "reponse": "{\"version\":1,\"journal\":\"VT\",\"lignes\":[{\"ligne\":0,\"compte\":\"7062\",\"etiquette_tva\":null},{\"ligne\":1,\"compte\":\"7063\",\"etiquette_tva\":null}],\"justification\":\"Imputation de référence du jeu synthétique.\",\"alertes\":[]}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "classification",
+        "empreinte": "b3170b03c2fff1009de182f309933747cf6c48a7d2ea494ac567f4b79678c22b",
+        "reponse": "{\"version\":1,\"type_document\":\"avoir_achat\",\"qualite\":\"lisible\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "extraction",
+        "empreinte": "d96519023a9025a9967edaee0e7061837e1f9d7f9e5a576b854eb0356cce1622",
+        "reponse": "{\"version\":1,\"type_document\":\"avoir_achat\",\"numero\":\"A-21974\",\"facture_origine\":\"F-62072\",\"date\":\"2026-01-27\",\"echeance\":\"2026-02-26\",\"emetteur\":{\"nom\":\"Ecume Atelier SYNTH\",\"identifiant_fiscal\":\"SYNTH-100004\"},\"destinataire\":{\"nom\":\"DOSSIER ZZ SYNTH\"},\"lignes\":[{\"designation\":\"IMMOBILISATIONS INCORPORELLES\",\"quantite\":\"4\",\"prix_unitaire\":\"2467.86\",\"montant_ht\":\"9871.44\",\"taux_tva\":\"16\"}],\"total_ht\":\"9871.44\",\"tva\":[{\"taux\":\"16\",\"montant\":\"1579.43\"}],\"total_ttc\":\"11450.87\",\"devise\":\"ZZD\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "imputation",
+        "empreinte": "50fde9d8f698147cbfd8f71fe436a4682a6d130297ee14b7e5679799c8be19d7",
+        "reponse": "{\"version\":1,\"journal\":\"AC\",\"lignes\":[{\"ligne\":0,\"compte\":\"214\",\"etiquette_tva\":null}],\"justification\":\"Imputation de référence du jeu synthétique.\",\"alertes\":[]}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "classification",
+        "empreinte": "a3d744f732b4f218905fb35b322bdd4cef323a6dcf6394afc2cc7904cab29e86",
+        "reponse": "{\"version\":1,\"type_document\":\"avoir_vente\",\"qualite\":\"lisible\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "extraction",
+        "empreinte": "1c738ac179ebeb566c09fc19fafb066cf6a022e9b5d2d57465451861f14af205",
+        "reponse": "{\"version\":1,\"type_document\":\"avoir_vente\",\"numero\":\"A-39237\",\"facture_origine\":\"F-06793\",\"date\":\"2026-01-15\",\"echeance\":\"2026-01-30\",\"emetteur\":{\"nom\":\"DOSSIER ZZ SYNTH\",\"identifiant_fiscal\":\"SYNTH-000001\"},\"destinataire\":{\"nom\":\"Fjord Maison SYNTH\"},\"lignes\":[{\"designation\":\"SERVICES VENDUS\",\"quantite\":\"1\",\"prix_unitaire\":\"4761.26\",\"montant_ht\":\"4761.26\",\"taux_tva\":\"16\"}],\"total_ht\":\"4761.26\",\"tva\":[{\"taux\":\"16\",\"montant\":\"761.80\"}],\"total_ttc\":\"5523.06\",\"devise\":\"ZZD\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "imputation",
+        "empreinte": "7dbcdc71606ba4f7528b7217b1f298b56f3c0195857efa6c963c77813255e8d9",
+        "reponse": "{\"version\":1,\"journal\":\"VT\",\"lignes\":[{\"ligne\":0,\"compte\":\"7064\",\"etiquette_tva\":null}],\"justification\":\"Imputation de référence du jeu synthétique.\",\"alertes\":[]}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "classification",
+        "empreinte": "62a33e26d8ede57f88ca4d033d3bff9af36aace98578be547317091a24407016",
+        "reponse": "{\"version\":1,\"type_document\":\"facture_achat\",\"qualite\":\"lisible\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "extraction",
+        "empreinte": "3b689240d80627f6d12cb58be2f1a482fef9186b262bfc098bb280319456e696",
+        "reponse": "{\"version\":1,\"type_document\":\"facture_achat\",\"numero\":\"F-37561\",\"facture_origine\":null,\"date\":\"2026-04-22\",\"echeance\":\"2026-05-22\",\"emetteur\":{\"nom\":\"Cobalt Societe SYNTH\",\"identifiant_fiscal\":\"SYNTH-100020\"},\"destinataire\":{\"nom\":\"DOSSIER ZZ SYNTH\"},\"lignes\":[{\"designation\":\"SERVICES EXTÉRIEURS\",\"quantite\":\"1\",\"prix_unitaire\":\"1206.51\",\"montant_ht\":\"1206.51\",\"taux_tva\":\"16\"}],\"total_ht\":\"1206.51\",\"tva\":[{\"taux\":\"16\",\"montant\":\"193.04\"}],\"total_ttc\":\"1399.55\",\"devise\":\"ZZD\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "imputation",
+        "empreinte": "e3cde633cc64d54480044a71c7821442b42747a9b5a04fd65670a34a5f0ef0d2",
+        "reponse": "{\"version\":1,\"journal\":\"AC\",\"lignes\":[{\"ligne\":0,\"compte\":\"6277\",\"etiquette_tva\":null}],\"justification\":\"Imputation de référence du jeu synthétique.\",\"alertes\":[]}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "classification",
+        "empreinte": "7000129c1fecd8a7579d688375d12856c60ae9b924a631a6aa0f7e5296514df3",
+        "reponse": "{\"version\":1,\"type_document\":\"facture_vente\",\"qualite\":\"lisible\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "extraction",
+        "empreinte": "ec37151a7fe8a96bc86af36cc46f49ca45a2905182fdda7c6ba34c9d14f3e090",
+        "reponse": "{\"version\":1,\"type_document\":\"facture_vente\",\"numero\":\"F-04241\",\"facture_origine\":null,\"date\":\"2026-06-22\",\"echeance\":\"2026-07-07\",\"emetteur\":{\"nom\":\"DOSSIER ZZ SYNTH\",\"identifiant_fiscal\":\"SYNTH-000001\"},\"destinataire\":{\"nom\":\"Alpha Societe SYNTH\"},\"lignes\":[{\"designation\":\"SERVICES VENDUS\",\"quantite\":\"1\",\"prix_unitaire\":\"3726.51\",\"montant_ht\":\"3726.51\",\"taux_tva\":\"16\"},{\"designation\":\"SERVICES VENDUS\",\"quantite\":\"2\",\"prix_unitaire\":\"2080.76\",\"montant_ht\":\"4161.52\",\"taux_tva\":\"16\"},{\"designation\":\"SERVICES VENDUS\",\"quantite\":\"4\",\"prix_unitaire\":\"1074.13\",\"montant_ht\":\"4296.52\",\"taux_tva\":\"5\"}],\"total_ht\":\"12184.55\",\"tva\":[{\"taux\":\"5\",\"montant\":\"214.83\"},{\"taux\":\"16\",\"montant\":\"1262.08\"}],\"total_ttc\":\"13661.46\",\"devise\":\"ZZD\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "imputation",
+        "empreinte": "87cb90274eb8446b77eed350e53349f1d49aad662938e4311c8e4b8e8c6deee6",
+        "reponse": "{\"version\":1,\"journal\":\"VT\",\"lignes\":[{\"ligne\":0,\"compte\":\"7061\",\"etiquette_tva\":null},{\"ligne\":1,\"compte\":\"7063\",\"etiquette_tva\":null},{\"ligne\":2,\"compte\":\"7065\",\"etiquette_tva\":null}],\"justification\":\"Imputation de référence du jeu synthétique.\",\"alertes\":[]}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "classification",
+        "empreinte": "aaf200c7d1c9967ae6e81b65be2c4dad4626b97d481e2fe165e110f716d0fbd2",
+        "reponse": "{\"version\":1,\"type_document\":\"avoir_achat\",\"qualite\":\"lisible\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "extraction",
+        "empreinte": "65648947ae80ff0b2e26b9c9eff3129ac634257e54e865ba33a411095a3bd83f",
+        "reponse": "{\"version\":1,\"type_document\":\"avoir_achat\",\"numero\":\"A-88603\",\"facture_origine\":\"F-89662\",\"date\":\"2026-05-04\",\"echeance\":\"2026-06-18\",\"emetteur\":{\"nom\":\"Bravo Comptoir SYNTH\",\"identifiant_fiscal\":\"SYNTH-100007\"},\"destinataire\":{\"nom\":\"DOSSIER ZZ SYNTH\"},\"lignes\":[{\"designation\":\"TRANSPORTS\",\"quantite\":\"1\",\"prix_unitaire\":\"1682.99\",\"montant_ht\":\"1682.99\",\"taux_tva\":\"5\"},{\"designation\":\"TRANSPORTS\",\"quantite\":\"5\",\"prix_unitaire\":\"1002.30\",\"montant_ht\":\"5011.50\",\"taux_tva\":null}],\"total_ht\":\"6694.49\",\"tva\":[{\"taux\":\"5\",\"montant\":\"84.15\"}],\"total_ttc\":\"6778.64\",\"devise\":\"ZZD\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "imputation",
+        "empreinte": "95072e5e7024a5e61a75e35a531909f6f5fde446466e6ca10a12a77ed2280d30",
+        "reponse": "{\"version\":1,\"journal\":\"AC\",\"lignes\":[{\"ligne\":0,\"compte\":\"6183\",\"etiquette_tva\":null},{\"ligne\":1,\"compte\":\"6181\",\"etiquette_tva\":null}],\"justification\":\"Imputation de référence du jeu synthétique.\",\"alertes\":[]}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "classification",
+        "empreinte": "506c949b44b3abd99666042d5f2078debea110a06efa80a4497c4f3e146dd41a",
+        "reponse": "{\"version\":1,\"type_document\":\"avoir_vente\",\"qualite\":\"lisible\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "extraction",
+        "empreinte": "b9254f4c1385551ee5c58ee3669d384ad96d50339d13cc4f0e5d77dcd82e492a",
+        "reponse": "{\"version\":1,\"type_document\":\"avoir_vente\",\"numero\":\"A-67855\",\"facture_origine\":\"F-60513\",\"date\":\"2026-02-16\",\"echeance\":\"2026-03-18\",\"emetteur\":{\"nom\":\"DOSSIER ZZ SYNTH\",\"identifiant_fiscal\":\"SYNTH-000001\"},\"destinataire\":{\"nom\":\"Fjord Maison SYNTH\"},\"lignes\":[{\"designation\":\"VENTES DE MARCHANDISES\",\"quantite\":\"4\",\"prix_unitaire\":\"558.40\",\"montant_ht\":\"2233.60\",\"taux_tva\":\"5\"},{\"designation\":\"VENTES DE MARCHANDISES\",\"quantite\":\"5\",\"prix_unitaire\":\"4759.39\",\"montant_ht\":\"23796.95\",\"taux_tva\":null}],\"total_ht\":\"26030.55\",\"tva\":[{\"taux\":\"5\",\"montant\":\"111.68\"}],\"total_ttc\":\"26142.23\",\"devise\":\"ZZD\"}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      },
+      {
+        "etape": "imputation",
+        "empreinte": "eacf26506774365ff5933c404e32a2a3c3394acf70e06dbd6ad68d23f106f289",
+        "reponse": "{\"version\":1,\"journal\":\"VT\",\"lignes\":[{\"ligne\":0,\"compte\":\"7014\",\"etiquette_tva\":null},{\"ligne\":1,\"compte\":\"7013\",\"etiquette_tva\":null}],\"justification\":\"Imputation de référence du jeu synthétique.\",\"alertes\":[]}",
+        "jetons_entrants": 0,
+        "jetons_sortants": 0
+      }
+    ]
+  }
+}

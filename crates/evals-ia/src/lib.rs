@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod alea;
+pub mod cassette;
 pub mod dossier;
 pub mod erreur;
 pub mod generateur;
