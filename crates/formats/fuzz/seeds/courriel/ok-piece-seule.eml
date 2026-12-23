@@ -1,0 +1,9 @@
+From: Client Exemple <client@exemple.invalid>
+To: depot@depot.exemple.invalid
+Message-ID: <graine-1@exemple.invalid>
+Subject: facture
+Date: Mon, 1 Jan 2029 10:00:00 +0000
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUiBzeW50aGV0aXF1ZQ==
