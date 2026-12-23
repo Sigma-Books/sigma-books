@@ -59,6 +59,7 @@ use time::Date;
 use uuid::Uuid;
 
 use crate::base::brouillard::LigneStockee;
+use crate::doublon::{COUCHE_AVIS_RELEVE, DoublonPropose, PROPOSITION_LIEN};
 
 /// Alerte du brouillon d'un avis de virement reçu avant sa ligne de relevé (L4, plan « Ce que l'IA
 /// lit et écrit »).
@@ -264,6 +265,50 @@ pub fn apparier(
     Appariement::Lignes(Force::MontantDate, ids)
 }
 
+/// Montant (strictement positif) et date lus d'un avis, ou `None` : la pièce passe en traitement
+/// manuel (`donnees_incompletes`). Appelée par l'étape `proposition` **et** par le harnais
+/// d'évaluation (`evals-ia`), qui ne recopie donc pas cette garde.
+#[must_use]
+pub fn montant_et_date_lus(avis: &ia::schema::AvisVirement) -> Option<(Decimal, Date)> {
+    let montant = avis
+        .montant
+        .valeur()
+        .map(ia::valeurs::AvecDecimal::decimal)?;
+    let date = avis.date.valeur().map(ia::valeurs::DateIso::date)?;
+    (montant > Decimal::ZERO).then_some((montant, date))
+}
+
+/// Propositions de lien de la couche 3 pour un avis dont `apparier` a retenu `lignes` : **une par
+/// pièce de relevé distincte** (paire en ordre canonique), de motif la force de l'appariement.
+/// Appelée par l'étape `proposition` **et** par le harnais d'évaluation.
+#[must_use]
+pub fn liens_proposes(
+    piece_avis: Uuid,
+    candidates: &[LigneCandidate],
+    lignes: &[Uuid],
+    force: Force,
+) -> Vec<DoublonPropose> {
+    let mut pieces: Vec<Uuid> = candidates
+        .iter()
+        .filter(|c| lignes.contains(&c.id))
+        .map(|c| c.piece_releve)
+        .collect();
+    pieces.sort();
+    pieces.dedup();
+    pieces
+        .into_iter()
+        .map(|p| {
+            DoublonPropose::paire(
+                piece_avis,
+                p,
+                COUCHE_AVIS_RELEVE,
+                force.code(),
+                PROPOSITION_LIEN,
+            )
+        })
+        .collect()
+}
+
 /// Ce qui manque pour écrire le mouvement provisoire : le code ne l'invente jamais.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusMouvement {
@@ -398,6 +443,50 @@ mod tests {
 
     fn tenue() -> DeviseTenue {
         DeviseTenue::nouvelle(Devise::parse("XOF").unwrap(), 0).unwrap()
+    }
+
+    fn avis_lu(montant: &str, date: &str) -> ia::schema::AvisVirement {
+        serde_json::from_str(&format!(
+            r#"{{"version":1,"type_document":"avis_virement","montant":"{montant}","date":"{date}"}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn le_montant_et_la_date_doivent_etre_lus_et_le_montant_positif() {
+        assert_eq!(
+            montant_et_date_lus(&avis_lu("50000", "2026-12-10")),
+            Some((d(50_000), jour(10)))
+        );
+        assert_eq!(montant_et_date_lus(&avis_lu("0", "2026-12-10")), None);
+        let sans_montant: ia::schema::AvisVirement = serde_json::from_str(
+            r#"{"version":1,"type_document":"avis_virement","date":"2026-12-10"}"#,
+        )
+        .unwrap();
+        assert_eq!(montant_et_date_lus(&sans_montant), None);
+    }
+
+    #[test]
+    fn un_lien_par_piece_de_releve_en_ordre_canonique() {
+        // Deux lignes de la même pièce de relevé, une d'une autre : deux paires, pas trois.
+        let mut c = vec![
+            ligne(1, 10, 50_000, "A"),
+            ligne(2, 10, 50_000, "B"),
+            ligne(3, 10, 50_000, "C"),
+        ];
+        c[1].piece_releve = c[0].piece_releve;
+        let avis_piece = id(7);
+        let liens = liens_proposes(avis_piece, &c, &[id(1), id(2), id(3)], Force::MontantDate);
+        assert_eq!(liens.len(), 2);
+        assert!(liens.iter().all(|l| l.piece_a < l.piece_b
+            && l.couche == COUCHE_AVIS_RELEVE
+            && l.motif == "avis_montant_date"
+            && l.proposition == PROPOSITION_LIEN));
+        // Ligne non retenue : aucune paire.
+        assert_eq!(
+            liens_proposes(avis_piece, &c, &[], Force::Reference),
+            vec![]
+        );
     }
 
     #[test]
