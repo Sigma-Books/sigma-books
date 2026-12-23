@@ -19,10 +19,12 @@ pub mod alea;
 pub mod cassette;
 pub mod dossier;
 pub mod erreur;
+pub mod extraction_pieces;
 pub mod generateur;
 pub mod harnais;
 pub mod mesure;
 pub mod oracle;
+pub mod pieces;
 pub mod rendu;
 
 pub use erreur::ErreurEvals;

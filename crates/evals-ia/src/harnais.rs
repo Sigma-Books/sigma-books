@@ -42,6 +42,7 @@ use crate::dossier::Dossier;
 use crate::erreur::ErreurEvals;
 use crate::generateur::{DocumentSynthetique, Verite};
 use crate::mesure::{NatureFournisseur, Rapport};
+use crate::pieces::Piece;
 use crate::rendu::normaliser_texte;
 
 /// Frontière de délimitation fixe : en évaluation, l'empreinte de la requête la neutralise
@@ -109,6 +110,12 @@ impl<'a> Harnais<'a> {
         }
     }
 
+    /// Dossier évalué.
+    #[must_use]
+    pub const fn dossier(&self) -> &'a Dossier {
+        self.dossier
+    }
+
     /// Bruit appliqué aux pages (part des pixels inversés, en pour mille).
     #[must_use]
     pub const fn avec_bruit(mut self, bruit_pour_mille: u16) -> Self {
@@ -167,7 +174,14 @@ impl<'a> Harnais<'a> {
             .ajouter(type_lu == Some(v.type_document));
 
         let facture = match type_lu {
-            Some(t) if t.extractible() => self.extraire(f, t, images, &delimiteur).await?,
+            Some(t) if t.extractible() => {
+                self.extraire(f, t, images, &delimiteur)
+                    .await?
+                    .and_then(|e| match e {
+                        Extraction::Facture(facture) => Some(facture),
+                        _ => None,
+                    })
+            }
             _ => None,
         };
         mesurer_extraction(v, facture.as_ref(), rapport);
@@ -177,7 +191,7 @@ impl<'a> Harnais<'a> {
             return Ok(());
         };
         let issue = match facture.as_ref() {
-            Some(facture) if self.controles_passent(facture) => {
+            Some(facture) if self.controles_passent(&Extraction::Facture(facture.clone())) => {
                 self.imputer(f, v, type_lu, facture, &delimiteur, rapport)
                     .await?
             }
@@ -223,7 +237,7 @@ impl<'a> Harnais<'a> {
         type_document: TypeDocument,
         images: Vec<ImagePng>,
         delimiteur: &Delimiteur,
-    ) -> Result<Option<Facture>, ErreurEvals> {
+    ) -> Result<Option<Extraction>, ErreurEvals> {
         let requete = RequeteModele::extraction(type_document, images, delimiteur, Self::bornes())
             .map_err(|e| ErreurEvals::Requete(e.to_string()))?;
         let tenue = self.dossier.pays.tenue();
@@ -238,14 +252,64 @@ impl<'a> Harnais<'a> {
                     &LIMITES,
                 )
             })
-            .and_then(|(extraction, _, _)| match extraction {
-                Extraction::Facture(facture) => Some(facture),
-                _ => None,
-            }))
+            .map(|(extraction, _, _)| extraction))
+    }
+
+    /// Lit une pièce comme le pipeline : classification, puis extraction **du type classé**.
+    /// Rend le type lu et l'extraction validée ; `None` : panne transitoire, sortie refusée par
+    /// le schéma ou type non extractible (traitement manuel).
+    ///
+    /// # Errors
+    /// Voir [`Self::executer`].
+    pub async fn lire<F: FournisseurModele>(
+        &self,
+        f: &F,
+        piece: &Piece,
+    ) -> Result<(Option<TypeDocument>, Option<Extraction>), ErreurEvals> {
+        let images = piece.images(self.bruit_pour_mille)?;
+        let delimiteur = Delimiteur::new(
+            Frontiere::new(FRONTIERE).map_err(|e| ErreurEvals::Requete(e.to_string()))?,
+        );
+        let type_lu = self.classer(f, &images, &delimiteur).await?;
+        let extraction = match type_lu {
+            Some(t) if t.extractible() => self.extraire(f, t, images, &delimiteur).await?,
+            _ => None,
+        };
+        Ok((type_lu, extraction))
+    }
+
+    /// Mesure la classification et l'**extraction** de pièces de tout type (reçus, relevés, avis
+    /// de virement, et factures **sans** imputation) dans un même rapport. Ces pièces ne passent
+    /// pas par l'imputation : elles sont comptées dans `documents` et `documents_non_imputes`.
+    ///
+    /// # Errors
+    /// Voir [`Self::executer`].
+    pub async fn executer_pieces<F: FournisseurModele>(
+        &self,
+        fournisseur: &F,
+        nom_du_fournisseur: &str,
+        nature: NatureFournisseur,
+        pieces: &[Piece],
+    ) -> Result<Rapport, ErreurEvals> {
+        let mut rapport = Rapport {
+            fournisseur: nom_du_fournisseur.to_owned(),
+            nature,
+            ..Rapport::default()
+        };
+        for piece in pieces {
+            let (type_lu, extraction) = self.lire(fournisseur, piece).await?;
+            rapport.documents += 1;
+            rapport.documents_non_imputes += 1;
+            rapport
+                .classification
+                .ajouter(type_lu == Some(piece.type_document()));
+            mesurer_piece(piece, extraction.as_ref(), &mut rapport);
+        }
+        Ok(rapport)
     }
 
     /// Contrôles déterministes de la pièce : aucun contrôle bloquant en échec (ADR 0039 point 5).
-    fn controles_passent(&self, facture: &Facture) -> bool {
+    pub(crate) fn controles_passent(&self, extraction: &Extraction) -> bool {
         let pays = &self.dossier.pays;
         let tenue = pays.tenue();
         let (Ok(debut), Ok(fin)) = (
@@ -256,7 +320,7 @@ impl<'a> Harnais<'a> {
         };
         let taux_admis = |jour: Date| pays.taux_a(jour);
         let resultats = controler(
-            &Extraction::Facture(facture.clone()),
+            extraction,
             &ParametresDossier {
                 tolerance: Tolerance::NULLE,
                 taux_admis: &taux_admis,
@@ -505,6 +569,20 @@ fn tva_correcte(v: &Verite, lues: &[LigneALire], tva_recalculee: Decimal) -> boo
 
 fn nom(p: Option<&ia::schema::Partie>) -> Option<&ia::valeurs::TexteCourt> {
     p.and_then(|p| p.nom.as_ref())
+}
+
+/// Mesure l'extraction d'une pièce de tout type ; une facture n'est mesurée que sur son extraction.
+fn mesurer_piece(piece: &Piece, extraction: Option<&Extraction>, rapport: &mut Rapport) {
+    match piece {
+        Piece::Facture(d) => {
+            let facture = match extraction {
+                Some(Extraction::Facture(f)) => Some(f),
+                _ => None,
+            };
+            mesurer_extraction(&d.verite, facture, rapport);
+        }
+        autre => crate::extraction_pieces::mesurer(autre, extraction, rapport),
+    }
 }
 
 /// Compare l'extraction à la vérité. Une extraction absente (repli manuel) rend **faux** chaque

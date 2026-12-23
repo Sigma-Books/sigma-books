@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use api::imputation::candidats::{comptes_candidats, comptes_sous_tronc, types_du_document};
 use compta_core::NumeroCompte;
+use ia::schema::Sens;
 use ia::{
     ErreurFournisseur, Etape, FournisseurModele, ReponseBrute, RequeteModele, TypeDocument,
     schema::VERSION_SCHEMA,
@@ -26,6 +27,7 @@ use serde_json::{Value, json};
 use crate::dossier::Dossier;
 use crate::erreur::ErreurEvals;
 use crate::generateur::DocumentSynthetique;
+use crate::pieces::Piece;
 
 /// Défaut programmable d'un modèle simulé.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +64,7 @@ pub struct DefautProgramme {
 
 /// Oracle.
 pub struct Oracle {
-    documents: Vec<DocumentSynthetique>,
+    documents: Vec<Piece>,
     /// Par document et par ligne : un compte candidat hors du tronc attendu.
     hors_tronc: Vec<Vec<Option<NumeroCompte>>>,
     defauts: Vec<DefautProgramme>,
@@ -87,8 +89,30 @@ impl Oracle {
         documents: &[DocumentSynthetique],
         defauts: Vec<DefautProgramme>,
     ) -> Result<Self, ErreurEvals> {
+        let pieces: Vec<Piece> = documents.iter().cloned().map(Piece::Facture).collect();
+        Self::sur_pieces(dossier, &pieces, defauts)
+    }
+
+    /// Oracle sur des pièces de tout type (L4 PR 15b). Les défauts ont, pour un reçu, un relevé
+    /// ou un avis : `MontantFaux` (total, montant ou solde final + 1), `NumeroFaux` (référence de
+    /// l'avis, numéro de compte du relevé + `X`), `Minuscules` (noms et libellés),
+    /// `IdentifiantsEnMinuscules` (identifiant, référence, numéro de compte) ; `TypeFaux` ne
+    /// touche que factures et avoirs ; les autres n'ont pas d'effet hors facture. L'imputation
+    /// n'est programmée que pour les factures (aucune imputation de reçu, relevé ou avis).
+    ///
+    /// # Errors
+    /// [`ErreurEvals::Reference`] si aucune écriture type ne couvre une facture.
+    pub fn sur_pieces(
+        dossier: &Dossier,
+        documents: &[Piece],
+        defauts: Vec<DefautProgramme>,
+    ) -> Result<Self, ErreurEvals> {
         let mut hors_tronc = Vec::with_capacity(documents.len());
-        for d in documents {
+        for piece in documents {
+            let Piece::Facture(d) = piece else {
+                hors_tronc.push(Vec::new());
+                continue;
+            };
             let types =
                 types_du_document(&dossier.donnees.ecritures, d.verite.type_document.code());
             let candidats = comptes_candidats(&dossier.plan, &types);
@@ -117,11 +141,11 @@ impl Oracle {
             .any(|d| d.defaut == defaut && d.un_sur > 0 && index.is_multiple_of(d.un_sur))
     }
 
-    /// Type que le modèle répond : le vrai, ou son contraire sous `TypeFaux`.
+    /// Type que le modèle répond : le vrai, ou son contraire sous `TypeFaux` (factures et avoirs).
     fn type_repondu(&self, i: usize) -> TypeDocument {
         let d = &self.documents[i];
-        let vrai = d.verite.type_document;
-        if !self.a_le_defaut(Defaut::TypeFaux, d.index) {
+        let vrai = d.type_document();
+        if !matches!(d, Piece::Facture(_)) || !self.a_le_defaut(Defaut::TypeFaux, d.index()) {
             return vrai;
         }
         match vrai {
@@ -141,10 +165,110 @@ impl Oracle {
     }
 
     fn extraction(&self, i: usize) -> Value {
-        let d = &self.documents[i];
+        match &self.documents[i] {
+            Piece::Facture(d) => self.extraction_facture(i, d),
+            autre => self.extraction_autre(i, autre),
+        }
+    }
+
+    /// Fonctions de défaut d'un document : (défaut actif ?, minuscules des noms, des identifiants).
+    fn defauts_de(&self, index: u64) -> impl Fn(Defaut) -> bool + '_ {
+        move |defaut| self.a_le_defaut(defaut, index)
+    }
+
+    fn extraction_autre(&self, i: usize, piece: &Piece) -> Value {
+        let a = self.defauts_de(piece.index());
+        let bas = |defaut, t: &str| {
+            if a(defaut) {
+                t.to_lowercase()
+            } else {
+                t.to_owned()
+            }
+        };
+        let casse = |t: &str| bas(Defaut::Minuscules, t);
+        let exact = |t: &str| bas(Defaut::IdentifiantsEnMinuscules, t);
+        let plus_un = |m: Decimal| {
+            if a(Defaut::MontantFaux) {
+                m + Decimal::ONE
+            } else {
+                m
+            }
+        };
+        let type_document = self.type_repondu(i).code();
+        match piece {
+            Piece::Recu(p) => {
+                let v = &p.verite;
+                json!({
+                    "version": VERSION_SCHEMA,
+                    "type_document": type_document,
+                    "commercant": {"nom": casse(&v.commercant), "identifiant_fiscal": exact(&v.identifiant)},
+                    "date": v.date.to_string(),
+                    "total_ttc": plus_un(v.total_ttc).to_string(),
+                    "montant_tva": v.montant_tva.to_string(),
+                    "nature": casse(&v.nature),
+                    "moyen_paiement": casse(&v.moyen_paiement),
+                    "devise": v.devise,
+                })
+            }
+            Piece::Avis(p) => {
+                let v = &p.verite;
+                let reference = if a(Defaut::NumeroFaux) {
+                    format!("{}X", exact(&v.reference))
+                } else {
+                    exact(&v.reference)
+                };
+                json!({
+                    "version": VERSION_SCHEMA,
+                    "type_document": type_document,
+                    "donneur_ordre": {"nom": casse(&v.donneur_ordre)},
+                    "beneficiaire": {"nom": casse(&v.beneficiaire)},
+                    "montant": plus_un(v.montant).to_string(),
+                    "date": v.date.to_string(),
+                    "reference": reference,
+                    "motif": casse(&v.motif),
+                    "devise": v.devise,
+                })
+            }
+            Piece::Releve(p) => {
+                let v = &p.verite;
+                let compte = if a(Defaut::NumeroFaux) {
+                    format!("{}X", exact(&v.numero_compte))
+                } else {
+                    exact(&v.numero_compte)
+                };
+                let mouvements: Vec<Value> = v
+                    .mouvements
+                    .iter()
+                    .map(|m| {
+                        json!({
+                            "date": m.date.to_string(),
+                            "libelle": casse(&m.libelle),
+                            "montant": m.montant.to_string(),
+                            "sens": if m.sens == Sens::Debit { "debit" } else { "credit" },
+                            "solde": m.solde.to_string(),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "version": VERSION_SCHEMA,
+                    "type_document": type_document,
+                    "etablissement": casse(&v.etablissement),
+                    "numero_compte": compte,
+                    "periode_debut": v.periode_debut.to_string(),
+                    "periode_fin": v.periode_fin.to_string(),
+                    "solde_initial": v.solde_initial.to_string(),
+                    "solde_final": plus_un(v.solde_final).to_string(),
+                    "devise": v.devise,
+                    "mouvements": mouvements,
+                })
+            }
+            Piece::Facture(_) => Value::Null,
+        }
+    }
+
+    fn extraction_facture(&self, i: usize, d: &DocumentSynthetique) -> Value {
         let v = &d.verite;
-        let index = d.index;
-        let a = |defaut| self.a_le_defaut(defaut, index);
+        let a = self.defauts_de(d.index);
         let en = |defaut, t: &str| {
             if a(defaut) {
                 t.to_lowercase()
@@ -196,8 +320,10 @@ impl Oracle {
         })
     }
 
-    fn imputation(&self, i: usize) -> Value {
-        let d = &self.documents[i];
+    fn imputation(&self, i: usize) -> Option<Value> {
+        let Piece::Facture(d) = &self.documents[i] else {
+            return None;
+        };
         let faux = self.a_le_defaut(Defaut::CompteFaux, d.index);
         let lignes: Vec<Value> = d
             .verite
@@ -213,13 +339,13 @@ impl Oracle {
                 json!({"ligne": rang, "compte": compte.to_string(), "etiquette_tva": null})
             })
             .collect();
-        json!({
+        Some(json!({
             "version": VERSION_SCHEMA,
             "journal": (!self.a_le_defaut(Defaut::JournalOmis, d.index)).then(|| d.verite.journal.as_str()),
             "lignes": lignes,
             "justification": "Imputation de référence du jeu synthétique.",
             "alertes": [],
-        })
+        }))
     }
 
     fn repondre(&self, requete: &RequeteModele) -> Result<ReponseBrute, ErreurFournisseur> {
@@ -233,7 +359,8 @@ impl Oracle {
         let reponse = match requete.etape() {
             Etape::Classification => self.classification(i),
             Etape::Extraction => self.extraction(i),
-            Etape::Imputation => self.imputation(i),
+            // Aucune imputation n'est programmée pour un reçu, un relevé ou un avis.
+            Etape::Imputation => self.imputation(i).ok_or(ErreurFournisseur::FictifEpuise)?,
         };
         ReponseBrute::new(
             reponse.to_string().into_bytes(),

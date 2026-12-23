@@ -42,6 +42,20 @@ impl Mesure {
         self.reussis += u64::from(reussi);
     }
 
+    /// Cas ratés.
+    #[must_use]
+    pub const fn echecs(&self) -> u64 {
+        self.total - self.reussis
+    }
+
+    /// Taux d'échec en pourcent ; `None` sans aucun cas.
+    #[must_use]
+    pub fn pourcent_echecs(&self) -> Option<Decimal> {
+        (self.total > 0).then(|| {
+            Decimal::from(self.echecs()) * Decimal::ONE_HUNDRED / Decimal::from(self.total)
+        })
+    }
+
     /// Taux en pourcent ; `None` sans aucun cas.
     #[must_use]
     pub fn pourcent(&self) -> Option<Decimal> {
@@ -103,6 +117,10 @@ pub struct Rapport {
     /// Documents repliés en traitement manuel (aucune proposition) : comptés **faux** dans les
     /// métriques d'imputation, jamais écartés du dénominateur.
     pub replis_manuels: u64,
+    /// Pièces lues **sans imputation** (reçus, relevés, avis de virement, et factures dont seule
+    /// l'extraction est mesurée) : `ecritures_proposees + replis_manuels + documents_non_imputes
+    /// = documents`.
+    pub documents_non_imputes: u64,
     /// Écritures effectivement proposées (une pièce refusée ou repliée n'en donne pas) :
     /// `ecritures_proposees + replis_manuels = documents`. Permet de vérifier qu'une mesure
     /// fausse porte sur une **proposition** (sens inversé) et non sur un refus.
