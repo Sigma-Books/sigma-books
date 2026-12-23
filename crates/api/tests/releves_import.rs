@@ -2506,8 +2506,11 @@ async fn une_rupture_de_pointage_libere_l_ecriture_validee() {
         "INSERT INTO pointage_rupture (cabinet_id, dossier_id, id, pointage_id, \
          compte_tresorerie_id, rang, date_operation, motif, auteur, cree_le) \
          SELECT cabinet_id, dossier_id, gen_random_uuid(), id, compte_tresorerie_id, 2, \
-                date_operation, 'erreur de pointage', auteur, now() FROM pointage",
+                date_operation, 'erreur de pointage', auteur, now() FROM pointage \
+          WHERE cabinet_id = $1 AND dossier_id = $2",
     )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
     .execute(&b.env.admin)
     .await
     .unwrap();
