@@ -17,8 +17,8 @@
 //! ferme sans remplacer. Rien ne se supprime ni ne se rouvre (déclencheur de `0680`).
 //!
 //! Tout se passe sous le rôle **applicatif**, dans une transaction au contexte du dossier. Le rôle
-//! n'a pas le droit de lire l'empreinte (`GRANT SELECT` par colonnes) : cette lecture est celle du
-//! webhook (PR 14b-2). Niveau « requête » de l'isolation (ADR 0011) : chaque requête filtre par le
+//! n'a pas le droit de lire l'empreinte (`GRANT SELECT` par colonnes), et le webhook (PR 14b-2)
+//! ne la lira pas non plus : il la présente à une politique de ligne (ADR 0044, point 6). Niveau « requête » de l'isolation (ADR 0011) : chaque requête filtre par le
 //! cabinet **et** le dossier du contexte, en plus de la RLS.
 
 use sha2::{Digest, Sha256};

@@ -6,8 +6,9 @@
 -- jamais stocké : seule son empreinte SHA-256 (avec séparation de domaine) l'est, comme les liens
 -- d'invitation (`lien_acces`, `0102`). Le rôle applicatif **n'a pas le droit de lire** cette
 -- empreinte (`GRANT SELECT` colonne par colonne ci-dessous) : l'écrire suffit à émettre une
--- adresse ; la lire est le besoin du webhook (PR 14b-2), qui recevra son propre droit avec la
--- route qui s'en sert.
+-- adresse. Le webhook (PR 14b-2, ADR 0044 point 6) ne la lira pas non plus : son rôle propre
+-- la **présente** à une politique de ligne « porteur » (modèle `lien_acces_porteur`, `0102`) et
+-- ne voit que `cabinet_id`, `dossier_id`, `id` et `revoquee_le`.
 --
 -- Une seule adresse **vivante** par dossier (index partiel). La régénération ne supprime rien :
 -- elle ferme l'ancienne (`revoquee_le`, `motif_revocation = 'regeneree'`) et en ouvre une neuve ;
