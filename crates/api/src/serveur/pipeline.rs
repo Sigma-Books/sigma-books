@@ -757,6 +757,7 @@ async fn traiter_requete(
         lettrage: &etat.reglages.lettrage,
         rapprochement: &etat.reglages.rapprochement,
         portail: &etat.reglages.portail,
+        depot_courriel: &etat.reglages.depot_courriel,
     };
     let resultat = executer(route.cas_usage, &mut tx, &garde, &requete).await?;
     // Une réponse d'erreur du cas d'usage (409 d'un lot refusé, par exemple) n'écrit rien : la
@@ -1122,8 +1123,9 @@ mod tests {
         // retraitement d'une pièce), et celles du portail (L4 PR 13a : invitation d'un client,
         // affectation d'un client, dépôt du client), et la revue et l'import d'un relevé PDF ou
         // image (L4 PR 12a-2 : correction, import), et les règles d'imputation (L4 PR 11a :
-        // création, désactivation ; PR 11b : activation), et la décision sur un doublon (L4 PR 10b).
-        assert_eq!(mutations.len(), 80);
+        // création, désactivation ; PR 11b : activation), et la décision sur un doublon (L4 PR 10b), et l'émission d'une adresse de dépôt par courriel
+        // (L4 PR 14b-1).
+        assert_eq!(mutations.len(), 81);
         for route in mutations {
             assert_eq!(
                 exiger_traces(route, &[]),
