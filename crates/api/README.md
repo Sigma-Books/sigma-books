@@ -135,7 +135,7 @@ Routes d'un dossier, action Cedar `GererAdresseDepot` (administrateur seul, relu
 |---|---|
 | `GET …/depot-courriel` | `{"active", "id"?, "cree_le"?}` ; jamais l'adresse |
 | `POST …/depot-courriel/adresse` | émet l'adresse (jeton de 160 bits, base32) et **ferme l'ancienne** ; 201 `{"id", "adresse", "cree_le", "remplace"}` : **seule fois** où l'adresse se voit |
-| `DELETE …/depot-courriel/adresse` | ferme sans remplacer ; 404 s'il n'y a rien à fermer |
+| `DELETE …/depot-courriel/adresse` | ferme sans remplacer ; **idempotent** : 204 même s'il n'y a rien à fermer, 404 seulement pour un dossier inconnu ou inaccessible |
 
 - Table `adresse_depot` (`0680`) : empreinte SHA-256 seule, **illisible du rôle applicatif** (`SELECT` par colonnes), une adresse vivante par dossier, fermeture sans suppression ni réouverture (déclencheur). `sigma_ia` et `sigma_portail` : aucun droit.
 - Audit chaîné du dossier : identifiants et motif, jamais l'adresse, le jeton ni l'empreinte.
