@@ -32,7 +32,7 @@ fichier ni contenu : type réel, nombre de pages, dimensions, code stable."""
 nom = "extraction"
 justification = """
 Sortie validée du modèle pour une étape (`classification` ou `extraction`) d'une tentative (ADR 0038 \
-point 2) : INSERT et SELECT seuls pour `sigma_ia` ; le rôle applicatif ne lit que `cabinet_id`, `dossier_id` et `brouillon_id` (`0696`, PR 12b-4 : retrouver l'écriture validée issue d'un avis, jamais le contenu de l'avis). Une ligne \
+point 2) : INSERT et SELECT seuls pour `sigma_ia`, aucun droit pour le rôle applicatif. Une ligne \
 n'est jamais modifiée ni supprimée ; clé primaire (cabinet, dossier, pièce, tentative, étape), \
 RLS forcée sur cabinet ET dossier. Ne porte ni nom de fichier ni contenu brut du document hors des \
 champs validés ; les alertes et contrôles sont des codes."""
@@ -68,7 +68,7 @@ de clé étrangère vers `brouillon` (le cabinet peut le supprimer sans effacer 
 [[ajout_seul]]
 nom = "proposition_rapprochement"
 justification = """
-Proposition de rapprochement d'un avis de virement avec une ligne de tiers ouverte, ou d'un avoir avec sa facture d'origine (spec §9.4, D6) : INSERT et SELECT seuls pour `sigma_ia` ; le rôle applicatif ne lit que `cabinet_id`, `dossier_id` et `brouillon_id` (`0696`, PR 12b-4 : retrouver l'écriture validée issue d'un avis, jamais le contenu de l'avis). Une ligne n'est jamais modifiée ni supprimée ; clé primaire (cabinet, dossier, pièce, tentative, rang), RLS forcée sur cabinet ET dossier, clés étrangères composites (pièce, ligne d'écriture validée du même dossier) ; pas de clé étrangère vers `brouillon`. N'écrit ni lettrage ni pointage : un humain applique par les routes de L3."""
+Proposition de rapprochement d'un avis de virement avec une ligne de tiers ouverte, ou d'un avoir avec sa facture d'origine (spec §9.4, D6) : INSERT et SELECT seuls pour `sigma_ia`, aucun droit pour le rôle applicatif. Une ligne n'est jamais modifiée ni supprimée ; clé primaire (cabinet, dossier, pièce, tentative, rang), RLS forcée sur cabinet ET dossier, clés étrangères composites (pièce, ligne d'écriture validée du même dossier) ; pas de clé étrangère vers `brouillon`. N'écrit ni lettrage ni pointage : un humain applique par les routes de L3."""
 
 [[ajout_seul]]
 nom = "proposition_ia"
