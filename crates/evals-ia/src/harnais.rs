@@ -41,7 +41,7 @@ use uuid::Uuid;
 use crate::dossier::Dossier;
 use crate::erreur::ErreurEvals;
 use crate::generateur::{DocumentSynthetique, Verite};
-use crate::mesure::Rapport;
+use crate::mesure::{NatureFournisseur, Rapport};
 use crate::rendu::normaliser_texte;
 
 /// Frontière de délimitation fixe : en évaluation, l'empreinte de la requête la neutralise
@@ -134,10 +134,12 @@ impl<'a> Harnais<'a> {
         &self,
         fournisseur: &F,
         nom_du_fournisseur: &str,
+        nature: NatureFournisseur,
         documents: &[DocumentSynthetique],
     ) -> Result<Rapport, ErreurEvals> {
         let mut rapport = Rapport {
             fournisseur: nom_du_fournisseur.to_owned(),
+            nature,
             ..Rapport::default()
         };
         for document in documents {
@@ -182,7 +184,7 @@ impl<'a> Harnais<'a> {
             _ => Issue::NonMesuree,
         };
         match issue {
-            Issue::Propose => {}
+            Issue::Propose => rapport.ecritures_proposees += 1,
             Issue::Refusee => rapport.replis_manuels += 1,
             Issue::NonMesuree => Self::replier(v, rapport),
         }
@@ -422,8 +424,9 @@ impl<'a> Harnais<'a> {
     }
 }
 
-/// Un compte par ligne du document, parmi ceux que le modèle a choisis ; journal du modèle, sinon
-/// le journal unique du type (pour construire l'écriture seulement : la mesure du journal ne s'en sert pas) (comme `Pipeline::choix_du_modele` et `journal_de`). `None` : ligne
+/// Un compte par ligne du document, parmi ceux que le modèle a choisis. Journal : celui du modèle,
+/// sinon le journal unique du type, comme `Pipeline::choix_du_modele` et `journal_de` ; ce repli
+/// ne sert qu'à construire l'écriture, la mesure du journal ne s'en sert pas. `None` : ligne
 /// absente ou « aucun compte ne convient » (la pièce passe en traitement manuel).
 fn choix_du_modele(i: &Imputation, lignes: usize, journaux: &[Candidat]) -> Option<Choix> {
     let par_ligne: BTreeMap<u32, Option<NumeroCompte>> = i
@@ -508,16 +511,21 @@ fn nom(p: Option<&ia::schema::Partie>) -> Option<&ia::valeurs::TexteCourt> {
 /// champ et chaque montant de la vérité : le dénominateur ne dépend jamais du modèle.
 fn mesurer_extraction(v: &Verite, facture: Option<&Facture>, rapport: &mut Rapport) {
     let (champs, montants) = (&mut rapport.champs, &mut rapport.montants);
-    // Les textes se comparent sous la forme lisible sur la page (majuscules, sans accent) : un
-    // modèle qui répond en minuscules accentuées n'est pas fautif (ADR 0043, limite de lisibilité).
+    // Noms et désignations : forme lisible sur la page (majuscules, sans accent) : un modèle qui
+    // répond en minuscules accentuées n'est pas fautif (ADR 0043, limite de lisibilité).
     let texte = |c: Option<&ia::valeurs::TexteCourt>, attendu: &str| {
         c.is_some_and(|t| normaliser_texte(t.as_str()) == normaliser_texte(attendu))
     };
+    // Numéro, référence d'origine, identifiant fiscal : comparaison EXACTE (un identifiant n'a
+    // pas de variante de casse acceptable).
+    let exact = |c: Option<&ia::valeurs::TexteCourt>, attendu: &str| {
+        c.is_some_and(|t| t.as_str() == attendu)
+    };
     let nombre = |c: Option<Decimal>, attendu: Decimal| c == Some(attendu);
     let f = facture;
-    champs.ajouter(texte(f.and_then(|f| f.numero.as_ref()), &v.numero));
+    champs.ajouter(exact(f.and_then(|f| f.numero.as_ref()), &v.numero));
     if let Some(origine) = &v.facture_origine {
-        champs.ajouter(texte(f.and_then(|f| f.facture_origine.as_ref()), origine));
+        champs.ajouter(exact(f.and_then(|f| f.facture_origine.as_ref()), origine));
     }
     champs.ajouter(
         f.and_then(|f| f.date.valeur())
@@ -530,7 +538,7 @@ fn mesurer_extraction(v: &Verite, facture: Option<&Facture>, rapport: &mut Rappo
             == Some(v.echeance),
     );
     champs.ajouter(texte(nom(f.and_then(|f| f.emetteur.as_ref())), &v.emetteur));
-    champs.ajouter(texte(
+    champs.ajouter(exact(
         f.and_then(|f| f.emetteur.as_ref())
             .and_then(|p| p.identifiant_fiscal.as_ref()),
         &v.identifiant_emetteur,

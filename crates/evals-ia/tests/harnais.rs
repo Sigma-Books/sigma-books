@@ -7,9 +7,9 @@ mod commun;
 use commun::dossiers;
 use evals_ia::ErreurEvals;
 use evals_ia::dossier::Dossier;
-use evals_ia::generateur::generer_jeu;
+use evals_ia::generateur::{DocumentSynthetique, generer_jeu};
 use evals_ia::harnais::Harnais;
-use evals_ia::mesure::{Mesure, Rapport};
+use evals_ia::mesure::{Mesure, NatureFournisseur, Rapport};
 use evals_ia::oracle::{Defaut, DefautProgramme, Oracle};
 use ia::{Cassette, ErreurFournisseur, FournisseurFictif, Rejoueur};
 use rust_decimal::Decimal;
@@ -21,11 +21,23 @@ fn defaut(defaut: Defaut, un_sur: u64) -> Vec<DefautProgramme> {
     vec![DefautProgramme { defaut, un_sur }]
 }
 
+async fn mesurer_jeu(
+    dossier: &Dossier,
+    jeu: &[DocumentSynthetique],
+    defauts: Vec<DefautProgramme>,
+) -> Rapport {
+    let oracle = Oracle::new(dossier, jeu, defauts).unwrap();
+    Harnais::new(dossier)
+        .executer(&oracle, "oracle-fictif", NatureFournisseur::Oracle, jeu)
+        .await
+        .unwrap()
+}
+
 async fn mesurer(dossier: &Dossier, defauts: Vec<DefautProgramme>) -> Rapport {
     let jeu = generer_jeu(dossier, GRAINE, N).unwrap();
     let oracle = Oracle::new(dossier, &jeu, defauts).unwrap();
     Harnais::new(dossier)
-        .executer(&oracle, "oracle-fictif", &jeu)
+        .executer(&oracle, "oracle-fictif", NatureFournisseur::Oracle, &jeu)
         .await
         .unwrap()
 }
@@ -36,6 +48,7 @@ async fn un_modele_parfait_atteint_cent_pour_cent_partout() {
         let r = mesurer(dossier, Vec::new()).await;
         assert_eq!(r.documents, N);
         assert_eq!(r.replis_manuels, 0, "{r:?}");
+        assert_eq!(r.ecritures_proposees, N);
         for m in [
             r.classification,
             r.champs,
@@ -52,6 +65,7 @@ async fn un_modele_parfait_atteint_cent_pour_cent_partout() {
         assert_eq!(r.sous_le_seuil(), Vec::<&str>::new());
         // Un oracle n'est pas un modèle : ces 100 % valident la plomberie, rien d'autre.
         assert_eq!(r.fournisseur, "oracle-fictif");
+        assert_eq!(r.nature, NatureFournisseur::Oracle);
         assert!(!r.mesure_un_modele());
     }
 }
@@ -130,13 +144,25 @@ async fn un_avoir_lu_comme_une_facture_inverse_le_sens_et_la_mesure_du_sens_bais
             .into_iter()
             .filter(|d| d.verite.type_document.est_avoir())
             .collect();
-        let oracle = Oracle::new(dossier, &jeu, defaut(Defaut::TypeFaux, 1)).unwrap();
-        let r = Harnais::new(dossier)
-            .executer(&oracle, "oracle-fictif", &jeu)
-            .await
-            .unwrap();
-        assert_eq!(r.sens.reussis, 0, "{r:?}");
+        let sain = mesurer_jeu(dossier, &jeu, Vec::new()).await;
+        assert_eq!(
+            (sain.sens.reussis, sain.sens.total),
+            (jeu.len() as u64, jeu.len() as u64)
+        );
+        let r = mesurer_jeu(dossier, &jeu, defaut(Defaut::TypeFaux, 1)).await;
+        // Certains avoirs mal lus sont refusés (un compte « non ventilé » d'avoir n'est admis par
+        // aucune écriture type de facture) : ils ne comptent pas comme « sens détecté ». Mais des
+        // écritures **sont proposées**, et toutes ont le sens d'une facture : sens faux.
+        assert_eq!(r.classification.reussis, 0);
+        assert!(r.ecritures_proposees > 0, "{r:?}");
+        assert_eq!(
+            r.ecritures_proposees + r.replis_manuels,
+            jeu.len() as u64,
+            "{r:?}"
+        );
         assert_eq!(r.sens.total, jeu.len() as u64);
+        assert_eq!(r.sens.reussis, 0, "{r:?}");
+        assert_eq!(sain.ecritures_proposees, jeu.len() as u64);
     }
 }
 
@@ -165,8 +191,22 @@ fn le_sens_attendu_d_un_avoir_est_le_miroir_de_celui_de_la_facture() {
 }
 
 #[tokio::test]
+async fn un_numero_ou_un_identifiant_en_minuscules_est_faux() {
+    // Comparaison exacte pour le numéro, la référence d'origine et l'identifiant fiscal.
+    for dossier in dossiers() {
+        let sain = mesurer(dossier, Vec::new()).await;
+        let r = mesurer(dossier, defaut(Defaut::IdentifiantsEnMinuscules, 1)).await;
+        assert_eq!(r.champs.total, sain.champs.total);
+        // Au moins le numéro et l'identifiant de chacun des N documents sont faux.
+        assert!(sain.champs.reussis - r.champs.reussis >= 2 * N, "{r:?}");
+        assert_eq!(r.montants, sain.montants);
+    }
+}
+
+#[tokio::test]
 async fn ce_que_la_page_ne_distingue_pas_ne_coute_aucun_point() {
-    // Un modèle qui répond en minuscules (accents conservés) fait aussi bien que l'oracle.
+    // Un modèle qui répond en minuscules (accents conservés) fait aussi bien que l'oracle pour
+    // les noms et les désignations.
     for dossier in dossiers() {
         let sain = mesurer(dossier, Vec::new()).await;
         let minuscules = mesurer(dossier, defaut(Defaut::Minuscules, 1)).await;
@@ -184,7 +224,12 @@ async fn une_erreur_de_configuration_n_est_jamais_une_mesure() {
 
     // Fictif sans réponse programmée.
     let e = h
-        .executer(&FournisseurFictif::new(), "fictif", &jeu)
+        .executer(
+            &FournisseurFictif::new(),
+            "fictif",
+            NatureFournisseur::Oracle,
+            &jeu,
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -194,7 +239,12 @@ async fn une_erreur_de_configuration_n_est_jamais_une_mesure() {
 
     // Cassette vide.
     let e = h
-        .executer(&Rejoueur::new(Cassette::vide()), "cassette", &jeu)
+        .executer(
+            &Rejoueur::new(Cassette::vide()),
+            "cassette",
+            NatureFournisseur::Oracle,
+            &jeu,
+        )
         .await
         .unwrap_err();
     assert!(matches!(

@@ -43,9 +43,12 @@ pub enum Defaut {
     /// Le type de document est faux : une facture lue comme un avoir et inversement (donc un
     /// avoir traité avec le sens d'une facture).
     TypeFaux,
-    /// Les textes sont rendus en minuscules : ce que la page ne distingue pas (casse, accents)
-    /// ne doit pas coûter de point (réponse **juste** : aucune baisse attendue).
+    /// Noms et désignations en minuscules : ce que la page ne distingue pas (casse, accents) ne
+    /// doit pas coûter de point (réponse **juste** : aucune baisse attendue).
     Minuscules,
+    /// Numéro, référence d'origine et identifiant fiscal en minuscules : comparés exactement,
+    /// ils sont **faux**.
+    IdentifiantsEnMinuscules,
 }
 
 /// Un défaut appliqué aux documents dont l'index est multiple de `un_sur`.
@@ -142,17 +145,19 @@ impl Oracle {
         let v = &d.verite;
         let index = d.index;
         let a = |defaut| self.a_le_defaut(defaut, index);
-        let casse = |t: &str| {
-            if a(Defaut::Minuscules) {
+        let en = |defaut, t: &str| {
+            if a(defaut) {
                 t.to_lowercase()
             } else {
                 t.to_owned()
             }
         };
+        let casse = |t: &str| en(Defaut::Minuscules, t);
+        let exact = |t: &str| en(Defaut::IdentifiantsEnMinuscules, t);
         let numero = if a(Defaut::NumeroFaux) {
-            format!("{}X", casse(&v.numero))
+            format!("{}X", exact(&v.numero))
         } else {
-            casse(&v.numero)
+            exact(&v.numero)
         };
         let lignes: Vec<Value> = v
             .lignes
@@ -178,10 +183,10 @@ impl Oracle {
             "version": VERSION_SCHEMA,
             "type_document": self.type_repondu(i).code(),
             "numero": numero,
-            "facture_origine": v.facture_origine,
+            "facture_origine": v.facture_origine.as_deref().map(exact),
             "date": v.date.to_string(),
             "echeance": v.echeance.to_string(),
-            "emetteur": {"nom": casse(&v.emetteur), "identifiant_fiscal": casse(&v.identifiant_emetteur)},
+            "emetteur": {"nom": casse(&v.emetteur), "identifiant_fiscal": exact(&v.identifiant_emetteur)},
             "destinataire": {"nom": casse(&v.destinataire)},
             "lignes": lignes,
             "total_ht": v.total_ht.to_string(),

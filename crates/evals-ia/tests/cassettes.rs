@@ -16,6 +16,7 @@ use evals_ia::cassette::{
 use evals_ia::dossier::Dossier;
 use evals_ia::generateur::generer_jeu;
 use evals_ia::harnais::Harnais;
+use evals_ia::mesure::NatureFournisseur;
 use ia::{Cassette, ErreurFournisseur};
 
 fn fichier(pays: &str) -> PathBuf {
@@ -40,7 +41,12 @@ async fn la_cassette_versionnee_se_rejoue_sans_reseau_et_donne_cent_pour_cent() 
         // Trois exécutions rejouées : la même cassette sert chaque passe.
         for _ in 0..3 {
             let r = Harnais::new(dossier)
-                .executer(&f.rejoueur(), &f.nom_de_mesure(), &jeu)
+                .executer(
+                    &f.rejoueur(),
+                    &f.nom_de_mesure(),
+                    f.nature_de_mesure(),
+                    &jeu,
+                )
                 .await
                 .unwrap();
             assert_eq!(r.fournisseur, "rejeu:oracle-fictif");
@@ -72,7 +78,12 @@ async fn un_rejeu_sur_un_autre_jeu_est_une_cassette_perimee_pas_un_echec_du_mode
     let f = FichierCassette::lire(&fs::read(fichier("ZZ")).unwrap()).unwrap();
     let autre = generer_jeu(&ZZ, f.graine + 1, 3).unwrap();
     let e = Harnais::new(&ZZ)
-        .executer(&f.rejoueur(), &f.nom_de_mesure(), &autre)
+        .executer(
+            &f.rejoueur(),
+            &f.nom_de_mesure(),
+            f.nature_de_mesure(),
+            &autre,
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -87,7 +98,12 @@ async fn le_bruit_change_les_images_donc_les_empreintes() {
     let jeu = generer_jeu(&ZZ, f.graine, f.documents).unwrap();
     let e = Harnais::new(&ZZ)
         .avec_bruit(10)
-        .executer(&f.rejoueur(), &f.nom_de_mesure(), &jeu)
+        .executer(
+            &f.rejoueur(),
+            &f.nom_de_mesure(),
+            f.nature_de_mesure(),
+            &jeu,
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -163,12 +179,13 @@ fn une_donnee_non_synthetique_n_entre_jamais_dans_une_cassette() {
         assert!(c.entrees[derniere_extraction].reponse.contains(de), "{de}");
         c.entrees[derniere_extraction].reponse =
             c.entrees[derniere_extraction].reponse.replacen(de, vers, 1);
-        let e = FichierCassette::nouveau(c, 1, 1, "ZZ", "x").unwrap_err();
+        let e =
+            FichierCassette::nouveau(c, 1, 1, "ZZ", "x", NatureFournisseur::Oracle).unwrap_err();
         assert!(matches!(e, ErreurEvals::Cassette(m) if m.contains("non synthétique")));
     }
     let mut c = f.cassette.clone();
     c.entrees[0].reponse = r#"{"contact":"nom@exemple.test"}"#.to_owned();
-    assert!(FichierCassette::nouveau(c, 1, 1, "ZZ", "x").is_err());
+    assert!(FichierCassette::nouveau(c, 1, 1, "ZZ", "x", NatureFournisseur::Oracle).is_err());
 }
 
 #[test]

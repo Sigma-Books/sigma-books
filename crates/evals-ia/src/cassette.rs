@@ -24,6 +24,7 @@ use crate::dossier::Dossier;
 use crate::erreur::ErreurEvals;
 use crate::generateur::{VERSION_GENERATEUR, generer_jeu};
 use crate::harnais::Harnais;
+use crate::mesure::NatureFournisseur;
 use crate::oracle::Oracle;
 
 /// Version de l'enveloppe.
@@ -54,6 +55,8 @@ pub struct FichierCassette {
     pub pays: String,
     /// Identifiant du fournisseur enregistré (modèle et version pour un vrai modèle).
     pub fournisseur: String,
+    /// Nature du fournisseur enregistré (oracle ou modèle réel).
+    pub nature: NatureFournisseur,
     /// Empreinte des consignes à l'enregistrement.
     pub empreinte_prompts: String,
     /// Empreinte de la cassette.
@@ -142,6 +145,7 @@ impl FichierCassette {
         documents: u64,
         pays: &str,
         fournisseur: &str,
+        nature: NatureFournisseur,
     ) -> Result<Self, ErreurEvals> {
         let f = Self {
             format: FORMAT,
@@ -150,6 +154,7 @@ impl FichierCassette {
             documents,
             pays: pays.to_owned(),
             fournisseur: fournisseur.to_owned(),
+            nature,
             empreinte_prompts: empreinte_prompts(),
             empreinte_contenu: empreinte_cassette(&cassette)?,
             cassette,
@@ -218,6 +223,12 @@ impl FichierCassette {
         format!("rejeu:{}", self.fournisseur)
     }
 
+    /// Nature à porter par le rapport d'un rejeu : celle du fournisseur enregistré.
+    #[must_use]
+    pub const fn nature_de_mesure(&self) -> NatureFournisseur {
+        self.nature
+    }
+
     /// Fournisseur qui rejoue ce fichier.
     #[must_use]
     pub fn rejoueur(&self) -> Rejoueur {
@@ -237,7 +248,7 @@ pub async fn enregistrer_le_jeu_de_reference(
     let documents = generer_jeu(dossier, GRAINE_DE_REFERENCE, DOCUMENTS_DE_REFERENCE)?;
     let enregistreur = Enregistreur::new(Oracle::new(dossier, &documents, Vec::new())?);
     Harnais::new(dossier)
-        .executer(&enregistreur, ORACLE, &documents)
+        .executer(&enregistreur, ORACLE, NatureFournisseur::Oracle, &documents)
         .await?;
     FichierCassette::nouveau(
         enregistreur.cassette(),
@@ -245,5 +256,6 @@ pub async fn enregistrer_le_jeu_de_reference(
         DOCUMENTS_DE_REFERENCE,
         dossier.pays.code(),
         ORACLE,
+        NatureFournisseur::Oracle,
     )
 }

@@ -5,6 +5,7 @@
   "documents": 12,
   "pays": "SN",
   "fournisseur": "oracle-fictif",
+  "nature": "oracle",
   "empreinte_prompts": "edfa04e401e0463e976afa6e4fb62634190af27745d340efbf5e899a6b51ff30",
   "empreinte_contenu": "784cedbc940992fca70570002aab4aa7cae708284b3fd9dc4e8af6bebee79aec",
   "cassette": {

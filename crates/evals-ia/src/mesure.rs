@@ -13,6 +13,19 @@
 use rust_decimal::Decimal;
 use serde::Serialize;
 
+/// Nature du fournisseur mesuré. Un oracle (ou le rejeu d'une cassette d'oracle) ne mesure aucun
+/// modèle : seul un modèle réel donne un score qui compte pour les seuils.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NatureFournisseur {
+    /// Oracle fictif d'après la vérité terrain, ou rejeu d'une cassette d'oracle (par défaut :
+    /// dans le doute, un score ne passe pas pour une mesure de modèle).
+    #[default]
+    Oracle,
+    /// Vrai modèle, en direct ou rejeu d'une cassette enregistrée avec lui.
+    ModeleReel,
+}
+
 /// Une mesure : `reussis` sur `total`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Mesure {
@@ -83,11 +96,17 @@ pub struct Rapport {
     /// Fournisseur mesuré : `oracle-fictif`, `rejeu:<fournisseur de la cassette>`, ou l'identifiant
     /// (modèle et version) d'un vrai modèle. Un score d'oracle ne passe pas pour celui d'un modèle.
     pub fournisseur: String,
+    /// Nature du fournisseur : décide si le score est une mesure de modèle.
+    pub nature: NatureFournisseur,
     /// Documents évalués.
     pub documents: u64,
     /// Documents repliés en traitement manuel (aucune proposition) : comptés **faux** dans les
     /// métriques d'imputation, jamais écartés du dénominateur.
     pub replis_manuels: u64,
+    /// Écritures effectivement proposées (une pièce refusée ou repliée n'en donne pas) :
+    /// `ecritures_proposees + replis_manuels = documents`. Permet de vérifier qu'une mesure
+    /// fausse porte sur une **proposition** (sens inversé) et non sur un refus.
+    pub ecritures_proposees: u64,
     /// Type de document trouvé par la classification (avoirs compris, plan « Avoirs » critère 3).
     pub classification: Mesure,
     /// Champs corrects : champs non monétaires (numéro, dates, noms, identifiant, devise, référence
@@ -114,10 +133,10 @@ pub struct Rapport {
 }
 
 impl Rapport {
-    /// Vrai si le fournisseur est un vrai modèle, faux pour l'oracle et son rejeu.
+    /// Vrai si le fournisseur est un vrai modèle, faux pour l'oracle et le rejeu de ses cassettes.
     #[must_use]
     pub fn mesure_un_modele(&self) -> bool {
-        !self.fournisseur.contains("oracle")
+        self.nature == NatureFournisseur::ModeleReel
     }
 
     /// Mesures dans l'ordre de [`SEUILS`].

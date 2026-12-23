@@ -255,7 +255,9 @@ pub fn normaliser_texte(texte: &str) -> String {
         .join(" ")
 }
 
-/// Majuscule sans accent ; tout caractère inconnu devient `?`.
+/// Majuscule sans accent ; tout caractère non rendu devient `?`. **Limite assumée** : `&`, `€`,
+/// `œ`, `«` et les autres caractères sans dessin se confondent en `?` (« A&B » et « A€B » sont
+/// égaux sous cette normalisation) : la page ne les distingue pas non plus.
 fn normaliser(c: char) -> char {
     let c = match c {
         'à' | 'â' | 'ä' | 'À' | 'Â' | 'Ä' => 'A',
