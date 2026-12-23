@@ -16,7 +16,9 @@ pub mod alea;
 pub mod dossier;
 pub mod erreur;
 pub mod generateur;
+pub mod harnais;
 pub mod mesure;
+pub mod oracle;
 pub mod rendu;
 
 pub use erreur::ErreurEvals;
