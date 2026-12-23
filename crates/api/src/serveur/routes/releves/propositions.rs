@@ -53,6 +53,20 @@
 //! période ouverte ou verrouillée), filtrées en SQL **avant** la limite : elles n'occupent pas
 //! les places d'un appel. Citées explicitement, elles sont ignorées avec leur code.
 //!
+//! **Mouvement provisoire** (L4, PR 12b-3 ; spec §9.3 : « confirmé au rapprochement avec le relevé,
+//! sans nouvelle écriture » ; ADR 0040, amendement de la PR 12b-3) : un brouillon `ia` d'alerte
+//! `mouvement_provisoire` encore au brouillard qui décrit déjà la ligne (même compte de trésorerie,
+//! même sens, même montant, même devise, date dans `rapprochement_fenetre_jours`) ferait proposer une
+//! **seconde** écriture de trésorerie pour un même mouvement (spec §9.3, `docs/specification.md:427` :
+//! « une seule écriture de trésorerie »). La **sélection par défaut** écarte donc ces lignes : elles
+//! sont rendues dans `ignorees` (`mouvement_provisoire_candidat`, avec les brouillons candidats ;
+//! `mouvement_provisoire_ambigu` quand la ligne a plusieurs candidats ou que le brouillon décrit
+//! plusieurs lignes : loyer répété, deux lignes identiques pour un seul avis) et n'occupent pas les
+//! places de l'appel (lecture de `propositions_max` + `PROVISOIRES_MAX` lignes). **Une ligne se force
+//! en la citant** (`{"lignes":[…]}`) : l'humain décide, l'appariement n'est qu'un indice ; elle est
+//! proposée et la réponse porte l'avertissement `mouvement_provisoire`, code `candidat` ou `ambigu`,
+//! avec un brouillon candidat. Rien n'est modifié sur ce brouillon.
+//!
 //! Avertissements : un libellé de brouillon tiré d'une ligne qui porte une alerte de `formats`
 //! (`libelle_formule`, `caractere_bidirectionnel`) est rendu avec cette alerte ; la donnée n'est
 //! pas modifiée, l'export (L7, F7.6) doit la neutraliser.
@@ -108,6 +122,9 @@ struct VueIgnoree {
     ligne_releve: String,
     ligne: i32,
     code: &'static str,
+    /// Brouillons de mouvement provisoire candidats (codes `mouvement_provisoire_*`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mouvements_provisoires: Vec<String>,
 }
 
 /// Avertissement d'une proposition : texte du fichier repris dans le brouillon avec une alerte
@@ -119,6 +136,9 @@ struct VueAvertissement {
     brouillon: String,
     champ: String,
     code: String,
+    /// Brouillon de mouvement provisoire candidat (avertissement `mouvement_provisoire`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mouvement_provisoire: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -253,6 +273,7 @@ pub(super) async fn proposer(
     let compte = tresorerie::lire(tx, import.compte_tresorerie_id, false)
         .await?
         .ok_or_else(donnee)?;
+    let fenetre = base::fenetre_mouvement_provisoire(tx).await?;
     // Lignes visées (lues sans verrou : leurs dates fixent les verrous du calendrier).
     let visees: Vec<LigneLue> = if let Some(ids) = &corps.lignes {
         let lues = base::lignes_par_id(tx, ids).await?;
@@ -261,7 +282,11 @@ pub(super) async fn proposer(
         }
         lues
     } else {
-        let limite = i64::try_from(max).map_err(|_| donnee())?;
+        // `max` lignes à proposer, plus celles qu'un mouvement provisoire fera écarter (au plus
+        // `PROVISOIRES_MAX`) : les lignes écartées n'occupent pas les places de l'appel.
+        let limite = i64::try_from(max)
+            .map_err(|_| donnee())?
+            .saturating_add(base::PROVISOIRES_MAX);
         base::lignes_a_proposer(tx, import.id, &compte.devise.to_ascii_uppercase(), limite).await?
     };
 
@@ -293,6 +318,33 @@ pub(super) async fn proposer(
     // Relecture sous le compteur : l'état des propositions est celui de cet instant.
     let ids: Vec<Uuid> = visees.iter().map(|l| l.id).collect();
     let lignes = base::lignes_par_id(tx, &ids).await?;
+    // Mouvements provisoires non validés qui décrivent ces lignes, relus sous le même verrou.
+    // Sur **toutes** les lignes de l'import : l'ambiguïté (un brouillon pour plusieurs lignes) se
+    // voit sur les lignes sœurs, même quand une seule est citée.
+    let toutes: Vec<Uuid> = base::lignes_de_l_import(
+        tx,
+        import.id,
+        0,
+        i64::from(import.lignes_importees) + i64::from(import.lignes_confirmees),
+    )
+    .await?
+    .iter()
+    .map(|l| l.id)
+    .collect();
+    let provisoires =
+        base::mouvements_provisoires_candidats(tx, &toutes, fenetre, base::PROVISOIRES_MAX).await?;
+    let ambigues = base::lignes_ambigues(&provisoires);
+    // Sélection par défaut : les lignes décrites par un mouvement provisoire sont écartées (et
+    // rendues dans `ignorees`), les `max` premières des autres sont proposées.
+    let (lignes, ecartees) = if corps.lignes.is_none() {
+        let (ecartees, mut gardees): (Vec<LigneLue>, Vec<LigneLue>) = lignes
+            .into_iter()
+            .partition(|l| provisoires.iter().any(|p| p.ligne == l.id));
+        gardees.truncate(max);
+        (gardees, ecartees)
+    } else {
+        (lignes, Vec::new())
+    };
     let regles = regles_actives(tx, requete).await?;
 
     // Choix des contreparties, avant toute écriture.
@@ -337,7 +389,23 @@ pub(super) async fn proposer(
 
     let registre = requete.registre_fiscal()?;
     let mut propositions = Vec::new();
-    let mut ignorees = Vec::new();
+    let mut ignorees: Vec<VueIgnoree> = ecartees
+        .iter()
+        .map(|l| VueIgnoree {
+            ligne_releve: l.id.to_string(),
+            ligne: l.ligne,
+            code: if ambigues.contains(&l.id) {
+                "mouvement_provisoire_ambigu"
+            } else {
+                "mouvement_provisoire_candidat"
+            },
+            mouvements_provisoires: provisoires
+                .iter()
+                .filter(|p| p.ligne == l.id)
+                .map(|p| p.brouillon.to_string())
+                .collect(),
+        })
+        .collect();
     let mut traces = Vec::new();
     let mut avertissements = Vec::new();
     for (l, (m, c)) in lignes.iter().zip(choix) {
@@ -345,11 +413,13 @@ pub(super) async fn proposer(
             ligne_releve: l.id.to_string(),
             ligne: l.ligne,
             code,
+            mouvements_provisoires: Vec::new(),
         };
         if en_cours(l) {
             ignorees.push(ignorer("deja_proposee"));
             continue;
         }
+        let provisoire = provisoires.iter().find(|p| p.ligne == l.id);
         if m.is_zero() {
             ignorees.push(ignorer("montant_nul"));
             continue;
@@ -460,8 +530,24 @@ pub(super) async fn proposer(
                     brouillon: brouillon.to_string(),
                     champ: a.champ,
                     code: a.code,
+                    mouvement_provisoire: None,
                 });
             }
+        }
+        // Ligne citée par l'humain malgré un mouvement provisoire candidat : proposée, signalée.
+        if let Some(p) = provisoire {
+            avertissements.push(VueAvertissement {
+                ligne_releve: l.id.to_string(),
+                brouillon: brouillon.to_string(),
+                champ: "mouvement_provisoire".to_owned(),
+                code: if ambigues.contains(&l.id) {
+                    "ambigu"
+                } else {
+                    "candidat"
+                }
+                .to_owned(),
+                mouvement_provisoire: Some(p.brouillon.to_string()),
+            });
         }
         propositions.push(VueProposee {
             ligne_releve: l.id.to_string(),

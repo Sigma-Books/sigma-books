@@ -656,6 +656,114 @@ pub async fn lignes_a_proposer(
     .await?)
 }
 
+/// Fenêtre de dates, en jours, entre une ligne de relevé et le mouvement provisoire qui la
+/// décrit : le réglage du dossier `parametre_ia_dossier.rapprochement_fenetre_jours`, sinon le
+/// défaut du code ([`crate::avis::FENETRE_PAR_DEFAUT_JOURS`], choix Sigma, ADR 0040). Même réglage
+/// que celui avec lequel l'avis a cherché ses lignes de relevé : l'appariement est symétrique.
+///
+/// # Errors
+/// Contexte sans dossier, réglage illisible, erreur de PostgreSQL.
+pub async fn fenetre_mouvement_provisoire(tx: &mut TransactionTenant) -> Result<i32, ErreurBase> {
+    let jours = super::super::avis::reglages_de_rapprochement(tx)
+        .await?
+        .fenetre_jours
+        .unwrap_or(crate::avis::FENETRE_PAR_DEFAUT_JOURS);
+    i32::try_from(jours).map_err(|_| ErreurBase::Donnee("réglage du rapprochement"))
+}
+
+/// Appariements ligne de relevé ↔ mouvement provisoire lus au plus par appel (borne de lecture,
+/// choix Sigma ; au-delà, l'avertissement manque pour les lignes les plus récentes de la liste).
+pub const PROVISOIRES_MAX: i64 = 1000;
+
+/// Brouillon de mouvement provisoire (L4, PR 12b-1) qui décrit une ligne de relevé.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MouvementProvisoireCandidat {
+    /// Ligne de relevé.
+    pub ligne: Uuid,
+    /// Brouillon d'origine `ia`, d'alerte `mouvement_provisoire`, non validé.
+    pub brouillon: Uuid,
+}
+
+/// Lignes de relevé dont l'appariement est **ambigu** : plusieurs brouillons candidats pour la ligne,
+/// ou un même brouillon candidat pour plusieurs lignes (loyer mensuel de même montant, deux lignes
+/// identiques pour un seul avis). Le code ne choisit pas : l'humain tranche.
+#[must_use]
+pub fn lignes_ambigues(
+    candidats: &[MouvementProvisoireCandidat],
+) -> std::collections::BTreeSet<Uuid> {
+    use std::collections::BTreeMap;
+    let mut par_ligne: BTreeMap<Uuid, usize> = BTreeMap::new();
+    let mut par_brouillon: BTreeMap<Uuid, usize> = BTreeMap::new();
+    for c in candidats {
+        *par_ligne.entry(c.ligne).or_default() += 1;
+        *par_brouillon.entry(c.brouillon).or_default() += 1;
+    }
+    candidats
+        .iter()
+        .filter(|c| par_ligne[&c.ligne] > 1 || par_brouillon[&c.brouillon] > 1)
+        .map(|c| c.ligne)
+        .collect()
+}
+
+/// Brouillons de **mouvement provisoire** (origine `ia`, alerte `mouvement_provisoire`, encore au
+/// brouillard) qui décrivent les lignes de relevé `lignes` du dossier : une ligne de trésorerie du
+/// compte de la ligne de relevé, **même sens** (débit pour une entrée), **même montant exact**,
+/// date comptable à `± fenetre_jours` de celle de la ligne, **même devise** (devise lue de la ligne ;
+/// absente : devise de tenue du brouillon) (spec §9.3 : « confirmé au rapprochement avec le relevé,
+/// sans nouvelle écriture »). Un brouillon aux deux lignes de banque identiques ne sort qu'une fois. Lecture seule : un brouillon validé n'est plus un
+/// brouillon (le pointage de L3 le voit alors comme toute écriture du compte). Par ligne puis date
+/// du brouillon, `limite` au plus.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn mouvements_provisoires_candidats(
+    tx: &mut TransactionTenant,
+    lignes: &[Uuid],
+    fenetre_jours: i32,
+    limite: i64,
+) -> Result<Vec<MouvementProvisoireCandidat>, ErreurBase> {
+    if lignes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query!(
+        r#"SELECT l.id AS "ligne!", b.id AS "brouillon!"
+             FROM ligne_releve l
+             JOIN compte_tresorerie t ON t.cabinet_id = l.cabinet_id AND t.dossier_id = l.dossier_id
+                                     AND t.id = l.compte_tresorerie_id
+             JOIN compte c ON c.cabinet_id = t.cabinet_id AND c.dossier_id = t.dossier_id
+                          AND c.id = t.compte_id
+             JOIN brouillon_ligne bl ON bl.cabinet_id = l.cabinet_id
+                                    AND bl.dossier_id = l.dossier_id
+                                    AND bl.compte_numero = c.numero
+             JOIN brouillon b ON b.cabinet_id = bl.cabinet_id AND b.dossier_id = bl.dossier_id
+                             AND b.id = bl.brouillon_id
+            WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.id = ANY($3::uuid[])
+              AND b.origine = 'ia' AND $5 = ANY(b.alertes)
+              AND bl.sens = CASE WHEN l.montant > 0 THEN 'debit' ELSE 'credit' END
+              AND bl.montant = abs(l.montant)
+              AND b.date_comptable BETWEEN l.date - $4::int AND l.date + $4::int
+              AND COALESCE(NULLIF(upper(btrim(l.devise)), ''), b.devise_tenue) = b.devise_tenue
+            GROUP BY l.id, l.date, b.id, b.date_comptable
+            ORDER BY l.date, l.id, b.date_comptable, b.id
+            LIMIT $6"#,
+        cabinet,
+        dossier,
+        lignes,
+        fenetre_jours,
+        crate::avis::ALERTE_MOUVEMENT_PROVISOIRE,
+        limite,
+    )
+    .fetch_all(tx.connexion())
+    .await?
+    .into_iter()
+    .map(|r| MouvementProvisoireCandidat {
+        ligne: r.ligne,
+        brouillon: r.brouillon,
+    })
+    .collect())
+}
+
 /// Lignes `ids` du dossier (une seule fois chacune), dans l'ordre de leur import puis du fichier.
 ///
 /// # Errors

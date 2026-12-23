@@ -809,6 +809,15 @@ Code : `src/serveur/routes/releves/{import,regles,propositions}.rs` (cas d'usage
   et `lignes_deja_importees`. `confirmer` importe des doublons jugés distincts au rang suivant
   (`confirmee`), chacun avec sa trace d'audit (`issue=confirmation_doublon`) ; une ligne non en
   doublon : 422 `releve_confirmation_invalide`.
+- **Mouvement provisoire** (L4, PR 12b-3 ; spec §9.3, `docs/specification.md:427-428`) : une ligne
+  importée que décrit un brouillon `ia` d'alerte `mouvement_provisoire` encore au brouillard (même
+  compte, sens, montant, devise, date à `± rapprochement_fenetre_jours`, 30 par défaut) est
+  signalée : `mouvements_provisoires` (avec `ambigu`) et avertissement
+  `mouvement_provisoire_candidat` à l'import, champ du même nom dans les suggestions de pointage ;
+  la sélection par défaut des propositions l'écarte et la rend dans `ignorees`
+  (`mouvement_provisoire_candidat` ou `_ambigu`), **une ligne se force en la citant**. Un
+  avertissement, aucune action sur le brouillon (ADR 0040). **Ne suffit pas** avant les PR 17/18 :
+  une fois le brouillon validé, la ligne n'est plus signalée (PR 12b-4 à venir).
 - **Soldes** : déclarés (les deux) ou lus sur toutes les lignes, contrôlés (422
   `releve_soldes_incoherents`, avec la ligne pour un solde lu) ; inconnus : aucun contrôle.
   Sens du fichier déduit des soldes lus, sinon des dates ; s'il reste indéterminable, soldes lus
