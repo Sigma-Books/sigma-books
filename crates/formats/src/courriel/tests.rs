@@ -1,16 +1,23 @@
 use super::*;
 
+fn motifs(c: &Courriel) -> Vec<Motif> {
+    c.ecarts.iter().map(|e| e.motif).collect()
+}
+
 pub(super) const PDF: &[u8] = b"%PDF-1.4\n% piece synthetique\n";
 pub(super) const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
 
 pub(super) fn limites() -> Limites {
     Limites {
         taille_message: 1 << 20,
+        taille_entetes_message: 8192,
+        nombre_entetes_message: 100,
         profondeur: 4,
         parties: 20,
         taille_entetes: 4096,
         nombre_entetes: 40,
         pieces: 5,
+        pieces_en_ligne: 2,
         taille_piece: 1 << 16,
         taille_pieces: 1 << 17,
         longueur_nom: 60,
@@ -80,14 +87,15 @@ fn pieces_jointes_admises_et_corps_ignore() {
     assert_eq!(c.expediteur.as_deref(), Some("jean@exemple.org"));
     assert_eq!(c.identifiant_message.as_deref(), Some("m1@exemple.org"));
     assert_eq!(c.parties, 4);
-    assert_eq!(c.ecarts, Ecarts::default());
+    assert_eq!(c.ecarts, []);
     assert_eq!(c.pieces.len(), 2);
     assert_eq!(
         c.pieces[0],
         PieceJointe {
             nom: "facture.pdf".into(),
             type_contenu: TypeContenu::Pdf,
-            octets: PDF.to_vec()
+            octets: PDF.to_vec(),
+            en_ligne: false
         }
     );
     assert_eq!(c.pieces[1].type_contenu, TypeContenu::Png);
@@ -106,7 +114,7 @@ fn le_type_vient_de_la_signature_pas_de_l_en_tete() {
         ],
     );
     let c = analyser(&m, &limites()).unwrap();
-    assert_eq!(c.ecarts.type_non_admis, 2);
+    assert_eq!(motifs(&c), [Motif::TypeNonAdmis, Motif::TypeNonAdmis]);
     assert_eq!(c.pieces.len(), 1);
     assert_eq!(c.pieces[0].nom, "vrai.pdf");
     assert_eq!(c.pieces[0].type_contenu, TypeContenu::Pdf);
@@ -138,7 +146,7 @@ fn imbrication_alternative_et_message_joint() {
     let c = analyser(&m, &limites()).unwrap();
     assert_eq!(c.pieces.len(), 1);
     // Un message joint n'est pas ouvert : écarté, jamais analysé en profondeur.
-    assert_eq!(c.ecarts.type_non_admis, 1);
+    assert_eq!(motifs(&c), [Motif::TypeNonAdmis]);
 }
 
 #[test]
@@ -149,7 +157,7 @@ fn quoted_printable_et_encodages_simples() {
     let c = analyser(&mixte("", &[qp, brut, inconnu]), &limites()).unwrap();
     assert_eq!(c.pieces[0].octets, b"%PDF-1.4\nsuite=");
     assert_eq!(c.pieces[1].octets, b"%PDF-1.4 brut");
-    assert_eq!(c.ecarts.codage_inconnu, 1);
+    assert_eq!(motifs(&c), [Motif::CodageInconnu]);
 }
 
 #[test]
@@ -160,7 +168,7 @@ fn contenu_illisible_ecarte_sans_refus() {
     );
     let c = analyser(&m, &limites()).unwrap();
     assert_eq!(c.pieces, []);
-    assert_eq!(c.ecarts.illisibles, 1);
+    assert_eq!(motifs(&c), [Motif::Illisible]);
 }
 
 #[test]
@@ -256,17 +264,111 @@ fn bornes_de_taille_de_nombre_et_de_profondeur() {
 }
 
 #[test]
-fn bornes_des_entetes() {
-    let m = format!(
-        "{}\r\n\r\ncorps",
-        (0..41)
+fn bornes_des_entetes_message_et_parties_distinctes() {
+    // Un courriel réel : plus de 40 champs (Received, DKIM, ARC, X-*) au niveau du message.
+    let champs = |n: usize| {
+        (0..n)
             .map(|i| format!("X-{i}: v"))
             .collect::<Vec<_>>()
             .join("\r\n")
+    };
+    let reel = format!("{}\r\nContent-Type: text/plain\r\n\r\ncorps", champs(90));
+    assert!(analyser(reel.as_bytes(), &limites()).is_ok());
+    // Au-delà de la borne du message complet : refus.
+    let trop = format!("{}\r\n\r\ncorps", champs(101));
+    assert_eq!(refus(trop.as_bytes(), &limites()), Refus::EntetesTropGrands);
+    let gros = format!("X: {}\r\n\r\n", "a".repeat(9000));
+    assert_eq!(refus(gros.as_bytes(), &limites()), Refus::EntetesTropGrands);
+    // La borne plus étroite des parties s'applique à chaque partie.
+    let partie = format!("{}\r\nContent-Type: text/plain\r\n\r\nx\r\n", champs(41));
+    assert_eq!(
+        refus(&mixte("", &[partie]), &limites()),
+        Refus::EntetesTropGrands
     );
-    assert_eq!(refus(m.as_bytes(), &limites()), Refus::EntetesTropGrands);
-    let m = format!("X: {}\r\n\r\n", "a".repeat(5000));
-    assert_eq!(refus(m.as_bytes(), &limites()), Refus::EntetesTropGrands);
+    let partie = format!("X: {}\r\n\r\nx\r\n", "a".repeat(5000));
+    assert_eq!(
+        refus(&mixte("", &[partie]), &limites()),
+        Refus::EntetesTropGrands
+    );
+}
+
+fn logo(nom: &str) -> String {
+    format!(
+        "Content-Type: image/png; name=\"{nom}\"\r\nContent-ID: <{nom}@client.invalid>\r\nContent-Disposition: inline; filename=\"{nom}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+        en_base64(PNG)
+    )
+}
+
+#[test]
+fn images_en_ligne_comptees_a_part_et_jamais_cause_de_refus() {
+    // Beaucoup de logos : au-delà du plafond, écartés ; la pièce jointe réelle est gardée.
+    let mut parties: Vec<String> = (0..10).map(|i| logo(&format!("logo{i}.png"))).collect();
+    parties.push(jointe("facture.pdf", "application/pdf", PDF));
+    let c = analyser(&mixte("", &parties), &limites()).unwrap();
+    assert_eq!(c.pieces.iter().filter(|p| p.en_ligne).count(), 2);
+    assert_eq!(c.pieces.iter().filter(|p| !p.en_ligne).count(), 1);
+    assert_eq!(c.pieces.last().map(|p| p.nom.as_str()), Some("facture.pdf"));
+    assert_eq!(c.ecarts.len(), 8);
+    assert!(c.ecarts.iter().all(|e| e.motif == Motif::EnLignePlafond));
+    assert_eq!(c.ecarts[0].nom.as_deref(), Some("logo2.png"));
+    // Les rangs sont uniques et la numérotation est stable.
+    let rangs: Vec<_> = c.ecarts.iter().map(|e| e.rang).collect();
+    assert_eq!(rangs, (4..=11).collect::<Vec<_>>());
+
+    // Les logos ne consomment pas le quota de pièces jointes : 5 pièces + 10 logos passent.
+    let mut parties: Vec<String> = (0..10).map(|i| logo(&format!("l{i}.png"))).collect();
+    parties.extend((0..5).map(|i| jointe(&format!("{i}.pdf"), "application/pdf", PDF)));
+    let c = analyser(
+        &mixte("", &parties),
+        &Limites {
+            parties: 30,
+            ..limites()
+        },
+    )
+    .unwrap();
+    assert_eq!(c.pieces.iter().filter(|p| !p.en_ligne).count(), 5);
+    // Un 6e fichier joint (hors « en ligne ») reste, lui, un refus.
+    parties.push(jointe("6.pdf", "application/pdf", PDF));
+    assert_eq!(
+        refus(
+            &mixte("", &parties),
+            &Limites {
+                parties: 30,
+                ..limites()
+            }
+        ),
+        Refus::TropDePieces
+    );
+}
+
+#[test]
+fn image_en_ligne_trop_grande_ecartee_sans_refus() {
+    let mut grosse = PNG.to_vec();
+    grosse.extend(vec![0u8; 5000]);
+    let partie = logo("x.png").replace(&en_base64(PNG), &en_base64(&grosse));
+    let c = analyser(
+        &mixte("", &[partie]),
+        &Limites {
+            taille_piece: 1000,
+            ..limites()
+        },
+    )
+    .unwrap();
+    assert_eq!(motifs(&c), [Motif::EnLigneTropGrande]);
+    assert_eq!(c.pieces, []);
+}
+
+#[test]
+fn debug_n_affiche_aucune_donnee_du_message() {
+    let m = mixte(
+        "From: secret@exemple.invalid\r\nMessage-ID: <secret-id@exemple.invalid>\r\n",
+        &[jointe("nom-secret.pdf", "application/pdf", PDF)],
+    );
+    let c = analyser(&m, &limites()).unwrap();
+    let texte = format!("{c:?} {:?}", c.pieces[0]);
+    for interdit in ["secret", "nom-secret", "PDF"] {
+        assert!(!texte.contains(interdit), "{texte}");
+    }
 }
 
 #[test]

@@ -21,6 +21,8 @@ mod entetes;
 mod expediteur;
 mod nom;
 
+use std::fmt;
+
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -36,10 +38,18 @@ const SIGNATURE_MAX: usize = 16;
 const FRONTIERE_MAX: usize = 200;
 
 /// Bornes de l'analyse, **paramètres de l'instance** (jamais codées ici ; ADR 0042 §6).
+///
+/// Les en-têtes du **message complet** (`Received`, `DKIM-Signature`, `ARC-*`, `X-*` : plusieurs
+/// dizaines de champs et plusieurs kilooctets sur un courriel réel) ont des bornes **distinctes**
+/// et beaucoup plus larges que celles des **parties** (`Content-Type`, `Content-Disposition`…).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limites {
     /// Taille maximale du message brut, en octets (vérifiée avant toute lecture).
     pub taille_message: usize,
+    /// Taille maximale des en-têtes du message complet, en octets.
+    pub taille_entetes_message: usize,
+    /// Nombre maximal de champs d'en-tête du message complet.
+    pub nombre_entetes_message: usize,
     /// Profondeur maximale d'imbrication des parties `multipart` (au plus 16 en pratique).
     pub profondeur: usize,
     /// Nombre maximal de parties, conteneurs compris.
@@ -48,15 +58,37 @@ pub struct Limites {
     pub taille_entetes: usize,
     /// Nombre maximal de champs d'en-tête d'une partie.
     pub nombre_entetes: usize,
-    /// Nombre maximal de pièces jointes admises.
+    /// Nombre maximal de pièces jointes admises (hors images en ligne). Au-delà : refus.
     pub pieces: usize,
+    /// Nombre maximal d'images en ligne (partie avec `Content-ID`, hors disposition
+    /// « attachment » : logos de signature) gardées comme pièces candidates. Au-delà : écartées,
+    /// **jamais** un refus du message.
+    pub pieces_en_ligne: usize,
     /// Taille maximale d'une pièce jointe décodée, en octets.
     pub taille_piece: usize,
-    /// Taille maximale cumulée des pièces jointes décodées, en octets.
+    /// Taille maximale cumulée des pièces jointes décodées, en octets (le total des images en
+    /// ligne est borné à part, par la même valeur).
     pub taille_pieces: usize,
     /// Longueur maximale d'un nom de fichier assaini, en octets UTF-8.
     pub longueur_nom: usize,
 }
+
+/// Bornes **de test et de fuzzing seulement** (une seule définition pour la cible de fuzzing, les
+/// tests et les semences) ; en production, elles viennent des réglages de l'instance.
+pub const LIMITES_ESSAI: Limites = Limites {
+    taille_message: 64 * 1024,
+    taille_entetes_message: 16 * 1024,
+    nombre_entetes_message: 300,
+    profondeur: 6,
+    parties: 32,
+    taille_entetes: 2_048,
+    nombre_entetes: 40,
+    pieces: 4,
+    pieces_en_ligne: 3,
+    taille_piece: 16 * 1024,
+    taille_pieces: 32 * 1024,
+    longueur_nom: 64,
+};
 
 /// Refus d'un message entier. Aucune valeur du message n'est reprise (F2.11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -137,7 +169,9 @@ impl TypeContenu {
 }
 
 /// Pièce jointe admise : à déposer comme toute pièce (source `courriel`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` n'affiche ni le contenu ni le nom : seulement le type et la taille.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PieceJointe {
     /// Nom de fichier assaini, extension imposée par le contenu.
     pub nom: String,
@@ -145,50 +179,109 @@ pub struct PieceJointe {
     pub type_contenu: TypeContenu,
     /// Contenu décodé.
     pub octets: Vec<u8>,
+    /// Image « en ligne » (avec `Content-ID`, sans disposition « attachment »), comptée à part.
+    pub en_ligne: bool,
 }
 
-/// Parties écartées, comptées par motif (aucun contenu).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Ecarts {
-    /// Partie dont le contenu n'est pas un type admis (archive, exécutable, message joint…).
-    pub type_non_admis: usize,
-    /// Partie dont le codage de transfert est inconnu.
-    pub codage_inconnu: usize,
-    /// Partie dont le contenu n'est pas du codage annoncé, ou conteneur sans frontière valide.
-    pub illisibles: usize,
+impl fmt::Debug for PieceJointe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PieceJointe")
+            .field("type_contenu", &self.type_contenu)
+            .field("taille", &self.octets.len())
+            .field("en_ligne", &self.en_ligne)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Motif d'écart d'une partie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Motif {
+    /// Contenu qui n'est pas un type admis (archive, exécutable, message joint, polyglotte…).
+    TypeNonAdmis,
+    /// Codage de transfert inconnu.
+    CodageInconnu,
+    /// Contenu qui n'est pas du codage annoncé, ou conteneur sans frontière valide.
+    Illisible,
+    /// Image en ligne dépassant la taille d'une pièce ou le cumul : écartée, jamais un refus.
+    EnLigneTropGrande,
+    /// Image en ligne au-delà du plafond `pieces_en_ligne` : écartée, jamais un refus.
+    EnLignePlafond,
+}
+
+/// Partie écartée : rang, nom assaini (s'il y en a un) et motif. Aucun contenu.
+///
+/// `Debug` n'affiche que le rang et le motif (le nom peut être une donnée personnelle).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Ecart {
+    /// Rang de la partie, unique dans le message (le message lui-même est 1 ; les sous-parties
+    /// d'un conteneur sont numérotées à la suite, conteneur après conteneur).
+    pub rang: usize,
+    /// Nom de fichier assaini (extension de l'expéditeur conservée : le type est inconnu).
+    pub nom: Option<String>,
+    /// Motif de l'écart.
+    pub motif: Motif,
+}
+
+impl fmt::Debug for Ecart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ecart")
+            .field("rang", &self.rang)
+            .field("motif", &self.motif)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Résultat de l'analyse d'un message accepté.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` n'affiche aucune donnée du message (ni expéditeur, ni identifiant, ni nom).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Courriel {
-    /// SHA-256 du message tel que reçu (clé de rejeu à défaut d'identifiant, ADR 0015).
+    /// SHA-256 du message tel que reçu. Le rejeu ne repose **pas** sur le seul `Message-ID`
+    /// (l'expéditeur le choisit) : 14b joint cette empreinte à l'identifiant.
     pub empreinte: [u8; 32],
     /// `Message-ID` sans chevrons : **indicatif**, écrit par l'expéditeur.
     pub identifiant_message: Option<String>,
     /// Adresse de `From`, normalisée : **indicative**, jamais une authentification ni une
-    /// autorisation ; `None` si absente, ambiguë (plusieurs `From`) ou hors liste blanche.
+    /// autorisation ; `None` si absente, ambiguë (plusieurs `From` ou plusieurs adresses) ou hors
+    /// liste blanche.
     pub expediteur: Option<String>,
     /// Pièces jointes admises, dans l'ordre du message.
     pub pieces: Vec<PieceJointe>,
-    /// Parties écartées.
-    pub ecarts: Ecarts,
+    /// Parties écartées, une entrée par partie.
+    pub ecarts: Vec<Ecart>,
     /// Nombre de parties lues, conteneurs compris.
     pub parties: usize,
+}
+
+impl fmt::Debug for Courriel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Courriel")
+            .field("pieces", &self.pieces)
+            .field("ecarts", &self.ecarts)
+            .field("parties", &self.parties)
+            .finish_non_exhaustive()
+    }
 }
 
 struct Lecture<'l> {
     limites: &'l Limites,
     profondeur_max: usize,
     parties: usize,
+    /// Pièces jointes hors images en ligne (bornées par `pieces`).
+    pieces_jointes: usize,
     octets_pieces: usize,
+    en_ligne: usize,
+    octets_en_ligne: usize,
     pieces: Vec<PieceJointe>,
-    ecarts: Ecarts,
+    ecarts: Vec<Ecart>,
 }
 
 /// Analyse un message brut (RFC 5322 et MIME) dans les bornes données.
 ///
 /// # Errors
 /// Un [`Refus`] dès qu'une borne est dépassée ; le message n'est alors pas déposé du tout.
+/// Les images en ligne ne provoquent **jamais** de refus : elles sont écartées au-delà de leurs
+/// bornes propres.
 pub fn analyser(brut: &[u8], limites: &Limites) -> Result<Courriel, Refus> {
     if brut.is_empty() {
         return Err(Refus::Vide);
@@ -196,7 +289,11 @@ pub fn analyser(brut: &[u8], limites: &Limites) -> Result<Courriel, Refus> {
     if brut.len() > limites.taille_message {
         return Err(Refus::TropGrand);
     }
-    let (entetes, corps) = entetes::lire(brut, limites.taille_entetes, limites.nombre_entetes)?;
+    let (entetes, corps) = entetes::lire(
+        brut,
+        limites.taille_entetes_message,
+        limites.nombre_entetes_message,
+    )?;
     let expediteur = if entetes.from_ambigu {
         None
     } else {
@@ -206,18 +303,21 @@ pub fn analyser(brut: &[u8], limites: &Limites) -> Result<Courriel, Refus> {
         .message_id
         .as_deref()
         .and_then(expediteur::identifiant);
+    if limites.parties == 0 {
+        return Err(Refus::TropDeParties);
+    }
     let mut lecture = Lecture {
         limites,
         profondeur_max: limites.profondeur.min(PROFONDEUR_ABSOLUE),
         parties: 1,
+        pieces_jointes: 0,
         octets_pieces: 0,
+        en_ligne: 0,
+        octets_en_ligne: 0,
         pieces: Vec::new(),
-        ecarts: Ecarts::default(),
+        ecarts: Vec::new(),
     };
-    if lecture.parties > limites.parties {
-        return Err(Refus::TropDeParties);
-    }
-    lecture.partie(&entetes, corps, 0)?;
+    lecture.partie(&entetes, corps, 0, 1)?;
     Ok(Courriel {
         empreinte: Sha256::digest(brut).into(),
         identifiant_message,
@@ -229,7 +329,17 @@ pub fn analyser(brut: &[u8], limites: &Limites) -> Result<Courriel, Refus> {
 }
 
 impl Lecture<'_> {
-    fn partie(&mut self, entetes: &Entetes, corps: &[u8], profondeur: usize) -> Result<(), Refus> {
+    fn ecarter(&mut self, rang: usize, nom: Option<String>, motif: Motif) {
+        self.ecarts.push(Ecart { rang, nom, motif });
+    }
+
+    fn partie(
+        &mut self,
+        entetes: &Entetes,
+        corps: &[u8],
+        profondeur: usize,
+        rang: usize,
+    ) -> Result<(), Refus> {
         let type_contenu = structure(entetes.type_contenu.as_deref().unwrap_or("text/plain"));
         if type_contenu.valeur.starts_with("multipart/") {
             if profondeur >= self.profondeur_max {
@@ -237,20 +347,21 @@ impl Lecture<'_> {
             }
             let frontiere = type_contenu.parametres.get("boundary").map(String::as_str);
             let Some(frontiere) = frontiere.filter(|f| frontiere_valide(f)) else {
-                self.ecarts.illisibles += 1;
+                self.ecarter(rang, None, Motif::Illisible);
                 return Ok(());
             };
             let restant = self.limites.parties.saturating_sub(self.parties);
             let sous_parties = decouper(corps, frontiere, restant)?;
             // Comptées d'avance : le budget des niveaux inférieurs est alors exact.
+            let premier = self.parties;
             self.parties += sous_parties.len();
-            for sous in sous_parties {
+            for (i, sous) in sous_parties.into_iter().enumerate() {
                 let (sous_entetes, sous_corps) = entetes::lire(
                     sous,
                     self.limites.taille_entetes,
                     self.limites.nombre_entetes,
                 )?;
-                self.partie(&sous_entetes, sous_corps, profondeur + 1)?;
+                self.partie(&sous_entetes, sous_corps, profondeur + 1, premier + i + 1)?;
             }
             return Ok(());
         }
@@ -267,73 +378,99 @@ impl Lecture<'_> {
         if type_contenu.valeur.starts_with("text/") && nom_brut.is_none() && !joint {
             return Ok(());
         }
+        // Image « en ligne » : référencée par `Content-ID` depuis le corps HTML (logo de signature),
+        // sans disposition « attachment ». Pièce candidate comme les autres (Odoo les garde,
+        // `mail_thread.py:1689-1692`), mais comptée à part et jamais cause de refus.
+        let en_ligne = entetes.content_id && !joint;
         self.piece(
+            rang,
             entetes.codage.as_deref(),
             nom_brut.map(String::as_str),
+            en_ligne,
             corps,
         )
     }
 
     fn piece(
         &mut self,
+        rang: usize,
         codage: Option<&str>,
         nom_brut: Option<&str>,
+        en_ligne: bool,
         corps: &[u8],
     ) -> Result<(), Refus> {
+        let nom_ecart = nom_brut
+            .map(|n| nom::assainir(&entetes::mots_codes(n), None, self.limites.longueur_nom));
         let codage = codage.map(|c| c.trim().to_ascii_lowercase());
-        let decoder = |max: usize, tronquer: bool| match codage.as_deref() {
-            None | Some("7bit" | "8bit" | "binary") => {
-                let borne = corps.len().min(max);
-                if corps.len() > max && !tronquer {
-                    Err(Echec::TropGrand)
-                } else {
-                    Ok(corps[..borne].to_vec())
-                }
-            }
-            Some("base64") => codage::base64(corps, max, tronquer),
-            Some("quoted-printable") => codage::quoted_printable(corps, max, tronquer),
-            Some(_) => Err(Echec::Illisible),
-        };
         if !matches!(
             codage.as_deref(),
             None | Some("7bit" | "8bit" | "binary" | "base64" | "quoted-printable")
         ) {
-            self.ecarts.codage_inconnu += 1;
+            self.ecarter(rang, nom_ecart, Motif::CodageInconnu);
             return Ok(());
         }
+        let decoder = |max: usize, tronquer: bool| match codage.as_deref() {
+            Some("base64") => codage::base64(corps, max, tronquer),
+            Some("quoted-printable") => codage::quoted_printable(corps, max, tronquer),
+            _ if corps.len() > max && !tronquer => Err(Echec::TropGrand),
+            _ => Ok(corps
+                .get(..max.min(corps.len()))
+                .unwrap_or_default()
+                .to_vec()),
+        };
         // Signature d'abord, sur quelques octets : un type non admis n'est jamais décodé en entier.
         let Ok(debut) = decoder(SIGNATURE_MAX, true) else {
-            self.ecarts.illisibles += 1;
+            self.ecarter(rang, nom_ecart, Motif::Illisible);
             return Ok(());
         };
         let Some(type_reel) = TypeContenu::reconnaitre(&debut) else {
-            self.ecarts.type_non_admis += 1;
+            self.ecarter(rang, nom_ecart, Motif::TypeNonAdmis);
             return Ok(());
         };
-        if self.pieces.len() >= self.limites.pieces {
+        if en_ligne {
+            if self.en_ligne >= self.limites.pieces_en_ligne {
+                self.ecarter(rang, nom_ecart, Motif::EnLignePlafond);
+                return Ok(());
+            }
+        } else if self.pieces_jointes >= self.limites.pieces {
             return Err(Refus::TropDePieces);
         }
         let octets = match decoder(self.limites.taille_piece, false) {
             Ok(octets) => octets,
+            Err(Echec::TropGrand) if en_ligne => {
+                self.ecarter(rang, nom_ecart, Motif::EnLigneTropGrande);
+                return Ok(());
+            }
             Err(Echec::TropGrand) => return Err(Refus::PieceTropGrande),
             Err(Echec::Illisible) => {
-                self.ecarts.illisibles += 1;
+                self.ecarter(rang, nom_ecart, Motif::Illisible);
                 return Ok(());
             }
         };
-        self.octets_pieces = self.octets_pieces.saturating_add(octets.len());
-        if self.octets_pieces > self.limites.taille_pieces {
-            return Err(Refus::PiecesTropGrandes);
+        if en_ligne {
+            if self.octets_en_ligne.saturating_add(octets.len()) > self.limites.taille_pieces {
+                self.ecarter(rang, nom_ecart, Motif::EnLigneTropGrande);
+                return Ok(());
+            }
+            self.octets_en_ligne += octets.len();
+            self.en_ligne += 1;
+        } else {
+            self.octets_pieces = self.octets_pieces.saturating_add(octets.len());
+            if self.octets_pieces > self.limites.taille_pieces {
+                return Err(Refus::PiecesTropGrandes);
+            }
+            self.pieces_jointes += 1;
         }
         let nom = nom::assainir(
             &entetes::mots_codes(nom_brut.unwrap_or_default()),
-            type_reel.extension(),
+            Some(type_reel.extension()),
             self.limites.longueur_nom,
         );
         self.pieces.push(PieceJointe {
             nom,
             type_contenu: type_reel,
             octets,
+            en_ligne,
         });
         Ok(())
     }

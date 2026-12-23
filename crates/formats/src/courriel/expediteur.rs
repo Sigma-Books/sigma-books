@@ -75,6 +75,11 @@ fn etiquette(e: &str) -> bool {
 /// ASCII, aucune citation, aucun commentaire, aucune adresse internationalisée (domaine en `xn--`).
 pub(super) fn adresse(champ: &str) -> Option<String> {
     let sans = squelette(champ);
+    // Plusieurs adresses (`a@x, b@y`), un groupe (`liste: a@x;`) ou plusieurs chevrons :
+    // ambigu, donc absent (jamais « la dernière adresse »).
+    if sans.matches('<').count() > 1 || sans.contains([',', ';', ':']) {
+        return None;
+    }
     let candidat = match sans.rfind('<') {
         Some(ouvrant) => {
             let reste = &sans[ouvrant + 1..];
@@ -161,6 +166,10 @@ mod tests {
             assert_eq!(adresse(refus), None, "{refus:?}");
         }
         assert_eq!(adresse(&format!("{}@c.io", "a".repeat(65))), None);
+        // Plusieurs adresses : absent, jamais la dernière.
+        assert_eq!(adresse("A <a@c.io>, B <b@c.io>"), None);
+        assert_eq!(adresse("a@c.io, b@c.io"), None);
+        assert_eq!(adresse("liste: a@c.io, b@c.io;"), None);
     }
 
     #[test]

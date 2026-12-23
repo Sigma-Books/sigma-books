@@ -1,0 +1,40 @@
+Received: from mx0.relais.invalid ([192.0.2.0]) by mx1.relais.invalid with ESMTPS id ID0; Tue, 2 Jan 2029 09:00:00 +0000
+Received: from mx1.relais.invalid ([192.0.2.1]) by mx2.relais.invalid with ESMTPS id ID1; Tue, 2 Jan 2029 09:01:00 +0000
+Received: from mx2.relais.invalid ([192.0.2.2]) by mx3.relais.invalid with ESMTPS id ID2; Tue, 2 Jan 2029 09:02:00 +0000
+Received: from mx3.relais.invalid ([192.0.2.3]) by mx4.relais.invalid with ESMTPS id ID3; Tue, 2 Jan 2029 09:03:00 +0000
+Delivered-To: depot@depot.exemple.invalid
+X-Received: by 2002:a05:6a20:invalid with SMTP id x1csp1234567pzb;
+ARC-Authentication-Results: i=1; mx.relais.invalid; dkim=pass header.i=@gmail.invalid
+Return-Path: <client@gmail.invalid>
+Received-SPF: pass (relais.invalid: domain of client@gmail.invalid designates 192.0.2.7 as permitted sender)
+MIME-Version: 1.0
+From: Client Exemple <client@gmail.invalid>
+Date: Tue, 2 Jan 2029 10:11:12 +0100
+Message-ID: <CAGMAILSYNTH001@mail.gmail.invalid>
+Subject: Facture
+To: depot@depot.exemple.invalid
+Content-Type: multipart/mixed; boundary="000000000000synthetique01"
+
+--000000000000synthetique01
+Content-Type: multipart/alternative; boundary="000000000000synthetique02"
+
+--000000000000synthetique02
+Content-Type: text/plain; charset="UTF-8"
+
+Voici la facture.
+
+--000000000000synthetique02
+Content-Type: text/html; charset="UTF-8"
+
+<div dir="ltr">Voici la facture.</div>
+
+--000000000000synthetique02--
+--000000000000synthetique01
+Content-Type: application/pdf; name="facture.pdf"
+Content-Disposition: attachment; filename="facture.pdf"
+Content-Transfer-Encoding: base64
+Content-ID: <f_synthetique01>
+X-Attachment-Id: f_synthetique01
+
+JVBERi0xLjQKJSBwaWVjZSBzeW50aGV0aXF1ZQoxIDAgb2JqPDw+PmVuZG9iago=
+--000000000000synthetique01--

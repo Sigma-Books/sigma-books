@@ -7,17 +7,20 @@
 //! homoglyphes.
 
 /// Caractères invisibles ou de mise en forme : retirés (bidirectionnels, largeur nulle, séparateurs
-/// de ligne, étiquettes).
+/// de ligne, étiquettes, sélecteurs de variante, remplisseurs qui s'affichent comme du blanc).
 const fn invisible(c: char) -> bool {
     matches!(c,
-        '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
-        | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
-        | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}')
+        '\u{00AD}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+        | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}'
+        | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{E0000}'..='\u{E007F}')
 }
 
-/// Noms de périphériques réservés de Windows (sans extension, casse ignorée).
+/// Premier segment (avant le premier point) réservé par Windows, casse ignorée : `NUL.a`
+/// désigne le périphérique comme `NUL`.
 fn reserve(souche: &str) -> bool {
-    let majuscules = souche.to_ascii_uppercase();
+    let segment = souche.split('.').next().unwrap_or_default();
+    let majuscules = segment.trim_end().to_ascii_uppercase();
     matches!(majuscules.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (majuscules.len() == 4
             && (majuscules.starts_with("COM") || majuscules.starts_with("LPT"))
@@ -25,11 +28,15 @@ fn reserve(souche: &str) -> bool {
 }
 
 /// Nom assaini : dernier composant, sans caractère de contrôle ni invisible, sans caractère
-/// interdit des systèmes de fichiers, sans point ni espace aux bords, extension **imposée**
-/// (`extension`, déduite du contenu : celle de l'expéditeur est écartée), longueur bornée à
-/// `max_octets` (UTF-8, coupée sur une frontière de caractère ; jamais moins que `piece.<ext>`,
-/// le nom de repli). Jamais vide.
-pub(super) fn assainir(brut: &str, extension: &str, max_octets: usize) -> String {
+/// interdit des systèmes de fichiers, sans point ni espace aux bords, jamais commençant par
+/// `=`, `+`, `-` ou `@` (formule dans un tableur à l'export CSV : préfixe `_`), noms réservés de
+/// Windows neutralisés (`NUL` et `NUL.a`), longueur bornée à `max_octets` (UTF-8, coupée sur une
+/// frontière de caractère ; jamais moins que `piece.<ext>`, le nom de repli). Jamais vide.
+///
+/// Avec `extension: Some(e)`, l'extension de l'expéditeur est **écartée** et remplacée par `e`
+/// (déduite du contenu). Avec `None` (type inconnu : partie écartée), son extension simple est
+/// conservée.
+pub(super) fn assainir(brut: &str, extension: Option<&str>, max_octets: usize) -> String {
     let composant = brut.rsplit(['/', '\\']).next().unwrap_or_default();
     let mut propre = String::with_capacity(composant.len().min(max_octets.saturating_mul(2)));
     let mut espace = false;
@@ -54,25 +61,29 @@ pub(super) fn assainir(brut: &str, extension: &str, max_octets: usize) -> String
         );
     }
     let propre = propre.trim_matches(|c: char| c == '.' || c == ' ');
-    // L'extension de l'expéditeur est écartée : seule compte celle du contenu.
-    let souche = match propre.rsplit_once('.') {
+    let (souche, ext_expediteur) = match propre.rsplit_once('.') {
         Some((debut, ext))
             if (1..=8).contains(&ext.len()) && ext.bytes().all(|o| o.is_ascii_alphanumeric()) =>
         {
-            debut
+            (debut, Some(ext.to_ascii_lowercase()))
         }
-        _ => propre,
+        _ => (propre, None),
     };
+    let ext = extension.map(str::to_owned).or(ext_expediteur);
     let souche = souche.trim_matches(|c: char| c == '.' || c == ' ');
     let mut souche = if souche.is_empty() {
         "piece".to_owned()
     } else {
         souche.to_owned()
     };
-    if reserve(&souche) {
-        souche.push('_');
+    if souche.starts_with(['=', '+', '-', '@']) {
+        souche.insert(0, '_');
     }
-    let reste = max_octets.saturating_sub(extension.len() + 1);
+    if reserve(&souche) {
+        let fin_segment = souche.find('.').unwrap_or(souche.len());
+        souche.insert(fin_segment, '_');
+    }
+    let reste = max_octets.saturating_sub(ext.as_ref().map_or(0, |e| e.len() + 1));
     let mut fin = souche.len().min(reste);
     while !souche.is_char_boundary(fin) {
         fin -= 1;
@@ -80,7 +91,10 @@ pub(super) fn assainir(brut: &str, extension: &str, max_octets: usize) -> String
     souche.truncate(fin);
     let souche = souche.trim_end_matches(['.', ' ']);
     let souche = if souche.is_empty() { "piece" } else { souche };
-    format!("{souche}.{extension}")
+    match ext {
+        Some(e) => format!("{souche}.{e}"),
+        None => souche.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -89,41 +103,75 @@ mod tests {
 
     #[test]
     fn dernier_composant_et_extension_imposee() {
-        assert_eq!(assainir("../../etc/passwd", "pdf", 100), "passwd.pdf");
+        assert_eq!(assainir("../../etc/passwd", Some("pdf"), 100), "passwd.pdf");
         assert_eq!(
-            assainir("C:\\Users\\x\\facture.exe", "pdf", 100),
+            assainir("C:\\Users\\x\\facture.exe", Some("pdf"), 100),
             "facture.pdf"
         );
-        assert_eq!(assainir("facture.pdf.exe", "pdf", 100), "facture.pdf.pdf");
-        assert_eq!(assainir("photo.JPEG", "jpg", 100), "photo.jpg");
+        assert_eq!(
+            assainir("facture.pdf.exe", Some("pdf"), 100),
+            "facture.pdf.pdf"
+        );
+        assert_eq!(assainir("photo.JPEG", Some("jpg"), 100), "photo.jpg");
     }
 
     #[test]
     fn retire_controles_invisibles_et_interdits() {
         assert_eq!(
-            assainir("a\u{0}b\u{202E}c\u{200B}d.pdf", "pdf", 100),
+            assainir("a\u{0}b\u{202E}c\u{200B}d.pdf", Some("pdf"), 100),
             "abcd.pdf"
         );
-        assert_eq!(assainir("a<b>:\"|?*c", "pdf", 100), "a_b______c.pdf");
-        assert_eq!(assainir("a \t\n  b", "pdf", 100), "a b.pdf");
+        assert_eq!(assainir("a<b>:\"|?*c", Some("pdf"), 100), "a_b______c.pdf");
+        assert_eq!(assainir("a \t\n  b", Some("pdf"), 100), "a b.pdf");
     }
 
     #[test]
     fn jamais_vide_ni_cache_ni_reserve() {
-        assert_eq!(assainir("", "png", 100), "piece.png");
-        assert_eq!(assainir("...", "png", 100), "piece.png");
-        assert_eq!(assainir(".bashrc", "png", 100), "bashrc.png");
-        assert_eq!(assainir("nul.txt", "pdf", 100), "nul_.pdf");
-        assert_eq!(assainir("COM1", "pdf", 100), "COM1_.pdf");
-        assert_eq!(assainir("com0", "pdf", 100), "com0.pdf");
+        assert_eq!(assainir("", Some("png"), 100), "piece.png");
+        assert_eq!(assainir("...", Some("png"), 100), "piece.png");
+        assert_eq!(assainir(".bashrc", Some("png"), 100), "bashrc.png");
+        assert_eq!(assainir("nul.txt", Some("pdf"), 100), "nul_.pdf");
+        assert_eq!(assainir("COM1", Some("pdf"), 100), "COM1_.pdf");
+        assert_eq!(assainir("com0", Some("pdf"), 100), "com0.pdf");
+    }
+
+    #[test]
+    fn reserves_neutralises_meme_avec_un_point() {
+        assert_eq!(assainir("NUL.a", Some("pdf"), 100), "NUL_.pdf");
+        assert_eq!(assainir("nul.a.b", Some("pdf"), 100), "nul_.a.pdf");
+        assert_eq!(assainir("aux.txt", None, 100), "aux_.txt");
+        assert_eq!(assainir("lpt9.x.y", Some("png"), 100), "lpt9_.x.png");
+    }
+
+    #[test]
+    fn formules_de_tableur_neutralisees() {
+        for brut in ["=2+2.pdf", "+cmd.pdf", "-1.pdf", "@SUM(A1).pdf", "\t=x.pdf"] {
+            assert!(assainir(brut, Some("pdf"), 100).starts_with('_'), "{brut}");
+        }
+        assert_eq!(assainir("a=b.pdf", Some("pdf"), 100), "a=b.pdf");
+    }
+
+    #[test]
+    fn remplisseurs_invisibles_retires() {
+        assert_eq!(
+            assainir("a\u{3164}\u{FE0F}\u{2800}\u{FFA0}b.pdf", Some("pdf"), 100),
+            "ab.pdf"
+        );
+    }
+
+    #[test]
+    fn sans_extension_imposee_garde_l_extension_simple() {
+        assert_eq!(assainir("Archive.ZIP", None, 100), "Archive.zip");
+        assert_eq!(assainir("sans-extension", None, 100), "sans-extension");
+        assert_eq!(assainir("../x.tar.gz", None, 100), "x.tar.gz");
     }
 
     #[test]
     fn longueur_bornee_sur_une_frontiere_de_caractere() {
-        let nom = assainir(&"é".repeat(300), "pdf", 21);
+        let nom = assainir(&"é".repeat(300), Some("pdf"), 21);
         assert!(nom.len() <= 21, "{nom}");
         assert!(nom.strip_suffix(".pdf").is_some());
-        assert_eq!(assainir("abcdefghij", "pdf", 8), "abcd.pdf");
-        assert_eq!(assainir("abc", "pdf", 2), "piece.pdf");
+        assert_eq!(assainir("abcdefghij", Some("pdf"), 8), "abcd.pdf");
+        assert_eq!(assainir("abc", Some("pdf"), 2), "piece.pdf");
     }
 }

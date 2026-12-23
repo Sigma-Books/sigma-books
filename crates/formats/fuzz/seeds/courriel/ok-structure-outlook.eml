@@ -1,0 +1,68 @@
+Received: from mx0.relais.invalid ([192.0.2.0]) by mx1.relais.invalid with ESMTPS id ID0; Tue, 2 Jan 2029 09:00:00 +0000
+Received: from mx1.relais.invalid ([192.0.2.1]) by mx2.relais.invalid with ESMTPS id ID1; Tue, 2 Jan 2029 09:01:00 +0000
+Received: from mx2.relais.invalid ([192.0.2.2]) by mx3.relais.invalid with ESMTPS id ID2; Tue, 2 Jan 2029 09:02:00 +0000
+Received: from mx3.relais.invalid ([192.0.2.3]) by mx4.relais.invalid with ESMTPS id ID3; Tue, 2 Jan 2029 09:03:00 +0000
+Received: from mx4.relais.invalid ([192.0.2.4]) by mx5.relais.invalid with ESMTPS id ID4; Tue, 2 Jan 2029 09:04:00 +0000
+Received: from mx5.relais.invalid ([192.0.2.5]) by mx6.relais.invalid with ESMTPS id ID5; Tue, 2 Jan 2029 09:05:00 +0000
+Received: from mx6.relais.invalid ([192.0.2.6]) by mx7.relais.invalid with ESMTPS id ID6; Tue, 2 Jan 2029 09:06:00 +0000
+Received: from mx7.relais.invalid ([192.0.2.7]) by mx8.relais.invalid with ESMTPS id ID7; Tue, 2 Jan 2029 09:07:00 +0000
+Received: from mx8.relais.invalid ([192.0.2.8]) by mx9.relais.invalid with ESMTPS id ID8; Tue, 2 Jan 2029 09:08:00 +0000
+Received: from mx9.relais.invalid ([192.0.2.9]) by mx10.relais.invalid with ESMTPS id ID9; Tue, 2 Jan 2029 09:09:00 +0000
+Received: from mx10.relais.invalid ([192.0.2.10]) by mx11.relais.invalid with ESMTPS id ID10; Tue, 2 Jan 2029 09:00:00 +0000
+Received: from mx11.relais.invalid ([192.0.2.11]) by mx12.relais.invalid with ESMTPS id ID11; Tue, 2 Jan 2029 09:01:00 +0000
+From: "Comptabilite Exemple" <compta@societe-exemple.invalid>
+To: depot@depot.exemple.invalid
+Subject: =?utf-8?Q?Facture_de_d=C3=A9cembre?=
+Message-ID: <OUTLOOK001.PROD.EXAMPLE.invalid>
+Thread-Topic: Facture
+Thread-Index: AQHZsynthetiqueAAAAAAAAAAAAAAAAAAAAAAA=
+Accept-Language: fr-FR, en-US
+Content-Language: fr-FR
+X-MS-Has-Attach: yes
+X-MS-Exchange-Organization-SCL: -1
+X-MS-TNEF-Correlator:
+X-MS-Exchange-Organization-AuthSource: mx.exemple.invalid
+X-MS-Exchange-Organization-AuthAs: Anonymous
+msip_labels:
+Authentication-Results: spf=pass smtp.mailfrom=societe-exemple.invalid; dkim=pass header.d=societe-exemple.invalid
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=societe-exemple.invalid; s=sel1; h=From:To:Subject; bh=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=; b=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+ARC-Seal: i=1; a=rsa-sha256; s=arcselector; d=societe-exemple.invalid; cv=none; b=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="_007_OUTLOOKBOUNDARY_"
+
+--_007_OUTLOOKBOUNDARY_
+Content-Type: multipart/related; boundary="_006_OUTLOOKRELATED_"; type="multipart/alternative"
+
+--_006_OUTLOOKRELATED_
+Content-Type: multipart/alternative; boundary="_000_OUTLOOKALT_"
+
+--_000_OUTLOOKALT_
+Content-Type: text/plain; charset="iso-8859-1"
+Content-Transfer-Encoding: quoted-printable
+
+Bonjour, ci-joint la facture.=0A
+--_000_OUTLOOKALT_
+Content-Type: text/html; charset="iso-8859-1"
+Content-Transfer-Encoding: quoted-printable
+
+<html><body><p>Bonjour</p><img src=3D"cid:logo001@societe-exemple.invalid"></body></html>
+--_000_OUTLOOKALT_--
+
+--_006_OUTLOOKRELATED_
+Content-Type: image/png; name="image001.png"
+Content-Description: image001.png
+Content-Disposition: inline; filename="image001.png"; size=1234
+Content-ID: <logo001@societe-exemple.invalid>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUiBzeW50aGV0aXF1ZQ==
+--_006_OUTLOOKRELATED_--
+
+--_007_OUTLOOKBOUNDARY_
+Content-Type: application/pdf; name="Facture 2029-001.pdf"
+Content-Description: Facture 2029-001.pdf
+Content-Disposition: attachment; filename="Facture 2029-001.pdf"; size=2345
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJSBwaWVjZSBzeW50aGV0aXF1ZQoxIDAgb2JqPDw+PmVuZG9iago=
+--_007_OUTLOOKBOUNDARY_--

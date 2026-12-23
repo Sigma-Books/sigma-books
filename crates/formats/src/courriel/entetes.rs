@@ -25,6 +25,8 @@ pub(super) struct Entetes {
     pub type_contenu: Option<String>,
     pub disposition: Option<String>,
     pub codage: Option<String>,
+    /// Présence d'un `Content-ID` (image référencée par le corps HTML).
+    pub content_id: bool,
 }
 
 /// Fin de ligne retirée : `\n`, avec un `\r` précédent éventuel.
@@ -109,6 +111,10 @@ fn retenir(entetes: &mut Entetes, champ: Option<(String, Vec<u8>)>) {
         "content-type" => &mut entetes.type_contenu,
         "content-disposition" => &mut entetes.disposition,
         "content-transfer-encoding" => &mut entetes.codage,
+        "content-id" => {
+            entetes.content_id = true;
+            return;
+        }
         _ => return,
     };
     if place.is_none() {
@@ -387,6 +393,13 @@ mod tests {
         );
         let s = structure("attachment; filename*99999999=x");
         assert!(!s.parametres.contains_key("filename"));
+    }
+
+    #[test]
+    fn jeux_de_caracteres_multi_octets_inclus() {
+        // « 日本 » en Shift_JIS : 93 FA 96 7B.
+        assert_eq!(mots_codes("=?shift_jis?B?k/qWew==?="), "日本");
+        assert_eq!(mots_codes("=?utf-8?Q?=E6=97=A5?="), "日");
     }
 
     #[test]
