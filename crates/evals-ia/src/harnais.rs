@@ -1,0 +1,604 @@
+//! Harnais : fait passer chaque document synthétique par **les mêmes fonctions que le pipeline**
+//! (`api::extraction::valider_sortie`, `controles::controler`, `imputation::assemblage`) et
+//! compare à la vérité terrain. Seul l'orchestrateur est refait ici : le pipeline de production
+//! lit et écrit en base (rôle `sigma_ia`, ADR 0037), ce que ce crate de développement ne fait pas.
+//!
+//! # Étapes et périmètre de la PR 15a
+//! 1. classification, 2. extraction, 3. contrôles déterministes, 4. imputation **par le modèle**
+//!    (étage 3 de la cascade, spec §8.5), 5. écriture construite par `compta-core`.
+//!    Les étages « règle validée » et « historique du tiers » ne sont pas exercés : le jeu n'a ni
+//!    règle ni historique. Les alertes du modèle sont ignorées (aucune ne change une métrique
+//!    de cette PR ; la confiance est mesurée en PR 15b).
+//!
+//! # Erreurs
+//! Une panne **transitoire** du fournisseur (transport, délai, indisponibilité, refus, réponse
+//! trop grande) est une mesure : la pièce passe en traitement manuel, comme en production. Toute
+//! erreur de **configuration** (cassette périmée ou sans entrée, fictif épuisé, destination
+//! refusée) arrête l'évaluation : elle n'est jamais comptée comme un échec du modèle.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use api::base::imputation::TiersLu;
+use api::extraction::controles::{ParametresDossier, bloquant_en_echec, controler};
+use api::extraction::valider_sortie;
+use api::imputation::assemblage::{Choix, Entree, assembler};
+use api::imputation::candidats::{comptes_candidats, comptes_sous_tronc, types_du_document};
+use api::imputation::lignes::{LigneALire, lignes_a_imputer};
+use api::imputation::{Etage, TEXTE_BLOC_MAX};
+use compta_core::{CodeJournal, NatureDocument, NaturePiece, NumeroCompte, Tolerance};
+use ia::schema::{Facture, Imputation};
+use ia::valeurs::{AvecDecimal, DepuisTexte, Taux};
+use ia::{
+    BornesRequete, Candidat, ContexteImputation, Delimiteur, ErreurFournisseur, Extraction,
+    FournisseurModele, Frontiere, ImagePng, LigneContexte, LimitesSortie, ParametresContexte,
+    RequeteModele, TypeDocument, valider_classification, valider_imputation,
+};
+use rust_decimal::Decimal;
+use time::{Date, Month};
+use uuid::Uuid;
+
+use crate::dossier::Dossier;
+use crate::erreur::ErreurEvals;
+use crate::generateur::{DocumentSynthetique, Verite};
+use crate::mesure::{NatureFournisseur, Rapport};
+use crate::rendu::normaliser_texte;
+
+/// Frontière de délimitation fixe : en évaluation, l'empreinte de la requête la neutralise
+/// (`RequeteModele::empreinte`), et rien ici n'est secret. En production elle est tirée au hasard.
+const FRONTIERE: &str = "0123456789abcdefghijklmnopqrstuv";
+
+/// Limites de sortie du modèle des évaluations : réglages de **test** (les valeurs de production
+/// sont des réglages d'instance de `api`), assez larges pour les intitulés officiels du plan.
+const LIMITES: LimitesSortie = LimitesSortie {
+    taille_max_octets: 64 * 1024,
+    profondeur_max: 8,
+    lignes_max: 20,
+    mouvements_max: 50,
+    lignes_tva_max: 5,
+    retenues_max: 5,
+    coordonnees_max: 3,
+    alertes_max: 7,
+    texte_max: 200,
+    justification_max: 200,
+};
+
+/// Résultat d'une étape de modèle : réponse, ou panne transitoire (traitement manuel).
+async fn interroger<F: FournisseurModele>(
+    fournisseur: &F,
+    requete: &RequeteModele,
+) -> Result<Option<Vec<u8>>, ErreurEvals> {
+    match fournisseur.appeler(requete).await {
+        Ok(reponse) => Ok(Some(reponse.octets().to_vec())),
+        Err(
+            ErreurFournisseur::Transport
+            | ErreurFournisseur::Delai
+            | ErreurFournisseur::Indisponible
+            | ErreurFournisseur::ReponseTropGrande
+            | ErreurFournisseur::Refus
+            | ErreurFournisseur::ReponseNonTextuelle,
+        ) => Ok(None),
+        Err(configuration) => Err(ErreurEvals::Fournisseur(configuration)),
+    }
+}
+
+/// Issue de l'imputation d'un document.
+enum Issue {
+    /// Écriture proposée ; ses métriques sont enregistrées.
+    Propose,
+    /// Le modèle a répondu mais aucune écriture n'en sort ; ses métriques sont enregistrées
+    /// (comptes, journal, TVA fausse).
+    Refusee,
+    /// Rien n'a été mesuré (pas de lignes, pas de réponse, sortie refusée par le schéma).
+    NonMesuree,
+}
+
+/// Le harnais d'un dossier.
+pub struct Harnais<'a> {
+    dossier: &'a Dossier,
+    bruit_pour_mille: u16,
+}
+
+impl<'a> Harnais<'a> {
+    /// Harnais sur un dossier, sans dégradation d'image.
+    #[must_use]
+    pub const fn new(dossier: &'a Dossier) -> Self {
+        Self {
+            dossier,
+            bruit_pour_mille: 0,
+        }
+    }
+
+    /// Bruit appliqué aux pages (part des pixels inversés, en pour mille).
+    #[must_use]
+    pub const fn avec_bruit(mut self, bruit_pour_mille: u16) -> Self {
+        self.bruit_pour_mille = bruit_pour_mille;
+        self
+    }
+
+    fn bornes() -> BornesRequete {
+        BornesRequete {
+            jetons_sortie_max: 4096,
+            delai_max: Duration::from_secs(60),
+            octets_reponse_max: LIMITES.taille_max_octets,
+            pages_max: 10,
+        }
+    }
+
+    /// Évalue les documents, dans l'ordre, une fois.
+    ///
+    /// # Errors
+    /// [`ErreurEvals`] : configuration du fournisseur (jamais comptée comme un échec du modèle),
+    /// requête impossible à construire, donnée de référence invalide.
+    pub async fn executer<F: FournisseurModele>(
+        &self,
+        fournisseur: &F,
+        nom_du_fournisseur: &str,
+        nature: NatureFournisseur,
+        documents: &[DocumentSynthetique],
+    ) -> Result<Rapport, ErreurEvals> {
+        let mut rapport = Rapport {
+            fournisseur: nom_du_fournisseur.to_owned(),
+            nature,
+            ..Rapport::default()
+        };
+        for document in documents {
+            self.traiter(fournisseur, document, &mut rapport).await?;
+        }
+        Ok(rapport)
+    }
+
+    async fn traiter<F: FournisseurModele>(
+        &self,
+        f: &F,
+        d: &DocumentSynthetique,
+        rapport: &mut Rapport,
+    ) -> Result<(), ErreurEvals> {
+        let v = &d.verite;
+        rapport.documents += 1;
+        let images = d.images(self.bruit_pour_mille)?;
+        let delimiteur = Delimiteur::new(
+            Frontiere::new(FRONTIERE).map_err(|e| ErreurEvals::Requete(e.to_string()))?,
+        );
+
+        let type_lu = self.classer(f, &images, &delimiteur).await?;
+        rapport
+            .classification
+            .ajouter(type_lu == Some(v.type_document));
+
+        let facture = match type_lu {
+            Some(t) if t.extractible() => self.extraire(f, t, images, &delimiteur).await?,
+            _ => None,
+        };
+        mesurer_extraction(v, facture.as_ref(), rapport);
+
+        let Some(type_lu) = type_lu else {
+            Self::replier(v, rapport);
+            return Ok(());
+        };
+        let issue = match facture.as_ref() {
+            Some(facture) if self.controles_passent(facture) => {
+                self.imputer(f, v, type_lu, facture, &delimiteur, rapport)
+                    .await?
+            }
+            _ => Issue::NonMesuree,
+        };
+        match issue {
+            Issue::Propose => rapport.ecritures_proposees += 1,
+            Issue::Refusee => rapport.replis_manuels += 1,
+            Issue::NonMesuree => Self::replier(v, rapport),
+        }
+        Ok(())
+    }
+
+    /// Aucune proposition avant la mesure du choix du modèle : les métriques d'imputation de ce
+    /// document sont fausses, jamais écartées du dénominateur.
+    fn replier(v: &Verite, rapport: &mut Rapport) {
+        rapport.replis_manuels += 1;
+        for _ in &v.lignes {
+            rapport.compte_tronc.ajouter(false);
+        }
+        rapport.tva.ajouter(false);
+        rapport.journal.ajouter(false);
+        rapport.sens.ajouter(false);
+    }
+
+    async fn classer<F: FournisseurModele>(
+        &self,
+        f: &F,
+        images: &[ImagePng],
+        delimiteur: &Delimiteur,
+    ) -> Result<Option<TypeDocument>, ErreurEvals> {
+        let requete = RequeteModele::classification(images.to_vec(), delimiteur, Self::bornes())
+            .map_err(|e| ErreurEvals::Requete(e.to_string()))?;
+        Ok(interroger(f, &requete)
+            .await?
+            .and_then(|octets| valider_classification(&octets, &LIMITES).ok())
+            .map(|s| s.into_parts().0.type_document))
+    }
+
+    async fn extraire<F: FournisseurModele>(
+        &self,
+        f: &F,
+        type_document: TypeDocument,
+        images: Vec<ImagePng>,
+        delimiteur: &Delimiteur,
+    ) -> Result<Option<Facture>, ErreurEvals> {
+        let requete = RequeteModele::extraction(type_document, images, delimiteur, Self::bornes())
+            .map_err(|e| ErreurEvals::Requete(e.to_string()))?;
+        let tenue = self.dossier.pays.tenue();
+        Ok(interroger(f, &requete)
+            .await?
+            .and_then(|octets| {
+                valider_sortie(
+                    &octets,
+                    type_document,
+                    tenue.devise().code(),
+                    i16::from(tenue.decimales()),
+                    &LIMITES,
+                )
+            })
+            .and_then(|(extraction, _, _)| match extraction {
+                Extraction::Facture(facture) => Some(facture),
+                _ => None,
+            }))
+    }
+
+    /// Contrôles déterministes de la pièce : aucun contrôle bloquant en échec (ADR 0039 point 5).
+    fn controles_passent(&self, facture: &Facture) -> bool {
+        let pays = &self.dossier.pays;
+        let tenue = pays.tenue();
+        let (Ok(debut), Ok(fin)) = (
+            Date::from_calendar_date(2026, Month::January, 1),
+            Date::from_calendar_date(2026, Month::December, 31),
+        ) else {
+            return false;
+        };
+        let taux_admis = |jour: Date| pays.taux_a(jour);
+        let resultats = controler(
+            &Extraction::Facture(facture.clone()),
+            &ParametresDossier {
+                tolerance: Tolerance::NULLE,
+                taux_admis: &taux_admis,
+                tenue: &tenue,
+                exercices_ouverts: &[(debut, fin)],
+                aujourdhui: fin,
+            },
+        );
+        !bloquant_en_echec(&resultats)
+    }
+
+    /// Ce que le modèle voit (même construction que `Pipeline::contexte_modele`) : candidats
+    /// d'après le sens normal du plan, journaux du type, lignes et libellés ; le tiers est connu
+    /// du dossier. `None` : aucun candidat, rien à demander.
+    fn contexte(
+        &self,
+        v: &Verite,
+        type_lu: TypeDocument,
+        lignes: &[LigneALire],
+    ) -> Option<(ContexteImputation, Vec<Candidat>)> {
+        let dossier = self.dossier;
+        let types = types_du_document(&dossier.donnees.ecritures, type_lu.code());
+        let genre = types.first().and_then(|t| t.type_journal())?;
+        let candidat = |code: &str, libelle: &str| Candidat {
+            code: code.to_owned(),
+            libelle: libelle.to_owned(),
+        };
+        let journaux: Vec<Candidat> = dossier
+            .journaux
+            .journaux()
+            .filter(|j| j.genre() == genre)
+            .map(|j| candidat(j.code().as_str(), j.intitule().as_str()))
+            .collect();
+        let comptes: Vec<Candidat> = comptes_candidats(&dossier.plan, &types)
+            .iter()
+            .filter_map(|c| {
+                dossier
+                    .plan
+                    .compte(c)
+                    .map(|x| candidat(c.as_str(), x.intitule().as_str()))
+            })
+            .collect();
+        let contexte = ContexteImputation {
+            emetteur: Some(v.contrepartie.clone()),
+            lignes: lignes
+                .iter()
+                .map(|l| LigneContexte {
+                    libelle: l.libelle.clone(),
+                    taux_tva: l.taux.and_then(|t| Taux::depuis_texte(&t.to_string())),
+                })
+                .collect(),
+            comptes,
+            journaux: journaux.clone(),
+            etiquettes_tva: Vec::new(),
+            historique: Vec::new(),
+        };
+        Some((contexte, journaux))
+    }
+
+    /// Étage 3 de la cascade puis construction de l'écriture. `true` : une écriture est proposée.
+    async fn imputer<F: FournisseurModele>(
+        &self,
+        f: &F,
+        v: &Verite,
+        type_lu: TypeDocument,
+        facture: &Facture,
+        delimiteur: &Delimiteur,
+        rapport: &mut Rapport,
+    ) -> Result<Issue, ErreurEvals> {
+        let dossier = self.dossier;
+        let Ok(lignes) = lignes_a_imputer(facture) else {
+            return Ok(Issue::NonMesuree);
+        };
+        let Some((contexte, journaux)) = self.contexte(v, type_lu, &lignes) else {
+            return Ok(Issue::NonMesuree);
+        };
+        let requete = RequeteModele::imputation(
+            &contexte,
+            &ParametresContexte {
+                exemples_max: 0,
+                texte_max: TEXTE_BLOC_MAX,
+            },
+            delimiteur,
+            Self::bornes(),
+        )
+        .map_err(|e| ErreurEvals::Requete(e.to_string()))?;
+        let Some(octets) = interroger(f, &requete).await? else {
+            return Ok(Issue::NonMesuree);
+        };
+        let Ok(sortie) = valider_imputation(&octets, &LIMITES, &contexte.candidats()) else {
+            return Ok(Issue::NonMesuree);
+        };
+        let (imputation, _) = sortie.into_parts();
+        let choix = choix_du_modele(&imputation, lignes.len(), &journaux);
+
+        // Métriques du choix du modèle, avant tout refus ultérieur de l'assemblage.
+        for (rang, vraie) in v.lignes.iter().enumerate() {
+            let bon = choix
+                .as_ref()
+                .and_then(|c| c.comptes.get(rang))
+                .is_some_and(|c| comptes_sous_tronc(&dossier.plan, &vraie.tronc).contains(c));
+            rapport.compte_tronc.ajouter(bon);
+        }
+        // Journal : seulement celui que le modèle **nomme** ; le repli sur le journal unique du
+        // genre (utilisé plus bas, comme le pipeline) ne doit pas faire passer pour juste une
+        // réponse sans journal.
+        let journal_nomme = imputation
+            .journal
+            .as_deref()
+            .and_then(|j| CodeJournal::parse(j).ok());
+        rapport
+            .journal
+            .ajouter(journal_nomme.as_ref() == Some(&v.journal));
+        let Some(choix) = choix else {
+            rapport.tva.ajouter(false);
+            rapport.sens.ajouter(false);
+            return Ok(Issue::Refusee);
+        };
+
+        let tiers = TiersLu {
+            id: Uuid::from_u128(u128::from(v.rang_tiers as u64) + 1),
+            nom: v.contrepartie.clone(),
+            genre: if v.est_achat() {
+                "fournisseur"
+            } else {
+                "client"
+            }
+            .to_owned(),
+            compte_collectif: v.compte_tiers.to_string(),
+        };
+        let (nature, nature_piece) = match type_lu {
+            TypeDocument::FactureAchat => (NatureDocument::Achat, NaturePiece::Facture),
+            TypeDocument::AvoirAchat => (NatureDocument::Achat, NaturePiece::Avoir),
+            TypeDocument::FactureVente => (NatureDocument::Vente, NaturePiece::Facture),
+            _ => (NatureDocument::Vente, NaturePiece::Avoir),
+        };
+        let assemblee = assembler(&Entree {
+            plan: &dossier.plan,
+            journaux: &dossier.journaux,
+            donnees: &dossier.donnees,
+            document: type_lu.code(),
+            nature,
+            nature_piece,
+            facture,
+            lignes: &lignes,
+            tiers: &tiers,
+            tenue: dossier.pays.tenue(),
+            cours: None,
+            compte_ecart_change: None,
+            version_parametres: None,
+            choix: &choix,
+        });
+        let Ok(assemblee) = assemblee else {
+            rapport.tva.ajouter(false);
+            rapport.sens.ajouter(false);
+            return Ok(Issue::Refusee);
+        };
+        rapport
+            .tva
+            .ajouter(tva_correcte(v, &lignes, assemblee.proposition.totaux().tva));
+        rapport
+            .sens
+            .ajouter(sens_correct(v, &assemblee.proposition, &choix.comptes));
+        Ok(Issue::Propose)
+    }
+}
+
+/// Un compte par ligne du document, parmi ceux que le modèle a choisis. Journal : celui du modèle,
+/// sinon le journal unique du type, comme `Pipeline::choix_du_modele` et `journal_de` ; ce repli
+/// ne sert qu'à construire l'écriture, la mesure du journal ne s'en sert pas. `None` : ligne
+/// absente ou « aucun compte ne convient » (la pièce passe en traitement manuel).
+fn choix_du_modele(i: &Imputation, lignes: usize, journaux: &[Candidat]) -> Option<Choix> {
+    let par_ligne: BTreeMap<u32, Option<NumeroCompte>> = i
+        .lignes
+        .iter()
+        .map(|l| {
+            (
+                l.ligne,
+                l.compte
+                    .as_deref()
+                    .and_then(|c| NumeroCompte::parse(c).ok()),
+            )
+        })
+        .collect();
+    let comptes = (0..lignes)
+        .map(|rang| {
+            u32::try_from(rang)
+                .ok()
+                .and_then(|r| par_ligne.get(&r).cloned().flatten())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let journal = i
+        .journal
+        .as_deref()
+        .and_then(|j| CodeJournal::parse(j).ok())
+        .or_else(|| match journaux {
+            [seul] => CodeJournal::parse(&seul.code).ok(),
+            _ => None,
+        });
+    Some(Choix {
+        etage: Etage::Modele,
+        journal,
+        comptes,
+        alertes_modele: Vec::new(),
+        compte_tva: None,
+        regle: None,
+    })
+}
+
+/// Sens débit/crédit : la ligne du tiers est du sens attendu (celui de la ligne de tiers de
+/// l'écriture type de la vérité) et chaque ligne imputée est du sens opposé. Un avoir lu comme une
+/// facture donne l'écriture « à l'endroit » d'une facture : faux.
+fn sens_correct(
+    v: &Verite,
+    proposition: &compta_core::PropositionEcriture,
+    comptes: &[NumeroCompte],
+) -> bool {
+    let lignes = proposition.ecriture().lignes();
+    let du_tiers: Vec<_> = lignes.iter().filter(|l| l.tiers().is_some()).collect();
+    !du_tiers.is_empty()
+        && du_tiers.iter().all(|l| l.sens() == v.sens_tiers)
+        && lignes
+            .iter()
+            .filter(|l| comptes.contains(l.compte()))
+            .all(|l| l.sens() == v.sens_tiers.inverse())
+}
+
+/// Ventilation de TVA : bases hors taxes par taux lues identiques à la vérité, et TVA totale
+/// recalculée par le constructeur égale à la somme des TVA vraies.
+fn tva_correcte(v: &Verite, lues: &[LigneALire], tva_recalculee: Decimal) -> bool {
+    let mut vraies: BTreeMap<Decimal, Decimal> = BTreeMap::new();
+    for l in &v.lignes {
+        if let Some(t) = l.taux {
+            *vraies.entry(t.normalize()).or_default() += l.montant_ht;
+        }
+    }
+    let mut lues_par_taux: BTreeMap<Decimal, Decimal> = BTreeMap::new();
+    for l in lues {
+        if let Some(t) = l.taux {
+            *lues_par_taux.entry(t.valeur().normalize()).or_default() += l.base;
+        }
+    }
+    let attendue: Decimal = v.tva.iter().map(|(_, m)| *m).sum();
+    vraies == lues_par_taux && tva_recalculee == attendue
+}
+
+fn nom(p: Option<&ia::schema::Partie>) -> Option<&ia::valeurs::TexteCourt> {
+    p.and_then(|p| p.nom.as_ref())
+}
+
+/// Compare l'extraction à la vérité. Une extraction absente (repli manuel) rend **faux** chaque
+/// champ et chaque montant de la vérité : le dénominateur ne dépend jamais du modèle.
+fn mesurer_extraction(v: &Verite, facture: Option<&Facture>, rapport: &mut Rapport) {
+    let (champs, montants) = (&mut rapport.champs, &mut rapport.montants);
+    // Noms et désignations : forme lisible sur la page (majuscules, sans accent) : un modèle qui
+    // répond en minuscules accentuées n'est pas fautif (ADR 0043, limite de lisibilité).
+    let texte = |c: Option<&ia::valeurs::TexteCourt>, attendu: &str| {
+        c.is_some_and(|t| normaliser_texte(t.as_str()) == normaliser_texte(attendu))
+    };
+    // Numéro, référence d'origine, identifiant fiscal : comparaison EXACTE (un identifiant n'a
+    // pas de variante de casse acceptable).
+    let exact = |c: Option<&ia::valeurs::TexteCourt>, attendu: &str| {
+        c.is_some_and(|t| t.as_str() == attendu)
+    };
+    let nombre = |c: Option<Decimal>, attendu: Decimal| c == Some(attendu);
+    let f = facture;
+    champs.ajouter(exact(f.and_then(|f| f.numero.as_ref()), &v.numero));
+    if let Some(origine) = &v.facture_origine {
+        champs.ajouter(exact(f.and_then(|f| f.facture_origine.as_ref()), origine));
+    }
+    champs.ajouter(
+        f.and_then(|f| f.date.valeur())
+            .map(ia::valeurs::DateIso::date)
+            == Some(v.date),
+    );
+    champs.ajouter(
+        f.and_then(|f| f.echeance.valeur())
+            .map(ia::valeurs::DateIso::date)
+            == Some(v.echeance),
+    );
+    champs.ajouter(texte(nom(f.and_then(|f| f.emetteur.as_ref())), &v.emetteur));
+    champs.ajouter(exact(
+        f.and_then(|f| f.emetteur.as_ref())
+            .and_then(|p| p.identifiant_fiscal.as_ref()),
+        &v.identifiant_emetteur,
+    ));
+    champs.ajouter(texte(
+        nom(f.and_then(|f| f.destinataire.as_ref())),
+        &v.destinataire,
+    ));
+    champs.ajouter(
+        f.and_then(|f| f.devise.valeur())
+            .map(ia::valeurs::CodeDevise::as_str)
+            == Some(v.devise.as_str()),
+    );
+    champs.ajouter(f.is_some_and(|f| f.lignes.len() == v.lignes.len()));
+    for (rang, vraie) in v.lignes.iter().enumerate() {
+        let lue = f.and_then(|f| f.lignes.get(rang));
+        champs.ajouter(texte(
+            lue.and_then(|l| l.designation.as_ref()),
+            &vraie.designation,
+        ));
+        champs.ajouter(nombre(
+            lue.and_then(|l| l.quantite.valeur())
+                .map(AvecDecimal::decimal),
+            vraie.quantite,
+        ));
+        champs.ajouter(nombre(
+            lue.and_then(|l| l.prix_unitaire.valeur())
+                .map(AvecDecimal::decimal),
+            vraie.prix_unitaire,
+        ));
+        // Ligne sans TVA : « absent » et « 0 » sont tous deux justes (le document imprime 0).
+        let taux_lu = lue
+            .and_then(|l| l.taux_tva.valeur())
+            .map(AvecDecimal::decimal);
+        champs.ajouter(
+            lue.is_some()
+                && taux_lu.unwrap_or(Decimal::ZERO) == vraie.taux.unwrap_or(Decimal::ZERO),
+        );
+        montants.ajouter(nombre(
+            lue.and_then(|l| l.montant_ht.valeur())
+                .map(AvecDecimal::decimal),
+            vraie.montant_ht,
+        ));
+    }
+    montants.ajouter(nombre(
+        f.and_then(|f| f.total_ht.valeur())
+            .map(AvecDecimal::decimal),
+        v.total_ht,
+    ));
+    montants.ajouter(nombre(
+        f.and_then(|f| f.total_ttc.valeur())
+            .map(AvecDecimal::decimal),
+        v.total_ttc,
+    ));
+    for (taux, montant) in &v.tva {
+        montants.ajouter(f.is_some_and(|f| {
+            f.tva.iter().any(|t| {
+                t.taux.valeur().map(AvecDecimal::decimal) == Some(*taux)
+                    && t.montant.valeur().map(AvecDecimal::decimal) == Some(*montant)
+            })
+        }));
+    }
+}

@@ -1220,6 +1220,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "evals-ia"
+version = "0.0.0"
+dependencies = [
+ "api",
+ "compta-core",
+ "fiscal",
+ "ia",
+ "proptest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "syscohada",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
 name = "event-listener"
 version = "5.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

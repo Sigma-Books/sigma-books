@@ -1,0 +1,39 @@
+[package]
+name = "evals-ia"
+description = "Harnais d'évaluation de l'IA : générateur synthétique déterministe, cassettes, mesures (spec §22.2)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Crate de DÉVELOPPEMENT (ADR 0043) : n'est la dépendance d'aucune autre crate, ne s'exécute jamais
+# en production. Chaque entrée est déjà dans le workspace (aucune nouvelle crate dans l'arbre,
+# `cargo deny` inchangé). `api` : pipeline d'imputation et contrôles (modules purs) ;
+# `ia` : trait du fournisseur, enregistreur, rejoueur, validation ; `compta-core` : plan, journaux,
+# constructeur d'écriture équilibrée ; `syscohada` et `fiscal` : plan, écritures types, paquet de
+# pays (aucun numéro de compte ni taux écrit ici) ; `tokio` : exécuteur des appels asynchrones du
+# trait (aucune E/S réseau).
+[dependencies]
+api = { path = "../api" }
+compta-core = { path = "../compta-core" }
+fiscal = { path = "../fiscal" }
+ia = { path = "../ia" }
+syscohada = { path = "../syscohada" }
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+# Lecture de la fixture du pays factice (`tests/pays_zz.rs`) : déjà au workspace.
+toml.workspace = true
