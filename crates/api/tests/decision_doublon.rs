@@ -777,3 +777,59 @@ async fn la_fusion_n_est_pas_transitive_et_une_piece_absorbee_ne_se_conserve_plu
     .unwrap();
     assert_eq!(reliees, 0);
 }
+
+/// Couche 4 (PR 10b-2) : un reçu proposé en **lien** à une facture d'achat. Aucun nouveau type de
+/// décision : `lien` (le reçu est la preuve du règlement) et `distinct` sont admis, `fusion` est
+/// refusée (une facture et un reçu ne sont pas le même document : « jamais deux achats » se tient
+/// par le lien, pas par la fusion) ; aucune décision n'a d'effet sur les écritures ni les brouillons.
+#[tokio::test]
+async fn un_recu_propose_en_lien_se_decide_en_lien_ou_distinct_jamais_en_fusion() {
+    let b = banc().await;
+    let (brouillon, _, facture) = b.pret("Facture d'achat").await;
+    let (recu_a, recu_b, recu_c) = (piece(&b).await, piece(&b).await, piece(&b).await);
+    for recu in [recu_a, recu_b, recu_c] {
+        let (a, z) = paire_canonique(facture, recu);
+        sqlx::query(
+            "INSERT INTO doublon_piece (cabinet_id, dossier_id, piece_a, piece_b, couche, motif, \
+             proposition, cree_le) VALUES ($1, $2, $3, $4, 4, 'recu_facture_achat', 'lien', now())",
+        )
+        .bind(b.c.cabinet.uuid())
+        .bind(b.c.dossier.uuid())
+        .bind(a)
+        .bind(z)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    }
+    let admin = b.c.administrateur;
+    // Le reçu voit sa proposition de couche 4, du côté du reçu comme de celui de la facture.
+    let l = lire(&b.routeur, &liste_url(&b, recu_a), Some(b.auditeur)).await;
+    assert_eq!(l.statut, StatusCode::OK, "{}", l.texte());
+    assert_eq!(l.json().as_array().unwrap().len(), 1);
+    assert_eq!(l.json()[0]["couche"], 4);
+    assert_eq!(l.json()[0]["motif"], "recu_facture_achat");
+    assert_eq!(l.json()[0]["proposition"], "lien");
+    // Fusion : refusée, rien d'écrit.
+    let r = decider(
+        &b,
+        admin,
+        recu_a,
+        &corps(facture, 4, "fusion", Some(facture)),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::BAD_REQUEST);
+    assert_eq!(nombre(&b, "decision_doublon").await, 0);
+    // Lien (reçu = preuve du règlement) et distinct : sans effet sur le brouillon de la facture.
+    let r = decider(&b, admin, recu_a, &corps(facture, 4, "lien", None)).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["effet"], "aucun");
+    let r = decider(&b, admin, recu_b, &corps(facture, 4, "distinct", None)).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(nombre(&b, "decision_doublon").await, 2);
+    assert_eq!(liens(&b, brouillon).await.len(), 1);
+    // Une seule décision par proposition ; l'auditeur ne décide pas.
+    let r = decider(&b, admin, recu_a, &corps(facture, 4, "distinct", None)).await;
+    assert_eq!(r.statut, StatusCode::CONFLICT);
+    let r = decider(&b, b.auditeur, recu_c, &corps(facture, 4, "lien", None)).await;
+    assert_eq!(r.statut, StatusCode::FORBIDDEN);
+}

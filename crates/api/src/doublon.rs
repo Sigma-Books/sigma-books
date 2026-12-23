@@ -30,9 +30,10 @@
 //! paramètre du dossier, absente par défaut.
 
 use compta_core::{
-    CleLogique, DeviseTenue, EmetteurLu, IdTiers, NatureDocument, NaturePiece, chercher_doublons,
+    CleAchatPaye, CleLogique, Devise, DeviseTenue, EmetteurLu, IdTiers, NatureDocument,
+    NaturePiece, chercher_achats_payes, chercher_doublons,
 };
-use ia::schema::Facture;
+use ia::schema::{Facture, Recu};
 use ia::valeurs::AvecDecimal;
 use uuid::Uuid;
 
@@ -64,6 +65,13 @@ pub const COUCHE_AVIS_RELEVE: i16 = 3;
 
 /// Proposition : les deux pièces sont deux documents d'un même mouvement (l'avis et le relevé).
 pub const PROPOSITION_LIEN: &str = "lien";
+
+/// Couche 4 de l'ADR 0040 : reçu d'un achat déjà facturé (PR 10b-2).
+pub const COUCHE_RECU_FACTURE: i16 = 4;
+
+/// Motif de la couche 4 : un reçu et une facture d'achat du même tiers, de même TTC et de même
+/// devise, à moins de la fenêtre l'un de l'autre (une seule force : le tiers est obligatoire).
+pub const MOTIF_RECU_FACTURE: &str = "recu_facture_achat";
 
 /// Clé de comparaison d'une facture ou d'un avoir lu, ou `None` si elle ne peut pas être comparée :
 /// sans numéro lisible (Tryton `:2229` : pas de doublon sans référence ; ADR 0040 point 2) ou sans
@@ -113,6 +121,78 @@ pub fn cle_logique(
         tenue,
         date,
     )
+}
+
+/// Devise du document, ou celle de tenue du dossier quand le document n'en porte pas (la lecture
+/// valide le montant à l'échelle de la devise déclarée, sinon de celle du dossier).
+fn devise_du_document(lue: Option<&str>, tenue: DeviseTenue) -> Option<Devise> {
+    lue.map_or(Some(tenue.devise()), |code| Devise::parse(code).ok())
+}
+
+/// Clé « achat payé » d'une **facture d'achat** (couche 4), ou `None` : ni avoir ni vente
+/// (l'appelant ne présente que des factures d'achat, D5), tiers inconnu, total ou date absents.
+#[must_use]
+pub fn cle_achat_facture(
+    facture: &Facture,
+    tiers: Option<Uuid>,
+    tenue: &DeviseTenue,
+) -> Option<CleAchatPaye> {
+    let devise = devise_du_document(
+        facture.devise.valeur().map(ia::valeurs::CodeDevise::as_str),
+        *tenue,
+    )?;
+    CleAchatPaye::nouvelle(
+        tiers.and_then(|t| IdTiers::parse(&t.to_string()).ok()),
+        facture.total_ttc.valeur()?.decimal(),
+        devise,
+        facture.date.valeur().map(ia::valeurs::DateIso::date),
+    )
+}
+
+/// Clé « achat payé » d'un **reçu** (couche 4), ou `None` : commerçant non reconnu comme tiers du
+/// dossier, total ou date absents. Un reçu n'a pas de numéro.
+#[must_use]
+pub fn cle_achat_recu(
+    recu: &Recu,
+    tiers: Option<Uuid>,
+    tenue: &DeviseTenue,
+) -> Option<CleAchatPaye> {
+    let devise = devise_du_document(
+        recu.devise.valeur().map(ia::valeurs::CodeDevise::as_str),
+        *tenue,
+    )?;
+    CleAchatPaye::nouvelle(
+        tiers.and_then(|t| IdTiers::parse(&t.to_string()).ok()),
+        recu.total_ttc.valeur()?.decimal(),
+        devise,
+        recu.date.valeur().map(ia::valeurs::DateIso::date),
+    )
+}
+
+/// Propositions de la couche 4 pour la pièce `courante` (un reçu ou une facture d'achat) parmi les
+/// pièces **de l'autre sorte du même dossier** : un **lien** (jamais une fusion : une facture et un
+/// reçu sont deux documents d'un même achat, comme l'avis et le relevé de la couche 3). Paire en
+/// ordre canonique, donc la même quel que soit l'ordre de traitement.
+#[must_use]
+pub fn proposer_achats_payes(
+    courante: Uuid,
+    cle: &CleAchatPaye,
+    candidats: &[(Uuid, CleAchatPaye)],
+    fenetre_jours: u32,
+) -> Vec<DoublonPropose> {
+    chercher_achats_payes(cle, candidats, fenetre_jours)
+        .into_iter()
+        .filter(|autre| *autre != courante)
+        .map(|autre| {
+            DoublonPropose::paire(
+                courante,
+                autre,
+                COUCHE_RECU_FACTURE,
+                MOTIF_RECU_FACTURE,
+                PROPOSITION_LIEN,
+            )
+        })
+        .collect()
 }
 
 /// Un doublon proposé, tel qu'il s'écrit dans `doublon_piece` : la paire est en **ordre canonique**
@@ -382,5 +462,88 @@ mod tests {
         let a = cle_de(&json("Dupont", "ID-1", "FA-001", "118"), false, None).unwrap();
         let x = Uuid::from_u128(1);
         assert_eq!(proposer(x, &a, &[(x, a.clone())], None), Vec::new());
+    }
+
+    fn recu_lu(json: &str) -> Recu {
+        let (extraction, _, _) = crate::extraction::valider_sortie(
+            json.as_bytes(),
+            TypeDocument::Recu,
+            "ZZD",
+            2,
+            &crate::imputation::essais::limites(),
+        )
+        .expect("reçu valide");
+        let ia::Extraction::Recu(r) = extraction else {
+            panic!("reçu attendu")
+        };
+        r
+    }
+
+    fn json_recu(total: &str, devise: &str, date: &str) -> String {
+        format!(
+            r#"{{"version":1,"type_document":"recu","commercant":{{"nom":"Dupont SA"}},
+            "date":"{date}","total_ttc":"{total}","montant_tva":"0","devise":"{devise}"}}"#
+        )
+    }
+
+    /// Couche 4 : le reçu et la facture d'un même achat se lient dans les deux sens, par la même
+    /// paire en ordre canonique ; la fenêtre est celle de l'appelant, jamais une valeur du code.
+    #[test]
+    fn un_recu_et_sa_facture_se_lient_dans_les_deux_sens_par_la_meme_paire() {
+        let t = Some(Uuid::from_u128(9));
+        let facture = piece(
+            &json("Dupont SA", "ID-1", "FA-001", "118"),
+            TypeDocument::FactureAchat,
+            "ZZD",
+        );
+        let recu = recu_lu(&json_recu("118.00", "ZZD", "2026-12-20"));
+        let cf = cle_achat_facture(&facture, t, &tenue(2)).unwrap();
+        let cr = cle_achat_recu(&recu, t, &tenue(2)).unwrap();
+        let (f, r) = (Uuid::from_u128(5), Uuid::from_u128(2));
+        let du_recu = proposer_achats_payes(r, &cr, &[(f, cf.clone())], 30);
+        let de_la_facture = proposer_achats_payes(f, &cf, &[(r, cr.clone())], 30);
+        assert_eq!(du_recu, de_la_facture);
+        assert_eq!(
+            du_recu,
+            vec![DoublonPropose {
+                piece_a: r,
+                piece_b: f,
+                couche: 4,
+                motif: "recu_facture_achat",
+                proposition: "lien",
+            }]
+        );
+        // 19 jours d'écart : la fenêtre est un paramètre (SN : 30 par défaut ; pays fictif : 10).
+        assert_eq!(
+            proposer_achats_payes(r, &cr, &[(f, cf.clone())], 19).len(),
+            1
+        );
+        assert_eq!(proposer_achats_payes(r, &cr, &[(f, cf)], 18), Vec::new());
+    }
+
+    #[test]
+    fn la_couche_4_exige_tiers_connu_date_total_et_meme_devise() {
+        let t = Some(Uuid::from_u128(9));
+        let facture = piece(
+            &json("Dupont SA", "ID-1", "FA-001", "118"),
+            TypeDocument::FactureAchat,
+            "ZZD",
+        );
+        assert!(cle_achat_facture(&facture, None, &tenue(2)).is_none());
+        let sans_total =
+            json("Dupont SA", "ID-1", "FA-001", "118").replace(r#""total_ttc":"118","#, "");
+        let sans_total = piece(&sans_total, TypeDocument::FactureAchat, "ZZD");
+        assert!(cle_achat_facture(&sans_total, t, &tenue(2)).is_none());
+        let sans_date =
+            json_recu("118", "ZZD", "2026-12-20").replace(r#""date":"2026-12-20","#, "");
+        assert!(cle_achat_recu(&recu_lu(&sans_date), t, &tenue(2)).is_none());
+        // Une devise étrangère lue n'est pas celle de tenue : jamais le même achat.
+        let cf = cle_achat_facture(&facture, t, &tenue(2)).unwrap();
+        let etranger = recu_lu(&json_recu("118", "YYD", "2026-12-20"));
+        let ce = cle_achat_recu(&etranger, t, &tenue(2)).unwrap();
+        assert_eq!(
+            proposer_achats_payes(Uuid::from_u128(1), &ce, &[(Uuid::from_u128(2), cf)], 30),
+            Vec::new()
+        );
     }
 }

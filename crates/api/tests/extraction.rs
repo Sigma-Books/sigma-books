@@ -6634,3 +6634,499 @@ async fn les_propositions_de_rapprochement_sont_isolees_et_en_ajout_seul_pour_l_
     assert_eq!(commun::code_sql(&e).as_deref(), Some("42501"));
     let _ = tx.annuler().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// PR 10b-2 : couche 4 de l'ADR 0040, reçu d'un achat déjà facturé (proposition de lien seulement).
+// ---------------------------------------------------------------------------------------------
+
+const CLASSIFICATION_RECU: &str = r#"{"version":1,"type_document":"recu","qualite":"lisible"}"#;
+
+/// Reçu lu : commerçant (le fournisseur de test sauf indication), date, total et devise.
+fn recu(commercant: Option<&str>, date: Option<&str>, ttc: &str, devise: &str) -> String {
+    let commercant = commercant.map_or_else(String::new, |nom| {
+        format!(r#""commercant":{{"nom":"{nom}"}},"#)
+    });
+    let date = date.map_or_else(String::new, |d| format!(r#""date":"{d}","#));
+    format!(
+        r#"{{"version":1,"type_document":"recu",{commercant}{date}"total_ttc":"{ttc}",
+        "montant_tva":"0","moyen_paiement":"especes","devise":"{devise}"}}"#
+    )
+}
+
+/// Reçu du fournisseur de test, en XOF, pour `ttc` et `date`.
+fn recu_du_fournisseur(date: &str, ttc: &str) -> String {
+    recu(Some(NOM_FOURNISSEUR), Some(date), ttc, "XOF")
+}
+
+impl Banc {
+    /// Propositions de couche 4 du cabinet : (paire en ordre canonique, motif, proposition).
+    async fn propositions_couche_4(&self) -> Vec<((Uuid, Uuid), String, String)> {
+        sqlx::query_as::<_, (Uuid, Uuid, String, String)>(
+            "SELECT piece_a, piece_b, motif, proposition FROM doublon_piece \
+             WHERE cabinet_id = $1 AND couche = 4 ORDER BY piece_a, piece_b",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .fetch_all(&self.env.admin)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(a, b, m, p)| ((a, b), m, p))
+        .collect()
+    }
+
+    /// Fenêtre du rapprochement du dossier du banc (`None` : défaut du code).
+    async fn fenetre_de_rapprochement(&self, jours: Option<i32>) {
+        sqlx::query(
+            "UPDATE parametre_ia_dossier SET rapprochement_fenetre_jours = $3 \
+             WHERE cabinet_id = $1 AND dossier_id = $2",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .bind(self.cabinet.dossier.uuid())
+        .bind(jours)
+        .execute(&self.env.admin)
+        .await
+        .unwrap();
+    }
+}
+
+/// Facture d'achat (1re pièce du banc) puis reçu (2e pièce), ou l'inverse : dans les deux ordres,
+/// **une** proposition de lien, la même paire, aucun brouillon de plus, aucun effet comptable.
+async fn un_recu_et_sa_facture_donnent_une_proposition_de_lien(
+    pays: &str,
+    (taux, tva, ttc): (&str, &str, &str),
+    facture_d_abord: bool,
+) {
+    let compte = Banc::compte_de_charge();
+    let facture_lue = [
+        reponse(CLASSIFICATION),
+        reponse(&facture(taux, tva, ttc)),
+        reponse(&Banc::imputation(Some(&compte))),
+    ];
+    let recu_lu = [
+        reponse(CLASSIFICATION_RECU),
+        reponse(&recu_du_fournisseur("2026-12-05", ttc)),
+    ];
+    let programmes: Vec<Programme> = if facture_d_abord {
+        facture_lue.iter().chain(&recu_lu).cloned().collect()
+    } else {
+        recu_lu.iter().chain(&facture_lue).cloned().collect()
+    };
+    let b = banc(pays, &[pays], true, programmes).await;
+    b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert!(
+        b.propositions_couche_4().await.is_empty(),
+        "une seule pièce"
+    );
+    let seconde = b.deposer_et_traiter().await;
+    assert_eq!(
+        b.propositions_couche_4().await,
+        vec![(
+            paire(b.piece, seconde),
+            "recu_facture_achat".to_owned(),
+            "lien".to_owned()
+        )]
+    );
+    // Aucune autre couche, aucune fusion proposée.
+    assert_eq!(doublons_du_cabinet(&b).await.len(), 1);
+    // Le reçu reste en traitement manuel (aucune imputation) ; la facture a son seul brouillon :
+    // « jamais deux achats ».
+    let (recu_piece, facture_piece) = if facture_d_abord {
+        (seconde, b.piece)
+    } else {
+        (b.piece, seconde)
+    };
+    let admin = &b.env.admin;
+    let dernier = |piece: Uuid| async move {
+        sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT etat, code FROM traitement_piece WHERE piece_id = $1 ORDER BY rang DESC LIMIT 1",
+        )
+        .bind(piece)
+        .fetch_one(admin)
+        .await
+        .unwrap()
+    };
+    assert_eq!(
+        dernier(recu_piece).await,
+        etat("manuelle", Some("imputation_absente"))
+    );
+    assert_eq!(dernier(facture_piece).await, etat("proposee", None));
+    assert_eq!(b.nombre("brouillon").await, 1);
+    b.aucun_effet_comptable().await;
+    // Audit : un nombre, jamais un nom, un montant ni un numéro (F2.11).
+    let audit = b.audit().await.join("\n");
+    assert!(audit.contains("doublons"), "{audit}");
+    for interdit in [NOM_FOURNISSEUR, "Secrete", ttc, "F-001"] {
+        assert!(!audit.contains(interdit), "{interdit}");
+    }
+    // Rejeu complet : la paire n'est pas écrite une seconde fois.
+    b.tout_passer().await;
+    assert_eq!(b.propositions_couche_4().await.len(), 1);
+}
+
+#[tokio::test]
+async fn un_recu_apres_sa_facture_propose_un_lien_sn() {
+    un_recu_et_sa_facture_donnent_une_proposition_de_lien("SN", ("18", "18000", "118000"), true)
+        .await;
+}
+
+#[tokio::test]
+async fn un_recu_apres_sa_facture_propose_un_lien_zz() {
+    un_recu_et_sa_facture_donnent_une_proposition_de_lien("ZZ", ("7", "7000", "107000"), true)
+        .await;
+}
+
+#[tokio::test]
+async fn une_facture_apres_son_recu_propose_le_meme_lien_sn() {
+    un_recu_et_sa_facture_donnent_une_proposition_de_lien("SN", ("18", "18000", "118000"), false)
+        .await;
+}
+
+#[tokio::test]
+async fn une_facture_apres_son_recu_propose_le_meme_lien_zz() {
+    un_recu_et_sa_facture_donnent_une_proposition_de_lien("ZZ", ("7", "7000", "107000"), false)
+        .await;
+}
+
+/// Chaque critère est nécessaire : tiers (reconnu des deux côtés), montant exact, devise, date
+/// dans la fenêtre (bornes comprises : ± 30 jours par défaut) ; un avoir de même montant n'est
+/// jamais comparé (D5). Un reçu à la limite (30 jours avant ou après) est proposé.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Un scénario : une facture, dix pièces, un seul banc.
+async fn chaque_critere_de_la_couche_4_est_necessaire() {
+    let compte = Banc::compte_de_charge();
+    let imputation = Banc::imputation(Some(&compte));
+    let ttc = "118000";
+    // (reçu, proposé ?) : la facture est datée du 2026-12-01.
+    let recus: Vec<(String, bool)> = vec![
+        (
+            recu(Some("Autre Boutique"), Some("2026-12-05"), ttc, "XOF"),
+            false,
+        ),
+        (recu(None, Some("2026-12-05"), ttc, "XOF"), false),
+        (recu_du_fournisseur("2026-12-05", "118001"), false),
+        (
+            recu(Some(NOM_FOURNISSEUR), Some("2026-12-05"), ttc, "EUR"),
+            false,
+        ),
+        (recu(Some(NOM_FOURNISSEUR), None, ttc, "XOF"), false),
+        (recu_du_fournisseur("2027-01-01", ttc), false),
+        (recu_du_fournisseur("2026-10-31", ttc), false),
+        (recu_du_fournisseur("2026-12-31", ttc), true),
+        (recu_du_fournisseur("2026-11-01", ttc), true),
+    ];
+    let mut programmes = vec![
+        reponse(CLASSIFICATION),
+        reponse(&facture("18", "18000", ttc)),
+        reponse(&imputation),
+    ];
+    for (r, _) in &recus {
+        programmes.push(reponse(CLASSIFICATION_RECU));
+        programmes.push(reponse(r));
+    }
+    // Un avoir d'achat de même montant : jamais comparé (D5).
+    programmes.push(reponse(CLASSIFICATION_AVOIR));
+    programmes.push(reponse(&avoir("18", "18000", ttc, None)));
+    programmes.push(reponse(&imputation));
+    let b = banc("SN", &["SN"], true, programmes).await;
+    b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let mut attendues = Vec::new();
+    for (_, propose) in &recus {
+        let piece = b.deposer_et_traiter().await;
+        if *propose {
+            attendues.push(paire(b.piece, piece));
+        }
+    }
+    let avoir_piece = b.deposer_et_traiter().await;
+    attendues.sort();
+    let trouvees = b.propositions_couche_4().await;
+    assert_eq!(
+        trouvees.iter().map(|t| t.0).collect::<Vec<_>>(),
+        attendues,
+        "seuls les deux reçus aux bornes de la fenêtre sont proposés"
+    );
+    assert!(trouvees.iter().all(|t| t.2 == "lien"));
+    assert!(
+        trouvees
+            .iter()
+            .all(|t| t.0.0 != avoir_piece && t.0.1 != avoir_piece),
+        "un avoir n'est jamais comparé à un reçu"
+    );
+    b.aucun_effet_comptable().await;
+}
+
+/// La fenêtre est un réglage du dossier (`rapprochement_fenetre_jours`), 30 jours à défaut ; la
+/// même pièce, avec le même écart, est proposée ou non selon ce réglage, pour un pays fictif comme
+/// pour le Sénégal.
+async fn la_fenetre_de_la_couche_4_est_celle_du_dossier(pays: &str, ttc: (&str, &str, &str)) {
+    let compte = Banc::compte_de_charge();
+    let imputation = Banc::imputation(Some(&compte));
+    let (taux, tva, total) = ttc;
+    // Écart de 45 jours avec la facture du 2026-12-01.
+    let tard = recu_du_fournisseur("2027-01-15", total);
+    let b = banc(
+        pays,
+        &[pays],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture(taux, tva, total)),
+            reponse(&imputation),
+            reponse(CLASSIFICATION_RECU),
+            reponse(&tard),
+            reponse(CLASSIFICATION_RECU),
+            reponse(&tard),
+            reponse(CLASSIFICATION_RECU),
+            reponse(&tard),
+        ],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    // Défaut (30 jours) : 45 jours, pas de proposition.
+    b.deposer_et_traiter().await;
+    assert!(
+        b.propositions_couche_4().await.is_empty(),
+        "45 jours : hors de la fenêtre par défaut"
+    );
+    // Fenêtre de 60 jours posée pour le dossier : la même pièce est proposée.
+    b.fenetre_de_rapprochement(Some(60)).await;
+    let deuxieme = b.deposer_et_traiter().await;
+    assert_eq!(
+        b.propositions_couche_4().await,
+        vec![(
+            paire(b.piece, deuxieme),
+            "recu_facture_achat".to_owned(),
+            "lien".to_owned()
+        )]
+    );
+    // Fenêtre de 10 jours : plus rien pour une nouvelle pièce (la proposition déjà écrite reste :
+    // ajout seul, l'humain l'arbitre).
+    b.fenetre_de_rapprochement(Some(10)).await;
+    b.deposer_et_traiter().await;
+    assert_eq!(b.propositions_couche_4().await.len(), 1);
+}
+
+#[tokio::test]
+async fn la_fenetre_de_la_couche_4_est_celle_du_dossier_sn() {
+    la_fenetre_de_la_couche_4_est_celle_du_dossier("SN", ("18", "18000", "118000")).await;
+}
+
+#[tokio::test]
+async fn la_fenetre_de_la_couche_4_est_celle_du_dossier_zz() {
+    la_fenetre_de_la_couche_4_est_celle_du_dossier("ZZ", ("7", "7000", "107000")).await;
+}
+
+/// Isolation (F3.5) : une facture et un reçu identiques mais dans deux dossiers du cabinet ne
+/// donnent aucun signal (ni proposition, ni trace d'audit), dans les deux ordres ; un autre
+/// cabinet ne voit pas non plus les reçus du premier.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Un scénario complet : deux dossiers, deux cabinets, RLS.
+async fn un_recu_d_un_autre_dossier_ou_cabinet_ne_donne_aucun_signal() {
+    let compte = Banc::compte_de_charge();
+    let recu_lu = [
+        reponse(CLASSIFICATION_RECU),
+        reponse(&recu_du_fournisseur("2026-12-05", "118000")),
+    ];
+    let facture_lue = [
+        reponse(CLASSIFICATION),
+        reponse(&facture("18", "18000", "118000")),
+        reponse(&Banc::imputation(Some(&compte))),
+    ];
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        recu_lu
+            .iter()
+            .chain(&facture_lue)
+            .chain(&recu_lu)
+            .cloned()
+            .collect(),
+    )
+    .await;
+    b.avec_fournisseur().await;
+    let autre = b.cabinet.autre_dossier;
+    b.tiers_dans(
+        autre,
+        NOM_FOURNISSEUR,
+        api::base::referentiel::TypeTiers::Fournisseur,
+    )
+    .await;
+    // Un reçu dans l'autre dossier, puis la facture dans le dossier du banc (la facture arrive
+    // après un reçu d'ailleurs), puis un second reçu dans l'autre dossier (le reçu arrive après une
+    // facture d'ailleurs) : aucune pièce n'en voit une autre.
+    let dans_l_autre = || async {
+        let piece = commun::pieces::doter(
+            &b.env.admin,
+            b.cabinet.cabinet,
+            autre,
+            b.cabinet.administrateur,
+        )
+        .await;
+        b.analysee_dans(autre, piece, &Banc::png(), false).await;
+        b.tout_passer().await;
+    };
+    dans_l_autre().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    dans_l_autre().await;
+    assert!(
+        b.propositions_couche_4().await.is_empty(),
+        "aucune proposition entre deux dossiers"
+    );
+    assert!(
+        doublons_du_cabinet(&b).await.is_empty(),
+        "aucun doublon d'aucune couche"
+    );
+    assert!(
+        b.audit().await.iter().all(|c| !c.contains("doublons")),
+        "aucune trace d'un doublon dans l'audit du dossier"
+    );
+    // Autre cabinet : la recherche des reçus, sous son contexte, ne voit rien du premier ; le
+    // dossier voisin du même cabinet ne voit que son propre reçu.
+    let autre_cabinet = creer_cabinet(&b.env.admin, "Cabinet jumeau").await;
+    let pool = pool_sous_role(ROLE_IA).await;
+    let total: Decimal = "118000".parse().unwrap();
+    let recus_visibles = |contexte: ContexteTenant| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = ouvrir_transaction(&pool, contexte).await.unwrap();
+            let v = api::base::doublon::candidats_du_dossier(
+                &mut tx,
+                Uuid::new_v4(),
+                "recu",
+                "XOF",
+                total,
+                "",
+                500,
+            )
+            .await
+            .unwrap();
+            let _ = tx.annuler().await;
+            v.liste.len()
+        }
+    };
+    assert_eq!(
+        recus_visibles(b.contexte).await,
+        0,
+        "aucun reçu dans le dossier du banc"
+    );
+    assert_eq!(
+        recus_visibles(ContexteTenant::dossier(
+            b.cabinet.cabinet,
+            autre,
+            b.cabinet.administrateur
+        ))
+        .await,
+        2,
+        "le dossier voisin ne voit que ses reçus"
+    );
+    assert_eq!(
+        recus_visibles(ContexteTenant::dossier(
+            autre_cabinet.cabinet,
+            autre_cabinet.dossier,
+            autre_cabinet.administrateur
+        ))
+        .await,
+        0,
+        "un autre cabinet ne voit rien"
+    );
+}
+
+/// Un reçu qui ne porte pas de devise est lu dans la devise de tenue du dossier : il se rapproche
+/// d'une facture dans cette devise, dans les deux ordres (la clé des deux côtés est la même).
+#[tokio::test]
+async fn un_recu_sans_devise_se_lit_dans_la_devise_de_tenue() {
+    let compte = Banc::compte_de_charge();
+    let sans_devise = r#"{"version":1,"type_document":"recu",
+        "commercant":{"nom":"Societe Secrete Exemple"},"date":"2026-12-05",
+        "total_ttc":"118000","montant_tva":"0"}"#;
+    let b = banc(
+        "SN",
+        &["SN"],
+        true,
+        vec![
+            reponse(CLASSIFICATION),
+            reponse(&facture("18", "18000", "118000")),
+            reponse(&Banc::imputation(Some(&compte))),
+            reponse(CLASSIFICATION_RECU),
+            reponse(sans_devise),
+        ],
+    )
+    .await;
+    b.avec_fournisseur().await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    let recu_piece = b.deposer_et_traiter().await;
+    assert_eq!(
+        b.propositions_couche_4().await,
+        vec![(
+            paire(b.piece, recu_piece),
+            "recu_facture_achat".to_owned(),
+            "lien".to_owned()
+        )]
+    );
+    // La devise du reçu n'a pas été lue : la colonne est vide, la proposition vient de la tenue.
+    let devise: Option<String> = sqlx::query_scalar(
+        "SELECT devise FROM extraction WHERE piece_id = $1 AND etape = 'extraction'",
+    )
+    .bind(recu_piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(devise, None);
+}
+
+/// Un reçu et une facture traités **en même temps** proposent la même paire, chacun de son côté :
+/// deux transactions ouvertes ensemble n'en écrivent qu'une (ni deux, ni zéro), sans erreur. Les
+/// deux propositions viennent des deux sens de la fonction pure, donc de la même paire canonique.
+#[tokio::test]
+async fn un_recu_et_sa_facture_traites_simultanement_ne_donnent_qu_une_proposition() {
+    use api::base::doublon::inserer_doublon;
+    use api::doublon::proposer_achats_payes;
+    use compta_core::{CleAchatPaye, Devise, IdTiers};
+    let b = banc("SN", &["SN"], true, Vec::new()).await;
+    let facture_piece = b.piece;
+    let recu_piece = commun::pieces::doter(
+        &b.env.admin,
+        b.cabinet.cabinet,
+        b.cabinet.dossier,
+        b.cabinet.administrateur,
+    )
+    .await;
+    let cle = || {
+        CleAchatPaye::nouvelle(
+            Some(IdTiers::parse("T1").unwrap()),
+            "118000".parse().unwrap(),
+            Devise::parse("XOF").unwrap(),
+            Some(time::macros::date!(2026 - 12 - 05)),
+        )
+        .unwrap()
+    };
+    let (du_recu, de_la_facture) = (
+        proposer_achats_payes(recu_piece, &cle(), &[(facture_piece, cle())], 30),
+        proposer_achats_payes(facture_piece, &cle(), &[(recu_piece, cle())], 30),
+    );
+    assert_eq!(du_recu, de_la_facture);
+    let (p_recu, p_facture) = (du_recu[0].clone(), de_la_facture[0].clone());
+    let pool = pool_sous_role(ROLE_IA).await;
+    let instant = time::OffsetDateTime::now_utc();
+    let mut t1 = ouvrir_transaction(&pool, b.contexte).await.unwrap();
+    let mut t2 = ouvrir_transaction(&pool, b.contexte).await.unwrap();
+    let premiere = inserer_doublon(&mut t1, &p_recu, instant).await.unwrap();
+    let seconde = tokio::spawn(async move {
+        let r = inserer_doublon(&mut t2, &p_facture, instant).await;
+        t2.confirmer().await.unwrap();
+        r
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    t1.confirmer().await.unwrap();
+    let seconde = seconde.await.unwrap().unwrap();
+    assert!(premiere && !seconde, "une seule des deux écrit");
+    assert_eq!(b.propositions_couche_4().await.len(), 1);
+}

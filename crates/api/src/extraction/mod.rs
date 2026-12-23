@@ -45,6 +45,7 @@ mod avis_virement;
 pub mod config;
 pub mod controles;
 mod proposition;
+mod recu_facture;
 pub mod releve;
 
 use std::sync::Arc;

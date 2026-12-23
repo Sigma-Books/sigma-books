@@ -45,8 +45,8 @@ pub use controles_piece::{
     RegleIdentifiantFiscal, ResultatControle, Tolerance, controler_facture, controler_releve,
 };
 pub use doublon::{
-    CleLogique, EmetteurLu, ForceDoublon, chercher_doublons, doublon_logique, normaliser_nom,
-    normaliser_numero,
+    CleAchatPaye, CleLogique, EmetteurLu, ForceDoublon, chercher_achats_payes, chercher_doublons,
+    doublon_logique, meme_achat_paye, normaliser_nom, normaliser_numero,
 };
 pub use ecriture::{
     EcritureBrouillon, EcritureEquilibree, ErreurEcriture, IdTiers, Justification, Ligne,

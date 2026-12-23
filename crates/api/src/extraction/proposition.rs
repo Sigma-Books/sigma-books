@@ -412,11 +412,16 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         if lue.type_document == "avis_virement" {
             return Ok(Err(self.proposer_avis(tx, tache, &l, &lue.donnees).await?));
         }
+        // Reçu : aucune écriture type de facture, la pièce se traite à la main ; seul le lien avec la
+        // facture d'achat déjà reçue est proposé (couche 4, PR 10b-2).
+        if lue.type_document == "recu" {
+            return Ok(Err(self
+                .proposer_recu(tx, tache.piece, &l, &lue.donnees)
+                .await?));
+        }
         let Some((type_document, nature, nature_piece, document)) =
             type_de_la_piece(lue.type_document.as_str())
         else {
-            // Reçu : aucune écriture type de facture ; la pièce se traite à la main (le relevé et
-            // l'avis de virement ont leur voie, ci-dessus : PR 12a et 12b-1).
             return manuel("imputation_absente");
         };
         // La sortie stockée est **revalidée** : jamais reprise sans contrôle (ADR 0038 point 2).
@@ -443,7 +448,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             Self::retrouver_le_tiers(tx, &tiers_du_dossier, &types_identifiant, &facture, nature)
                 .await?;
         let reglages = reglages_imputation(tx).await?;
-        let doublons = self
+        let mut doublons = self
             .doublons_logiques(
                 tx,
                 tache.piece,
@@ -455,6 +460,21 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                 reglages.doublon_fenetre_jours,
             )
             .await?;
+        // Couche 4 : les reçus du même achat, payé comptant (factures d'achat seulement, D5).
+        if type_document == ia::TypeDocument::FactureAchat {
+            let recus = self
+                .recus_de_la_facture(
+                    tx,
+                    tache.piece,
+                    &l,
+                    (&facture, tiers.as_ref().map(|x| x.id)),
+                    (&tiers_du_dossier, &types_identifiant),
+                    &tenue,
+                )
+                .await?;
+            doublons.propositions.extend(recus.propositions);
+            doublons.tronque |= recus.tronque;
+        }
         let manuel = |code: &'static str| {
             Ok(Err(Sortie::Ecrire(
                 Ecriture::manuelle(EtatTraitement::Extraite, t, "proposition", code)
