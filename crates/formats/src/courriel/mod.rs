@@ -150,7 +150,7 @@ impl TypeContenu {
     /// Image (JPEG ou PNG) : seul type pouvant être une image « en ligne ».
     #[must_use]
     pub const fn est_image(self) -> bool {
-        !matches!(self, Self::Pdf)
+        matches!(self, Self::Jpeg | Self::Png)
     }
 
     /// Type MIME canonique.

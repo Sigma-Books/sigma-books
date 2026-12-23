@@ -33,7 +33,11 @@ fn tronquer(souche: &str, max: usize) -> String {
     while !souche.is_char_boundary(fin) {
         fin -= 1;
     }
-    souche[..fin].trim_end_matches(['.', ' ']).to_owned()
+    souche
+        .get(..fin)
+        .unwrap_or_default()
+        .trim_end_matches(['.', ' '])
+        .to_owned()
 }
 
 /// Nom assaini : dernier composant, sans caractère de contrôle ni invisible, sans caractère
