@@ -2106,36 +2106,614 @@ async fn la_fenetre_du_mouvement_provisoire_est_celle_du_dossier_et_l_autre_doss
     assert_eq!(vus.len(), 0);
 }
 
-/// **Limite connue, renvoyée à la PR 12b-4** : dès que le cabinet valide le mouvement provisoire,
-/// le brouillon disparaît (l'écriture validée reprend son identifiant) et la ligne n'est plus
-/// signalée par ce chemin ; la PR 12b-4 l'apparie par `avis_virement.brouillon_id`. Ce test fige le
-/// comportement actuel et devra changer avec elle.
+// --- Mouvement provisoire VALIDÉ (L4, PR 12b-4 ; spec §9.3) -----------------------------------------
+
+/// Décembre de l'année en cours, au jour `jour`.
+fn decembre(jour: u8) -> time::Date {
+    time::Date::from_calendar_date(
+        time::OffsetDateTime::now_utc().year(),
+        time::Month::December,
+        jour,
+    )
+    .unwrap()
+}
+
+/// Mouvement provisoire **déjà validé** : une écriture validée de caisse de `montant` (signé : positif
+/// = entrée, débit de la caisse) au `jour` de décembre, et l'avis de virement (`mouvement_provisoire`)
+/// dont elle est issue : `avis_virement.brouillon_id` porte son identifiant, comme à la validation
+/// d'un brouillon (l'écriture reprend l'identifiant du brouillon). Super-utilisateur, sans l'API.
+async fn avis_valide(b: &Banc, dossier: IdDossier, tiers: Uuid, montant: i64, jour: u8) -> Uuid {
+    let ecriture = commun::rapprochement::ecriture_de_caisse(
+        &b.env.admin,
+        b.c.cabinet,
+        dossier,
+        b.c.administrateur,
+        montant,
+        decembre(jour),
+        "Avis de virement",
+    )
+    .await;
+    avis_pour(b, dossier, tiers, ecriture, montant).await;
+    ecriture
+}
+
+/// Avis de virement `mouvement_provisoire` dont le brouillon d'origine est `brouillon`.
+async fn avis_pour(b: &Banc, dossier: IdDossier, tiers: Uuid, brouillon: Uuid, montant: i64) {
+    let piece = commun::pieces::doter(&b.env.admin, b.c.cabinet, dossier, b.c.administrateur).await;
+    let compte: Uuid = sqlx::query_scalar(
+        "SELECT id FROM compte_tresorerie WHERE dossier_id = $1 ORDER BY cree_le LIMIT 1",
+    )
+    .bind(dossier.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO extraction (cabinet_id, dossier_id, piece_id, tentative, etape, \
+         type_document, donnees, fournisseur, modele, prompt_nom, prompt_version, \
+         schema_version, cree_le) VALUES ($1, $2, $3, 1, 'extraction', 'avis_virement', '{}', \
+         'test', 'test', 'test', 1, 1, now())",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(dossier.uuid())
+    .bind(piece)
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO avis_virement (cabinet_id, dossier_id, piece_id, tentative, sens, date, \
+         montant, devise, tiers_id, compte_tresorerie_id, suite, brouillon_id, cree_le) \
+         VALUES ($1, $2, $3, 1, $4, now()::date, $5::numeric, \
+                 (SELECT devise_tenue FROM dossier WHERE id = $2), $6, $7, \
+                 'mouvement_provisoire', $8, now())",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(dossier.uuid())
+    .bind(piece)
+    .bind(if montant >= 0 { "recu" } else { "emis" })
+    .bind(montant.abs().to_string())
+    .bind(tiers)
+    .bind(compte)
+    .bind(brouillon)
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+}
+
+/// Pointe la ligne de caisse (position 2) de `ecriture` avec la ligne de relevé `ligne`, sur
+/// `montant` (super-utilisateur, sans l'API ; `rang` : rang d'opération du compte).
+async fn pointer_avec(
+    b: &Banc,
+    compte: Uuid,
+    ligne: &str,
+    ecriture: Uuid,
+    montant: i64,
+    rang: i64,
+) {
+    let id = Uuid::new_v4();
+    let mut tx = b.env.admin.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO compteur_pointage (cabinet_id, dossier_id, compte_tresorerie_id, \
+         dernier_rang) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (cabinet_id, dossier_id, compte_tresorerie_id) DO UPDATE SET dernier_rang = $4",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(compte)
+    .bind(rang)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO pointage (cabinet_id, dossier_id, id, compte_tresorerie_id, rang, \
+         date_operation, origine, auteur, cree_le) VALUES ($1, $2, $3, $4, $5, $6, 'manuelle', $7, now())",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(id)
+    .bind(compte)
+    .bind(rang)
+    .bind(decembre(28))
+    .bind(b.c.administrateur.uuid())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO pointage_releve (cabinet_id, dossier_id, pointage_id, compte_tresorerie_id, \
+         ligne_releve_id, montant) VALUES ($1, $2, $3, $4, $5, $6::numeric)",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(id)
+    .bind(compte)
+    .bind(Uuid::parse_str(ligne).unwrap())
+    .bind(montant.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO pointage_ecriture (cabinet_id, dossier_id, pointage_id, compte_tresorerie_id, \
+         ecriture_id, position, montant) VALUES ($1, $2, $3, $4, $5, 2, $6::numeric)",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(id)
+    .bind(compte)
+    .bind(ecriture)
+    .bind(montant.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// Contre-passe `ecriture` (super-utilisateur) : une écriture dont `origine_id` la cite.
+async fn contre_passer(b: &Banc, ecriture: Uuid, montant: i64, jour: u8) {
+    let cp = commun::rapprochement::ecriture_de_caisse(
+        &b.env.admin,
+        b.c.cabinet,
+        b.c.dossier,
+        b.c.administrateur,
+        -montant,
+        decembre(jour),
+        "Contre-passation",
+    )
+    .await;
+    sqlx::query("UPDATE ecriture_validee SET origine_id = $1 WHERE id = $2")
+        .bind(ecriture)
+        .bind(cp)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+}
+
+/// Avis puis **validation** puis relevé (cas nominal : le cabinet valide l'avis vite) : l'écriture
+/// validée décrit la ligne comme le faisait le brouillon (PR 12b-3), rien d'autre n'est signalé ; la
+/// sélection par défaut des propositions n'écrit **aucun** second brouillon de trésorerie ; une ligne
+/// citée est proposée avec l'avertissement ; l'écriture validée n'est pas touchée (règles 5 et 6).
 #[tokio::test]
-async fn limite_connue_un_mouvement_provisoire_valide_n_est_plus_signale_avant_la_pr_12b_4() {
+async fn un_mouvement_provisoire_valide_est_signale_a_la_ligne_importee_sans_second_brouillon() {
+    #![allow(clippy::many_single_char_names)]
     let banc_de_test = banc().await;
     let b = &banc_de_test;
     let (compte, profil, depot) = pret(b, "valide").await;
-    let candidat = ecrire(b, provisoire(b, compte, "debit", "150000", 4)).await;
+    let candidat = avis_valide(b, b.c.dossier, b.f.tiers, 150_000, 4).await;
+    // Ne décrivent pas la ligne : écriture validée de mêmes données SANS avis (c'est le pointage
+    // de L3, pas ce chemin) ; avis validé de sens contraire ou de montant différent.
+    commun::rapprochement::ecriture_de_caisse(
+        &b.env.admin,
+        b.c.cabinet,
+        b.c.dossier,
+        b.c.administrateur,
+        150_000,
+        decembre(4),
+        "Sans avis",
+    )
+    .await;
+    avis_valide(b, b.c.dossier, b.f.tiers, -150_000, 4).await;
+    avis_valide(b, b.c.dossier, b.f.tiers, 150_001, 4).await;
+    let ecritures = compter(b, "ecriture_validee").await;
+    let brouillons = compter(b, "brouillon").await;
+    let avant: (Vec<u8>, i32) = sqlx::query_as(
+        "SELECT empreinte, (SELECT count(*)::int FROM ecriture_validee_ligne WHERE ecriture_id = $1) \
+           FROM ecriture_validee WHERE id = $1",
+    )
+    .bind(candidat)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+
     let r = importer(b, b.c.collaborateur, &depot, &profil, "").await;
-    let import = r.json()["import"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let i = r.json();
+    let import = i["import"]["id"].as_str().unwrap().to_owned();
     let versement = ligne_du_fichier(b, &import, 2).await;
     assert_eq!(
-        provisoires_de(&suggestions(b, compte).await, &versement),
+        i["mouvements_provisoires"],
+        json!([{"ligne_releve": versement, "brouillon": candidat.to_string(), "validee": true}]),
+        "{i}"
+    );
+    assert_eq!(
+        i["avertissements"],
+        json!([{"code": "mouvement_provisoire_candidat", "nombre": 1}])
+    );
+    assert_eq!(compter(b, "brouillon").await, brouillons);
+    assert_eq!(compter(b, "ecriture_validee").await, ecritures);
+
+    // Suggestions de pointage : la même ligne porte l'écriture validée candidate, les autres rien.
+    let s = suggestions(b, compte).await;
+    assert_eq!(
+        provisoires_de(&s, &versement),
+        json!([candidat.to_string()]),
+        "{s}"
+    );
+    let frais = ligne_du_fichier(b, &import, 3).await;
+    assert_eq!(provisoires_de(&s, &frais), Value::Null);
+
+    // Propositions par défaut : la ligne est écartée (aucun second brouillon de trésorerie), celle
+    // des frais est proposée (comportement inchangé).
+    let r = poster(b, b.valideur, "/compte-attente", &corps_compte_attente()).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let r = proposer(b, b.c.collaborateur, &import, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let p = r.json();
+    let lignes: Vec<&str> = p["propositions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["ligne_releve"].as_str().unwrap())
+        .collect();
+    assert_eq!(lignes, [frais.as_str()], "{p}");
+    let ecartee = p["ignorees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["ligne_releve"] == versement.as_str())
+        .unwrap_or_else(|| panic!("{p}"));
+    assert_eq!(ecartee["code"], "mouvement_provisoire_candidat");
+    assert_eq!(
+        ecartee["mouvements_provisoires"],
         json!([candidat.to_string()])
     );
-    // Simulation de la validation : le brouillon n'existe plus.
-    sqlx::query("DELETE FROM brouillon_ligne WHERE brouillon_id = $1")
-        .bind(candidat)
+    assert_eq!(compter(b, "brouillon").await, brouillons + 1);
+
+    // Ligne citée : proposée (l'humain force), avec l'avertissement et l'écriture candidate.
+    let r = proposer(
+        b,
+        b.c.collaborateur,
+        &import,
+        &json!({"lignes": [versement]}).to_string(),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let p = r.json();
+    let nouveau = p["propositions"][0]["brouillon"].as_str().unwrap();
+    assert_eq!(
+        p["avertissements"],
+        json!([{"ligne_releve": versement, "brouillon": nouveau, "champ": "mouvement_provisoire",
+                "code": "candidat", "mouvement_provisoire": candidat.to_string()}]),
+        "{p}"
+    );
+    // Règle absolue 5 : l'écriture validée est intacte, aucun pointage ni lien n'a été créé.
+    assert_eq!(compter(b, "ecriture_validee").await, ecritures);
+    let apres: (Vec<u8>, i32) = sqlx::query_as(
+        "SELECT empreinte, (SELECT count(*)::int FROM ecriture_validee_ligne WHERE ecriture_id = $1) \
+           FROM ecriture_validee WHERE id = $1",
+    )
+    .bind(candidat)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(apres, avant);
+    assert_eq!(compter(b, "pointage").await, 0);
+}
+
+/// Écriture non candidate : **pointée avec une autre ligne** (elle a déjà son mouvement de relevé :
+/// une nouvelle ligne de même montant est un autre mouvement) ou **contre-passée** (annulée : plus
+/// de mouvement de trésorerie). Pointée avec **cette** ligne, elle la décrit toujours : la ligne est
+/// déjà confirmée et la sélection par défaut ne lui proposera jamais de seconde écriture.
+#[tokio::test]
+async fn une_ecriture_pointee_ailleurs_ou_contre_passee_ne_decrit_pas_la_ligne() {
+    let banc_de_test = banc().await;
+    let b = &banc_de_test;
+    let compte = caisse(b).await;
+    let profil = creer_profil(b, &corps_profil("Banque")).await;
+    let candidat = avis_valide(b, b.c.dossier, b.f.tiers, 150_000, 4).await;
+    let depot = deposer(
+        b,
+        compte,
+        fichier_de_decembre(&[("02", "Versement", "150000,00", "150000,00")]).as_bytes(),
+    )
+    .await;
+    let r = importer(b, b.c.collaborateur, &depot, &profil, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let import = r.json()["import"]["id"].as_str().unwrap().to_owned();
+    let premiere = ligne_du_fichier(b, &import, 2).await;
+    assert_eq!(
+        provisoires_de(&suggestions(b, compte).await, &premiere),
+        json!([candidat.to_string()])
+    );
+
+    // Pointée avec cette ligne : elle la décrit toujours (déjà confirmée, jamais de seconde écriture).
+    pointer_avec(b, compte, &premiere, candidat, 150_000, 1).await;
+    let r = poster(b, b.valideur, "/compte-attente", &corps_compte_attente()).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let brouillons = compter(b, "brouillon").await;
+    let r = proposer(b, b.c.collaborateur, &import, "").await;
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    assert_eq!(
+        r.json()["ignorees"][0]["code"],
+        "mouvement_provisoire_candidat"
+    );
+    assert_eq!(compter(b, "brouillon").await, brouillons);
+
+    // Autre ligne de même montant le 6 : l'écriture est pointée avec la première, elle ne décrit
+    // pas la seconde (aucun avertissement, la ligne est proposée comme une ligne ordinaire).
+    let depot2 = deposer(
+        b,
+        compte,
+        fichier_de_decembre(&[("06", "Autre versement", "150000,00", "300000,00")]).as_bytes(),
+    )
+    .await;
+    let r = importer(b, b.c.collaborateur, &depot2, &profil, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let i = r.json();
+    assert!(i.get("mouvements_provisoires").is_none(), "{i}");
+    let import2 = i["import"]["id"].as_str().unwrap().to_owned();
+    let seconde = ligne_du_fichier(b, &import2, 2).await;
+    assert_eq!(
+        provisoires_de(&suggestions(b, compte).await, &seconde),
+        Value::Null
+    );
+    let r = proposer(b, b.c.collaborateur, &import2, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert_eq!(r.json()["ignorees"], json!([]));
+
+    // Contre-passée : plus de mouvement ; une écriture pointée nulle part mais annulée ne décrit rien.
+    let annulee = avis_valide(b, b.c.dossier, b.f.tiers, 70_000, 9).await;
+    let depot3 = deposer(
+        b,
+        compte,
+        fichier_de_decembre(&[("10", "Encaissement", "70000,00", "370000,00")]).as_bytes(),
+    )
+    .await;
+    let r = importer(b, b.c.collaborateur, &depot3, &profil, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let import3 = r.json()["import"]["id"].as_str().unwrap().to_owned();
+    let encaissement = ligne_du_fichier(b, &import3, 2).await;
+    assert_eq!(
+        provisoires_de(&suggestions(b, compte).await, &encaissement),
+        json!([annulee.to_string()])
+    );
+    contre_passer(b, annulee, 70_000, 11).await;
+    assert_eq!(
+        provisoires_de(&suggestions(b, compte).await, &encaissement),
+        Value::Null
+    );
+}
+
+/// Une rupture de pointage libère l'écriture : elle décrit de nouveau la ligne.
+#[tokio::test]
+async fn une_rupture_de_pointage_libere_l_ecriture_validee() {
+    let banc_de_test = banc().await;
+    let b = &banc_de_test;
+    let compte = caisse(b).await;
+    let profil = creer_profil(b, &corps_profil("Banque")).await;
+    let candidat = avis_valide(b, b.c.dossier, b.f.tiers, 150_000, 4).await;
+    let octets = fichier_de_decembre(&[
+        ("02", "Versement", "150000,00", "150000,00"),
+        ("05", "Versement", "150000,00", "300000,00"),
+    ]);
+    let depot = deposer(b, compte, octets.as_bytes()).await;
+    let r = importer(b, b.c.collaborateur, &depot, &profil, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let import = r.json()["import"]["id"].as_str().unwrap().to_owned();
+    let (a, c) = (
+        ligne_du_fichier(b, &import, 2).await,
+        ligne_du_fichier(b, &import, 3).await,
+    );
+    assert_eq!(
+        provisoires_de(&suggestions(b, compte).await, &a),
+        json!([candidat.to_string()])
+    );
+    // L'écriture est pointée avec la seconde ligne : elle ne décrit plus la première.
+    pointer_avec(b, compte, &c, candidat, 150_000, 1).await;
+    assert_eq!(
+        provisoires_de(&suggestions(b, compte).await, &a),
+        Value::Null
+    );
+    // Rupture du pointage : l'écriture est libre, elle décrit de nouveau la première ligne.
+    sqlx::query(
+        "INSERT INTO pointage_rupture (cabinet_id, dossier_id, id, pointage_id, \
+         compte_tresorerie_id, rang, date_operation, motif, auteur, cree_le) \
+         SELECT cabinet_id, dossier_id, gen_random_uuid(), id, compte_tresorerie_id, 2, \
+                date_operation, 'erreur de pointage', auteur, now() FROM pointage \
+          WHERE cabinet_id = $1 AND dossier_id = $2",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        provisoires_de(&suggestions(b, compte).await, &a),
+        json!([candidat.to_string()])
+    );
+}
+
+/// Ambiguïté (loyer répété : une écriture, deux lignes) : signalée et rendue dans `ignorees`
+/// (`mouvement_provisoire_ambigu`), jamais exclue en silence ; l'humain en force une en la citant.
+#[tokio::test]
+async fn un_appariement_ambigu_avec_une_ecriture_validee_est_signale() {
+    let banc_de_test = banc().await;
+    let b = &banc_de_test;
+    let compte = caisse(b).await;
+    let profil = creer_profil(b, &corps_profil("Banque")).await;
+    let loyer = avis_valide(b, b.c.dossier, b.f.tiers, 150_000, 11).await;
+    let octets = fichier_de_decembre(&[
+        ("02", "Loyer", "150000,00", "150000,00"),
+        ("20", "Loyer", "150000,00", "300000,00"),
+    ]);
+    let depot = deposer(b, compte, octets.as_bytes()).await;
+    let r = importer(b, b.c.collaborateur, &depot, &profil, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let i = r.json();
+    let import = i["import"]["id"].as_str().unwrap().to_owned();
+    let mut vus = i["mouvements_provisoires"].as_array().unwrap().clone();
+    assert_eq!(vus.len(), 2, "{i}");
+    vus.sort_by_key(|v| v["ligne_releve"].as_str().unwrap().to_owned());
+    let mut attendu = Vec::new();
+    for ligne in [2, 3] {
+        attendu.push(json!({
+            "ligne_releve": ligne_du_fichier(b, &import, ligne).await,
+            "brouillon": loyer.to_string(),
+            "validee": true,
+            "ambigu": true,
+        }));
+    }
+    attendu.sort_by_key(|v| v["ligne_releve"].as_str().unwrap().to_owned());
+    assert_eq!(vus, attendu, "{i}");
+    let r = poster(b, b.valideur, "/compte-attente", &corps_compte_attente()).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let r = proposer(b, b.c.collaborateur, &import, "").await;
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    let ignorees = r.json()["ignorees"].as_array().unwrap().clone();
+    assert_eq!(ignorees.len(), 2, "{ignorees:?}");
+    assert!(
+        ignorees
+            .iter()
+            .all(|x| x["code"] == "mouvement_provisoire_ambigu")
+    );
+    let vingt = ligne_du_fichier(b, &import, 3).await;
+    let r = proposer(
+        b,
+        b.c.collaborateur,
+        &import,
+        &json!({"lignes": [vingt]}).to_string(),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let a = &r.json()["avertissements"][0];
+    assert_eq!(a["code"], "ambigu");
+    assert_eq!(a["mouvement_provisoire"], loyer.to_string());
+}
+
+/// Un brouillon et une écriture validée qui décrivent la même ligne sont deux candidats : ambigu.
+/// Devise : celle du dossier (jamais une constante) ; dossier d'un autre pays (`ZZD`). Fenêtre :
+/// le réglage du dossier. Isolation : l'avis validé d'un **autre dossier du même cabinet** (même
+/// compte, même montant, même date) ne décrit rien ici.
+#[tokio::test]
+async fn devise_fenetre_et_autre_dossier_pour_une_ecriture_validee() {
+    #![allow(clippy::many_single_char_names)]
+    let banc_de_test = banc().await;
+    let b = &banc_de_test;
+    // Dossier d'un autre pays : devise de tenue `ZZD`, posée avant toute écriture ou brouillon.
+    let mut tx = b.env.admin.begin().await.unwrap();
+    sqlx::query("SELECT set_config('sigma.dossier', $1, true)")
+        .bind(b.c.dossier.uuid().to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE dossier SET devise_tenue = 'ZZD' WHERE id = $1")
+        .bind(b.c.dossier.uuid())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (compte, profil, depot) = pret(b, "zzd").await;
+    // Autre dossier du même cabinet, même compte (caisse), même avis validé.
+    let autre_fixtures = commun::referentiel::doter(
+        &b.env.application,
+        b.c.cabinet,
+        b.c.autre_dossier,
+        b.c.administrateur,
+    )
+    .await;
+    commun::tresorerie::doter(
+        &b.env.admin,
+        b.c.cabinet,
+        b.c.autre_dossier,
+        b.c.administrateur,
+    )
+    .await;
+    let autre = avis_valide(b, b.c.autre_dossier, autre_fixtures.tiers, 150_000, 12).await;
+    let candidat = avis_valide(b, b.c.dossier, b.f.tiers, 150_000, 12).await;
+    let r = importer(b, b.c.collaborateur, &depot, &profil, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let import = r.json()["import"]["id"].as_str().unwrap().to_owned();
+    let versement = ligne_du_fichier(b, &import, 2).await;
+    let ligne = Uuid::parse_str(&versement).unwrap();
+    // Le 2 est à 10 jours du 12 : décrite par la fenêtre par défaut (30), jamais par l'autre dossier.
+    assert_eq!(
+        provisoires_de(&suggestions(b, compte).await, &versement),
+        json!([candidat.to_string()]),
+        "{autre}"
+    );
+    for (devise, attendu) in [
+        (None, json!([candidat.to_string()])),
+        (Some("XOF"), Value::Null),
+        (Some("EUR"), Value::Null),
+        (Some(" zzd "), json!([candidat.to_string()])),
+    ] {
+        sqlx::query("UPDATE ligne_releve SET devise = $2 WHERE id = $1")
+            .bind(ligne)
+            .bind(devise)
+            .execute(&b.env.admin)
+            .await
+            .unwrap();
+        assert_eq!(
+            provisoires_de(&suggestions(b, compte).await, &versement),
+            attendu,
+            "{devise:?}"
+        );
+    }
+    // Fenêtre du dossier réduite à 5 jours : la ligne du 2 (10 jours du 12) n'est plus décrite.
+    sqlx::query("UPDATE ligne_releve SET devise = NULL WHERE id = $1")
+        .bind(ligne)
         .execute(&b.env.admin)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM brouillon WHERE id = $1")
-        .bind(candidat)
-        .execute(&b.env.admin)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO parametre_ia_dossier (cabinet_id, dossier_id, modifie_par, modifie_le, \
+                                           rapprochement_fenetre_jours) \
+         VALUES ($1, $2, $3, now(), 5)",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(b.c.administrateur.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
     assert_eq!(
         provisoires_de(&suggestions(b, compte).await, &versement),
         Value::Null
     );
+    // Contexte de l'autre dossier : la ligne n'y est pas visible (la RLS suffit seule ; le filtre
+    // SQL de dossier est une défense en profondeur redondante).
+    let mut tx = ouvrir_transaction(
+        &b.env.application,
+        ContexteTenant::cabinet(b.c.cabinet, b.c.administrateur),
+    )
+    .await
+    .unwrap();
+    tx.restreindre_au_dossier(b.c.autre_dossier).await.unwrap();
+    let vus =
+        api::base::releves::import::mouvements_provisoires_candidats(&mut tx, &[ligne], 366, 100)
+            .await
+            .unwrap();
+    assert_eq!(vus.len(), 0);
+}
+
+/// Un brouillon `ia` encore au brouillard et l'écriture validée d'un autre avis qui décrivent la même
+/// ligne : deux candidats, donc ambigu ; le brouillon n'est pas `validee`, l'écriture l'est.
+#[tokio::test]
+async fn un_brouillon_et_une_ecriture_validee_sont_deux_candidats() {
+    let banc_de_test = banc().await;
+    let b = &banc_de_test;
+    let (compte, profil, depot) = pret(b, "deux").await;
+    let brouillon = ecrire(b, provisoire(b, compte, "debit", "150000", 4)).await;
+    let validee = avis_valide(b, b.c.dossier, b.f.tiers, 150_000, 5).await;
+    let r = importer(b, b.c.collaborateur, &depot, &profil, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let i = r.json();
+    let import = i["import"]["id"].as_str().unwrap().to_owned();
+    let versement = ligne_du_fichier(b, &import, 2).await;
+    let mut vus: Vec<(String, bool, bool)> = i["mouvements_provisoires"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            (
+                v["brouillon"].as_str().unwrap().to_owned(),
+                v["validee"].as_bool().unwrap_or(false),
+                v["ambigu"].as_bool().unwrap_or(false),
+            )
+        })
+        .collect();
+    vus.sort();
+    let mut attendu = vec![
+        (brouillon.to_string(), false, true),
+        (validee.to_string(), true, true),
+    ];
+    attendu.sort();
+    assert_eq!(vus, attendu, "{i} {versement}");
 }

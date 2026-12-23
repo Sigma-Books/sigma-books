@@ -640,11 +640,17 @@ struct VueAvertissement {
     import: Option<String>,
 }
 
-/// Ligne importée qu'un brouillon de mouvement provisoire décrit déjà (L4, PR 12b-3).
+/// Ligne importée qu'un mouvement provisoire décrit déjà : un brouillon (L4, PR 12b-3) ou
+/// l'écriture validée qui en est issue (PR 12b-4).
 #[derive(Debug, Serialize)]
 struct VueMouvementProvisoire {
     ligne_releve: String,
+    /// Identifiant du brouillon ou, si `validee`, de l'écriture validée (même identifiant).
     brouillon: String,
+    /// Le brouillon a été validé : la ligne se **pointe** avec cette écriture au lieu de recevoir
+    /// une seconde écriture de trésorerie. Absent tant que le mouvement est un brouillon.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    validee: bool,
     /// Appariement ambigu (plusieurs candidats pour la ligne, ou un brouillon pour plusieurs
     /// lignes) : l'humain tranche.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1107,6 +1113,7 @@ pub(super) async fn inscrire(
             .map(|p| VueMouvementProvisoire {
                 ligne_releve: p.ligne.to_string(),
                 brouillon: p.brouillon.to_string(),
+                validee: p.validee,
                 ambigu: ambigues.contains(&p.ligne),
             })
             .collect(),

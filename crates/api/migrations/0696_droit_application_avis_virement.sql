@@ -1,0 +1,16 @@
+-- Lecture, par le rôle applicatif, du lien entre un avis de virement et son mouvement provisoire
+-- (L4, PR 12b-4 ; spec §9.3 ; ADR 0040, amendement de la PR 12b-4).
+--
+-- Une fois le mouvement provisoire **validé**, le brouillon disparaît et l'écriture validée reprend
+-- son identifiant (`ecriture_validee.id`) : seule `avis_virement.brouillon_id` dit encore que cette
+-- écriture vient d'un avis. L'import du relevé (L3, humain) s'en sert pour avertir l'humain qu'une
+-- ligne de relevé est déjà décrite par une écriture validée, au lieu de lui laisser créer une
+-- **seconde** écriture de trésorerie (spec §9.3 : « une seule écriture de trésorerie »).
+--
+-- `SELECT` sur **trois colonnes d'identifiants seulement** (cabinet, dossier, brouillon d'origine) :
+-- jamais le montant, la date, la référence ni le motif (textes lus sur un document, non fiables),
+-- ni la pièce ni le tiers. Une ligne n'a un brouillon que si elle est un mouvement provisoire
+-- (contrainte `avis_virement_issue`, `0655`). La table reste en **ajout seul** (aucun `INSERT`,
+-- `UPDATE` ni `DELETE` pour le rôle applicatif) et sous RLS forcée (cabinet ET dossier du
+-- contexte) : aucun avis d'un autre dossier n'est visible. Aucun droit nouveau pour `sigma_ia`.
+GRANT SELECT (cabinet_id, dossier_id, brouillon_id) ON avis_virement TO sigma_application;

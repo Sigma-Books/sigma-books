@@ -59,7 +59,7 @@ aucune pièce ; RLS forcée sur cabinet ET dossier. Le motif est un texte saisi 
 nom = "avis_virement"
 justification = """
 Avis de virement lu par IA et issue décidée par le code (ADR 0040 point 1, couche 3) : INSERT et SELECT \
-seuls pour `sigma_ia`, aucun droit pour le rôle applicatif. Une ligne n'est jamais modifiée ni \
+seuls pour `sigma_ia` ; le rôle applicatif ne lit que `cabinet_id`, `dossier_id` et `brouillon_id` (`0696`, PR 12b-4 : retrouver l'écriture validée issue d'un avis, jamais le contenu de l'avis). Une ligne n'est jamais modifiée ni \
 supprimée ; clé primaire (cabinet, dossier, pièce, tentative), RLS forcée sur cabinet ET dossier, clés \
 étrangères composites (extraction, tiers, compte de trésorerie du même dossier) ; pas \
 de clé étrangère vers `brouillon` (le cabinet peut le supprimer sans effacer la trace). Les textes lus \

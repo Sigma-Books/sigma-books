@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT x.ligne AS \"ligne!\", x.candidat AS \"brouillon!\", x.validee AS \"validee!\"\n             FROM (\n               SELECT l.id AS ligne, b.id AS candidat, false AS validee,\n                      l.date AS date_ligne, b.date_comptable AS date_candidat\n                 FROM ligne_releve l\n                 JOIN compte_tresorerie t ON t.cabinet_id = l.cabinet_id\n                                         AND t.dossier_id = l.dossier_id\n                                         AND t.id = l.compte_tresorerie_id\n                 JOIN compte c ON c.cabinet_id = t.cabinet_id AND c.dossier_id = t.dossier_id\n                              AND c.id = t.compte_id\n                 JOIN brouillon_ligne bl ON bl.cabinet_id = l.cabinet_id\n                                        AND bl.dossier_id = l.dossier_id\n                                        AND bl.compte_numero = c.numero\n                 JOIN brouillon b ON b.cabinet_id = bl.cabinet_id AND b.dossier_id = bl.dossier_id\n                                 AND b.id = bl.brouillon_id\n                WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.id = ANY($3::uuid[])\n                  AND b.origine = 'ia' AND $5 = ANY(b.alertes)\n                  AND bl.sens = CASE WHEN l.montant > 0 THEN 'debit' ELSE 'credit' END\n                  AND bl.montant = abs(l.montant)\n                  AND b.date_comptable BETWEEN l.date - $4::int AND l.date + $4::int\n                  AND COALESCE(NULLIF(upper(btrim(l.devise)), ''), b.devise_tenue) = b.devise_tenue\n                GROUP BY l.id, l.date, b.id, b.date_comptable\n               UNION ALL\n               SELECT l.id, e.id, true, l.date, e.date_comptable\n                 FROM ligne_releve l\n                 JOIN compte_tresorerie t ON t.cabinet_id = l.cabinet_id\n                                         AND t.dossier_id = l.dossier_id\n                                         AND t.id = l.compte_tresorerie_id\n                 JOIN compte c ON c.cabinet_id = t.cabinet_id AND c.dossier_id = t.dossier_id\n                              AND c.id = t.compte_id\n                 JOIN dossier d ON d.cabinet_id = l.cabinet_id AND d.id = l.dossier_id\n                 JOIN avis_virement a ON a.cabinet_id = l.cabinet_id AND a.dossier_id = l.dossier_id\n                 JOIN ecriture_validee e ON e.cabinet_id = a.cabinet_id\n                                        AND e.dossier_id = a.dossier_id\n                                        AND e.id = a.brouillon_id AND e.origine_id IS NULL\n                 JOIN ecriture_validee_ligne el ON el.cabinet_id = e.cabinet_id\n                                               AND el.dossier_id = e.dossier_id\n                                               AND el.ecriture_id = e.id\n                                               AND el.compte_numero = c.numero\n                WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.id = ANY($3::uuid[])\n                  AND a.brouillon_id IS NOT NULL\n                  AND el.sens = CASE WHEN l.montant > 0 THEN 'debit' ELSE 'credit' END\n                  AND el.montant = abs(l.montant)\n                  AND e.date_comptable BETWEEN l.date - $4::int AND l.date + $4::int\n                  AND COALESCE(NULLIF(upper(btrim(l.devise)), ''), d.devise_tenue) = d.devise_tenue\n                  AND NOT EXISTS (SELECT 1 FROM ecriture_validee cp\n                                   WHERE cp.cabinet_id = e.cabinet_id\n                                     AND cp.dossier_id = e.dossier_id AND cp.origine_id = e.id)\n                  AND NOT EXISTS (\n                      SELECT 1 FROM pointage_ecriture k\n                       WHERE k.cabinet_id = el.cabinet_id AND k.dossier_id = el.dossier_id\n                         AND k.ecriture_id = el.ecriture_id AND k.position = el.position\n                         AND NOT EXISTS (SELECT 1 FROM pointage_rupture r\n                                          WHERE r.cabinet_id = k.cabinet_id\n                                            AND r.dossier_id = k.dossier_id\n                                            AND r.pointage_id = k.pointage_id)\n                         AND NOT EXISTS (SELECT 1 FROM pointage_releve kr\n                                          WHERE kr.cabinet_id = k.cabinet_id\n                                            AND kr.dossier_id = k.dossier_id\n                                            AND kr.pointage_id = k.pointage_id\n                                            AND kr.ligne_releve_id = l.id))\n                GROUP BY l.id, l.date, e.id, e.date_comptable\n             ) x\n            ORDER BY x.date_ligne, x.ligne, x.date_candidat, x.candidat\n            LIMIT $6",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ligne!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "brouillon!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "validee!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray",
+        "Int4",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "7fae9ffbe59acd6065f20d7f72dae5ce7d699f800ab835ebf24dcc1fdf437a13"
+}

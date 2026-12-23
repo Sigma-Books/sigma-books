@@ -675,13 +675,17 @@ pub async fn fenetre_mouvement_provisoire(tx: &mut TransactionTenant) -> Result<
 /// choix Sigma ; au-delà, l'avertissement manque pour les lignes les plus récentes de la liste).
 pub const PROVISOIRES_MAX: i64 = 1000;
 
-/// Brouillon de mouvement provisoire (L4, PR 12b-1) qui décrit une ligne de relevé.
+/// Mouvement provisoire (L4, PR 12b-1) qui décrit une ligne de relevé : un brouillon encore au
+/// brouillard (PR 12b-3), ou l'écriture **validée** qui en est issue (PR 12b-4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MouvementProvisoireCandidat {
     /// Ligne de relevé.
     pub ligne: Uuid,
-    /// Brouillon d'origine `ia`, d'alerte `mouvement_provisoire`, non validé.
+    /// Identifiant du brouillon d'origine `ia`, d'alerte `mouvement_provisoire`, ou, une fois
+    /// validé, de l'écriture validée (elle reprend l'identifiant du brouillon, `validation.rs`).
     pub brouillon: Uuid,
+    /// Vrai si le brouillon a été validé : `brouillon` est alors une écriture validée.
+    pub validee: bool,
 }
 
 /// Lignes de relevé dont l'appariement est **ambigu** : plusieurs brouillons candidats pour la ligne,
@@ -705,14 +709,19 @@ pub fn lignes_ambigues(
         .collect()
 }
 
-/// Brouillons de **mouvement provisoire** (origine `ia`, alerte `mouvement_provisoire`, encore au
-/// brouillard) qui décrivent les lignes de relevé `lignes` du dossier : une ligne de trésorerie du
-/// compte de la ligne de relevé, **même sens** (débit pour une entrée), **même montant exact**,
-/// date comptable à `± fenetre_jours` de celle de la ligne, **même devise** (devise lue de la ligne ;
-/// absente : devise de tenue du brouillon) (spec §9.3 : « confirmé au rapprochement avec le relevé,
-/// sans nouvelle écriture »). Un brouillon aux deux lignes de banque identiques ne sort qu'une fois. Lecture seule : un brouillon validé n'est plus un
-/// brouillon (le pointage de L3 le voit alors comme toute écriture du compte). Par ligne puis date
-/// du brouillon, `limite` au plus.
+/// **Mouvements provisoires** qui décrivent les lignes de relevé `lignes` du dossier (spec §9.3 :
+/// « confirmé au rapprochement avec le relevé, sans nouvelle écriture »), de deux sortes :
+/// - le **brouillon** d'origine `ia`, d'alerte `mouvement_provisoire`, encore au brouillard (PR 12b-3) ;
+/// - l'**écriture validée** issue d'un tel brouillon (PR 12b-4) : celle que `avis_virement.brouillon_id`
+///   désigne (son identifiant est celui du brouillon), **non rompue par une contre-passation** et
+///   **non pointée**, sauf par cette ligne même (déjà confirmée : elle reste décrite, la sélection par
+///   défaut ne lui proposera donc jamais de seconde écriture).
+///
+/// Dans les deux cas : une ligne de trésorerie du compte de la ligne de relevé, **même sens** (débit
+/// pour une entrée), **même montant exact**, date comptable à `± fenetre_jours` de celle de la ligne,
+/// **même devise** (devise lue de la ligne ; absente : devise de tenue du brouillon, ou du dossier pour
+/// une écriture validée). Une écriture aux deux lignes de banque identiques ne sort qu'une fois. Lecture
+/// seule, aucune écriture ni pointage. Par ligne puis date du candidat, `limite` au plus.
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
@@ -727,25 +736,70 @@ pub async fn mouvements_provisoires_candidats(
     }
     let (cabinet, dossier) = contexte(tx)?;
     Ok(sqlx::query!(
-        r#"SELECT l.id AS "ligne!", b.id AS "brouillon!"
-             FROM ligne_releve l
-             JOIN compte_tresorerie t ON t.cabinet_id = l.cabinet_id AND t.dossier_id = l.dossier_id
-                                     AND t.id = l.compte_tresorerie_id
-             JOIN compte c ON c.cabinet_id = t.cabinet_id AND c.dossier_id = t.dossier_id
-                          AND c.id = t.compte_id
-             JOIN brouillon_ligne bl ON bl.cabinet_id = l.cabinet_id
-                                    AND bl.dossier_id = l.dossier_id
-                                    AND bl.compte_numero = c.numero
-             JOIN brouillon b ON b.cabinet_id = bl.cabinet_id AND b.dossier_id = bl.dossier_id
-                             AND b.id = bl.brouillon_id
-            WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.id = ANY($3::uuid[])
-              AND b.origine = 'ia' AND $5 = ANY(b.alertes)
-              AND bl.sens = CASE WHEN l.montant > 0 THEN 'debit' ELSE 'credit' END
-              AND bl.montant = abs(l.montant)
-              AND b.date_comptable BETWEEN l.date - $4::int AND l.date + $4::int
-              AND COALESCE(NULLIF(upper(btrim(l.devise)), ''), b.devise_tenue) = b.devise_tenue
-            GROUP BY l.id, l.date, b.id, b.date_comptable
-            ORDER BY l.date, l.id, b.date_comptable, b.id
+        r#"SELECT x.ligne AS "ligne!", x.candidat AS "brouillon!", x.validee AS "validee!"
+             FROM (
+               SELECT l.id AS ligne, b.id AS candidat, false AS validee,
+                      l.date AS date_ligne, b.date_comptable AS date_candidat
+                 FROM ligne_releve l
+                 JOIN compte_tresorerie t ON t.cabinet_id = l.cabinet_id
+                                         AND t.dossier_id = l.dossier_id
+                                         AND t.id = l.compte_tresorerie_id
+                 JOIN compte c ON c.cabinet_id = t.cabinet_id AND c.dossier_id = t.dossier_id
+                              AND c.id = t.compte_id
+                 JOIN brouillon_ligne bl ON bl.cabinet_id = l.cabinet_id
+                                        AND bl.dossier_id = l.dossier_id
+                                        AND bl.compte_numero = c.numero
+                 JOIN brouillon b ON b.cabinet_id = bl.cabinet_id AND b.dossier_id = bl.dossier_id
+                                 AND b.id = bl.brouillon_id
+                WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.id = ANY($3::uuid[])
+                  AND b.origine = 'ia' AND $5 = ANY(b.alertes)
+                  AND bl.sens = CASE WHEN l.montant > 0 THEN 'debit' ELSE 'credit' END
+                  AND bl.montant = abs(l.montant)
+                  AND b.date_comptable BETWEEN l.date - $4::int AND l.date + $4::int
+                  AND COALESCE(NULLIF(upper(btrim(l.devise)), ''), b.devise_tenue) = b.devise_tenue
+                GROUP BY l.id, l.date, b.id, b.date_comptable
+               UNION ALL
+               SELECT l.id, e.id, true, l.date, e.date_comptable
+                 FROM ligne_releve l
+                 JOIN compte_tresorerie t ON t.cabinet_id = l.cabinet_id
+                                         AND t.dossier_id = l.dossier_id
+                                         AND t.id = l.compte_tresorerie_id
+                 JOIN compte c ON c.cabinet_id = t.cabinet_id AND c.dossier_id = t.dossier_id
+                              AND c.id = t.compte_id
+                 JOIN dossier d ON d.cabinet_id = l.cabinet_id AND d.id = l.dossier_id
+                 JOIN avis_virement a ON a.cabinet_id = l.cabinet_id AND a.dossier_id = l.dossier_id
+                 JOIN ecriture_validee e ON e.cabinet_id = a.cabinet_id
+                                        AND e.dossier_id = a.dossier_id
+                                        AND e.id = a.brouillon_id AND e.origine_id IS NULL
+                 JOIN ecriture_validee_ligne el ON el.cabinet_id = e.cabinet_id
+                                               AND el.dossier_id = e.dossier_id
+                                               AND el.ecriture_id = e.id
+                                               AND el.compte_numero = c.numero
+                WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.id = ANY($3::uuid[])
+                  AND a.brouillon_id IS NOT NULL
+                  AND el.sens = CASE WHEN l.montant > 0 THEN 'debit' ELSE 'credit' END
+                  AND el.montant = abs(l.montant)
+                  AND e.date_comptable BETWEEN l.date - $4::int AND l.date + $4::int
+                  AND COALESCE(NULLIF(upper(btrim(l.devise)), ''), d.devise_tenue) = d.devise_tenue
+                  AND NOT EXISTS (SELECT 1 FROM ecriture_validee cp
+                                   WHERE cp.cabinet_id = e.cabinet_id
+                                     AND cp.dossier_id = e.dossier_id AND cp.origine_id = e.id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM pointage_ecriture k
+                       WHERE k.cabinet_id = el.cabinet_id AND k.dossier_id = el.dossier_id
+                         AND k.ecriture_id = el.ecriture_id AND k.position = el.position
+                         AND NOT EXISTS (SELECT 1 FROM pointage_rupture r
+                                          WHERE r.cabinet_id = k.cabinet_id
+                                            AND r.dossier_id = k.dossier_id
+                                            AND r.pointage_id = k.pointage_id)
+                         AND NOT EXISTS (SELECT 1 FROM pointage_releve kr
+                                          WHERE kr.cabinet_id = k.cabinet_id
+                                            AND kr.dossier_id = k.dossier_id
+                                            AND kr.pointage_id = k.pointage_id
+                                            AND kr.ligne_releve_id = l.id))
+                GROUP BY l.id, l.date, e.id, e.date_comptable
+             ) x
+            ORDER BY x.date_ligne, x.ligne, x.date_candidat, x.candidat
             LIMIT $6"#,
         cabinet,
         dossier,
@@ -760,6 +814,7 @@ pub async fn mouvements_provisoires_candidats(
     .map(|r| MouvementProvisoireCandidat {
         ligne: r.ligne,
         brouillon: r.brouillon,
+        validee: r.validee,
     })
     .collect())
 }
