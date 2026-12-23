@@ -17,6 +17,7 @@
 
 pub mod alea;
 pub mod cassette;
+pub mod dedup;
 pub mod dossier;
 pub mod erreur;
 pub mod extraction_pieces;
