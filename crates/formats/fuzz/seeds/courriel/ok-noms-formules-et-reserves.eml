@@ -1,0 +1,24 @@
+From: a@exemple.invalid
+Content-Type: multipart/mixed; boundary=N
+
+--N
+Content-Type: application/pdf; name="=cmd|calc.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJSBwaWVjZSBzeW50aGV0aXF1ZQoxIDAgb2JqPDw+PmVuZG9iago=
+--N
+Content-Type: application/pdf; name="@SUM(A1).pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJSBwaWVjZSBzeW50aGV0aXF1ZQoxIDAgb2JqPDw+PmVuZG9iago=
+--N
+Content-Type: application/pdf; name="NUL.a.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJSBwaWVjZSBzeW50aGV0aXF1ZQoxIDAgb2JqPDw+PmVuZG9iago=
+--N
+Content-Type: application/pdf; name="-2+3.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJSBwaWVjZSBzeW50aGV0aXF1ZQoxIDAgb2JqPDw+PmVuZG9iago=
+--N--

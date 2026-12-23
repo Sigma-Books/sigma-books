@@ -1,0 +1,80 @@
+From: Client <client@exemple.invalid>
+Content-Type: multipart/related; boundary=LOGOS
+
+--LOGOS
+Content-Type: image/png; name="logo0.png"
+Content-Disposition: inline; filename="logo0.png"
+Content-ID: <logo0@signature.invalid>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUiBzeW50aGV0aXF1ZQ==
+--LOGOS
+Content-Type: image/png; name="logo1.png"
+Content-Disposition: inline; filename="logo1.png"
+Content-ID: <logo1@signature.invalid>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUiBzeW50aGV0aXF1ZQ==
+--LOGOS
+Content-Type: image/png; name="logo2.png"
+Content-Disposition: inline; filename="logo2.png"
+Content-ID: <logo2@signature.invalid>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUiBzeW50aGV0aXF1ZQ==
+--LOGOS
+Content-Type: image/png; name="logo3.png"
+Content-Disposition: inline; filename="logo3.png"
+Content-ID: <logo3@signature.invalid>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUiBzeW50aGV0aXF1ZQ==
+--LOGOS
+Content-Type: image/png; name="logo4.png"
+Content-Disposition: inline; filename="logo4.png"
+Content-ID: <logo4@signature.invalid>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUiBzeW50aGV0aXF1ZQ==
+--LOGOS
+Content-Type: image/png; name="logo5.png"
+Content-Disposition: inline; filename="logo5.png"
+Content-ID: <logo5@signature.invalid>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUiBzeW50aGV0aXF1ZQ==
+--LOGOS
+Content-Type: image/png; name="logo6.png"
+Content-Disposition: inline; filename="logo6.png"
+Content-ID: <logo6@signature.invalid>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUiBzeW50aGV0aXF1ZQ==
+--LOGOS
+Content-Type: image/png; name="logo7.png"
+Content-Disposition: inline; filename="logo7.png"
+Content-ID: <logo7@signature.invalid>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUiBzeW50aGV0aXF1ZQ==
+--LOGOS
+Content-Type: image/png; name="logo8.png"
+Content-Disposition: inline; filename="logo8.png"
+Content-ID: <logo8@signature.invalid>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUiBzeW50aGV0aXF1ZQ==
+--LOGOS
+Content-Type: image/png; name="logo9.png"
+Content-Disposition: inline; filename="logo9.png"
+Content-ID: <logo9@signature.invalid>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUiBzeW50aGV0aXF1ZQ==
+--LOGOS
+Content-Type: application/pdf; name="facture.pdf"
+Content-Disposition: attachment; filename="facture.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJSBwaWVjZSBzeW50aGV0aXF1ZQoxIDAgb2JqPDw+PmVuZG9iago=
+--LOGOS--

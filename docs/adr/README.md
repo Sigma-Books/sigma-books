@@ -47,5 +47,6 @@ Chaque décision structurante est consignée dans un fichier `NNNN-titre.md` : c
 | 0041 | Règles apprises et leur contrôle humain : données versionnées, corrections observées, activation par un valideur, suspension automatique | Proposée |
 | 0042 | Portail client : identité et isolement, dépôt idempotent, PWA hors ligne, demandes et réponses, indicateurs, dépôt par courriel | Proposée |
 | 0043 | Évaluations de l'IA : jeux synthétiques, cassettes, protocole statistique (seuils du §22.2), vérification en CI, données réelles privées | Proposée |
+| 0044 | Analyseur MIME du dépôt par courriel : analyseur maison borné (`formats::courriel`), sans dépendance nouvelle, type par la signature, noms assainis | Proposée |
 
 Modèle : copier `0000-modele.md`.

@@ -1,0 +1,37 @@
+Content-Type: multipart/alternative; boundary="Apple-Mail=_SYNTH-0001"
+Mime-Version: 1.0 (Mac OS X Mail 99.0 \(9999.0.0.1.1\))
+Subject: Recu
+From: Client Exemple <client@icloud.invalid>
+Date: Tue, 2 Jan 2029 11:00:00 +0100
+Message-Id: <APPLE-SYNTH-0001@icloud.invalid>
+To: depot@depot.exemple.invalid
+X-Mailer: Apple Mail (2.9999.0.0.1)
+
+--Apple-Mail=_SYNTH-0001
+Content-Transfer-Encoding: 7bit
+Content-Type: text/plain; charset=us-ascii
+
+Le recu en photo.
+
+--Apple-Mail=_SYNTH-0001
+Content-Type: multipart/mixed; boundary="Apple-Mail=_SYNTH-0002"
+
+--Apple-Mail=_SYNTH-0002
+Content-Transfer-Encoding: 7bit
+Content-Type: text/html; charset=us-ascii
+
+<html><body>Le recu en photo.</body></html>
+--Apple-Mail=_SYNTH-0002
+Content-Disposition: inline; filename=IMG_0001.jpg
+Content-Type: image/jpeg; name="IMG_0001.jpg"
+Content-Transfer-Encoding: base64
+
+/9j/4AAQSkZJRiBzeW50aGV0aXF1ZQ==
+--Apple-Mail=_SYNTH-0002
+Content-Transfer-Encoding: 7bit
+Content-Type: text/html; charset=us-ascii
+
+<html><body><br></body></html>
+--Apple-Mail=_SYNTH-0002--
+
+--Apple-Mail=_SYNTH-0001--

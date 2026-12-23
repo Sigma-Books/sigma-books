@@ -1,0 +1,29 @@
+From: Client Exemple <client@exemple.invalid>
+To: depot@depot.exemple.invalid
+Message-ID: <graine-1@exemple.invalid>
+Subject: facture
+Date: Mon, 1 Jan 2029 10:00:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="FRONTIERE"
+
+preambule ignore
+--FRONTIERE
+Content-Type: multipart/alternative; boundary="ALT"
+
+--ALT
+Content-Type: text/plain
+
+bonjour
+--ALT
+Content-Type: text/html
+
+<p>bonjour <img src="http://exemple.invalid/pixel.gif"></p>
+--ALT--
+--FRONTIERE
+Content-Type: image/png; name="photo.png"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="photo.png"
+
+iVBORw0KGgoAAAANSUhEUiBzeW50aGV0aXF1ZQ==
+--FRONTIERE--
+epilogue ignore

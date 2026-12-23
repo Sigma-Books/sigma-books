@@ -36,5 +36,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "courriel"
+path = "fuzz_targets/courriel.rs"
+test = false
+doc = false
+bench = false
+
 # Paquet autonome : n'appartient pas au workspace racine.
 [workspace]

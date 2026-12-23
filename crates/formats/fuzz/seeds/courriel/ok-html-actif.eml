@@ -1,0 +1,8 @@
+From: Client Exemple <client@exemple.invalid>
+To: depot@depot.exemple.invalid
+Message-ID: <graine-1@exemple.invalid>
+Subject: facture
+Date: Mon, 1 Jan 2029 10:00:00 +0000
+Content-Type: text/html
+
+<script>fetch("http://exemple.invalid/x")</script><iframe src="javascript:alert(1)"></iframe><img src="http://exemple.invalid/p.png">

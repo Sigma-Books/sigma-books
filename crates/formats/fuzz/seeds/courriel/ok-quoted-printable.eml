@@ -1,0 +1,17 @@
+From: Client Exemple <client@exemple.invalid>
+To: depot@depot.exemple.invalid
+Message-ID: <graine-1@exemple.invalid>
+Subject: facture
+Date: Mon, 1 Jan 2029 10:00:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="FRONTIERE"
+
+preambule ignore
+--FRONTIERE
+Content-Type: application/pdf; name="q.pdf"
+Content-Transfer-Encoding: quoted-printable
+
+%PDF-1.4=0A=
+% suite=3D
+--FRONTIERE--
+epilogue ignore

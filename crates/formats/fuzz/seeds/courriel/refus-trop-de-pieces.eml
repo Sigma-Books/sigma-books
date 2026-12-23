@@ -1,0 +1,53 @@
+From: Client Exemple <client@exemple.invalid>
+To: depot@depot.exemple.invalid
+Message-ID: <graine-1@exemple.invalid>
+Subject: facture
+Date: Mon, 1 Jan 2029 10:00:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="FRONTIERE"
+
+preambule ignore
+--FRONTIERE
+Content-Type: application/pdf; name="0.pdf"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="0.pdf"
+
+JVBERi0xLjQKJSBwaWVjZSBzeW50aGV0aXF1ZQoxIDAgb2JqPDw+PmVuZG9i
+ago=
+--FRONTIERE
+Content-Type: application/pdf; name="1.pdf"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="1.pdf"
+
+JVBERi0xLjQKJSBwaWVjZSBzeW50aGV0aXF1ZQoxIDAgb2JqPDw+PmVuZG9i
+ago=
+--FRONTIERE
+Content-Type: application/pdf; name="2.pdf"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="2.pdf"
+
+JVBERi0xLjQKJSBwaWVjZSBzeW50aGV0aXF1ZQoxIDAgb2JqPDw+PmVuZG9i
+ago=
+--FRONTIERE
+Content-Type: application/pdf; name="3.pdf"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="3.pdf"
+
+JVBERi0xLjQKJSBwaWVjZSBzeW50aGV0aXF1ZQoxIDAgb2JqPDw+PmVuZG9i
+ago=
+--FRONTIERE
+Content-Type: application/pdf; name="4.pdf"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="4.pdf"
+
+JVBERi0xLjQKJSBwaWVjZSBzeW50aGV0aXF1ZQoxIDAgb2JqPDw+PmVuZG9i
+ago=
+--FRONTIERE
+Content-Type: application/pdf; name="5.pdf"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="5.pdf"
+
+JVBERi0xLjQKJSBwaWVjZSBzeW50aGV0aXF1ZQoxIDAgb2JqPDw+PmVuZG9i
+ago=
+--FRONTIERE--
+epilogue ignore

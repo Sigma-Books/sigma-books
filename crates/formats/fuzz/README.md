@@ -10,6 +10,10 @@
 - Cible `motif` : un motif de règle de suggestion (source quelconque, bornes fixes) est compilé
   puis cherché dans un texte quelconque. Aucune panique ; une source au-delà de la borne est
   toujours refusée.
+- Cible `courriel` : l'analyseur MIME du dépôt par courriel (L4-29) reçoit un message quelconque
+  avec des bornes réduites ; menaces F10.2 et F10.5. Aucune panique, résultat déterministe,
+  bornes respectées, chaque pièce confirmée par sa signature, nom assaini (aucun séparateur de
+  chemin, caractère de contrôle ni point initial, extension imposée par le contenu).
 
 ```sh
 rustup toolchain install nightly --profile minimal
@@ -18,11 +22,12 @@ cd crates/formats
 cargo +nightly fuzz run releve_csv fuzz/corpus/releve_csv fuzz/seeds/releve_csv -- -max_total_time=600
 cargo +nightly fuzz run profil_toml fuzz/corpus/profil_toml fuzz/seeds/profil_toml -- -max_total_time=600
 cargo +nightly fuzz run motif fuzz/corpus/motif fuzz/seeds/motif -- -max_total_time=600
+cargo +nightly fuzz run courriel fuzz/corpus/courriel fuzz/seeds/courriel -- -max_total_time=600
 ```
 
 Les semences `fuzz/seeds/` sont **synthétiques** (banques, clients, références et identifiants
 inventés ; aucune donnée réelle) : relevés précédés de leurs trois octets de profil, profils des
-fichiers de référence (`tests/releves/*.toml`), motifs précédés de leur longueur.
+fichiers de référence (`tests/releves/*.toml`), motifs précédés de leur longueur, courriels (`.eml`, adresses en `.invalid`, pièces factices : `ok-*` acceptés, `refus-*` refusés par les bornes de la cible).
 
 `fuzz/Cargo.lock` est **versionné** : la CI le veut complet et à jour (`cargo metadata
 --locked`). Après un changement des dépendances de `formats`, le régénérer à partir de celui du
