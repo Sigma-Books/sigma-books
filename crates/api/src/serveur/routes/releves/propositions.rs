@@ -67,6 +67,11 @@
 //! proposée et la réponse porte l'avertissement `mouvement_provisoire`, code `candidat` ou `ambigu`,
 //! avec un brouillon candidat. Rien n'est modifié sur ce brouillon.
 //!
+//! **Mouvement provisoire validé** (PR 12b-4, ADR 0040) : le cabinet valide vite l'avis ; le brouillon
+//! disparaît, l'écriture validée reprend son identifiant et `avis_virement.brouillon_id` la désigne.
+//! Si elle n'est pas contre-passée et pas pointée (sauf avec cette ligne), elle décrit la ligne de la
+//! même façon : mêmes codes, mêmes champs, l'identifiant rendu est celui de l'écriture validée.
+//!
 //! Avertissements : un libellé de brouillon tiré d'une ligne qui porte une alerte de `formats`
 //! (`libelle_formule`, `caractere_bidirectionnel`) est rendu avec cette alerte ; la donnée n'est
 //! pas modifiée, l'export (L7, F7.6) doit la neutraliser.

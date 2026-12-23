@@ -5513,10 +5513,30 @@ async fn les_avis_sont_isoles_par_cabinet_et_en_ajout_seul_pour_l_ia() {
         assert_eq!(code.as_deref(), Some("42501"), "{requete}");
         let _ = tx.annuler().await;
     }
-    // Rôle applicatif : aucun droit sur la table (la lecture par le cabinet viendra avec l'écran).
+    // Rôle applicatif : trois colonnes d'identifiants en lecture (`0696`, PR 12b-4 : retrouver
+    // l'écriture validée issue d'un avis), jamais le contenu de l'avis, aucune écriture.
+    {
+        let mut tx = ouvrir_transaction(&b.env.application, b.contexte)
+            .await
+            .unwrap();
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(brouillon_id) FROM avis_virement WHERE brouillon_id IS NOT NULL",
+        )
+        .fetch_one(tx.connexion())
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
+        tx.annuler().await.unwrap();
+    }
     for requete in [
-        "SELECT 1 FROM avis_virement",
+        "SELECT montant FROM avis_virement",
+        "SELECT reference FROM avis_virement",
+        "SELECT motif FROM avis_virement",
+        "SELECT piece_id FROM avis_virement",
+        "SELECT tiers_id FROM avis_virement",
+        "SELECT * FROM avis_virement",
         "INSERT INTO avis_virement DEFAULT VALUES",
+        "UPDATE avis_virement SET suite = 'lien_propose'",
         "DELETE FROM avis_virement",
     ] {
         let mut tx = ouvrir_transaction(&b.env.application, b.contexte)

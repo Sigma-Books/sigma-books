@@ -302,7 +302,7 @@ nom = "avis_virement"
 select = true
 insert = true
 justification = """
-Données d'un avis de virement lu par IA et issue décidée par le code (rapprochement proposé avec un relevé déjà importé, ou mouvement provisoire) : donnée dérivée, INSERT seul (SELECT pour la reprise), aucun droit pour le rôle applicatif ; aucun lien définitif avec une ligne de relevé (décision humaine). Migrations `0655` et `0656` (PR 12b-1) ; ADR 0037 point 2."""
+Données d'un avis de virement lu par IA et issue décidée par le code (rapprochement proposé avec un relevé déjà importé, ou mouvement provisoire) : donnée dérivée, INSERT seul (SELECT pour la reprise) ; le rôle applicatif ne lit que trois colonnes d'identifiants (`0696`, PR 12b-4) ; aucun lien définitif avec une ligne de relevé (décision humaine). Migrations `0655` et `0656` (PR 12b-1) ; ADR 0037 point 2 (droits de `sigma_ia` inchangés)."""
 
 [[droit_ia]]
 nom = "compte_tresorerie"
