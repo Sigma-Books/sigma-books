@@ -147,6 +147,12 @@ impl TypeContenu {
         }
     }
 
+    /// Image (JPEG ou PNG) : seul type pouvant être une image « en ligne ».
+    #[must_use]
+    pub const fn est_image(self) -> bool {
+        !matches!(self, Self::Pdf)
+    }
+
     /// Type MIME canonique.
     #[must_use]
     pub const fn mime(self) -> &'static str {
@@ -378,15 +384,18 @@ impl Lecture<'_> {
         if type_contenu.valeur.starts_with("text/") && nom_brut.is_none() && !joint {
             return Ok(());
         }
-        // Image « en ligne » : référencée par `Content-ID` depuis le corps HTML (logo de signature),
-        // sans disposition « attachment ». Pièce candidate comme les autres (Odoo les garde,
-        // `mail_thread.py:1689-1692`), mais comptée à part et jamais cause de refus.
-        let en_ligne = entetes.content_id && !joint;
+        // Image « en ligne » candidate : référencée par `Content-ID` depuis le corps HTML (logo de
+        // signature), sans disposition « attachment ». Elle ne l'est vraiment que si le contenu
+        // est une **image** (signature JPEG ou PNG) : tout autre type portant un `Content-ID`
+        // (PDF…) est une pièce normale, comptée et bornée. Les images en ligne sont des pièces
+        // candidates comme les autres (Odoo les garde, `mail_thread.py:1689-1692`), comptées à
+        // part et jamais cause de refus.
+        let candidate_en_ligne = entetes.content_id && !joint;
         self.piece(
             rang,
             entetes.codage.as_deref(),
             nom_brut.map(String::as_str),
-            en_ligne,
+            candidate_en_ligne,
             corps,
         )
     }
@@ -396,7 +405,7 @@ impl Lecture<'_> {
         rang: usize,
         codage: Option<&str>,
         nom_brut: Option<&str>,
-        en_ligne: bool,
+        candidate_en_ligne: bool,
         corps: &[u8],
     ) -> Result<(), Refus> {
         let nom_ecart = nom_brut
@@ -427,6 +436,7 @@ impl Lecture<'_> {
             self.ecarter(rang, nom_ecart, Motif::TypeNonAdmis);
             return Ok(());
         };
+        let en_ligne = candidate_en_ligne && type_reel.est_image();
         if en_ligne {
             if self.en_ligne >= self.limites.pieces_en_ligne {
                 self.ecarter(rang, nom_ecart, Motif::EnLignePlafond);

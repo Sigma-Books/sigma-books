@@ -29,6 +29,8 @@ fuzz_target!(|octets: &[u8]| {
         assert!(!nom.starts_with(['.', ' ', '=', '+', '-', '@']));
         assert!(!nom.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*']));
         assert!(!nom.chars().any(char::is_control));
+        let segment = nom.split('.').next().unwrap_or_default().to_ascii_uppercase();
+        assert!(!matches!(segment.as_str(), "CON" | "PRN" | "AUX" | "NUL"));
     }
     assert!(total <= 2 * LIMITES.taille_pieces);
     assert!(courriel.ecarts.len() <= courriel.parties);

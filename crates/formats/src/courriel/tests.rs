@@ -342,6 +342,21 @@ fn images_en_ligne_comptees_a_part_et_jamais_cause_de_refus() {
 }
 
 #[test]
+fn un_pdf_avec_content_id_n_est_pas_une_image_en_ligne() {
+    // Un type non image portant un `Content-ID` est une pièce normale : comptée et bornée.
+    let pdf = |i: usize| {
+        logo(&format!("p{i}.pdf"))
+            .replace("image/png", "application/pdf")
+            .replace(&en_base64(PNG), &en_base64(PDF))
+    };
+    let parties: Vec<String> = (0..6).map(pdf).collect();
+    assert_eq!(refus(&mixte("", &parties), &limites()), Refus::TropDePieces);
+    let c = analyser(&mixte("", &parties[..5]), &limites()).unwrap();
+    assert_eq!(c.pieces.len(), 5);
+    assert!(c.pieces.iter().all(|p| !p.en_ligne));
+}
+
+#[test]
 fn image_en_ligne_trop_grande_ecartee_sans_refus() {
     let mut grosse = PNG.to_vec();
     grosse.extend(vec![0u8; 5000]);

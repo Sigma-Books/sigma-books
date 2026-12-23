@@ -27,6 +27,15 @@ fn reserve(souche: &str) -> bool {
             && majuscules.ends_with(|c: char| ('1'..='9').contains(&c)))
 }
 
+/// `souche` coupée à `max` octets sur une frontière de caractère, sans point ni espace final.
+fn tronquer(souche: &str, max: usize) -> String {
+    let mut fin = souche.len().min(max);
+    while !souche.is_char_boundary(fin) {
+        fin -= 1;
+    }
+    souche[..fin].trim_end_matches(['.', ' ']).to_owned()
+}
+
 /// Nom assaini : dernier composant, sans caractère de contrôle ni invisible, sans caractère
 /// interdit des systèmes de fichiers, sans point ni espace aux bords, jamais commençant par
 /// `=`, `+`, `-` ou `@` (formule dans un tableur à l'export CSV : préfixe `_`), noms réservés de
@@ -84,13 +93,16 @@ pub(super) fn assainir(brut: &str, extension: Option<&str>, max_octets: usize) -
         souche.insert(fin_segment, '_');
     }
     let reste = max_octets.saturating_sub(ext.as_ref().map_or(0, |e| e.len() + 1));
-    let mut fin = souche.len().min(reste);
-    while !souche.is_char_boundary(fin) {
-        fin -= 1;
+    souche = tronquer(&souche, reste);
+    // La coupure peut produire un nom réservé (`nulabc` coupé à 3 octets) : contrôle refait.
+    if reserve(&souche) {
+        souche = tronquer(&format!("_{souche}"), reste);
     }
-    souche.truncate(fin);
-    let souche = souche.trim_end_matches(['.', ' ']);
-    let souche = if souche.is_empty() { "piece" } else { souche };
+    let souche = if souche.is_empty() {
+        "piece"
+    } else {
+        souche.as_str()
+    };
     match ext {
         Some(e) => format!("{souche}.{e}"),
         None => souche.to_owned(),
@@ -164,6 +176,14 @@ mod tests {
         assert_eq!(assainir("Archive.ZIP", None, 100), "Archive.zip");
         assert_eq!(assainir("sans-extension", None, 100), "sans-extension");
         assert_eq!(assainir("../x.tar.gz", None, 100), "x.tar.gz");
+    }
+
+    #[test]
+    fn coupure_qui_produirait_un_nom_reserve() {
+        // `nulabc` coupé à 3 octets donnerait `nul` : réservé.
+        assert_eq!(assainir("nulabc", Some("pdf"), 7), "_nu.pdf");
+        assert_eq!(assainir("auxabc", None, 3), "_au");
+        assert!(!reserve("_nu"));
     }
 
     #[test]

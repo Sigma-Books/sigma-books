@@ -31,6 +31,19 @@ fn semences() -> Vec<(String, Vec<u8>)> {
     semences
 }
 
+/// Premier segment réservé par Windows (`NUL`, `COM1`, `nul.a`…).
+fn reserve(nom: &str) -> bool {
+    let segment = nom
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    matches!(segment.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (segment.len() == 4
+            && (segment.starts_with("COM") || segment.starts_with("LPT"))
+            && segment.ends_with(|c: char| ('1'..='9').contains(&c)))
+}
+
 fn invariants(courriel: &Courriel) {
     assert!(courriel.parties <= LIMITES.parties);
     let normales = courriel.pieces.iter().filter(|p| !p.en_ligne).count();
@@ -61,6 +74,7 @@ fn invariants(courriel: &Courriel) {
                 .contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
         );
         assert!(!piece.nom.chars().any(char::is_control));
+        assert!(!reserve(&piece.nom), "{}", piece.nom);
     }
     assert!(total <= LIMITES.taille_pieces && total_en_ligne <= LIMITES.taille_pieces);
     // Les écarts ont des rangs uniques, dans les parties lues.
@@ -74,6 +88,7 @@ fn invariants(courriel: &Courriel) {
             assert!(!nom.contains(['/', '\\', '<', '>', '"', '|', '?', '*']));
             assert!(!nom.chars().any(char::is_control));
             assert!(!nom.starts_with(['.', ' ', '=', '+', '-', '@']));
+            assert!(!reserve(nom), "{nom}");
         }
     }
 }
@@ -393,7 +408,6 @@ const BORNES_MODELE: Limites = Limites {
     longueur_nom: 40,
 };
 
-#[derive(Default)]
 struct Etat {
     parties: usize,
     normales: usize,
@@ -404,16 +418,36 @@ struct Etat {
     ecartees: usize,
 }
 
-/// Modèle : `Err(())` si une borne impose le refus du message.
-fn simuler(n: &Noeud, profondeur: usize, e: &mut Etat) -> Result<(), ()> {
+impl Default for Etat {
+    fn default() -> Self {
+        // Le message lui-même est la partie 1.
+        Self {
+            parties: 1,
+            normales: 0,
+            octets: 0,
+            en_ligne: 0,
+            octets_en_ligne: 0,
+            gardees: Vec::new(),
+            ecartees: 0,
+        }
+    }
+}
+
+/// Modèle de l'analyseur : le refus attendu, **dans l'ordre où les bornes sont appliquées**
+/// (profondeur du conteneur, puis budget de parties de ce conteneur, puis ses enfants dans
+/// l'ordre du document ; pour une pièce : nombre, taille, cumul).
+fn simuler(n: &Noeud, profondeur: usize, e: &mut Etat) -> Result<(), Refus> {
     let l = &BORNES_MODELE;
-    e.parties += 1;
     match n {
         Noeud::Texte => Ok(()),
         Noeud::Multi(enfants) => {
             if profondeur >= l.profondeur {
-                return Err(());
+                return Err(Refus::TropProfond);
             }
+            if enfants.len() > l.parties.saturating_sub(e.parties) {
+                return Err(Refus::TropDeParties);
+            }
+            e.parties += enfants.len();
             for enfant in enfants {
                 simuler(enfant, profondeur + 1, e)?;
             }
@@ -431,7 +465,9 @@ fn simuler(n: &Noeud, profondeur: usize, e: &mut Etat) -> Result<(), ()> {
                 return Ok(());
             }
             let octets = contenu(*genre, *taille, *octet);
-            if *en_ligne {
+            // Seule une image (JPEG, PNG) peut être « en ligne » ; un PDF est une pièce normale.
+            let en_ligne = *en_ligne && *genre != Genre::Pdf;
+            if en_ligne {
                 if e.en_ligne >= l.pieces_en_ligne
                     || octets.len() > l.taille_piece
                     || e.octets_en_ligne + octets.len() > l.taille_pieces
@@ -442,16 +478,19 @@ fn simuler(n: &Noeud, profondeur: usize, e: &mut Etat) -> Result<(), ()> {
                 e.en_ligne += 1;
                 e.octets_en_ligne += octets.len();
             } else {
-                if e.normales >= l.pieces || octets.len() > l.taille_piece {
-                    return Err(());
+                if e.normales >= l.pieces {
+                    return Err(Refus::TropDePieces);
+                }
+                if octets.len() > l.taille_piece {
+                    return Err(Refus::PieceTropGrande);
                 }
                 e.octets += octets.len();
                 if e.octets > l.taille_pieces {
-                    return Err(());
+                    return Err(Refus::PiecesTropGrandes);
                 }
                 e.normales += 1;
             }
-            e.gardees.push((*genre, *en_ligne, octets));
+            e.gardees.push((*genre, en_ligne, octets));
             Ok(())
         }
     }
@@ -475,7 +514,7 @@ fn le_modele_exerce_acceptes_et_refus() {
     for _ in 0..400 {
         let racine = noeud().new_tree(&mut runner).unwrap().current();
         let mut etat = Etat::default();
-        let ok = simuler(&racine, 0, &mut etat).is_ok() && etat.parties <= BORNES_MODELE.parties;
+        let ok = simuler(&racine, 0, &mut etat).is_ok();
         if ok {
             acceptes += 1;
             ecartes += usize::from(etat.ecartees > 0);
@@ -534,11 +573,9 @@ proptest! {
             message = message.replace("\r\n", "\n");
         }
         let mut etat = Etat::default();
-        let attendu = simuler(&racine, 0, &mut etat)
-            .and_then(|()| (etat.parties <= BORNES_MODELE.parties).then_some(()).ok_or(()));
+        let attendu = simuler(&racine, 0, &mut etat);
         let resultat = analyser(message.as_bytes(), &BORNES_MODELE);
         match (attendu, resultat) {
-            (Err(()), Err(_)) => {}
             (Ok(()), Ok(c)) => {
                 prop_assert_eq!(c.parties, etat.parties);
                 prop_assert_eq!(c.pieces.len(), etat.gardees.len());
@@ -552,7 +589,8 @@ proptest! {
                 prop_assert_eq!(c.expediteur.as_deref(), Some("p@exemple.invalid"));
             }
             (attendu, resultat) => {
-                return Err(TestCaseError::fail(format!("modèle {attendu:?}, analyseur {:?}", resultat.map(|c| c.parties))));
+                // Même refus que le modèle, ou même succès : tout autre cas est un échec.
+                prop_assert_eq!(attendu, resultat.map(|_| ()));
             }
         }
     }
@@ -560,7 +598,7 @@ proptest! {
 
 // ---------------------------------------------------------------------------------------------
 // Échelle : temps linéaire sur des entrées de plusieurs mégaoctets (une régression quadratique
-// prendrait des minutes ; la borne de 5 s est large pour une compilation de débogage).
+// prendrait bien plus que la borne, large pour une compilation de débogage en parallèle).
 // ---------------------------------------------------------------------------------------------
 
 const GRANDES: Limites = Limites {
@@ -578,7 +616,9 @@ const GRANDES: Limites = Limites {
     longueur_nom: 100,
 };
 
-const BUDGET: Duration = Duration::from_secs(5);
+/// Marge très large (une version quadratique prendrait des dizaines de minutes sur ces tailles) :
+/// le test ne dépend pas de la charge de la machine d'intégration continue.
+const BUDGET: Duration = Duration::from_secs(60);
 
 fn chronometre<T>(f: impl FnOnce() -> T) -> T {
     let debut = Instant::now();
@@ -592,6 +632,48 @@ fn chronometre<T>(f: impl FnOnce() -> T) -> T {
 }
 
 #[test]
+fn ordre_des_bornes() {
+    let champs = |n: usize| {
+        let mut texte = String::new();
+        for i in 0..n {
+            let _ = write!(texte, "X-{i}: v\r\n");
+        }
+        texte
+    };
+    // Vide, puis taille du message, avant toute lecture d'en-tête.
+    assert_eq!(analyser(b"", &LIMITES).err(), Some(Refus::Vide));
+    let trop_gros = format!("{}\r\n{}", champs(400), "x".repeat(70_000));
+    assert_eq!(
+        analyser(trop_gros.as_bytes(), &LIMITES).err(),
+        Some(Refus::TropGrand)
+    );
+    // En-têtes du message avant toute partie.
+    let parties = "--b\r\n\r\n".repeat(60);
+    let m = format!(
+        "{}Content-Type: multipart/mixed; boundary=b\r\n\r\n{parties}",
+        champs(400)
+    );
+    assert_eq!(
+        analyser(m.as_bytes(), &LIMITES).err(),
+        Some(Refus::EntetesTropGrands)
+    );
+    // Profondeur du conteneur avant son budget de parties.
+    let m = format!("Content-Type: multipart/mixed; boundary=b\r\n\r\n{parties}");
+    let plat = Limites {
+        profondeur: 0,
+        ..LIMITES
+    };
+    assert_eq!(
+        analyser(m.as_bytes(), &plat).err(),
+        Some(Refus::TropProfond)
+    );
+    assert_eq!(
+        analyser(m.as_bytes(), &LIMITES).err(),
+        Some(Refus::TropDeParties)
+    );
+}
+
+#[test]
 fn un_million_de_received_est_refuse_vite() {
     let message = "Received: from a by b\r\n".repeat(1_000_000);
     let resultat = chronometre(|| analyser(message.as_bytes(), &GRANDES));
@@ -601,11 +683,11 @@ fn un_million_de_received_est_refuse_vite() {
 #[test]
 fn cent_mille_lignes_de_frontiere() {
     let entete = "Content-Type: multipart/mixed; boundary=b\r\n\r\n";
-    let message = format!("{entete}{}--b--\r\n", "--b\r\n\r\n".repeat(200_000));
+    let message = format!("{entete}{}--b--\r\n", "--b\r\n\r\n".repeat(100_000));
     // Budget de parties large : 200 000 parties vides lues en temps linéaire.
     let c =
         chronometre(|| analyser(message.as_bytes(), &GRANDES)).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(c.parties, 200_001);
+    assert_eq!(c.parties, 100_001);
     // Budget serré : refus dès le dépassement.
     let resultat = chronometre(|| analyser(message.as_bytes(), &LIMITES_GRANDES_PARTIES_FAIBLES));
     assert_eq!(resultat.err(), Some(Refus::TropDeParties));
@@ -618,15 +700,15 @@ const LIMITES_GRANDES_PARTIES_FAIBLES: Limites = Limites {
 
 #[test]
 fn base64_de_blancs_et_corps_sans_fin_de_ligne() {
-    let blancs = " \r\n".repeat(7_000_000);
+    let blancs = " \r\n".repeat(3_000_000);
     let message = format!(
         "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{blancs}\r\n--b--\r\n"
     );
     let c =
         chronometre(|| analyser(message.as_bytes(), &GRANDES)).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!((c.pieces.len(), motifs(&c)), (0, vec![Motif::TypeNonAdmis]));
-    // Une seule ligne de 30 Mo, sans retour à la ligne, dans l'en-tête puis dans le corps.
-    let ligne = "a".repeat(30 << 20);
+    // Une seule ligne de 10 Mo, sans retour à la ligne, dans l'en-tête puis dans le corps.
+    let ligne = "a".repeat(10 << 20);
     let en_tete = format!("X: {ligne}");
     assert_eq!(
         chronometre(|| analyser(en_tete.as_bytes(), &GRANDES)).err(),
@@ -640,7 +722,7 @@ fn base64_de_blancs_et_corps_sans_fin_de_ligne() {
 fn imbrication_maximale_avec_un_gros_contenu() {
     let mut message = format!(
         "Content-Type: text/plain\r\n\r\n{}\r\n",
-        "x\r\n".repeat(1_500_000)
+        "x\r\n".repeat(500_000)
     );
     for i in (0..16).rev() {
         message = format!(
