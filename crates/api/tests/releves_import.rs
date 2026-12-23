@@ -2088,7 +2088,9 @@ async fn la_fenetre_du_mouvement_provisoire_est_celle_du_dossier_et_l_autre_doss
         "{autre}"
     );
 
-    // Contexte de l'autre dossier : la ligne de celui-ci n'y est pas visible.
+    // Contexte de l'autre dossier : la ligne de celui-ci n'y est pas visible. Défense en profondeur :
+    // la RLS suffit seule (le filtre de dossier du SQL est redondant et ne s'exerce pas sans affaiblir
+    // la RLS) ; ce contrôle prouve l'effet des deux ensemble.
     let ligne = Uuid::parse_str(&versement).unwrap();
     let mut tx = ouvrir_transaction(
         &b.env.application,
