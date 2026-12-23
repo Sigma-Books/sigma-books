@@ -618,11 +618,6 @@ pub async fn lignes_de_l_import(
 /// `devise`, montant à l'échelle de la devise de tenue du dossier, date dans une période non
 /// clôturée d'un exercice non clos.
 ///
-/// `fenetre_provisoire` (`Some(jours)`) écarte aussi les lignes qu'un **mouvement provisoire**
-/// non validé décrit déjà ([`mouvements_provisoires_candidats`], même critère) : une seconde
-/// écriture de trésorerie violerait la spec §9.3 (L4, PR 12b-3). `None` : aucun écart (les
-/// prélèvements, qui ne sont pas des virements, n'en tiennent pas compte).
-///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
 pub async fn lignes_a_proposer(
@@ -630,7 +625,6 @@ pub async fn lignes_a_proposer(
     import: Uuid,
     devise: &str,
     limite: i64,
-    fenetre_provisoire: Option<i32>,
 ) -> Result<Vec<LigneLue>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
     Ok(lignes!(
@@ -651,30 +645,12 @@ pub async fn lignes_a_proposer(
                        WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id
                          AND q.debut <= l.date AND q.fin >= l.date
                          AND q.statut <> 'cloturee' AND x.statut <> 'cloture')
-           AND ($6::int IS NULL OR NOT EXISTS (
-               SELECT 1 FROM brouillon b
-                 JOIN brouillon_ligne bl ON bl.cabinet_id = b.cabinet_id
-                                        AND bl.dossier_id = b.dossier_id
-                                        AND bl.brouillon_id = b.id
-                 JOIN compte_tresorerie t ON t.cabinet_id = l.cabinet_id
-                                         AND t.dossier_id = l.dossier_id
-                                         AND t.id = l.compte_tresorerie_id
-                 JOIN compte c ON c.cabinet_id = t.cabinet_id AND c.dossier_id = t.dossier_id
-                              AND c.id = t.compte_id
-                WHERE b.cabinet_id = l.cabinet_id AND b.dossier_id = l.dossier_id
-                  AND b.origine = 'ia' AND $7 = ANY(b.alertes)
-                  AND bl.compte_numero = c.numero
-                  AND bl.sens = CASE WHEN l.montant > 0 THEN 'debit' ELSE 'credit' END
-                  AND bl.montant = abs(l.montant)
-                  AND b.date_comptable BETWEEN l.date - $6::int AND l.date + $6::int))
          ORDER BY l.ligne LIMIT $5",
         cabinet,
         dossier,
         import,
         devise,
         limite,
-        fenetre_provisoire,
-        crate::avis::ALERTE_MOUVEMENT_PROVISOIRE,
     )
     .fetch_all(tx.connexion())
     .await?)
@@ -708,11 +684,33 @@ pub struct MouvementProvisoireCandidat {
     pub brouillon: Uuid,
 }
 
+/// Lignes de relevé dont l'appariement est **ambigu** : plusieurs brouillons candidats pour la ligne,
+/// ou un même brouillon candidat pour plusieurs lignes (loyer mensuel de même montant, deux lignes
+/// identiques pour un seul avis). Le code ne choisit pas : l'humain tranche.
+#[must_use]
+pub fn lignes_ambigues(
+    candidats: &[MouvementProvisoireCandidat],
+) -> std::collections::BTreeSet<Uuid> {
+    use std::collections::BTreeMap;
+    let mut par_ligne: BTreeMap<Uuid, usize> = BTreeMap::new();
+    let mut par_brouillon: BTreeMap<Uuid, usize> = BTreeMap::new();
+    for c in candidats {
+        *par_ligne.entry(c.ligne).or_default() += 1;
+        *par_brouillon.entry(c.brouillon).or_default() += 1;
+    }
+    candidats
+        .iter()
+        .filter(|c| par_ligne[&c.ligne] > 1 || par_brouillon[&c.brouillon] > 1)
+        .map(|c| c.ligne)
+        .collect()
+}
+
 /// Brouillons de **mouvement provisoire** (origine `ia`, alerte `mouvement_provisoire`, encore au
 /// brouillard) qui décrivent les lignes de relevé `lignes` du dossier : une ligne de trésorerie du
 /// compte de la ligne de relevé, **même sens** (débit pour une entrée), **même montant exact**,
-/// date comptable à `± fenetre_jours` de celle de la ligne (spec §9.3 : « confirmé au rapprochement
-/// avec le relevé, sans nouvelle écriture »). Lecture seule : un brouillon validé n'est plus un
+/// date comptable à `± fenetre_jours` de celle de la ligne, **même devise** (devise lue de la ligne ;
+/// absente : devise de tenue du brouillon) (spec §9.3 : « confirmé au rapprochement avec le relevé,
+/// sans nouvelle écriture »). Un brouillon aux deux lignes de banque identiques ne sort qu'une fois. Lecture seule : un brouillon validé n'est plus un
 /// brouillon (le pointage de L3 le voit alors comme toute écriture du compte). Par ligne puis date
 /// du brouillon, `limite` au plus.
 ///
@@ -745,6 +743,8 @@ pub async fn mouvements_provisoires_candidats(
               AND bl.sens = CASE WHEN l.montant > 0 THEN 'debit' ELSE 'credit' END
               AND bl.montant = abs(l.montant)
               AND b.date_comptable BETWEEN l.date - $4::int AND l.date + $4::int
+              AND COALESCE(NULLIF(upper(btrim(l.devise)), ''), b.devise_tenue) = b.devise_tenue
+            GROUP BY l.id, l.date, b.id, b.date_comptable
             ORDER BY l.date, l.id, b.date_comptable, b.id
             LIMIT $6"#,
         cabinet,

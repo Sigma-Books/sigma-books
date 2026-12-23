@@ -618,7 +618,7 @@ pub(super) async fn proposer(
         // `max` au plus.
         let n = i64::from(import.lignes_importees.max(1));
         let candidates =
-            releves::lignes_a_proposer(tx, import.id, &compte.devise.to_ascii_uppercase(), n, None)
+            releves::lignes_a_proposer(tx, import.id, &compte.devise.to_ascii_uppercase(), n)
                 .await?;
         let mut ops = Vec::new();
         for l in &candidates {

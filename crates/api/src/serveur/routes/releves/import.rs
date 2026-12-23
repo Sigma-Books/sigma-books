@@ -645,6 +645,10 @@ struct VueAvertissement {
 struct VueMouvementProvisoire {
     ligne_releve: String,
     brouillon: String,
+    /// Appariement ambigu (plusieurs candidats pour la ligne, ou un brouillon pour plusieurs
+    /// lignes) : l'humain tranche.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    ambigu: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1030,6 +1034,7 @@ pub(super) async fn inscrire(
     }
     avertissements.extend(rupture);
     let lignes_provisoires: BTreeSet<Uuid> = provisoires.iter().map(|p| p.ligne).collect();
+    let ambigues = base::lignes_ambigues(&provisoires);
     if !lignes_provisoires.is_empty() {
         avertissements.push(VueAvertissement {
             code: "mouvement_provisoire_candidat",
@@ -1102,6 +1107,7 @@ pub(super) async fn inscrire(
             .map(|p| VueMouvementProvisoire {
                 ligne_releve: p.ligne.to_string(),
                 brouillon: p.brouillon.to_string(),
+                ambigu: ambigues.contains(&p.ligne),
             })
             .collect(),
         nombre_alertes: releve.alertes().len(),
