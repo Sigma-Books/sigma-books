@@ -14,16 +14,22 @@
 mod commun;
 
 use api::base::depot_courriel::JetonDepot;
+use api::base::session::NatureSession;
 use api::base::{ContexteTenant, IdDossier, IdUtilisateur, ouvrir_transaction};
 use api::serveur::routes::{CasUsage, ROUTES, Route, depot_courriel::Cas};
 use api::serveur::{Reglages, routeur};
+use authz::Autorisation;
 use axum::Router;
 use axum::http::StatusCode;
-use commun::serveur::{ORIGINE, Reponse, appeler_route, application_base, lire};
+use commun::serveur::{
+    HorlogeTest, ORIGINE, Reponse, appeler_route, appeler_route_session, application_base,
+    application_sessions_avec, lire, ouvrir, reglages_de_test, routeur_de,
+};
 use commun::{
     CabinetTest, Env, ROLE_IA, ROLE_PORTAIL, ajouter_affecte, code_sql, creer_cabinet, env,
     pool_sous_role,
 };
+use std::sync::Arc;
 use uuid::Uuid;
 
 const DOMAINE: &str = "depot.exemple.invalid";
@@ -221,7 +227,8 @@ async fn la_regeneration_ferme_l_ancienne_et_la_revocation_est_definitive() {
 
     // Révocation seule : plus d'adresse vivante ; la ligne reste (historique).
     let r = appel(&b, Cas::Revoquer, dossier, admin).await;
-    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.statut, StatusCode::NO_CONTENT, "{}", r.texte());
+    assert_eq!(r.corps.len(), 0);
     assert_eq!(
         appel(&b, Cas::Lire, dossier, admin).await.json()["active"],
         false
@@ -230,11 +237,30 @@ async fn la_regeneration_ferme_l_ancienne_et_la_revocation_est_definitive() {
     assert_eq!(l.len(), 2);
     assert!(l.iter().all(|x| x.revoquee));
     assert_eq!(l[1].motif.as_deref(), Some("revoquee"));
-    // Rien à fermer : 404, rien n'est écrit.
+    // Idempotent : rien à fermer, 204 encore, aucune ligne touchée ; l'appel sans effet laisse
+    // une trace (issue `aucune`), pas un secret.
     let avant = audit_du_dossier(&b, dossier).await.len();
     let r = appel(&b, Cas::Revoquer, dossier, admin).await;
+    assert_eq!(r.statut, StatusCode::NO_CONTENT, "{}", r.texte());
+    assert_eq!(lignes(&b, dossier).await.len(), 2);
+    assert!(lignes(&b, dossier).await.iter().all(|x| x.revoquee));
+    let audit = audit_du_dossier(&b, dossier).await;
+    assert_eq!(audit.len(), avant + 1);
+    assert!(audit.last().unwrap().contains("aucune"));
+    // Un dossier qui n'a jamais eu d'adresse : 204 aussi.
+    let autre = b.c.autre_dossier;
+    let r = appel(&b, Cas::Revoquer, autre, admin).await;
+    assert_eq!(r.statut, StatusCode::NO_CONTENT, "{}", r.texte());
+    assert!(lignes(&b, autre).await.is_empty());
+    // Dossier inconnu : 404 uniforme, comme pour un dossier d'autrui.
+    let r = appel(
+        &b,
+        Cas::Revoquer,
+        IdDossier::depuis_uuid(Uuid::new_v4()),
+        admin,
+    )
+    .await;
     assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
-    assert_eq!(audit_du_dossier(&b, dossier).await.len(), avant);
     // Une émission après révocation ouvre une adresse neuve, sans remplacement.
     let r = appel(&b, Cas::Emettre, dossier, admin).await;
     assert_eq!(r.json()["remplace"], false);
@@ -247,6 +273,68 @@ async fn la_regeneration_ferme_l_ancienne_et_la_revocation_est_definitive() {
         partie_locale(&r),
     ] {
         assert!(audit.iter().all(|e| !e.contains(&jeton)));
+    }
+}
+
+/// Pile **réelle** : authentification par session (cookie, jeton anti-CSRF), vrai décideur Cedar,
+/// toutes les couches du routeur. L'adresse n'est rendue qu'une fois : la réponse ne doit être
+/// ni mise en cache ni conservée (`Cache-Control: no-store`), pas plus que la lecture de l'état.
+#[tokio::test]
+async fn la_reponse_d_emission_n_est_jamais_mise_en_cache_dans_la_pile_reelle() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet").await;
+    let horloge = HorlogeTest::alignee_sur_un_pas();
+    let mut r = reglages_de_test();
+    r.depot_courriel.domaine = Some(DOMAINE.to_owned());
+    let routeur = routeur_de(&application_sessions_avec(
+        &env,
+        &horloge,
+        Arc::new(Autorisation::charger().unwrap()),
+        r,
+    ));
+    let session = ouvrir(&env, &horloge, c.administrateur, NatureSession::Complete).await;
+    let chemin = format!(
+        "/api/cabinets/{}/dossiers/{}/depot-courriel",
+        c.cabinet, c.dossier
+    );
+    let route_de = |cas| {
+        ROUTES
+            .iter()
+            .find(|r| r.cas_usage == CasUsage::DepotCourriel(cas))
+            .unwrap()
+    };
+    let emission = appeler_route_session(
+        &routeur,
+        route_de(Cas::Emettre),
+        &format!("{chemin}/adresse"),
+        &session,
+    )
+    .await;
+    assert_eq!(emission.statut, StatusCode::CREATED, "{}", emission.texte());
+    assert!(
+        emission.json()["adresse"]
+            .as_str()
+            .unwrap()
+            .ends_with(DOMAINE)
+    );
+    for reponse in [
+        &emission,
+        &appeler_route_session(&routeur, route_de(Cas::Lire), &chemin, &session).await,
+        &appeler_route_session(
+            &routeur,
+            route_de(Cas::Revoquer),
+            &format!("{chemin}/adresse"),
+            &session,
+        )
+        .await,
+    ] {
+        assert_eq!(
+            reponse
+                .entetes
+                .get("cache-control")
+                .map(|v| v.to_str().unwrap()),
+            Some("no-store")
+        );
     }
 }
 
@@ -362,6 +450,55 @@ async fn des_emissions_concurrentes_laissent_une_seule_adresse_vivante() {
     let l = lignes(&b, b.c.dossier).await;
     assert_eq!(l.len(), 8);
     assert_eq!(l.iter().filter(|x| !x.revoquee).count(), 1);
+}
+
+/// L'instant d'une requête est lu avant le verrou du dossier : une émission qui attend ce verrou
+/// peut porter un instant **antérieur** à la création de l'adresse qu'une autre vient d'ouvrir.
+/// La fermeture ne précède jamais l'ouverture (contrainte de `0680`, sinon 500 intermittent), et
+/// l'historique suit l'ordre des verrous : la neuve s'ouvre quand l'ancienne se ferme.
+#[tokio::test]
+async fn un_instant_anterieur_a_l_adresse_vivante_ne_viole_aucune_contrainte() {
+    use api::base::depot_courriel as base;
+    let b = banc().await;
+    let (dossier, admin) = (b.c.dossier, b.c.administrateur);
+    let t2 = time::OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .unwrap();
+    let t1 = t2 - time::Duration::seconds(5);
+    for (instant, attendu) in [(t2, t2), (t1, t2), (t1, t2)] {
+        let mut tx = transaction(&b, dossier).await;
+        let e = base::remplacer(
+            &mut tx,
+            admin.uuid(),
+            &JetonDepot::tirer().unwrap().empreinte(),
+            instant,
+        )
+        .await
+        .unwrap();
+        assert_eq!(e.cree_le, attendu);
+        tx.confirmer().await.unwrap();
+    }
+    // Même chose pour la révocation seule.
+    let mut tx = transaction(&b, dossier).await;
+    assert!(
+        base::revoquer(&mut tx, admin.uuid(), t1)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    tx.confirmer().await.unwrap();
+    let l: Vec<(bool, bool)> = sqlx::query_as(
+        "SELECT revoquee_le >= cree_le, revoquee_le = $2 FROM adresse_depot \
+         WHERE dossier_id = $1 ORDER BY cree_le, id",
+    )
+    .bind(dossier.uuid())
+    .bind(t2)
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(l.len(), 3);
+    assert!(l.iter().all(|(ordre, _)| *ordre));
+    assert!(l.iter().all(|(_, egal)| *egal));
 }
 
 // --- Base --------------------------------------------------------------------------------------

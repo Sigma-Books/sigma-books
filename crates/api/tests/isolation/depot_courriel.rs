@@ -4,7 +4,7 @@
 //! cabinets est administrateur de A et collaborateur de B (affecté au premier dossier de B). Les
 //! routes se suivent dans l'ordre de la table : lecture, émission, révocation. L'émission réussit
 //! pour chaque administrateur sur son dossier ; la révocation ferme celle que l'émission a créée
-//! (200 la première fois, 404 ensuite : plus d'adresse vivante). Une adresse d'un dossier n'est
+//! (204, y compris quand plus aucune adresse n'est vivante : idempotent). Une adresse d'un dossier n'est
 //! jamais fermée ni vue depuis un autre dossier ou un autre cabinet.
 
 use api::serveur::routes::Route;
@@ -23,6 +23,7 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
     let interdit = || Statut(StatusCode::FORBIDDEN);
     let absent = || Statut(StatusCode::NOT_FOUND);
     let ok = || Statut(StatusCode::OK);
+    let sans_contenu = || Statut(StatusCode::NO_CONTENT);
     let refus = |autres: Vec<Attendu>| {
         // Refus communs : tout rôle autre qu'administrateur, ou non affecté.
         let mut v = vec![
@@ -53,12 +54,12 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
         }
         ("DELETE", "/api/cabinets/{cabinet}/dossiers/{dossier}/depot-courriel/adresse") => {
             Some(refus(vec![
-                // L'émission précédente a ouvert une adresse par dossier : la première
-                // révocation la ferme, la suivante ne trouve plus rien.
-                attendu(a.administrateur, a.cabinet, a.dossier, ok()),
-                attendu(a.administrateur, a.cabinet, a.dossier, absent()),
-                attendu(a.administrateur, a.cabinet, a.autre_dossier, ok()),
-                attendu(b.administrateur, b.cabinet, b.dossier, ok()),
+                // Idempotent : la première révocation ferme l'adresse ouverte par l'émission
+                // précédente, la suivante ne trouve plus rien et répond 204 de même.
+                attendu(a.administrateur, a.cabinet, a.dossier, sans_contenu()),
+                attendu(a.administrateur, a.cabinet, a.dossier, sans_contenu()),
+                attendu(a.administrateur, a.cabinet, a.autre_dossier, sans_contenu()),
+                attendu(b.administrateur, b.cabinet, b.dossier, sans_contenu()),
             ]))
         }
         _ => None,

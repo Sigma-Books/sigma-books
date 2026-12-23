@@ -154,6 +154,9 @@ pub struct AdresseVivante {
 pub struct Emission {
     /// Adresse neuve.
     pub nouvelle: Uuid,
+    /// Instant d'ouverture **effectif** de l'adresse neuve (celui de la fermeture de l'ancienne,
+    /// quand il y en avait une : voir `fermer`).
+    pub cree_le: OffsetDateTime,
     /// Adresse fermée par l'émission, s'il y en avait une.
     pub fermee: Option<Uuid>,
 }
@@ -189,16 +192,24 @@ pub async fn adresse_vivante(
 }
 
 /// Ferme l'adresse vivante (si elle existe) avec `motif`, sous le verrou du dossier déjà pris.
+/// Rend son identifiant et l'instant de fermeture **effectif**.
+///
+/// `instant` est lu par l'appelant **avant** le verrou : une requête qui attend le verrou peut
+/// donc porter un instant antérieur à la création de l'adresse qu'une requête concurrente vient
+/// d'ouvrir. La fermeture ne précède jamais l'ouverture (contrainte de `0680`) : l'instant
+/// effectif est le plus tardif des deux.
 async fn fermer(
     tx: &mut TransactionTenant,
     par: Uuid,
     instant: OffsetDateTime,
     motif: &str,
-) -> Result<Option<Uuid>, ErreurBase> {
+) -> Result<Option<(Uuid, OffsetDateTime)>, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
-    Ok(sqlx::query_scalar!(
-        "UPDATE adresse_depot SET revoquee_le = $3, revoquee_par = $4, motif_revocation = $5 \
-         WHERE cabinet_id = $1 AND dossier_id = $2 AND revoquee_le IS NULL RETURNING id",
+    let ligne = sqlx::query!(
+        "UPDATE adresse_depot SET revoquee_le = GREATEST($3, cree_le), revoquee_par = $4, \
+         motif_revocation = $5 \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND revoquee_le IS NULL \
+         RETURNING id, revoquee_le AS \"revoquee_le!\"",
         cabinet,
         dossier,
         instant,
@@ -206,7 +217,8 @@ async fn fermer(
         motif,
     )
     .fetch_optional(tx.connexion())
-    .await?)
+    .await?;
+    Ok(ligne.map(|l| (l.id, l.revoquee_le)))
 }
 
 /// Émet une adresse neuve pour le dossier du contexte et ferme la vivante (motif `regeneree`).
@@ -225,6 +237,9 @@ pub async fn remplacer(
         return Err(ErreurBase::Donnee("dossier absent"));
     }
     let fermee = fermer(tx, par, instant, "regeneree").await?;
+    // L'adresse neuve s'ouvre à l'instant même où l'ancienne se ferme : l'ordre de l'historique
+    // suit celui des verrous, jamais celui des horloges des requêtes.
+    let instant = fermee.map_or(instant, |(_, t)| t);
     let (cabinet, dossier) = tenant(tx)?;
     let nouvelle = Uuid::new_v4();
     sqlx::query!(
@@ -239,7 +254,11 @@ pub async fn remplacer(
     )
     .execute(tx.connexion())
     .await?;
-    Ok(Emission { nouvelle, fermee })
+    Ok(Emission {
+        nouvelle,
+        cree_le: instant,
+        fermee: fermee.map(|(id, _)| id),
+    })
 }
 
 /// Ferme l'adresse vivante sans la remplacer (motif `revoquee`). `None` : aucune adresse vivante.
@@ -254,7 +273,9 @@ pub async fn revoquer(
     if !crate::pieces::base::verrouiller_dossier(tx).await? {
         return Err(ErreurBase::Donnee("dossier absent"));
     }
-    fermer(tx, par, instant, "revoquee").await
+    Ok(fermer(tx, par, instant, "revoquee")
+        .await?
+        .map(|(id, _)| id))
 }
 
 #[cfg(test)]

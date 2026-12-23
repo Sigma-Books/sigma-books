@@ -1113,19 +1113,34 @@ mod tests {
         use super::super::audit::Trace;
         use super::super::routes::{Methode, ROUTES};
         let trace = Trace::new(PorteeAudit::Cabinet, "cabinet", Uuid::new_v4());
+        // Toute méthode qui n'est ni `GET`, `HEAD` ni `OPTIONS` (`csrf::est_mutation`, la définition
+        // du pipeline) : les `POST` et les `DELETE`.
         let mutations: Vec<_> = ROUTES
             .iter()
-            .filter(|r| r.methode == Methode::Post && r.portee.du_cabinet())
+            .filter(|r| r.methode != Methode::Get && r.portee.du_cabinet())
             .collect();
+        let (posts, suppressions) = (
+            mutations
+                .iter()
+                .filter(|r| r.methode == Methode::Post)
+                .count(),
+            mutations
+                .iter()
+                .filter(|r| r.methode == Methode::Delete)
+                .count(),
+        );
         // 38 en L2 et à la PR 6 de L3, plus celles de L3 (trésorerie, tiers, relevés, échéancier,
         // lettrage, fusion et anonymisation des tiers, import des relevés, prélèvements, pointage,
         // figement d'un état de rapprochement, libération de la quarantaine d'une pièce,
         // retraitement d'une pièce), et celles du portail (L4 PR 13a : invitation d'un client,
         // affectation d'un client, dépôt du client), et la revue et l'import d'un relevé PDF ou
         // image (L4 PR 12a-2 : correction, import), et les règles d'imputation (L4 PR 11a :
-        // création, désactivation ; PR 11b : activation), et la décision sur un doublon (L4 PR 10b), et l'émission d'une adresse de dépôt par courriel
-        // (L4 PR 14b-1).
-        assert_eq!(mutations.len(), 81);
+        // création, désactivation ; PR 11b : activation), et la décision sur un doublon (L4 PR
+        // 10b), et l'émission d'une adresse de dépôt par courriel (L4 PR 14b-1) : 81 `POST`.
+        assert_eq!(posts, 81);
+        // `DELETE` : sept retraits ou annulations du module d'administration (L2, PR 9 ; L4 PR
+        // 13a : retrait d'un client) et la révocation de l'adresse de dépôt (L4 PR 14b-1).
+        assert_eq!(suppressions, 8);
         for route in mutations {
             assert_eq!(
                 exiger_traces(route, &[]),

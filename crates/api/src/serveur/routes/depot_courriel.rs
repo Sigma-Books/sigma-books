@@ -18,8 +18,10 @@
 //!   F10.4). 201 avec `{ "id", "adresse", "cree_le", "remplace" }` : c'est la **seule** fois où
 //!   l'adresse se voit (`Cache-Control: no-store` sur toute l'API, `entetes.rs`). Aucune donnée
 //!   personnelle : le domaine est un réglage d'instance.
-//! - `DELETE …/depot-courriel/adresse` : ferme sans remplacer ; 404 s'il n'y a aucune adresse
-//!   vivante.
+//! - `DELETE …/depot-courriel/adresse` : ferme sans remplacer. **Idempotent** : 204 que l'adresse
+//!   ait été fermée par cet appel, qu'elle l'ait été avant ou qu'il n'y en ait jamais eu ; 404
+//!   seulement pour un dossier inconnu ou inaccessible (réponse uniforme). L'appel sans effet est
+//!   tout de même tracé (issue `aucune`), la mutation laissant toujours une trace d'audit.
 //!
 //! Sans `SIGMA_COURRIEL_DEPOT_DOMAINE`, les trois routes répondent 404 : la fonction n'existe pas
 //! (comme le portail sans `SIGMA_URL_BASE_PORTAIL`, ADR 0042).
@@ -27,18 +29,27 @@
 //! # Audit
 //! Émission et révocation sont inscrites à l'audit chaîné du dossier : identifiant de l'adresse,
 //! identifiant de l'adresse fermée, motif. **Jamais** l'adresse, le jeton ni l'empreinte.
+//!
+//! # Durée de vie du secret en mémoire
+//! La partie locale n'existe que dans [`JetonDepot`] (effacé à la chute) et dans la vue de la
+//! réponse, dont [`VueEmission`] efface le texte à la chute et dont `Debug` est masqué. Le corps
+//! JSON, lui, est sérialisé par axum dans un tampon que nous ne maîtrisons pas (`Bytes`
+//! partagé) : il ne peut pas être effacé de façon fiable. Résidu accepté : l'adresse n'est pas un
+//! secret d'authentification de l'API (elle ne donne que le droit d'envoyer un courriel qui finit
+//! au brouillard, ADR 0044), et le processus n'écrit ni ne journalise jamais ce corps.
 
 use authz::{Action, Role};
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::Serialize;
+use zeroize::Zeroize;
 
 use super::pieces::parametres;
 use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, Route};
 use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
-use crate::base::depot_courriel::{self as base, JetonDepot};
+use crate::base::depot_courriel::{self as base, JetonDepot, LONGUEUR_JETON};
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
 use crate::pieces::interne;
 use crate::serveur::audit::Trace;
@@ -117,7 +128,10 @@ pub fn configurer(
     r.domaine = env
         .facultative(NOM)
         .map(|v| {
-            crate::courriel::adresse(&format!("depot@{}", v.trim()))
+            // Validé avec une partie locale de la longueur de celle que l'on émettra : l'adresse
+            // générée (32 + 1 + domaine) ne doit jamais dépasser la borne des adresses.
+            let local = "a".repeat(LONGUEUR_JETON);
+            crate::courriel::adresse(&format!("{local}@{}", v.trim()))
                 .and_then(|a| a.split_once('@').map(|(_, d)| d.to_owned()))
                 .ok_or(ErreurConfiguration::Invalide(NOM))
         })
@@ -134,14 +148,31 @@ struct VueEtat {
     cree_le: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct VueEmission {
     id: String,
-    /// Adresse complète : visible **cette seule fois**.
+    /// Adresse complète : visible **cette seule fois**. Jamais dans `Debug`, effacée à la chute.
     adresse: String,
     cree_le: String,
     /// Une adresse vivante a été fermée par cette émission.
     remplace: bool,
+}
+
+impl std::fmt::Debug for VueEmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VueEmission")
+            .field("id", &self.id)
+            .field("adresse", &"<masquée>")
+            .field("cree_le", &self.cree_le)
+            .field("remplace", &self.remplace)
+            .finish()
+    }
+}
+
+impl Drop for VueEmission {
+    fn drop(&mut self) {
+        self.adresse.zeroize();
+    }
 }
 
 // --- Exécution ---------------------------------------------------------------------------------
@@ -204,10 +235,14 @@ pub(crate) async fn executer(
             if let Some(fermee) = e.fermee {
                 trace.donnees.push(("remplace", fermee.to_string()));
             }
+            // La partie locale est un tampon de plus : effacé dès l'adresse composée.
+            let mut local = jeton.partie_locale();
+            let adresse = format!("{local}@{domaine}");
+            local.zeroize();
             let vue = VueEmission {
                 id: e.nouvelle.to_string(),
-                adresse: format!("{}@{domaine}", jeton.partie_locale()),
-                cree_le: interne::instant(instant),
+                adresse,
+                cree_le: interne::instant(e.cree_le),
                 remplace: e.fermee.is_some(),
             };
             Ok(Resultat {
@@ -216,13 +251,19 @@ pub(crate) async fn executer(
             })
         }
         Cas::Revoquer => {
-            let fermee = base::revoquer(tx, par, instant)
-                .await?
-                .ok_or(ErreurApi::Introuvable)?;
-            let mut trace = Trace::new(portee, "adresse_depot", fermee);
-            trace.donnees.push(("issue", "revoquee".to_owned()));
+            // Idempotent : 204 que l'adresse soit fermée par cet appel, l'ait été avant ou n'ait
+            // jamais existé. Sans effet, la trace porte le dossier (aucune adresse à citer).
+            let trace = if let Some(fermee) = base::revoquer(tx, par, instant).await? {
+                let mut t = Trace::new(portee, "adresse_depot", fermee);
+                t.donnees.push(("issue", "revoquee".to_owned()));
+                t
+            } else {
+                let mut t = Trace::new(portee, "adresse_depot", dossier.id().uuid());
+                t.donnees.push(("issue", "aucune".to_owned()));
+                t
+            };
             Ok(Resultat {
-                reponse: (StatusCode::OK, Json(serde_json::json!({}))).into_response(),
+                reponse: StatusCode::NO_CONTENT.into_response(),
                 traces: vec![trace],
             })
         }
@@ -273,6 +314,51 @@ mod tests {
         ] {
             assert!(lire(Some(mauvais)).is_err(), "{mauvais}");
         }
+    }
+
+    #[test]
+    fn un_domaine_qui_ferait_depasser_la_borne_des_adresses_est_refuse() {
+        // 254 caractères au plus pour « <32>@<domaine> » : domaine de 221 au plus.
+        let etiquettes = |n: usize| {
+            // Étiquettes de 60 caractères séparées par des points, terminées par `.invalid`.
+            let mut d = String::new();
+            while d.len() + 61 < n - ".invalid".len() {
+                d.push_str(&"b".repeat(60));
+                d.push('.');
+            }
+            let reste = n - ".invalid".len() - d.len();
+            d.push_str(&"c".repeat(reste));
+            d.push_str(".invalid");
+            assert_eq!(d.len(), n);
+            d
+        };
+        let limite = 254 - LONGUEUR_JETON - 1;
+        let accepte = etiquettes(limite);
+        let f = |_: &str| Some(accepte.clone());
+        let mut r = ReglagesDepotCourriel::default();
+        configurer(&Environnement::new(&f), &mut r).unwrap();
+        assert_eq!(r.domaine.as_deref(), Some(accepte.as_str()));
+        // Un caractère de plus, et jusqu'à 248 (que `depot@…` laissait passer) : refusé.
+        for n in [limite + 1, 242, 248] {
+            let trop = etiquettes(n);
+            let f = |_: &str| Some(trop.clone());
+            let mut r = ReglagesDepotCourriel::default();
+            assert!(configurer(&Environnement::new(&f), &mut r).is_err(), "{n}");
+        }
+    }
+
+    #[test]
+    fn la_vue_d_emission_ne_montre_jamais_l_adresse() {
+        let vue = VueEmission {
+            id: "i".to_owned(),
+            adresse: "secret0000000000000000000000000@depot.exemple.invalid".to_owned(),
+            cree_le: "t".to_owned(),
+            remplace: false,
+        };
+        let texte = format!("{vue:?} {vue:#?}");
+        assert!(!texte.contains("secret"), "{texte}");
+        assert!(!texte.contains("depot.exemple"), "{texte}");
+        assert!(texte.contains("<masquée>"));
     }
 
     #[test]
