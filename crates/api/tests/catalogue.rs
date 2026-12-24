@@ -26,7 +26,11 @@
 //!   comptable ; aucune politique ne nomme de rôle (`TO`) ;
 //! - rôle `sigma_portail` (ADR 0042) : droits **exactement** ceux de `catalogue/portail.toml`, dans
 //!   les deux sens, jamais `DELETE`/`TRUNCATE`, aucune lecture de `piece` ni du comptable ;
-//! - les rôles applicatif, de lecture d'audit, de l'IA et du portail ne possèdent rien (même par appartenance), n'ont
+//! - rôle `sigma_courriel` (ADR 0044) : droits **exactement** ceux de `catalogue/courriel.toml`, dans
+//!   les deux sens ; seul `DELETE` admis : sur `courriel_attente` (file transitoire), la liste
+//!   `delete` ; jamais `TRUNCATE` ; aucune lecture de `piece` ni du comptable ; la politique
+//!   « porteur » de l'adresse de dépôt (`porteur`) a **une forme exacte** ;
+//! - les rôles applicatif, de lecture d'audit, de l'IA, du portail et du courriel ne possèdent rien (même par appartenance), n'ont
 //!   ni `CREATE` sur le schéma ou la base, ni `TEMPORARY`, ni `TRUNCATE`, `TRIGGER`, `MAINTAIN`,
 //!   `REFERENCES` sur une table, ni aucun droit sur une séquence (identifiants UUID : aucune n'est
 //!   nécessaire) ; ni `UPDATE` ni `DELETE` sur une table en ajout seul ;
@@ -90,6 +94,8 @@ struct FichierCatalogue {
     brouillard_colonne_non_comptable: Vec<ColonneNonComptable>,
     droit_ia: Vec<DroitIa>,
     droit_portail: Vec<DroitIa>,
+    droit_courriel: Vec<DroitIa>,
+    porteur: Vec<Entree>,
 }
 
 impl FichierCatalogue {
@@ -111,6 +117,7 @@ impl FichierCatalogue {
                     .iter()
                     .map(|e| ("propre_au_depot", &e.nom)),
             )
+            .chain(self.porteur.iter().map(|e| ("porteur", &e.nom)))
             .chain(
                 self.security_definer
                     .iter()
@@ -136,6 +143,8 @@ impl FichierCatalogue {
             .extend(autre.brouillard_colonne_non_comptable);
         self.droit_ia.extend(autre.droit_ia);
         self.droit_portail.extend(autre.droit_portail);
+        self.droit_courriel.extend(autre.droit_courriel);
+        self.porteur.extend(autre.porteur);
     }
 }
 
@@ -235,6 +244,9 @@ struct DroitIa {
     select: bool,
     #[serde(default)]
     insert: bool,
+    /// `DELETE` : réservé à une table transitoire du rôle `sigma_courriel` (`courriel_attente`).
+    #[serde(default)]
+    delete: bool,
     #[serde(default)]
     update_colonnes: Vec<String>,
     /// `SELECT` colonne par colonne (aucun droit sur la table entière).
@@ -270,6 +282,11 @@ struct Regles {
     droits_ia: Vec<(String, BTreeSet<String>, Option<String>)>,
     /// Droits de `sigma_portail` (ADR 0042) : même forme.
     droits_portail: Vec<(String, BTreeSet<String>, Option<String>)>,
+    /// Droits de `sigma_courriel` (ADR 0044) : même forme.
+    droits_courriel: Vec<(String, BTreeSet<String>, Option<String>)>,
+    /// Tables dont une politique « porteur » (`FOR SELECT`, empreinte présentée par réglage de
+    /// session) s'ajoute à celle du tenant.
+    porteur: Vec<String>,
 }
 
 /// Droits d'un rôle d'exécution lus du catalogue : table, droits attendus, PR d'arrivée. Chaque
@@ -298,6 +315,9 @@ fn lire_droits(
         }
         if d.insert {
             droits.insert("INSERT".to_owned());
+        }
+        if d.delete {
+            droits.insert("DELETE".to_owned());
         }
         if !d.select_colonnes.is_empty() {
             let mut colonnes = d.select_colonnes.clone();
@@ -332,6 +352,11 @@ fn regles() -> Regles {
             f.propre_au_depot
                 .iter()
                 .map(|e| ("propre_au_depot", &e.nom, &e.justification)),
+        )
+        .chain(
+            f.porteur
+                .iter()
+                .map(|e| ("porteur", &e.nom, &e.justification)),
         )
         .chain(
             f.security_definer
@@ -387,6 +412,20 @@ fn regles() -> Regles {
     }
     let droits_ia = lire_droits(&f.droit_ia, "droit_ia", &fichiers);
     let droits_portail = lire_droits(&f.droit_portail, "droit_portail", &fichiers);
+    let droits_courriel = lire_droits(&f.droit_courriel, "droit_courriel", &fichiers);
+    // `DELETE` : seulement le rôle du courriel, et seulement la file transitoire.
+    for liste in [&f.droit_ia, &f.droit_portail] {
+        assert!(
+            liste.iter().all(|d| !d.delete),
+            "`delete` n'est admis que dans droit_courriel"
+        );
+    }
+    assert!(
+        f.droit_courriel
+            .iter()
+            .all(|d| !d.delete || d.nom == "courriel_attente"),
+        "`delete` n'est admis que sur courriel_attente"
+    );
     for i in &f.instance {
         for p in &i.politiques_sans_contexte {
             assert!(
@@ -440,6 +479,8 @@ fn regles() -> Regles {
             .collect(),
         droits_ia,
         droits_portail,
+        droits_courriel,
+        porteur: noms_de(&f.porteur),
     }
 }
 
@@ -456,16 +497,16 @@ macro_rules! schemas {
 /// Rôles d'exécution, qui ne doivent rien posséder.
 macro_rules! roles_app {
     () => {
-        "(VALUES ('sigma_application'), ('sigma_lecture_audit'), ('sigma_ia'), ('sigma_portail')) \
-         AS r (nom)"
+        "(VALUES ('sigma_application'), ('sigma_lecture_audit'), ('sigma_ia'), ('sigma_portail'), \
+                 ('sigma_courriel')) AS r (nom)"
     };
 }
 
-/// Les cinq rôles de Sigma Books.
+/// Les six rôles de Sigma Books.
 macro_rules! roles_tous {
     () => {
         "(VALUES ('sigma_migration'), ('sigma_application'), ('sigma_lecture_audit'), ('sigma_ia'), \
-                 ('sigma_portail')) AS r (nom)"
+                 ('sigma_portail'), ('sigma_courriel')) AS r (nom)"
     };
 }
 
@@ -673,7 +714,7 @@ const CONTROLES: &[(Liste, &str)] = &[
                  ('CREATEROLE', g.rolcreaterole), ('CREATEDB', g.rolcreatedb), \
                  ('REPLICATION', g.rolreplication)) AS a (attribut, actif) \
              WHERE g.rolname IN ('sigma_migration', 'sigma_application', 'sigma_lecture_audit', \
-                                 'sigma_ia', 'sigma_portail') \
+                                 'sigma_ia', 'sigma_portail', 'sigma_courriel') \
                AND a.actif \
              UNION ALL \
              SELECT format('rôle %s : BYPASSRLS sans être super-utilisateur', g.rolname) \
@@ -735,6 +776,9 @@ fn formes_admises(table: &str, dossier_id: bool, regles: &Regles) -> Vec<String>
     };
     let dossier = egalite_contexte(cle_dossier, "dossier");
     let mut formes = vec![format!("({cabinet} AND {dossier})")];
+    if regles.porteur.iter().any(|t| t == table) {
+        formes.push(forme_porteur());
+    }
     if regles.dossier_facultatif.iter().any(|t| t == table) {
         formes.push(format!(
             "({cabinet} AND ((NULLIF(current_setting('sigma.dossier'::text, true), ''::text) \
@@ -742,6 +786,16 @@ fn formes_admises(table: &str, dossier_id: bool, regles: &Regles) -> Vec<String>
         ));
     }
     bornees_a_soi(table, formes, regles)
+}
+
+/// Forme exacte de la politique « porteur » de l'adresse de dépôt (`0683`) : l'empreinte du jeton
+/// présentée par le réglage de session `sigma.jeton_adresse` (hexadécimal), telle qu'affichée par
+/// PostgreSQL. Admise **seulement** pour la liste `porteur` et **seulement** dans une politique
+/// `FOR SELECT` (le porteur ne modifie rien : [`ecarts_politiques`]).
+fn forme_porteur() -> String {
+    "(jeton_hache = decode(NULLIF(current_setting('sigma.jeton_adresse'::text, true), ''::text), \
+     'hex'::text))"
+        .to_owned()
 }
 
 /// Tables des listes `propre_au_client` et `propre_au_depot` : le rôle du portail ne lit que ses
@@ -871,6 +925,11 @@ async fn ecarts_politiques(connexion: &mut PgConnection, regles: &Regles) -> Vec
             let Some(expression) = expression else {
                 continue;
             };
+            if compacter(expression) == compacter(&forme_porteur()) && commande != "r" {
+                ecarts.push(format!(
+                    "{prefixe} : la forme « porteur » n'est admise que pour une politique FOR SELECT"
+                ));
+            }
             if dans(&regles.instances_avec_rls, &schema, &table) {
                 let exemptee = clause == "USING"
                     && commande == "r"
@@ -1099,6 +1158,7 @@ async fn ecarts(connexion: &mut PgConnection, regles: &Regles) -> Vec<String> {
     ecarts.extend(ecarts_colonnes_non_comptables(connexion, regles).await);
     ecarts.extend(ecarts_droits(connexion, "sigma_ia", &regles.droits_ia).await);
     ecarts.extend(ecarts_droits(connexion, "sigma_portail", &regles.droits_portail).await);
+    ecarts.extend(ecarts_droits(connexion, "sigma_courriel", &regles.droits_courriel).await);
     ecarts.extend(ecarts_politiques_nommant_un_role(connexion).await);
     ecarts
 }
@@ -1321,6 +1381,12 @@ const ECARTS_PROPRIETAIRE: &str = "CREATE TABLE table_oubliee (id uuid PRIMARY K
              GRANT UPDATE, DELETE ON brouillon TO sigma_ia; \
              GRANT UPDATE (montant) ON brouillon_ligne TO sigma_ia; \
              GRANT SELECT ON audit_cabinet TO sigma_ia; \
+             GRANT SELECT (jeton_hache) ON adresse_depot TO sigma_courriel; \
+             GRANT DELETE ON courriel_recu TO sigma_courriel; \
+             GRANT SELECT ON piece TO sigma_courriel; \
+             CREATE POLICY adresse_depot_porteur_ecriture ON adresse_depot FOR UPDATE \
+                 USING (jeton_hache = decode(NULLIF(current_setting('sigma.jeton_adresse', true), ''), \
+                                             'hex')); \
              REVOKE SELECT ON compte FROM sigma_ia; \
              REVOKE INSERT ON brouillon_piece FROM sigma_ia; \
              CREATE POLICY lecture_reservee ON compte FOR SELECT TO sigma_application \
@@ -1370,6 +1436,10 @@ const ECARTS_ATTENDUS: &[&str] = &[
     "sigma_ia a DELETE sur brouillon hors catalogue",
     "sigma_ia a UPDATE(montant) sur brouillon_ligne hors catalogue",
     "sigma_ia a SELECT sur audit_cabinet : table absente du catalogue",
+    "sigma_courriel a SELECT(cabinet_id,dossier_id,id,jeton_hache,revoquee_le) sur adresse_depot hors catalogue",
+    "sigma_courriel a DELETE sur courriel_recu hors catalogue",
+    "sigma_courriel a SELECT sur piece hors catalogue",
+    "public.adresse_depot : politique adresse_depot_porteur_ecriture : la forme « porteur » n'est admise",
     "sigma_ia n'a pas SELECT sur compte (catalogue)",
     "sigma_ia n'a pas INSERT sur brouillon_piece (catalogue)",
     "public.compte : politique lecture_reservee réservée à un rôle",
@@ -1432,7 +1502,7 @@ async fn une_table_oubliee_fait_echouer_le_controle() {
             "REVOKE ALL ON DATABASE sigma_test_catalogue_jetable FROM PUBLIC; \
              GRANT CONNECT ON DATABASE sigma_test_catalogue_jetable \
                  TO sigma_migration, sigma_application, sigma_lecture_audit, sigma_ia, \
-                 sigma_portail",
+                 sigma_portail, sigma_courriel",
         )
         .await
         .unwrap();

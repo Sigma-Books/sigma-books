@@ -1,0 +1,169 @@
+# Catalogue « dépôt par courriel » (ADR 0044 ; L4 PR 14b-2a) : tables du dépôt par courriel et droits du
+# rôle PostgreSQL `sigma_courriel` (ADR 0011 ; crates/api/tests/catalogue.rs). Chaque entrée est
+# justifiée ; toute modification passe par la revue de l'équipe core.
+#
+# `[[droit_courriel]]` : liste **exacte** des droits de `sigma_courriel` sur les tables et vues de
+# `public`. Le test lit les droits réels et échoue sur tout droit non listé (donc tout UPDATE hors
+# colonnes listées, tout DELETE hors `courriel_attente`, toute lecture de `piece`, les écritures, les
+# brouillons, les tiers, les sessions, les utilisateurs, et toute lecture de l'empreinte du jeton) comme sur un
+# droit listé et absent. Ses pièces sont les lignes de `courriel_recu_piece` (registre qui lui est
+# propre), jamais une lecture de `piece`.
+#
+# Pas de politique restrictive ni de politique `TO sigma_courriel` (interdites par ce test) : les
+# bornes propres au rôle (seule une pièce de source `courriel`, une première ligne de traitement
+# `recue`, une tâche `analyse`, un courriel qui suit l'état de son adresse) sont des déclencheurs
+# (`0683`), qui lisent `current_user`.
+
+[[porteur]]
+nom = "adresse_depot"
+justification = """
+Politique `FOR SELECT` « porteur » (`0683`, modèle `lien_acces_porteur` de `0102`) : le webhook \
+présente l'empreinte du jeton reçu (`sigma.jeton_adresse`) et ne voit que la ligne de cette \
+empreinte, sans cabinet ni dossier en contexte ; sans le réglage, aucune ligne. Valable pour tous \
+les rôles (le catalogue refuse `TO <rôle>`) mais seul `sigma_courriel` pose le réglage ; il n'a le \
+droit de lire que `cabinet_id`, `dossier_id`, `id` et `revoquee_le`, jamais l'empreinte que la \
+politique compare. Forme exacte contrôlée ; refusée pour toute autre commande que `SELECT`."""
+
+[[instance]]
+nom = "courriel_attente"
+rls = true
+justification = """
+File d'attente des messages bruts reçus (ADR 0044, amendement du 2026-12-24) : à la réception, ni \
+cabinet ni dossier ne sont connus (le jeton n'est présenté qu'au traitement), d'où une table \
+d'instance. Transitoire : une ligne est supprimée dès le message traité. Sous RLS : seule une \
+transaction qui pose `sigma.travail = 'courriel'`, sans cabinet en contexte (webhook et travailleur \
+du dépôt, rôle `sigma_courriel`), la voit ; même forme que `tache` (`sigma.travail = 'file'`)."""
+
+[[instance]]
+nom = "courriel_compteur"
+rls = true
+justification = """
+Compteurs agrégés par heure et par code (adresse inconnue, rejeu, signatures valides par secret…), \
+sans aucune valeur du message ni de l'adresse : ce qui ne se consigne pas ligne à ligne. Aucun \
+cabinet ni dossier. Sous RLS : même réglage `sigma.travail = 'courriel'` que la file."""
+
+[[ajout_seul]]
+nom = "courriel_recu"
+justification = """
+Courriel reçu sur une adresse de dépôt connue, ou abandonné après mise en file (empreinte, verdicts du relais, issue, sans corps) : \
+INSERT et SELECT seuls pour `sigma_courriel`, aucun droit pour les autres rôles. Une ligne n'est \
+jamais modifiée ni supprimée : le rejeu et les plafonds s'y comptent (menaces F10.1, F10.4, F3.4)."""
+
+[[ajout_seul]]
+nom = "courriel_recu_piece"
+justification = """
+Verdict par partie d'un courriel reçu (pièce déposée, doublon, partie écartée avec son motif) et \
+registre des pièces de source `courriel` : INSERT et SELECT seuls pour `sigma_courriel`, aucun droit \
+pour les autres rôles. Jamais modifié ni supprimé."""
+
+[[droit_courriel]]
+nom = "adresse_depot"
+select_colonnes = ["cabinet_id", "dossier_id", "id", "revoquee_le"]
+justification = """
+Trouver l'adresse par l'empreinte présentée (politique porteur, `0683`) et savoir si elle est \
+vivante. JAMAIS l'empreinte (`jeton_hache`) ni qui l'a émise : `SELECT *` est refusé (42501)."""
+
+[[droit_courriel]]
+nom = "dossier"
+select_colonnes = ["cabinet_id", "id", "pays"]
+justification = """
+Relire le dossier de l'adresse (cabinet et identifiant, pour la décision Cedar) et son pays (paquet \
+du pays, rétention des pièces, ADR 0030 point 5). Pas le nom du dossier, ni la devise, le fuseau ou \
+la langue : le dépôt n'en a pas besoin. Sous la RLS du cabinet et du dossier posés après la \
+recherche de l'adresse."""
+
+[[droit_courriel]]
+nom = "parametres_fiscaux_dossier"
+select_colonnes = ["cabinet_id", "dossier_id", "numero", "pays", "version", "date_effet", "date_fin", "contenu"]
+justification = """
+Rétention des pièces d'une version propre au dossier (ADR 0030), nécessaire à l'écriture de l'objet \
+sous verrou ; lecture seule, colonnes strictement nécessaires : jamais `empreinte`, `cree_par`, \
+`cree_le` ni `motif`."""
+
+[[droit_courriel]]
+nom = "courriel_recu"
+select = true
+insert = true
+justification = """
+Consigner le courriel reçu (issue, verdicts, empreinte) et le relire : plafonds par adresse, par \
+dossier et par expéditeur (F3.4), rejeu. Ajout seul, dans le dossier du contexte seulement."""
+
+[[droit_courriel]]
+nom = "courriel_recu_piece"
+select = true
+insert = true
+justification = """
+Registre de ses pièces et verdict par partie ; relu pour le doublon d'empreinte parmi les pièces \
+reçues par courriel dans le dossier (jamais celles du cabinet ni du portail, F3.5) et par les \
+déclencheurs de `0683`. Ajout seul."""
+
+[[droit_courriel]]
+nom = "courriel_attente"
+select = true
+insert = true
+delete = true
+update_colonnes = ["etat", "prochaine_tentative", "reserve_jusqua", "prise", "tentatives"]
+justification = """
+File transitoire et bornée (`0682` : taille, durée de vie `expire_le`, plafonds globaux et par jeton \
+imposés par déclencheur) : consigner le message brut (webhook), le prendre (colonnes de prise \
+seulement : jamais le corps, l'empreinte ni `expire_le`), le supprimer une fois traité ou expiré. \
+Seule table où `DELETE` est admis pour ce rôle."""
+
+[[droit_courriel]]
+nom = "courriel_compteur"
+select = true
+insert = true
+update_colonnes = ["nombre"]
+justification = """
+Incrémenter le compteur de l'heure et du code (`INSERT … ON CONFLICT DO UPDATE SET nombre`) ; jamais \
+de suppression ni de modification d'une autre colonne."""
+
+[[droit_courriel]]
+nom = "piece"
+insert = true
+justification = """
+Inscription de la pièce déposée (source `courriel` seule, nature externe, par déclencheur) ; AUCUNE \
+lecture : ni les pièces du cabinet, ni celles du portail, ni les siennes."""
+
+[[droit_courriel]]
+nom = "traitement_piece"
+select = true
+insert = true
+justification = """
+Première ligne `recue` de la pièce déposée (ADR 0039 point 1), seule admise pour ce rôle par \
+déclencheur (`0683`). SELECT exigé par le déclencheur de transition de `0607`, qui relit la \
+dernière ligne de la pièce par `SELECT *` sous les droits de l'appelant (pas de `SECURITY DEFINER`) : \
+états et codes du dossier du contexte, jamais un contenu (comme `sigma_ia`, `0691`)."""
+
+[[droit_courriel]]
+nom = "tache"
+insert = true
+justification = """
+Tâche `analyse` de la pièce déposée, dans la transaction du dépôt (nature et sujet bornés par \
+déclencheur) ; aucune lecture de la file."""
+
+[[droit_courriel]]
+nom = "depot_portail"
+select_colonnes = ["cabinet_id", "dossier_id", "piece_id", "utilisateur_id"]
+justification = """
+La politique de ligne de `traitement_piece` (`0670`) cite le registre du portail dans une \
+sous-requête, et PostgreSQL exige le droit sur toute table citée par une politique, même pour un \
+`INSERT` et même quand la branche n'est pas évaluée : quatre colonnes d'identifiants, comme le rôle \
+applicatif et l'acteur IA (`0670`), jamais la clé d'idempotence, l'empreinte ni le nom d'origine ; \
+sous la RLS du dossier du contexte. Aucune écriture."""
+
+[[droit_courriel]]
+nom = "audit_dossier"
+insert = true
+justification = """
+Le dépôt écrit l'entrée de sa propre action dans la transaction de l'action (ADR 0014) : INSERT \
+seul, portée dossier seulement ; aucune lecture de l'audit."""
+
+[[droit_courriel]]
+nom = "audit_tete_dossier"
+select = true
+insert = true
+update_colonnes = ["rang", "empreinte"]
+justification = """
+Tête de la chaîne d'audit du dossier, verrouillée à chaque action : SELECT, INSERT (première entrée) \
+et UPDATE des seules colonnes de tête, comme le rôle applicatif, l'acteur IA et le portail (`0003`)."""

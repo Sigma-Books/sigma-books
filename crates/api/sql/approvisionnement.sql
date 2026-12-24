@@ -1,6 +1,6 @@
 -- Approvisionnement PostgreSQL de Sigma Books (ADR 0011).
 --
--- Crée les cinq rôles et la base, puis fixe leurs droits au niveau du cluster.
+-- Crée les six rôles et la base, puis fixe leurs droits au niveau du cluster.
 -- Un rôle se crée au niveau du cluster et le rôle de migration n'a pas CREATEROLE :
 -- ce n'est donc pas une migration. Le script est exécuté par un super-utilisateur
 -- (en développement et en CI), avant `sqlx migrate run`. Il est idempotent.
@@ -31,6 +31,13 @@
 --                        sans `SIGMA_MDP_PORTAIL`, le rôle existe mais ne peut pas se connecter
 --                        (NOLOGIN) : le portail est inactif tant que l'exploitant ne lui donne pas
 --                        d'identifiants.
+--   sigma_courriel      dépôt par courriel (L4, ADR 0044) : réception d'un message signé par le
+--                        relais, recherche de l'adresse par l'empreinte de son jeton, dépôt des
+--                        pièces jointes en ajout seul ; droits posés par les migrations (`0684`) et
+--                        listés au catalogue (`catalogue/courriel.toml`). Mot de passe facultatif :
+--                        sans `SIGMA_MDP_COURRIEL`, le rôle existe mais ne peut pas se connecter
+--                        (NOLOGIN) : le dépôt par courriel est inactif tant que l'exploitant ne lui
+--                        donne pas d'identifiants.
 -- Aucun n'a SUPERUSER, BYPASSRLS, CREATEROLE, CREATEDB ni REPLICATION.
 
 \set ON_ERROR_STOP on
@@ -47,6 +54,7 @@
 \getenv mdp_lecture_audit SIGMA_MDP_LECTURE_AUDIT
 \getenv mdp_ia SIGMA_MDP_IA
 \getenv mdp_portail SIGMA_MDP_PORTAIL
+\getenv mdp_courriel SIGMA_MDP_COURRIEL
 \if :{?mdp_migration}
 \else
   \echo 'approvisionnement : SIGMA_MDP_MIGRATION absente de l''environnement'
@@ -81,6 +89,15 @@
   \endif
 \endif
 
+-- Mot de passe de `sigma_courriel` : facultatif, même règle.
+\if :{?mdp_courriel}
+  SELECT :'mdp_courriel' = '' AS mdp_courriel_vide \gset
+  \if :mdp_courriel_vide
+    \echo 'approvisionnement : SIGMA_MDP_COURRIEL est vide (la retirer pour un rôle sans connexion)'
+    SELECT 1 / 0 AS mot_de_passe_vide;
+  \endif
+\endif
+
 SELECT :'mdp_migration' = '' OR :'mdp_application' = '' OR :'mdp_lecture_audit' = '' AS mdp_vide \gset
 \if :mdp_vide
   \echo 'approvisionnement : un mot de passe est vide'
@@ -90,7 +107,7 @@ SELECT :'mdp_migration' = '' OR :'mdp_application' = '' OR :'mdp_lecture_audit' 
 -- Rôles : créés s'ils manquent, puis attributs et mot de passe (re)fixés à chaque passage.
 SELECT format('CREATE ROLE %I', nom)
 FROM (VALUES ('sigma_migration'), ('sigma_application'), ('sigma_lecture_audit'), ('sigma_ia'),
-             ('sigma_portail'))
+             ('sigma_portail'), ('sigma_courriel'))
      AS r (nom)
 WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = r.nom)
 \gexec
@@ -117,6 +134,14 @@ ALTER ROLE sigma_lecture_audit WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE N
       PASSWORD NULL;
 \endif
 
+\if :{?mdp_courriel}
+  ALTER ROLE sigma_courriel WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION
+      PASSWORD :'mdp_courriel';
+\else
+  ALTER ROLE sigma_courriel WITH NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION
+      PASSWORD NULL;
+\endif
+
 -- Base : créée si elle manque, possédée par le rôle de migration (le schéma `public`
 -- appartient à `pg_database_owner`, donc à lui).
 SELECT format('CREATE DATABASE %I OWNER sigma_migration', :'base')
@@ -125,7 +150,7 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = :'base')
 
 ALTER DATABASE :"base" OWNER TO sigma_migration;
 
--- Connexion réservée aux cinq rôles ; aucun objet temporaire pour personne d'autre que le propriétaire.
+-- Connexion réservée aux six rôles ; aucun objet temporaire pour personne d'autre que le propriétaire.
 REVOKE ALL ON DATABASE :"base" FROM PUBLIC;
 GRANT CONNECT ON DATABASE :"base" TO sigma_migration, sigma_application, sigma_lecture_audit,
-    sigma_ia, sigma_portail;
+    sigma_ia, sigma_portail, sigma_courriel;
