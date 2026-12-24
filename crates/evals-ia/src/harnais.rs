@@ -111,6 +111,8 @@ pub struct PropositionFinale {
     pub lignes: Vec<Ligne>,
     /// Total hors taxes recalculé.
     pub ht: Decimal,
+    /// Total de TVA recalculé (ventilation).
+    pub tva: Decimal,
     /// Total toutes taxes comprises recalculé.
     pub ttc: Decimal,
     /// Niveau de confiance calculé par le code (jamais repris du modèle).
@@ -128,6 +130,7 @@ impl PropositionFinale {
         self.journal == autre.journal
             && self.lignes == autre.lignes
             && self.ht == autre.ht
+            && self.tva == autre.tva
             && self.ttc == autre.ttc
     }
 }
@@ -615,6 +618,7 @@ impl<'a> Harnais<'a> {
             journal: assemblee.journal.clone(),
             lignes: assemblee.proposition.ecriture().lignes().to_vec(),
             ht: totaux.ht,
+            tva: totaux.tva,
             ttc: totaux.ttc,
             niveau: evaluation.niveau,
             raisons: evaluation.raisons,
