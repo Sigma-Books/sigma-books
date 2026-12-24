@@ -18,6 +18,8 @@
 #                            absent, le rôle est créé sans connexion possible (NOLOGIN)
 #   SIGMA_MDP_PORTAIL        facultatif : mot de passe du rôle `sigma_portail` (portail client,
 #                            ADR 0042), même règle
+#   SIGMA_MDP_COURRIEL       facultatif : mot de passe du rôle `sigma_courriel` (dépôt par courriel,
+#                            ADR 0044), même règle
 # Outils : psql 15 ou plus, sqlx (sqlx-cli, version épinglée dans rust.yml).
 set -euo pipefail
 
@@ -30,6 +32,7 @@ set -euo pipefail
 export SIGMA_MDP_MIGRATION SIGMA_MDP_APPLICATION SIGMA_MDP_LECTURE_AUDIT
 [ -z "${SIGMA_MDP_IA+x}" ] || export SIGMA_MDP_IA
 [ -z "${SIGMA_MDP_PORTAIL+x}" ] || export SIGMA_MDP_PORTAIL
+[ -z "${SIGMA_MDP_COURRIEL+x}" ] || export SIGMA_MDP_COURRIEL
 base="${SIGMA_PG_BASE:-sigma_books}"
 racine="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
