@@ -45,7 +45,7 @@ cabinet ni dossier. Sous RLS : même réglage `sigma.travail = 'courriel'` que l
 [[ajout_seul]]
 nom = "courriel_recu"
 justification = """
-Courriel reçu sur une adresse de dépôt connue (empreinte, verdicts du relais, issue, sans corps) : \
+Courriel reçu sur une adresse de dépôt connue, ou abandonné après mise en file (empreinte, verdicts du relais, issue, sans corps) : \
 INSERT et SELECT seuls pour `sigma_courriel`, aucun droit pour les autres rôles. Une ligne n'est \
 jamais modifiée ni supprimée : le rejeu et les plafonds s'y comptent (menaces F10.1, F10.4, F3.4)."""
 
@@ -65,17 +65,20 @@ vivante. JAMAIS l'empreinte (`jeton_hache`) ni qui l'a émise : `SELECT *` est r
 
 [[droit_courriel]]
 nom = "dossier"
-select = true
+select_colonnes = ["cabinet_id", "id", "pays"]
 justification = """
-Le dossier de l'adresse (pays, devise, fuseau) pour la décision Cedar et la rétention du paquet du \
-pays ; sous la RLS du cabinet et du dossier posés après la recherche de l'adresse."""
+Relire le dossier de l'adresse (cabinet et identifiant, pour la décision Cedar) et son pays (paquet \
+du pays, rétention des pièces, ADR 0030 point 5). Pas le nom du dossier, ni la devise, le fuseau ou \
+la langue : le dépôt n'en a pas besoin. Sous la RLS du cabinet et du dossier posés après la \
+recherche de l'adresse."""
 
 [[droit_courriel]]
 nom = "parametres_fiscaux_dossier"
-select = true
+select_colonnes = ["cabinet_id", "dossier_id", "numero", "pays", "version", "date_effet", "date_fin", "contenu"]
 justification = """
-Rétention des pièces du paquet du pays du dossier (ADR 0030), nécessaire à l'écriture de l'objet \
-sous verrou ; lecture seule."""
+Rétention des pièces d'une version propre au dossier (ADR 0030), nécessaire à l'écriture de l'objet \
+sous verrou ; lecture seule, colonnes strictement nécessaires : jamais `empreinte`, `cree_par`, \
+`cree_le` ni `motif`."""
 
 [[droit_courriel]]
 nom = "courriel_recu"
@@ -101,9 +104,10 @@ insert = true
 delete = true
 update_colonnes = ["etat", "prochaine_tentative", "reserve_jusqua", "prise", "tentatives"]
 justification = """
-File transitoire : consigner le message brut (webhook), le prendre (colonnes de prise seulement : \
-jamais le corps ni l'empreinte), le supprimer une fois traité. Seule table où `DELETE` est admis \
-pour ce rôle."""
+File transitoire et bornée (`0682` : taille, durée de vie `expire_le`, plafonds globaux et par jeton \
+imposés par déclencheur) : consigner le message brut (webhook), le prendre (colonnes de prise \
+seulement : jamais le corps, l'empreinte ni `expire_le`), le supprimer une fois traité ou expiré. \
+Seule table où `DELETE` est admis pour ce rôle."""
 
 [[droit_courriel]]
 nom = "courriel_compteur"

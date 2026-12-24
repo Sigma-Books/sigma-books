@@ -20,10 +20,14 @@ GRANT USAGE ON SCHEMA public TO sigma_courriel;
 -- `cabinet_id`, `dossier_id`, `id` et `revoquee_le`.
 GRANT SELECT (cabinet_id, dossier_id, id, revoquee_le) ON adresse_depot TO sigma_courriel;
 
--- Contexte de la décision : le dossier (pays, devise, fuseau du contexte) et la rétention des
--- pièces du paquet du pays (ADR 0030), nécessaire à l'écriture de l'objet sous verrou. Lecture
--- seule, sous la RLS du cabinet et du dossier.
-GRANT SELECT ON dossier, parametres_fiscaux_dossier TO sigma_courriel;
+-- Contexte de la décision : l'identité du dossier (cabinet et identifiant, relus pour la décision
+-- Cedar) et son **pays** (paquet du pays, rétention des pièces, ADR 0030 point 5), puis la version
+-- propre de paramètres fiscaux du dossier : seulement les colonnes qui servent à résoudre la
+-- rétention (pays, version, dates d'effet, contenu), jamais `empreinte`, `cree_par`, `cree_le` ni
+-- `motif`, et **jamais le nom du dossier**. Lecture seule, sous la RLS du cabinet et du dossier.
+GRANT SELECT (cabinet_id, id, pays) ON dossier TO sigma_courriel;
+GRANT SELECT (cabinet_id, dossier_id, numero, pays, version, date_effet, date_fin, contenu)
+    ON parametres_fiscaux_dossier TO sigma_courriel;
 
 -- Courriels reçus et verdict par pièce : ajout seul (ni UPDATE ni DELETE). SELECT pour les
 -- plafonds, le rejeu et le doublon (dans le dossier seulement, sous la RLS).

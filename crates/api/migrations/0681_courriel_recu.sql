@@ -18,15 +18,23 @@
 -- tout écarté ou doublon), `refus_analyseur` (borne de `formats::courriel::Refus`, `refus`),
 -- `verdict_rejete` (SPF, DKIM ou DMARC en échec, réglage d'instance « rejeter » : non déposé, verdict
 -- **stocké**, ADR 0042 point 6), `quota` (plafond de dépôt, F3.4), `adresse_revoquee` (adresse
--- fermée : rien du message, ADR 0044 point 5). Le code de refus et l'issue sont des listes
--- fermées : aucune valeur du message n'est copiée.
+-- fermée : rien du message, ADR 0044 point 5), `abandonne` (message mis en file puis **jamais
+-- traité** : le motif `motif_abandon` dit pourquoi — `expire` (délai de la file dépassé),
+-- `tentatives` (tentatives épuisées), `illisible` (message qui ne s'analyse pas), `plafond` (plafond
+-- du dossier atteint à la reprise) —, pour qu'un 202 déjà rendu ne laisse pas une perte silencieuse
+-- sans trace : l'empreinte du message y est, rien d'autre). Une adresse **inconnue** n'a, elle, que
+-- le compteur `abandon` (aucun dossier où écrire). Le code de refus, le motif et l'issue sont des
+-- listes fermées : aucune valeur du message n'est copiée.
 --
 -- **Expéditeur** : adresse `From` normalisée (liste blanche ASCII de `formats::courriel`),
 -- **indicative**, jamais une authentification ni une autorisation (ADR 0044 point 6). Gardée pour
 -- les plafonds par expéditeur (F10.4) et la file de validation (« marquage de l'expéditeur »,
--- ADR 0042 point 6) ; **jamais** à l'audit ni dans un journal. Donnée personnelle : sa durée de
--- conservation est à instruire avec Q19 (conservation des courriels reçus, plan L4), sans purge
--- tant que ce n'est pas tranché.
+-- ADR 0042 point 6) ; **jamais** à l'audit ni dans un journal. Donnée personnelle (loi 2008-12 du
+-- Sénégal, art. 35 : conservation limitée à la durée nécessaire) : **durée par défaut = celle de
+-- la pièce** (paquet du pays, ADR 0030 point 5), colonne **nullable** ; voie d'anonymisation :
+-- `UPDATE courriel_recu SET expediteur = NULL` par un **rôle de maintenance** (aucun rôle de
+-- l'application n'a ce droit : la table est en ajout seul), à l'échéance ; modalités : décision
+-- Q19 (conservation des courriels reçus, plan L4).
 --
 -- **Marque** : un courriel dont l'authentification du relais échoue (règle de l'instance) est
 -- déposé **marqué** (la file de validation l'affiche) ou rejeté, selon le réglage d'instance.
@@ -41,12 +49,20 @@
 -- sans limite de durée dans `inbound.email.data` (`modules/inbound_email/inbound_email.py:113-115`,
 -- `routes.py:53-58`) et traité dans la requête ; une pièce jointe devient un document enfant, son
 -- nom nettoyé des seuls caractères interdits (`modules/document_incoming/document.py:192-224`).
--- Odoo : refus du doublon sur le **seul** `Message-ID`, avec un verrou consultatif contre les
--- livraisons concurrentes (`odoo/addons/mail/models/mail_thread.py:1482-1494`) ; une pièce est toute
--- partie avec un nom de fichier ou une disposition « attachment » (`:1670`, `:1681-1696`). Aucun
--- des deux ne garde de verdict par pièce, d'empreinte de message ni de plafond, et Sigma **ne
--- garde pas le message** (ADR 0042 point 6) : tout cela est un choix Sigma (menaces F10.1 à F10.5,
--- F3.4). L'unicité en base remplace le verrou consultatif d'Odoo (même effet, sans fenêtre).
+-- Odoo : refus du doublon sur le **seul** `Message-ID`, avec un verrou consultatif **non bloquant**
+-- (`pg_try_advisory_xact_lock`) : une livraison concurrente du même identifiant est **ignorée comme
+-- doublon**, non sérialisée (`odoo/addons/mail/models/mail_thread.py:1482-1494`) ; une pièce est
+-- toute partie avec un nom de fichier ou une disposition « attachment » (`:1670`, `:1681-1696`).
+-- Aucun des deux ne garde de verdict par pièce, d'empreinte de message ni de plafond, et Sigma
+-- **ne garde pas le message** (ADR 0042 point 6, amendé : seulement transitoire en file) : tout
+-- cela est un choix Sigma (menaces F10.1 à F10.5, F3.4). L'unicité en base remplace le verrou
+-- d'Odoo (même effet pour la livraison concurrente : une seule ligne, sans fenêtre).
+--
+-- **Bornes dures de la base** (valeurs maximales des réglages d'instance : le chargement de la
+-- configuration, PR 14b-2b, **refuse** tout réglage au-dessus, afin qu'un réglage plus haut ne
+-- produise jamais une violation de contrainte en production) : 1 000 parties par message (`rang`,
+-- `pieces_deposees`, `pieces_ecartees` ; `Limites::parties` et `pieces` ≤ 1 000) et 255 octets
+-- de nom (`Limites::longueur_nom` ≤ 255, comme `piece.nom_origine`, `0300`).
 
 CREATE TABLE courriel_recu (
     cabinet_id uuid NOT NULL,
@@ -55,8 +71,10 @@ CREATE TABLE courriel_recu (
     adresse_id uuid NOT NULL,
     recu_le timestamptz NOT NULL,
     issue text NOT NULL CHECK (issue IN (
-        'depose', 'sans_piece', 'refus_analyseur', 'verdict_rejete', 'quota', 'adresse_revoquee'
+        'depose', 'sans_piece', 'refus_analyseur', 'verdict_rejete', 'quota', 'adresse_revoquee',
+        'abandonne'
     )),
+    motif_abandon text CHECK (motif_abandon IN ('plafond', 'expire', 'illisible', 'tentatives')),
     refus text CHECK (refus IN (
         'vide', 'trop_grand', 'entetes_trop_gros', 'trop_profond', 'trop_de_parties',
         'trop_de_pieces', 'piece_trop_grande', 'pieces_trop_grandes'
@@ -75,12 +93,17 @@ CREATE TABLE courriel_recu (
     FOREIGN KEY (cabinet_id, dossier_id, adresse_id)
         REFERENCES adresse_depot (cabinet_id, dossier_id, id),
     CHECK ((issue = 'refus_analyseur') = (refus IS NOT NULL)),
+    CHECK ((issue = 'abandonne') = (motif_abandon IS NOT NULL)),
     CHECK ((issue = 'depose') = (pieces_deposees > 0)),
     -- Adresse fermée : rien du message n'est lu, rien n'en est gardé.
     CHECK ((issue = 'adresse_revoquee') = (empreinte IS NULL)),
     CHECK (issue <> 'adresse_revoquee'
            OR (identifiant_hache IS NULL AND expediteur IS NULL AND NOT marque
                AND pieces_deposees = 0 AND pieces_ecartees = 0)),
+    -- Un message abandonné n'a jamais été lu : seule l'empreinte (calculée à la réception) reste.
+    CHECK (issue <> 'abandonne'
+           OR (empreinte IS NOT NULL AND identifiant_hache IS NULL AND expediteur IS NULL
+               AND NOT marque AND pieces_deposees = 0 AND pieces_ecartees = 0)),
     -- Un refus de l'analyseur n'a lu aucune partie : ni expéditeur, ni identifiant, ni pièce.
     CHECK (issue <> 'refus_analyseur'
            OR (identifiant_hache IS NULL AND expediteur IS NULL
@@ -88,8 +111,11 @@ CREATE TABLE courriel_recu (
     CHECK (NOT marque OR issue IN ('depose', 'sans_piece', 'verdict_rejete'))
 );
 -- Rejeu : une seule ligne par message reçu sur une adresse (voir l'en-tête).
+-- Un message abandonné n'entre pas dans l'unicité : sa relivraison par le relais est un nouvel essai,
+-- non un rejeu.
 CREATE UNIQUE INDEX courriel_recu_rejeu
-    ON courriel_recu (cabinet_id, dossier_id, adresse_id, empreinte) WHERE empreinte IS NOT NULL;
+    ON courriel_recu (cabinet_id, dossier_id, adresse_id, empreinte)
+    WHERE empreinte IS NOT NULL AND issue <> 'abandonne';
 -- Plafonds (F3.4) par adresse et par dossier, sur une fenêtre de temps.
 CREATE INDEX courriel_recu_adresse ON courriel_recu (cabinet_id, dossier_id, adresse_id, recu_le);
 CREATE INDEX courriel_recu_dossier ON courriel_recu (cabinet_id, dossier_id, recu_le);

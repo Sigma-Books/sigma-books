@@ -812,8 +812,9 @@ async fn le_traitement_et_la_tache_du_courriel_sont_bornes_a_ses_pieces() {
 // --- File transitoire et compteurs ----------------------------------------------------------
 
 const INSERT_ATTENTE: &str = "INSERT INTO courriel_attente (id, recu_le, jeton_hache, spf, dkim, \
-     dmarc, empreinte, taille, corps, prochaine_tentative) \
-     VALUES ($1, now(), $2, 'pass', 'pass', 'pass', $3, 5, 'hello'::bytea, now())";
+     dmarc, empreinte, taille, corps, prochaine_tentative, expire_le) \
+     VALUES ($1, now(), $2, 'pass', 'pass', 'pass', $3, 5, 'hello'::bytea, now(), \
+             now() + interval '1 day')";
 
 async fn inserer_attente(
     tx: &mut PgConnection,
@@ -969,6 +970,298 @@ async fn la_file_ne_s_ouvre_qu_au_reglage_de_travail_et_sans_cabinet() {
     sp.rollback().await.unwrap();
     tx.rollback().await.unwrap();
     drop(e);
+}
+
+/// Insère un message de `taille` octets (corps rempli), avec la fin de vie `expire` (expression SQL).
+async fn inserer_attente_de(
+    tx: &mut PgConnection,
+    jeton: &[u8],
+    taille: i32,
+    expire: &'static str,
+) -> Result<PgQueryResult, sqlx::Error> {
+    // Texte fixe : seules des constantes du test y entrent (jamais une valeur d'un message).
+    let sql = format!(
+        "INSERT INTO courriel_attente (id, recu_le, jeton_hache, spf, dkim, dmarc, empreinte, \
+         taille, corps, prochaine_tentative, expire_le) \
+         VALUES ($1, now(), $2, 'pass', 'pass', 'pass', $3, $4, \
+                 convert_to(repeat('a', $4), 'UTF8'), now(), {expire})"
+    );
+    sqlx::query(AssertSqlSafe(sql))
+        .bind(Uuid::new_v4())
+        .bind(jeton)
+        .bind(empreinte_neuve())
+        .bind(taille)
+        .execute(tx)
+        .await
+}
+
+#[tokio::test]
+async fn la_file_est_bornee_en_taille_en_duree_et_en_volume_par_la_base() {
+    let e = env().await;
+    let pool = pool_sous_role(ROLE_COURRIEL).await;
+
+    // Taille : au plus 64 Mio par colonne (64 Mio + 1 octet est refusé, quelle que soit la
+    // vérification qui échoue la première : taille ou cohérence avec le corps).
+    let mut tx = pool.begin().await.unwrap();
+    travail(&mut tx).await;
+    let jeton = empreinte_neuve();
+    refus(
+        sqlx::query(
+            "INSERT INTO courriel_attente (id, recu_le, jeton_hache, spf, dkim, dmarc, empreinte, \
+             taille, corps, prochaine_tentative, expire_le) \
+             VALUES ($1, now(), $2, 'pass', 'pass', 'pass', $3, 67108865, 'x'::bytea, now(), \
+                     now() + interval '1 day')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(&jeton)
+        .bind(empreinte_neuve())
+        .execute(&mut *tx)
+        .await,
+        "taille au-delà de 64 Mio",
+        &["23514"],
+    );
+    tx.rollback().await.unwrap();
+
+    // Durée de vie : obligatoire, après la réception, au plus sept jours.
+    for (expire, quoi) in [
+        ("now() - interval '1 minute'", "déjà expiré"),
+        ("now() + interval '8 days'", "plus de sept jours"),
+    ] {
+        let mut tx = pool.begin().await.unwrap();
+        travail(&mut tx).await;
+        refus(
+            inserer_attente_de(&mut tx, &empreinte_neuve(), 5, expire).await,
+            quoi,
+            &["23514"],
+        );
+        tx.rollback().await.unwrap();
+    }
+    let mut tx = pool.begin().await.unwrap();
+    travail(&mut tx).await;
+    refus(
+        sqlx::query(
+            "INSERT INTO courriel_attente (id, recu_le, jeton_hache, spf, dkim, dmarc, empreinte, \
+             taille, corps, prochaine_tentative) \
+             VALUES ($1, now(), $2, 'pass', 'pass', 'pass', $3, 5, 'hello'::bytea, now())",
+        )
+        .bind(Uuid::new_v4())
+        .bind(empreinte_neuve())
+        .bind(empreinte_neuve())
+        .execute(&mut *tx)
+        .await,
+        "sans fin de vie",
+        &["23502"],
+    );
+    tx.rollback().await.unwrap();
+
+    // Plafond par jeton : 20 lignes ; la 21e est refusée (SB012), un autre jeton reste servi.
+    let mut tx = pool.begin().await.unwrap();
+    travail(&mut tx).await;
+    let jeton = empreinte_neuve();
+    for _ in 0..20 {
+        inserer_attente_de(&mut tx, &jeton, 5, "now() + interval '1 day'")
+            .await
+            .unwrap();
+    }
+    let mut sp = tx.begin().await.unwrap();
+    refus(
+        inserer_attente_de(&mut sp, &jeton, 5, "now() + interval '1 day'").await,
+        "21e ligne du même jeton",
+        &["SB012"],
+    );
+    sp.rollback().await.unwrap();
+    inserer_attente_de(&mut tx, &empreinte_neuve(), 5, "now() + interval '1 day'")
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+
+    // Plafond d'octets par jeton : 128 Mio ; deux messages de 64 Mio, puis plus un octet.
+    let mut tx = pool.begin().await.unwrap();
+    travail(&mut tx).await;
+    let jeton = empreinte_neuve();
+    for _ in 0..2 {
+        inserer_attente_de(&mut tx, &jeton, 67_108_864, "now() + interval '1 day'")
+            .await
+            .unwrap();
+    }
+    let mut sp = tx.begin().await.unwrap();
+    refus(
+        inserer_attente_de(&mut sp, &jeton, 1, "now() + interval '1 day'").await,
+        "octets au-delà de 128 Mio pour un jeton",
+        &["SB012"],
+    );
+    sp.rollback().await.unwrap();
+    tx.rollback().await.unwrap();
+
+    // Plafond global : 2 000 lignes (100 jetons de 20), la suivante est refusée (SB011) même pour
+    // un jeton neuf. Tout reste dans une transaction annulée : aucune trace pour les autres tests.
+    let mut tx = pool.begin().await.unwrap();
+    travail(&mut tx).await;
+    sqlx::query(
+        "INSERT INTO courriel_attente (id, recu_le, jeton_hache, spf, dkim, dmarc, empreinte, \
+         taille, corps, prochaine_tentative, expire_le) \
+         SELECT gen_random_uuid(), now(), sha256(convert_to('j' || (n / 20), 'UTF8')), 'pass', \
+                'pass', 'pass', sha256(convert_to('e' || n, 'UTF8')), 5, 'hello'::bytea, now(), \
+                now() + interval '1 day' \
+         FROM generate_series(0, 1999) AS n",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let mut sp = tx.begin().await.unwrap();
+    refus(
+        inserer_attente_de(&mut sp, &empreinte_neuve(), 5, "now() + interval '1 day'").await,
+        "plafond global de lignes",
+        &["SB011"],
+    );
+    sp.rollback().await.unwrap();
+    tx.rollback().await.unwrap();
+    drop(e);
+}
+
+#[tokio::test]
+async fn un_message_abandonne_se_consigne_sans_donnee_personnelle_et_ne_bloque_pas_la_relivraison()
+{
+    let e = env().await;
+    let c = creer_cabinet(&e.admin, "Cabinet courriel abandon").await;
+    let (vivante, _) = adresse(&e.admin, &c, c.dossier.uuid(), true).await;
+    let (fermee, _) = adresse(&e.admin, &c, c.dossier.uuid(), false).await;
+    let pool = pool_sous_role(ROLE_COURRIEL).await;
+    let (cab, dos) = (c.cabinet.uuid(), c.dossier.uuid());
+    // Rien n'est validé : seule l'acceptation ou le refus de la ligne compte ici.
+    let essai = |adresse_id: Uuid,
+                 issue: &'static str,
+                 motif: Option<&'static str>,
+                 empreinte: Option<Vec<u8>>,
+                 expediteur: Option<&'static str>,
+                 pieces: i32| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            contexte(&mut tx, Some(cab), Some(dos)).await;
+            sqlx::query(
+                "INSERT INTO courriel_recu (cabinet_id, dossier_id, id, adresse_id, recu_le, \
+                 issue, motif_abandon, empreinte, expediteur, spf, dkim, dmarc, pieces_deposees) \
+                 VALUES ($1, $2, $3, $4, now(), $5, $6, $7, $8, 'pass', 'pass', 'pass', $9)",
+            )
+            .bind(cab)
+            .bind(dos)
+            .bind(Uuid::new_v4())
+            .bind(adresse_id)
+            .bind(issue)
+            .bind(motif)
+            .bind(empreinte)
+            .bind(expediteur)
+            .bind(pieces)
+            .execute(&mut *tx)
+            .await
+        }
+    };
+    let empreinte = empreinte_neuve();
+    // Les quatre motifs sont admis, sur une adresse vivante comme sur une adresse fermée depuis.
+    for motif in ["plafond", "expire", "illisible", "tentatives"] {
+        for adresse_id in [vivante, fermee] {
+            essai(
+                adresse_id,
+                "abandonne",
+                Some(motif),
+                Some(empreinte_neuve()),
+                None,
+                0,
+            )
+            .await
+            .unwrap();
+        }
+    }
+    // Le motif et l'issue vont ensemble ; un message abandonné n'a rien lu ni déposé.
+    refus(
+        essai(vivante, "abandonne", None, Some(empreinte_neuve()), None, 0).await,
+        "abandonné sans motif",
+        &["23514"],
+    );
+    refus(
+        essai(
+            vivante,
+            "sans_piece",
+            Some("expire"),
+            Some(empreinte_neuve()),
+            None,
+            0,
+        )
+        .await,
+        "motif sur une autre issue",
+        &["23514"],
+    );
+    refus(
+        essai(vivante, "abandonne", Some("expire"), None, None, 0).await,
+        "abandonné sans empreinte",
+        &["23514"],
+    );
+    refus(
+        essai(
+            vivante,
+            "abandonne",
+            Some("expire"),
+            Some(empreinte_neuve()),
+            Some("a@b.c"),
+            0,
+        )
+        .await,
+        "abandonné avec expéditeur",
+        &["23514"],
+    );
+    refus(
+        essai(
+            vivante,
+            "abandonne",
+            Some("expire"),
+            Some(empreinte_neuve()),
+            None,
+            1,
+        )
+        .await,
+        "abandonné avec une pièce déposée",
+        &["23514"],
+    );
+    refus(
+        essai(
+            vivante,
+            "abandonne",
+            Some("n_importe_quoi"),
+            Some(empreinte_neuve()),
+            None,
+            0,
+        )
+        .await,
+        "motif hors liste",
+        &["23514"],
+    );
+    // Un abandon n'entre pas dans l'unicité du rejeu : le même message peut être abandonné puis
+    // livré de nouveau et traité ; deux abandons de la même empreinte se consignent aussi.
+    let mut tx = pool.begin().await.unwrap();
+    contexte(&mut tx, Some(cab), Some(dos)).await;
+    for (issue, motif) in [
+        ("abandonne", Some("expire")),
+        ("abandonne", Some("expire")),
+        ("sans_piece", None),
+    ] {
+        sqlx::query(
+            "INSERT INTO courriel_recu (cabinet_id, dossier_id, id, adresse_id, recu_le, issue, \
+             motif_abandon, empreinte, spf, dkim, dmarc) \
+             VALUES ($1, $2, $3, $4, now(), $5, $6, $7, 'pass', 'pass', 'pass')",
+        )
+        .bind(cab)
+        .bind(dos)
+        .bind(Uuid::new_v4())
+        .bind(vivante)
+        .bind(issue)
+        .bind(motif)
+        .bind(&empreinte)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.rollback().await.unwrap();
 }
 
 #[tokio::test]

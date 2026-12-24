@@ -73,8 +73,9 @@ CREATE CONSTRAINT TRIGGER piece_courriel_enregistree
     EXECUTE FUNCTION piece_courriel_enregistree();
 
 -- 4. Un courriel déposé suit l'état **réel** de son adresse (refus par défaut) : seule une adresse
--- vivante reçoit un dépôt (issue autre que `adresse_revoquee`), seule une adresse fermée est
--- consignée `adresse_revoquee`. La lecture se fait sous les droits de l'appelant : le rôle voit la
+-- vivante reçoit un dépôt (issue autre que `adresse_revoquee` et `abandonne`), seule une adresse
+-- fermée est consignée `adresse_revoquee` ; un message `abandonne` (mis en file puis jamais traité)
+-- se consigne sur l'adresse quel que soit son état. La lecture se fait sous les droits de l'appelant : le rôle voit la
 -- ligne de l'adresse par la politique porteur (ou, le contexte de dossier posé, par la politique du
 -- tenant) ; une adresse invisible est refusée. Une fermeture concurrente, validée entre ce
 -- contrôle et la fin de la transaction, n'est pas vue (fenêtre de quelques millisecondes,
@@ -93,7 +94,8 @@ BEGIN
         RAISE EXCEPTION 'courriel reçu : adresse de dépôt introuvable ou invisible'
             USING ERRCODE = 'check_violation';
     END IF;
-    IF (NEW.issue = 'adresse_revoquee') = vivante THEN
+    -- Un message abandonné (jamais traité) est consigné sur l'adresse, vivante ou fermée depuis.
+    IF NEW.issue <> 'abandonne' AND (NEW.issue = 'adresse_revoquee') = vivante THEN
         RAISE EXCEPTION 'courriel reçu : l''issue ne correspond pas à l''état de l''adresse'
             USING ERRCODE = 'check_violation';
     END IF;
