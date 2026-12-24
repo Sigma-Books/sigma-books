@@ -18,8 +18,7 @@
 
 use compta_core::DeviseTenue;
 use ia::schema::{Extraction, TypeDocument};
-use ia::valeurs::{AvecDecimal, DateIso, TexteCourt};
-use rust_decimal::Decimal;
+use ia::valeurs::TexteCourt;
 use uuid::Uuid;
 
 use super::controles::bloquant_en_echec;
@@ -27,7 +26,7 @@ use super::{Ecriture, Lecture, Ligne, Pipeline, Sortie, valider_sortie};
 use crate::avis::{
     ALERTE_MOUVEMENT_PROVISOIRE, Appariement, AvisAApparier, FENETRE_PAR_DEFAUT_JOURS,
     RAISON_MOUVEMENT_PROVISOIRE, REFERENCE_MIN_PAR_DEFAUT, Sens2, SensAvis, apparier,
-    mouvement_provisoire, sens_et_tiers,
+    liens_proposes, montant_et_date_lus, mouvement_provisoire, sens_et_tiers,
 };
 use crate::base::avis::{
     IssueAvis, NouvelAvis, compte_collectif_actif, lignes_candidates, reglages_de_rapprochement,
@@ -39,7 +38,6 @@ use crate::base::engagement::{
 use crate::base::imputation::{NouveauBrouillonIa, TiersLu, tiers_actifs, tiers_par_identifiant};
 use crate::base::traitement::EtatTraitement;
 use crate::base::{ErreurBase, TransactionTenant};
-use crate::doublon::{COUCHE_AVIS_RELEVE, DoublonPropose, PROPOSITION_LIEN};
 use crate::engagement::{Mouvement, rapprocher};
 use crate::imputation::reconnaissance::{identifiant_normalise, reconnaitre};
 use ia::FournisseurModele;
@@ -101,15 +99,9 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         if bloquant_en_echec(&controles) {
             return manuel("controle_bloquant");
         }
-        let (Some(montant), Some(date)) = (
-            avis.montant.valeur().map(AvecDecimal::decimal),
-            avis.date.valeur().map(DateIso::date),
-        ) else {
+        let Some((montant, date)) = montant_et_date_lus(avis) else {
             return manuel("donnees_incompletes");
         };
-        if montant <= Decimal::ZERO {
-            return manuel("donnees_incompletes");
-        }
         let tenue = Self::devise_de_tenue(l)?;
 
         // Sens et tiers : le code reconnaît le bénéficiaire comme fournisseur et le donneur d'ordre
@@ -169,25 +161,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             match apparier(&a_apparier, &candidates, fenetre, reference_min) {
                 Appariement::Lignes(force, lignes) => {
                     // Une proposition par pièce de relevé distincte (paire en ordre canonique).
-                    let mut pieces: Vec<Uuid> = candidates
-                        .iter()
-                        .filter(|c| lignes.contains(&c.id))
-                        .map(|c| c.piece_releve)
-                        .collect();
-                    pieces.sort();
-                    pieces.dedup();
-                    let doublons = pieces
-                        .into_iter()
-                        .map(|p| {
-                            DoublonPropose::paire(
-                                tache.piece,
-                                p,
-                                COUCHE_AVIS_RELEVE,
-                                force.code(),
-                                PROPOSITION_LIEN,
-                            )
-                        })
-                        .collect();
+                    let doublons = liens_proposes(tache.piece, &candidates, &lignes, force);
                     (
                         IssueAvis::LienPropose {
                             force: force.colonne(),

@@ -140,33 +140,89 @@ impl DocumentSynthetique {
     /// # Errors
     /// [`ErreurEvals::Requete`] si une page n'est pas un PNG valide (ne se produit pas).
     pub fn images(&self, bruit_pour_mille: u16) -> Result<Vec<ImagePng>, ErreurEvals> {
-        let mut alea = Alea::pour_document(self.graine ^ 0x5EED, self.index);
-        self.pages
-            .iter()
-            .map(|p| {
-                ImagePng::new(png_page(p, bruit_pour_mille, &mut alea))
-                    .map_err(|e| ErreurEvals::Requete(e.to_string()))
-            })
-            .collect()
+        rendre(&self.pages, self.graine, self.index, bruit_pour_mille)
+    }
+
+    /// Même document **modifié** : `f` change la vérité, les totaux sont recalculés (échelle de la
+    /// devise du dossier) et les pages réimprimées. Sert aux paires « presque identiques » de la
+    /// déduplication (L4 PR 15b) ; la vérité d'imputation (écriture type, journal) n'est pas
+    /// réexaminée : un document modifié ne sert pas aux métriques d'imputation.
+    #[must_use]
+    pub fn modifie(&self, dossier: &Dossier, f: impl FnOnce(&mut Verite)) -> Self {
+        let mut verite = self.verite.clone();
+        f(&mut verite);
+        let (total_ht, tva, total_ttc) = totaux(dossier, &verite.lignes);
+        verite.total_ht = total_ht;
+        verite.tva = tva;
+        verite.total_ttc = total_ttc;
+        let pages = pages_de(&verite);
+        Self {
+            verite,
+            pages,
+            ..self.clone()
+        }
     }
 }
 
-fn manque(quoi: &str) -> ErreurEvals {
+/// Pages rendues en PNG ; bruit tiré de la graine et de l'index (reproductible).
+pub(crate) fn rendre(
+    pages: &[Vec<String>],
+    graine: u64,
+    index: u64,
+    bruit_pour_mille: u16,
+) -> Result<Vec<ImagePng>, ErreurEvals> {
+    let mut alea = Alea::pour_document(graine ^ 0x5EED, index);
+    pages
+        .iter()
+        .map(|p| {
+            ImagePng::new(png_page(p, bruit_pour_mille, &mut alea))
+                .map_err(|e| ErreurEvals::Requete(e.to_string()))
+        })
+        .collect()
+}
+
+pub(crate) fn manque(quoi: &str) -> ErreurEvals {
     ErreurEvals::Reference(format!("génération impossible : {quoi}"))
 }
 
 /// Montant à l'échelle de la devise (`18.50` et non `18.5`), comme sur un document imprimé.
-fn fixe(mut d: Decimal, decimales: u32) -> Decimal {
+pub(crate) fn fixe(mut d: Decimal, decimales: u32) -> Decimal {
     d.rescale(decimales);
     d
 }
 
-fn nom_tiers(rang: usize) -> String {
+/// Nom inventé du tiers de rang `rang` (pool de [`NOMBRE_TIERS`]).
+#[must_use]
+pub fn nom_tiers(rang: usize) -> String {
     format!(
         "{} {} SYNTH",
         MOTS_A[rang % MOTS_A.len()],
         MOTS_B[(rang / MOTS_A.len()) % MOTS_B.len()]
     )
+}
+
+/// Identifiant inventé du tiers de rang `rang`.
+#[must_use]
+pub fn identifiant_tiers(rang: usize) -> String {
+    format!("SYNTH-{:06}", 100_000 + rang)
+}
+
+/// Nom du dossier lui-même (émetteur d'une vente, destinataire d'un achat).
+#[must_use]
+pub fn nom_du_dossier(dossier: &Dossier) -> String {
+    format!("DOSSIER {} SYNTH", dossier.pays.code())
+}
+
+/// Montant tiré à l'échelle de la devise (une seule tirée : même suite de tirages qu'avant).
+pub(crate) fn montant_tire(alea: &mut Alea, decimales: u32) -> Decimal {
+    if decimales == 0 {
+        Decimal::from(alea.entre(1, 500) * 100)
+    } else {
+        Decimal::new(
+            i64::try_from(alea.entre(1000, 500_000)).unwrap_or(1000),
+            decimales,
+        )
+    }
 }
 
 /// Génère le document `index` du jeu de graine `graine`.
@@ -234,8 +290,8 @@ pub fn generer(
 
     let rang_tiers = alea.indice(NOMBRE_TIERS);
     let contrepartie = nom_tiers(rang_tiers);
-    let identifiant_tiers = format!("SYNTH-{:06}", 100_000 + rang_tiers);
-    let propre = format!("DOSSIER {} SYNTH", dossier.pays.code());
+    let identifiant_tiers = identifiant_tiers(rang_tiers);
+    let propre = nom_du_dossier(dossier);
     let achat = matches!(
         type_document,
         TypeDocument::FactureAchat | TypeDocument::AvoirAchat
@@ -283,7 +339,10 @@ pub fn generer(
 
 /// Totaux d'un document : HT, TVA par taux (arrondie au document, comme le constructeur de
 /// `compta-core`) et TTC, à l'échelle de la devise.
-fn totaux(dossier: &Dossier, lignes: &[LigneVraie]) -> (Decimal, Vec<(Decimal, Decimal)>, Decimal) {
+pub(crate) fn totaux(
+    dossier: &Dossier,
+    lignes: &[LigneVraie],
+) -> (Decimal, Vec<(Decimal, Decimal)>, Decimal) {
     let tenue = dossier.pays.tenue();
     let decimales = u32::from(tenue.decimales());
     let total_ht = fixe(lignes.iter().map(|l| l.montant_ht).sum(), decimales);
@@ -328,14 +387,7 @@ fn lignes_vraies(
             .map(|c| c.intitule().as_str().to_owned())
             .ok_or_else(|| manque("tronc hors plan"))?;
         let quantite = Decimal::from(alea.entre(1, 5));
-        let prix_unitaire = if decimales == 0 {
-            Decimal::from(alea.entre(1, 500) * 100)
-        } else {
-            Decimal::new(
-                i64::try_from(alea.entre(1000, 500_000)).unwrap_or(1000),
-                decimales,
-            )
-        };
+        let prix_unitaire = montant_tire(alea, decimales);
         let montant_ht = fixe(tenue.arrondir(quantite * prix_unitaire), decimales);
         let taux = taux
             .filter(|t| !t.is_empty() && alea.borne(6) != 0)
@@ -387,7 +439,7 @@ pub fn generer_jeu(
     (0..n).map(|i| generer(dossier, graine, i)).collect()
 }
 
-fn pages_de(v: &Verite) -> Vec<Vec<String>> {
+pub(crate) fn pages_de(v: &Verite) -> Vec<Vec<String>> {
     let titre = match v.type_document {
         TypeDocument::FactureAchat => "FACTURE D ACHAT",
         TypeDocument::FactureVente => "FACTURE DE VENTE",
