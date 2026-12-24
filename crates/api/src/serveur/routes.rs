@@ -19,6 +19,7 @@
 pub mod administration;
 pub mod audit;
 pub mod brouillard;
+pub mod depot_courriel;
 pub mod editions;
 pub mod facteurs;
 pub mod integrite;
@@ -231,6 +232,8 @@ pub enum CasUsage {
     Portail(portail::Cas),
     /// Règles d'imputation du dossier (L4 PR 11a, [`regles_imputation`]).
     ReglesImputation(regles_imputation::Cas),
+    /// Adresse de dépôt par courriel du dossier (L4 PR 14b-1, [`depot_courriel`]).
+    DepotCourriel(depot_courriel::Cas),
 }
 
 impl CasUsage {
@@ -273,6 +276,7 @@ impl CasUsage {
             Self::Prelevements(_) => prelevements::MODULE.nom,
             Self::Portail(_) => portail::MODULE.nom,
             Self::ReglesImputation(_) => regles_imputation::MODULE.nom,
+            Self::DepotCourriel(_) => depot_courriel::MODULE.nom,
         }
     }
 }
@@ -356,6 +360,8 @@ pub const MODULES: &[Module] = &[
     portail::MODULE,
     // Lot L4, règles d'imputation (PR 11a).
     regles_imputation::MODULE,
+    // Lot L4, adresse de dépôt par courriel (PR 14b-1).
+    depot_courriel::MODULE,
 ];
 
 /// Toutes les routes de l'API : les tranches de [`MODULES`], bout à bout.
@@ -430,6 +436,8 @@ pub struct Requete<'a> {
     pub rapprochement: &'a rapprochement::ReglagesRapprochement,
     /// Limites du portail client (L4 PR 13a, réglage d'instance).
     pub portail: &'a portail::ReglagesPortail,
+    /// Dépôt par courriel : domaine des adresses (L4 PR 14b-1, réglage d'instance).
+    pub depot_courriel: &'a depot_courriel::ReglagesDepotCourriel,
 }
 
 impl Requete<'_> {
@@ -508,6 +516,7 @@ pub(crate) async fn executer(
         CasUsage::ReglesImputation(cas) => {
             regles_imputation::executer(cas, tx, garde, requete).await
         }
+        CasUsage::DepotCourriel(cas) => depot_courriel::executer(cas, tx, garde, requete).await,
     }
 }
 
