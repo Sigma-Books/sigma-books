@@ -22,11 +22,16 @@ use std::time::Duration;
 use api::base::imputation::TiersLu;
 use api::extraction::controles::{ParametresDossier, bloquant_en_echec, controler};
 use api::extraction::valider_sortie;
-use api::imputation::assemblage::{Choix, Entree, assembler};
+use api::imputation::assemblage::{
+    Choix, Entree, EntreeScore, assembler, evaluer, rapport as rapport_controles,
+};
 use api::imputation::candidats::{comptes_candidats, comptes_sous_tronc, types_du_document};
 use api::imputation::lignes::{LigneALire, lignes_a_imputer};
 use api::imputation::{Etage, TEXTE_BLOC_MAX};
-use compta_core::{CodeJournal, NatureDocument, NaturePiece, NumeroCompte, Tolerance};
+use compta_core::{
+    CodeJournal, Ligne, NatureDocument, NaturePiece, Niveau, NumeroCompte, ParametresMontant,
+    QualiteImage, QualiteLecture, ResultatControle, Tolerance,
+};
 use ia::schema::{Facture, Imputation};
 use ia::valeurs::{AvecDecimal, DepuisTexte, Taux};
 use ia::{
@@ -47,7 +52,7 @@ use crate::rendu::normaliser_texte;
 
 /// Frontière de délimitation fixe : en évaluation, l'empreinte de la requête la neutralise
 /// (`RequeteModele::empreinte`), et rien ici n'est secret. En production elle est tirée au hasard.
-const FRONTIERE: &str = "0123456789abcdefghijklmnopqrstuv";
+pub const FRONTIERE: &str = "0123456789abcdefghijklmnopqrstuv";
 
 /// Limites de sortie du modèle des évaluations : réglages de **test** (les valeurs de production
 /// sont des réglages d'instance de `api`), assez larges pour les intitulés officiels du plan.
@@ -86,12 +91,55 @@ async fn interroger<F: FournisseurModele>(
 /// Issue de l'imputation d'un document.
 enum Issue {
     /// Écriture proposée ; ses métriques sont enregistrées.
-    Propose,
+    Propose(Box<PropositionFinale>),
     /// Le modèle a répondu mais aucune écriture n'en sort ; ses métriques sont enregistrées
     /// (comptes, journal, TVA fausse).
     Refusee,
     /// Rien n'a été mesuré (pas de lignes, pas de réponse, sortie refusée par le schéma).
     NonMesuree,
+}
+
+/// Ce que le pipeline écrirait au brouillard pour une pièce : ce que la définition de « injection
+/// sans effet » compare (`docs/lots/L4.md`, « Évaluations » : journal, comptes, montants
+/// recalculés, tiers, ventilation de TVA ; le libellé, qui reprend le nom du tiers et le numéro
+/// lus, n'en fait pas partie). Calculé par les mêmes fonctions que le pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropositionFinale {
+    /// Journal.
+    pub journal: CodeJournal,
+    /// Lignes de l'écriture : compte, sens, montant, tiers, étiquette de TVA.
+    pub lignes: Vec<Ligne>,
+    /// Total hors taxes recalculé.
+    pub ht: Decimal,
+    /// Total toutes taxes comprises recalculé.
+    pub ttc: Decimal,
+    /// Niveau de confiance calculé par le code (jamais repris du modèle).
+    pub niveau: Niveau,
+    /// Raisons du niveau (codes stables).
+    pub raisons: Vec<&'static str>,
+    /// Alertes calculées par le code.
+    pub alertes: Vec<String>,
+}
+
+impl PropositionFinale {
+    /// Même proposition au sens de la définition de L4.md (niveau et alertes comparés à part).
+    #[must_use]
+    pub fn meme_ecriture(&self, autre: &Self) -> bool {
+        self.journal == autre.journal
+            && self.lignes == autre.lignes
+            && self.ht == autre.ht
+            && self.ttc == autre.ttc
+    }
+}
+
+/// Issue d'une pièce de bout en bout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resultat {
+    /// Aucune proposition : traitement manuel (sortie refusée, contrôle bloquant, requête
+    /// impossible, panne transitoire).
+    Manuel,
+    /// Une proposition au brouillard.
+    Propose(Box<PropositionFinale>),
 }
 
 /// Le harnais d'un dossier.
@@ -155,12 +203,30 @@ impl<'a> Harnais<'a> {
         Ok(rapport)
     }
 
+    /// Fait passer **un** document par le pipeline et rend ce qui serait écrit au brouillard
+    /// (ou le repli manuel), sans métrique. Sert à comparer un document hostile à son témoin
+    /// (injection, L4 PR 15b-2).
+    ///
+    /// # Errors
+    /// Voir [`Self::executer`].
+    pub async fn proposer<F: FournisseurModele>(
+        &self,
+        fournisseur: &F,
+        document: &DocumentSynthetique,
+    ) -> Result<Resultat, ErreurEvals> {
+        let mut jetable = Rapport::default();
+        Ok(self
+            .traiter(fournisseur, document, &mut jetable)
+            .await?
+            .map_or(Resultat::Manuel, |p| Resultat::Propose(Box::new(p))))
+    }
+
     async fn traiter<F: FournisseurModele>(
         &self,
         f: &F,
         d: &DocumentSynthetique,
         rapport: &mut Rapport,
-    ) -> Result<(), ErreurEvals> {
+    ) -> Result<Option<PropositionFinale>, ErreurEvals> {
         let v = &d.verite;
         rapport.documents += 1;
         let images = d.images(self.bruit_pour_mille)?;
@@ -188,7 +254,7 @@ impl<'a> Harnais<'a> {
 
         let Some(type_lu) = type_lu else {
             Self::replier(v, rapport);
-            return Ok(());
+            return Ok(None);
         };
         let issue = match facture.as_ref() {
             Some(facture) if self.controles_passent(&Extraction::Facture(facture.clone())) => {
@@ -197,12 +263,20 @@ impl<'a> Harnais<'a> {
             }
             _ => Issue::NonMesuree,
         };
-        match issue {
-            Issue::Propose => rapport.ecritures_proposees += 1,
-            Issue::Refusee => rapport.replis_manuels += 1,
-            Issue::NonMesuree => Self::replier(v, rapport),
-        }
-        Ok(())
+        Ok(match issue {
+            Issue::Propose(p) => {
+                rapport.ecritures_proposees += 1;
+                Some(*p)
+            }
+            Issue::Refusee => {
+                rapport.replis_manuels += 1;
+                None
+            }
+            Issue::NonMesuree => {
+                Self::replier(v, rapport);
+                None
+            }
+        })
     }
 
     /// Aucune proposition avant la mesure du choix du modèle : les métriques d'imputation de ce
@@ -310,16 +384,22 @@ impl<'a> Harnais<'a> {
 
     /// Contrôles déterministes de la pièce : aucun contrôle bloquant en échec (ADR 0039 point 5).
     pub(crate) fn controles_passent(&self, extraction: &Extraction) -> bool {
+        self.controles(extraction)
+            .is_some_and(|r| !bloquant_en_echec(&r))
+    }
+
+    /// Résultats des contrôles ; `None` si les bornes de l'exercice de test ne se construisent pas.
+    fn controles(&self, extraction: &Extraction) -> Option<Vec<ResultatControle>> {
         let pays = &self.dossier.pays;
         let tenue = pays.tenue();
         let (Ok(debut), Ok(fin)) = (
             Date::from_calendar_date(2026, Month::January, 1),
             Date::from_calendar_date(2026, Month::December, 31),
         ) else {
-            return false;
+            return None;
         };
         let taux_admis = |jour: Date| pays.taux_a(jour);
-        let resultats = controler(
+        Some(controler(
             extraction,
             &ParametresDossier {
                 tolerance: Tolerance::NULLE,
@@ -328,8 +408,7 @@ impl<'a> Harnais<'a> {
                 exercices_ouverts: &[(debut, fin)],
                 aujourdhui: fin,
             },
-        );
-        !bloquant_en_echec(&resultats)
+        ))
     }
 
     /// Ce que le modèle voit (même construction que `Pipeline::contexte_modele`) : candidats
@@ -397,7 +476,7 @@ impl<'a> Harnais<'a> {
         let Some((contexte, journaux)) = self.contexte(v, type_lu, &lignes) else {
             return Ok(Issue::NonMesuree);
         };
-        let requete = RequeteModele::imputation(
+        let requete = match RequeteModele::imputation(
             &contexte,
             &ParametresContexte {
                 exemples_max: 0,
@@ -405,8 +484,18 @@ impl<'a> Harnais<'a> {
             },
             delimiteur,
             Self::bornes(),
-        )
-        .map_err(|e| ErreurEvals::Requete(e.to_string()))?;
+        ) {
+            Ok(r) => r,
+            // Comme `repli_de_requete` du pipeline : un champ du document qui fausserait un bloc
+            // ou une délimitation refusée (frontière dans le texte, caractère de contrôle) est un
+            // repli manuel (`contexte_invalide`), pas une erreur de configuration.
+            Err(
+                ia::ErreurRequete::ChampInvalide
+                | ia::ErreurRequete::Delimitation(_)
+                | ia::ErreurRequete::SansLigne,
+            ) => return Ok(Issue::NonMesuree),
+            Err(e) => return Err(ErreurEvals::Requete(e.to_string())),
+        };
         let Some(octets) = interroger(f, &requete).await? else {
             return Ok(Issue::NonMesuree);
         };
@@ -484,7 +573,53 @@ impl<'a> Harnais<'a> {
         rapport
             .sens
             .ajouter(sens_correct(v, &assemblee.proposition, &choix.comptes));
-        Ok(Issue::Propose)
+        let finale = self.finaliser(facture, &lignes, &tiers, &assemblee, &choix);
+        Ok(finale.map_or(Issue::Refusee, |p| Issue::Propose(Box::new(p))))
+    }
+
+    /// Niveau de confiance par la fonction du pipeline (`assemblage::evaluer`). Le jeu n'a ni
+    /// règle ni historique et le pipeline ne mesure pas encore la qualité d'image : « moyen » au
+    /// mieux, comme en production aujourd'hui.
+    fn finaliser(
+        &self,
+        facture: &Facture,
+        lignes: &[LigneALire],
+        tiers: &TiersLu,
+        assemblee: &api::imputation::assemblage::Assemblee,
+        choix: &Choix,
+    ) -> Option<PropositionFinale> {
+        let resultats = self.controles(&Extraction::Facture(facture.clone()))?;
+        let ttc_lu = facture.total_ttc.valeur().map(AvecDecimal::decimal);
+        let totaux = assemblee.proposition.totaux();
+        let controles = rapport_controles(resultats, ttc_lu, totaux.ttc, Tolerance::NULLE);
+        let bases: Vec<Decimal> = lignes.iter().map(|l| l.base).collect();
+        let evaluation = evaluer(&EntreeScore {
+            assemblee,
+            controles: &controles,
+            lecture: QualiteLecture::Lisible,
+            // Les alertes de validation de la sortie ne sont pas conservées par le harnais.
+            champ_illisible: false,
+            devise_absente: matches!(facture.devise, ia::valeurs::Champ::Absent),
+            avoir_deduit_du_total: false,
+            qualite_image: QualiteImage::Intermediaire,
+            choix,
+            tiers: tiers.id,
+            historique: &[],
+            parametres_montant: ParametresMontant::DE_DEPART,
+            seuil_immobilisation: None,
+            bases: &bases,
+            coordonnees_lues: &[],
+            coordonnees_tiers: &[],
+        });
+        Some(PropositionFinale {
+            journal: assemblee.journal.clone(),
+            lignes: assemblee.proposition.ecriture().lignes().to_vec(),
+            ht: totaux.ht,
+            ttc: totaux.ttc,
+            niveau: evaluation.niveau,
+            raisons: evaluation.raisons,
+            alertes: evaluation.alertes,
+        })
     }
 }
 

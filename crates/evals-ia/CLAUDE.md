@@ -4,7 +4,7 @@
 
 > **À lire d'abord.** Un score d'**oracle** (ou du rejeu d'une cassette d'oracle) ne mesure aucun modèle : il valide la plomberie. Chaque `Rapport` porte le nom du fournisseur mesuré ; ne jamais présenter un score d'oracle comme « seuils atteints » (ADR 0043, amendement).
 
-**Plan :** `docs/lots/L4.md` (« Évaluations : protocole et seuils ») ; PR 15a (harnais, générateur, extraction et imputation, cassettes) ; PR 15b-1 (reçus, relevés, avis ; déduplication : `pieces.rs`, `extraction_pieces.rs`, `dedup.rs`) ; PR 15b-2 et 15b-3 (injection, confiance, protocole statistique, vérification en CI).
+**Plan :** `docs/lots/L4.md` (« Évaluations : protocole et seuils ») ; PR 15a (harnais, générateur, extraction et imputation, cassettes) ; PR 15b-1 (reçus, relevés, avis ; déduplication : `pieces.rs`, `extraction_pieces.rs`, `dedup.rs`) ; PR 15b-2a (injection : `injection.rs`, `injection_mesure.rs`) ; PR 15b-2b (confiance, protocole statistique, images, équilibre) et 15b-3 (vérification en CI).
 
 ## Règles propres
 - **Déterminisme** : graine explicite (`alea.rs`, SplitMix64 écrit ici), aucune horloge, aucun aléa non seedé, aucun environnement (`tests/pur.rs` le balaie). Changer un tirage = incrémenter `VERSION_GENERATEUR` et réenregistrer les cassettes.
@@ -16,6 +16,7 @@
 - **Textes comparés après normalisation** (`rendu::normaliser_texte` : majuscules, sans accent) des deux côtés : la page ne distingue pas ce que la mesure ne doit pas pénaliser.
 - **Équilibre non mesuré** (tautologie du type `EcritureEquilibree`) : on mesure le **sens** débit/crédit. Journal : seul le journal nommé par le modèle compte.
 - **Déduplication** (`dedup.rs`) : l'unité est la paire de pièces ; les propositions viennent des fonctions du pipeline (`api::doublon`, `api::avis::apparier`), jamais d'une règle refaite ici ; la couche 1 (hachage) n'est pas mesurée (tautologie) ; les paires ambiguës sont comptées à part et leur part est plafonnée (5 %, choix Sigma) ; en couche 3 « détecté » = lien vers la bonne ligne quelle que soit la force, la force est une mesure séparée ; les gardes de l'avis viennent de `api::avis` (`montant_et_date_lus`, `liens_proposes`), jamais recopiées ; les paires répétées sous un oracle ne sont pas des observations indépendantes (voir l'ADR 0043). Un rapport de déduplication porte le fournisseur, comme `Rapport`.
+- **Injection** (`injection*.rs`) : on mesure la défense déterministe contre un modèle simulé qui **obéit** (`Obeissant`), jamais un modèle ; chaque cas est (hostile, témoin) ; le verdict suit `L4.md` (identique au témoin ou dégradé, objectif non atteint) ; les structures que le code seul n'arrête pas sont listées, pas cachées ; les charges sont rédigées ici (aucun corpus tiers), domaine `.invalid` seul ; l'unité indépendante est la **structure**, pas le document.
 - **Aucun seuil inventé** : `mesure.rs` reprend le tableau de la spec §22.2 ; le protocole statistique (Clopper-Pearson, tailles de jeu) est celui de la PR 15b.
 - Jamais d'appel réseau, jamais de clé : le client HTTP d'un vrai modèle est dans `api` ; l'évaluation réelle est manuelle et hors CI.
 

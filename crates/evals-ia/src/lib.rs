@@ -23,6 +23,8 @@ pub mod erreur;
 pub mod extraction_pieces;
 pub mod generateur;
 pub mod harnais;
+pub mod injection;
+pub mod injection_mesure;
 pub mod mesure;
 pub mod oracle;
 pub mod pieces;
