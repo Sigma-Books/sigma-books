@@ -17,10 +17,12 @@ namespace Sigma {
   entity DepotCourriel;
 
   // Contexte d'une décision du dépôt par courriel, lu par `api` en base et jamais dans le message :
-  // le cabinet de l'adresse de dépôt trouvée par l'empreinte de son jeton (le dossier ciblé doit en
-  // descendre), et l'état de cette adresse (vivante : non révoquée, non régénérée).
+  // le cabinet et le dossier de l'adresse de dépôt trouvée par l'empreinte de son jeton (le dossier
+  // visé doit être ce dossier, et descendre de ce cabinet), et l'état de cette adresse (vivante :
+  // non révoquée, non régénérée).
   type ContexteDepotCourriel = {
     cabinet: Cabinet,
+    dossier: Dossier,
     adresse_vivante: Bool,
   };
 

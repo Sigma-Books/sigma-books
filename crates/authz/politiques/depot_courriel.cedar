@@ -23,13 +23,15 @@ permit (
 // principal (y compris une action ajoutée plus tard : le test de `crates/authz/src/courriel.rs`
 // parcourt `Action::TOUTES`, `ActionUtilisateur::TOUTES`, les actions des facteurs et celles de
 // l'acteur IA), et même l'action permise est refusée si le dossier ne descend pas du cabinet de
-// l'adresse (cloisonnement entre cabinets), ou si l'adresse n'est pas vivante. Une seule
+// l'adresse (cloisonnement entre cabinets), si ce n'est pas le dossier de l'adresse (deux dossiers
+// d'un même cabinet), ou si l'adresse n'est pas vivante. Une seule
 // politique : la validation stricte rejette comme « impossible » une interdiction qui ne viserait
 // que des actions que le schéma n'admet déjà pas pour ce principal (même cas que `agent_ia.cedar`).
 @id("adr0044-depot-courriel-une-action-du-cabinet-de-l-adresse")
 forbid (principal is Sigma::DepotCourriel, action, resource)
 unless {
   action == Sigma::Action::"DeposerPieceParCourriel" &&
+  resource == context.dossier &&
   resource in context.cabinet &&
   context.adresse_vivante
 };

@@ -26,12 +26,13 @@ fn le_depot_par_courriel_n_a_qu_une_action() {
 }
 
 proptest! {
-    /// Le dossier doit descendre du cabinet de l'adresse **et** l'adresse doit être vivante ;
-    /// sinon, refus.
+    /// Le dossier doit être celui de l'adresse, descendre de son cabinet **et** l'adresse doit être
+    /// vivante ; sinon, refus.
     #[test]
     fn le_depot_n_agit_que_dans_le_cabinet_d_une_adresse_vivante(
         depot in 1u128..u128::MAX - 1,
         dossier in 1u128..u128::MAX - 1,
+        dossier_de_l_adresse in 1u128..u128::MAX - 1,
         cabinet_du_dossier in 1u128..u128::MAX - 1,
         cabinet_de_l_adresse in 1u128..u128::MAX - 1,
         vivante in any::<bool>(),
@@ -42,10 +43,14 @@ proptest! {
                 *action,
                 IdDossier::new(n(dossier)).expect("id"),
                 IdCabinet::new(n(cabinet_du_dossier)).expect("id"),
+                IdDossier::new(n(dossier_de_l_adresse)).expect("id"),
                 IdCabinet::new(n(cabinet_de_l_adresse)).expect("id"),
                 vivante,
             );
-            let attendu = if cabinet_du_dossier == cabinet_de_l_adresse && vivante {
+            let attendu = if dossier == dossier_de_l_adresse
+                && cabinet_du_dossier == cabinet_de_l_adresse
+                && vivante
+            {
                 Decision::Autorise
             } else {
                 Decision::Refuse

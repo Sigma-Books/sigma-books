@@ -122,15 +122,17 @@ impl ActionsCourriel {
 impl Autorisation {
     /// Décide si l'utilisateur technique `depot` peut effectuer `action` sur le dossier `dossier`
     /// de l'adresse de dépôt. `cabinet_du_dossier` est le cabinet du dossier lu en base sous RLS ;
-    /// `cabinet_de_l_adresse` celui de l'adresse trouvée par l'empreinte de son jeton : le dossier
-    /// doit en descendre. `adresse_vivante` : l'adresse n'est ni révoquée ni régénérée (lue en
+    /// `dossier_de_l_adresse` et `cabinet_de_l_adresse` ceux de l'adresse trouvée par l'empreinte de
+    /// son jeton : le dossier visé doit être **ce dossier** et descendre de ce cabinet. `adresse_vivante` : l'adresse n'est ni révoquée ni régénérée (lue en
     /// base). Toute anomalie donne un refus.
+    #[allow(clippy::too_many_arguments)]
     pub fn verdict_depot_courriel(
         &self,
         depot: IdDepotCourriel,
         action: ActionCourriel,
         dossier: IdDossier,
         cabinet_du_dossier: IdCabinet,
+        dossier_de_l_adresse: IdDossier,
         cabinet_de_l_adresse: IdCabinet,
         adresse_vivante: bool,
     ) -> Verdict {
@@ -139,18 +141,21 @@ impl Autorisation {
             action,
             dossier,
             cabinet_du_dossier,
+            dossier_de_l_adresse,
             cabinet_de_l_adresse,
             adresse_vivante,
         )
         .unwrap_or_else(|()| Verdict::refus())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluer_depot_courriel(
         &self,
         depot: IdDepotCourriel,
         action: ActionCourriel,
         dossier: IdDossier,
         cabinet_du_dossier: IdCabinet,
+        dossier_de_l_adresse: IdDossier,
         cabinet_de_l_adresse: IdCabinet,
         adresse_vivante: bool,
     ) -> Result<Verdict, ()> {
@@ -160,6 +165,7 @@ impl Autorisation {
             action,
             dossier,
             cabinet_du_dossier,
+            dossier_de_l_adresse,
             cabinet_de_l_adresse,
             adresse_vivante,
             true,
@@ -177,6 +183,7 @@ impl Autorisation {
         action: EntityUid,
         dossier: IdDossier,
         cabinet_du_dossier: IdCabinet,
+        dossier_de_l_adresse: IdDossier,
         cabinet_de_l_adresse: IdCabinet,
         adresse_vivante: bool,
         valider: bool,
@@ -189,6 +196,10 @@ impl Autorisation {
             (
                 "cabinet".to_string(),
                 reference(&t.cabinet, cabinet_de_l_adresse),
+            ),
+            (
+                "dossier".to_string(),
+                reference(&t.dossier, dossier_de_l_adresse),
             ),
             (
                 "adresse_vivante".to_string(),
@@ -264,6 +275,7 @@ mod tests {
                 *action,
                 dossier(),
                 cabinet(10),
+                dossier(),
                 cabinet(10),
                 true,
             );
@@ -281,7 +293,31 @@ mod tests {
                 *action,
                 dossier(),
                 cabinet(10),
+                dossier(),
                 cabinet(11),
+                true,
+            );
+            assert_eq!(v.decision, Decision::Refuse, "{action:?}");
+            assert_eq!(
+                v.politiques,
+                ["adr0044-depot-courriel-une-action-du-cabinet-de-l-adresse"]
+            );
+        }
+    }
+
+    #[test]
+    fn un_dossier_autre_que_celui_de_l_adresse_est_refuse_meme_dans_son_cabinet() {
+        let a = Autorisation::charger().unwrap();
+        let autre = IdDossier::new(id(3)).unwrap();
+        for action in ActionCourriel::TOUTES {
+            // Même cabinet, adresse vivante : seul le dossier diffère.
+            let v = a.verdict_depot_courriel(
+                depot(),
+                *action,
+                dossier(),
+                cabinet(10),
+                autre,
+                cabinet(10),
                 true,
             );
             assert_eq!(v.decision, Decision::Refuse, "{action:?}");
@@ -301,6 +337,7 @@ mod tests {
                 *action,
                 dossier(),
                 cabinet(10),
+                dossier(),
                 cabinet(10),
                 false,
             );
@@ -338,6 +375,7 @@ mod tests {
                     action,
                     dossier(),
                     cabinet(10),
+                    dossier(),
                     cabinet(10),
                     true,
                     false,
