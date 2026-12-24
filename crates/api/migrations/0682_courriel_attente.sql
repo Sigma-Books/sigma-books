@@ -25,21 +25,29 @@
 --    (20 lignes, 128 Mio), par déclencheur `BEFORE INSERT` : au-delà, l'insertion est refusée
 --    (`SB011` : plafond global, `SB012` : plafond du jeton) et le webhook **répond tout de même
 --    202**, sans consigner (message perdu, compteur `attente_pleine` ou `attente_jeton_plein`). Le
---    plafond **par jeton** empêche qu'un flot de destinataires de forme valide mais **inventés**,
---    ou d'une seule adresse, n'épuise le plafond global et ne prive de file les adresses légitimes
---    (le jeton consigné est le jeton **présenté**, non une adresse validée : la ligne ne dit rien de
---    l'existence de l'adresse). Les contrôles comptent la table sans verrou : en concurrence, le
+--    plafond **par jeton** ne protège que contre **un seul jeton** (une adresse, vraie ou
+--    inventée) qui monopoliserait la file ; il ne protège **pas** contre un flot de jetons
+--    **différents** : 100 jetons inventés suffisent à remplir les 2 000 lignes (le jeton consigné est
+--    le jeton **présenté**, non une adresse validée : la ligne ne dit rien de l'existence de
+--    l'adresse). **Risque résiduel, accepté et documenté** : tant que la purge n'existe pas, la file
+--    peut se remplir et les dépôts légitimes sont alors perdus (202 sans consigner, compteur) ;
+--    même après la purge, un flot de jetons inventés peut priver temporairement les dépôts légitimes.
+--    Mitigations de la PR 14b-2b : purge à courte échéance et **limitation de débit par source**
+--    (adresse du relais ou de l'émetteur) avant toute consignation. Les contrôles comptent la table sans verrou : en concurrence, le
 --    dépassement est au plus le nombre d'insertions simultanées (taille du pool), jamais illimité.
 --    Les réglages d'instance (14b-2b) restent **sous** ces bornes dures.
 -- **La purge périodique** (messages dont `expire_le` est passé : trace `abandonne` dans
 -- `courriel_recu` quand l'adresse se retrouve, compteur `abandon` sinon, puis suppression) est une
--- tâche d'instance de la **PR 14b-2b** : **la file n'est pas activée avant elle** (la route du
--- webhook reste absente), et cette PR n'ajoute aucun chemin d'écriture.
+-- tâche d'instance de la **PR 14b-2b** : **la file n'est pas activée avant elle**. Cette
+-- garantie tient **par absence de code seulement** : aucune route de webhook, aucun usage de
+-- `sigma_courriel` ni de `courriel_attente` dans `crates/api/src`, et le rôle reste sans connexion
+-- tant que `SIGMA_MDP_COURRIEL` est absent (test). **Condition de la PR 14b-2b** : elle livre la
+-- purge **dans la même PR** que la route du webhook.
 --
 -- **Sauvegardes** : un corps transitoire peut subsister dans les sauvegardes et les WAL de la base
 -- jusqu'à leur rotation (ADR 0013, points 1 et 3 ; effacement à la résiliation) : durée maximale
--- = rétention des sauvegardes (fixée en L9) ; documenté, non évité (loi 2008-12, art. 35 : durée
--- nécessaire ; le corps n'est lu que par le travailleur et disparaît de la base active en quelques
+-- = rétention des sauvegardes (fixée en L9) ; documenté, non évité (loi 2008-12, art. 35
+-- (article non vérifié sur le texte officiel) : durée nécessaire ; le corps n'est lu que par le travailleur et disparaît de la base active en quelques
 -- minutes à 24 heures).
 --
 -- **Table d'instance** : à la réception, ni cabinet ni dossier ne sont connus (le jeton n'est

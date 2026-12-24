@@ -1093,6 +1093,11 @@ async fn la_file_est_bornee_en_taille_en_duree_et_en_volume_par_la_base() {
     sp.rollback().await.unwrap();
     tx.rollback().await.unwrap();
 
+    // Plafond global d'octets (2 Gio) : NON testé, par choix. Il faudrait écrire 2 Gio de corps
+    // dans une base de test (mémoire, WAL, minutes) pour exercer une comparaison que la lecture du
+    // déclencheur (`0682`, `octets + NEW.taille > 2147483648`) montre au même titre que celle des
+    // 128 Mio par jeton, elle testée ci-dessus avec la même forme. La borne de lignes, elle, l'est.
+    //
     // Plafond global : 2 000 lignes (100 jetons de 20), la suivante est refusée (SB011) même pour
     // un jeton neuf. Tout reste dans une transaction annulée : aucune trace pour les autres tests.
     let mut tx = pool.begin().await.unwrap();
@@ -1117,6 +1122,44 @@ async fn la_file_est_bornee_en_taille_en_duree_et_en_volume_par_la_base() {
     sp.rollback().await.unwrap();
     tx.rollback().await.unwrap();
     drop(e);
+}
+
+/// Le rôle du dépôt par courriel est sans connexion tant qu'aucun mot de passe n'est fourni à
+/// l'approvisionnement (`SIGMA_MDP_COURRIEL` absent) : la fonction reste inactive par défaut. Il
+/// n'a aucun attribut dangereux et n'est membre d'aucun autre rôle.
+#[tokio::test]
+async fn le_role_du_courriel_est_sans_connexion_par_defaut() {
+    let e = env().await;
+    let (connexion, super_, contourne, creer_role, creer_base, replication): (
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT rolcanlogin, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication \
+         FROM pg_roles WHERE rolname = 'sigma_courriel'",
+    )
+    .fetch_one(&e.admin)
+    .await
+    .unwrap();
+    // Le test lit la même variable que l'approvisionnement : présente seulement pour une base
+    // volontairement dotée d'une connexion.
+    assert_eq!(
+        connexion,
+        std::env::var_os("SIGMA_MDP_COURRIEL").is_some(),
+        "sigma_courriel ne doit pouvoir se connecter que si SIGMA_MDP_COURRIEL est fourni"
+    );
+    assert!(!(super_ || contourne || creer_role || creer_base || replication));
+    let appartenances: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member \
+         WHERE r.rolname = 'sigma_courriel'",
+    )
+    .fetch_one(&e.admin)
+    .await
+    .unwrap();
+    assert_eq!(appartenances, 0, "membre d'un autre rôle");
 }
 
 #[tokio::test]

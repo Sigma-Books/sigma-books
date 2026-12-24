@@ -30,7 +30,8 @@
 -- **indicative**, jamais une authentification ni une autorisation (ADR 0044 point 6). Gardée pour
 -- les plafonds par expéditeur (F10.4) et la file de validation (« marquage de l'expéditeur »,
 -- ADR 0042 point 6) ; **jamais** à l'audit ni dans un journal. Donnée personnelle (loi 2008-12 du
--- Sénégal, art. 35 : conservation limitée à la durée nécessaire) : **durée par défaut = celle de
+-- Sénégal, art. 35 (article non vérifié sur le texte officiel) : conservation limitée à la durée
+-- nécessaire) : **durée par défaut = celle de
 -- la pièce** (paquet du pays, ADR 0030 point 5), colonne **nullable** ; voie d'anonymisation :
 -- `UPDATE courriel_recu SET expediteur = NULL` par un **rôle de maintenance** (aucun rôle de
 -- l'application n'a ce droit : la table est en ajout seul), à l'échéance ; modalités : décision
