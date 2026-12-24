@@ -1,0 +1,34 @@
+// Schéma Cedar de Sigma Books, domaine « dépôt par courriel » (lot L4, PR 14b-2 ; ADR 0044,
+// amendement du 2026-12-23, point 6 ; ADR 0042 point 6). Politiques : `depot_courriel.cedar`.
+//
+// Fragment du schéma (`crates/authz/politiques/schema/`) : les fragments forment un seul schéma,
+// composé au chargement (`authz::SCHEMA`) ; un type peut citer ceux d'un autre fragment.
+//
+// Le webhook du relais n'a ni session, ni compte, ni appartenance : l'appelant est authentifié par
+// la signature de la requête (ADR 0044), non par un utilisateur. Son principal est **distinct** de
+// l'appartenance, de l'utilisateur et de l'acteur IA : l'utilisateur technique `depot_courriel`
+// (ADR 0037 point 4), une seule entité par instance, sans attribut. Il n'a qu'une action, sur le
+// dossier de l'adresse qui a reçu le message (règle absolue 6 : la pièce entre au pipeline comme
+// tout dépôt, jamais au journal validé) ; aucune autre action du schéma ne l'admet (contrôlé au
+// chargement, `crates/authz/src/courriel.rs`).
+
+namespace Sigma {
+  // L'utilisateur technique du dépôt par courriel : une seule entité par instance, sans attribut.
+  entity DepotCourriel;
+
+  // Contexte d'une décision du dépôt par courriel, lu par `api` en base et jamais dans le message :
+  // le cabinet de l'adresse de dépôt trouvée par l'empreinte de son jeton (le dossier ciblé doit en
+  // descendre), et l'état de cette adresse (vivante : non révoquée, non régénérée).
+  type ContexteDepotCourriel = {
+    cabinet: Cabinet,
+    adresse_vivante: Bool,
+  };
+
+  // Déposer une pièce jointe d'un courriel reçu : pièce de source `courriel`, sa première ligne de
+  // traitement, sa tâche d'analyse, son registre et l'audit, sans aucune lecture du comptable.
+  action DeposerPieceParCourriel appliesTo {
+    principal: DepotCourriel,
+    resource: Dossier,
+    context: ContexteDepotCourriel
+  };
+}

@@ -24,6 +24,9 @@
 //! - L'**acteur IA** (L4, ADR 0037) est un principal à part, [`IdAgentIa`] : il n'a que deux
 //!   actions ([`ActionIa`]), sur le dossier de la tâche et dans le cabinet de la tâche, par
 //!   [`Autorisation::verdict_agent_ia`]. Le chargement refuse un schéma qui l'admettrait ailleurs.
+//! - Le **dépôt par courriel** (L4, ADR 0044) est un autre principal à part, [`IdDepotCourriel`] :
+//!   une seule action ([`ActionCourriel`]), sur le dossier de l'adresse de dépôt, tant qu'elle est
+//!   vivante, par [`Autorisation::verdict_depot_courriel`].
 //!
 //! # Refus en cas de doute
 //! Toute anomalie aboutit à [`Decision::Refuse`] : entités non conformes au
@@ -73,6 +76,7 @@
 #![forbid(unsafe_code)]
 
 mod action;
+mod courriel;
 mod entites;
 mod facteurs;
 mod ia;
@@ -86,11 +90,12 @@ use cedar_policy::{
 };
 
 pub use action::{Action, ActionUtilisateur, TypeRessource, TypeRessourceUtilisateur};
+pub use courriel::ActionCourriel;
 pub use entites::{
     AccesDossier, Appartenance, Cabinet, Contexte, DUREE_FRAICHEUR, Dossier, EcritureBrouillon,
     EcritureValidee, Entite, Entites, ErreurIdentifiant, IdAccesDossier, IdAgentIa, IdAppartenance,
-    IdCabinet, IdDossier, IdEcriture, IdRegle, IdSession, IdUtilisateur, RegleImputation,
-    Ressource, RessourceUtilisateur, Role, Session,
+    IdCabinet, IdDepotCourriel, IdDossier, IdEcriture, IdRegle, IdSession, IdUtilisateur,
+    RegleImputation, Ressource, RessourceUtilisateur, Role, Session,
 };
 pub use facteurs::{
     ACTION_CONNEXION, ActionFacteur, ContexteFacteur, MethodeDeSession, NatureDeSession,
@@ -103,7 +108,7 @@ const ESPACE: &str = "Sigma";
 /// Fragments du schéma Cedar, par domaine, embarqués : (nom, contenu). Ils sont composés en un
 /// seul schéma au chargement (`Schema::from_schema_fragments`) ; un fragment peut citer les
 /// types d'un autre.
-pub const SCHEMA: [(&str, &str); 10] = [
+pub const SCHEMA: [(&str, &str); 11] = [
     (
         "schema/cabinet.cedarschema",
         include_str!("../politiques/schema/cabinet.cedarschema"),
@@ -146,11 +151,16 @@ pub const SCHEMA: [(&str, &str); 10] = [
         "schema/portail.cedarschema",
         include_str!("../politiques/schema/portail.cedarschema"),
     ),
+    // Lot L4, PR 14b-2 : le dépôt par courriel (ADR 0044).
+    (
+        "schema/courriel.cedarschema",
+        include_str!("../politiques/schema/courriel.cedarschema"),
+    ),
 ];
 
 /// Fichiers de politiques, embarqués : (nom, contenu). Les invariants restent d'un seul
 /// tenant ; les autorisations des rôles sont découpées par domaine.
-pub const POLITIQUES: [(&str, &str); 12] = [
+pub const POLITIQUES: [(&str, &str); 13] = [
     (
         "invariants.cedar",
         include_str!("../politiques/invariants.cedar"),
@@ -200,6 +210,11 @@ pub const POLITIQUES: [(&str, &str); 12] = [
     (
         "roles/portail.cedar",
         include_str!("../politiques/roles/portail.cedar"),
+    ),
+    // Lot L4, PR 14b-2 : l'utilisateur technique du dépôt par courriel (interdictions comprises).
+    (
+        "depot_courriel.cedar",
+        include_str!("../politiques/depot_courriel.cedar"),
     ),
 ];
 
@@ -342,6 +357,8 @@ pub struct Autorisation {
     facteurs: facteurs::ActionsFacteurs,
     /// Actions de l'acteur IA (L4, `ia.rs`).
     ia: ia::ActionsIa,
+    /// Action du dépôt par courriel (L4, `courriel.rs`).
+    courriel: courriel::ActionsCourriel,
 }
 
 impl Autorisation {
@@ -426,6 +443,7 @@ impl Autorisation {
         let (actions, actions_utilisateur) = Self::verifier_actions(&schema, &types)?;
         let facteurs = facteurs::ActionsFacteurs::verifier(&schema, &types)?;
         let ia = ia::ActionsIa::verifier(&schema, &types)?;
+        let courriel = courriel::ActionsCourriel::verifier(&schema, &types)?;
         Ok(Self {
             schema,
             politiques,
@@ -435,6 +453,7 @@ impl Autorisation {
             actions_utilisateur,
             facteurs,
             ia,
+            courriel,
         })
     }
 
@@ -458,7 +477,8 @@ impl Autorisation {
         let dans_le_code = Action::TOUTES.len()
             + ActionUtilisateur::TOUTES.len()
             + facteurs::NOMBRE_ACTIONS
-            + ia::NOMBRE_ACTIONS;
+            + ia::NOMBRE_ACTIONS
+            + courriel::NOMBRE_ACTIONS;
         if declarees.len() != dans_le_code {
             return Err(ErreurChargement::Actions(format!(
                 "{} actions au schéma, {dans_le_code} dans le code",
