@@ -41,6 +41,20 @@ pub struct ContexteDossier {
     pub forme_juridique: Option<String>,
 }
 
+/// Décalage d'un fuseau du pack par rapport à UTC (pour qui ne lit que le fuseau du dossier, comme
+/// le dépôt par courriel).
+///
+/// # Errors
+/// [`ErreurBase::Donnee`] si le fuseau n'est pas dans le pack.
+pub fn decalage_du_fuseau(fuseau: &str) -> Result<UtcOffset, ErreurBase> {
+    let pack = PackPays::officiel().map_err(|_| ErreurBase::Donnee("pack pays invalide"))?;
+    let fuseau = pack
+        .fuseau(fuseau)
+        .ok_or(ErreurBase::Donnee("fuseau du dossier inconnu"))?;
+    UtcOffset::from_whole_seconds(i32::from(fuseau.decalage_minutes()) * 60)
+        .map_err(|_| ErreurBase::Donnee("décalage du fuseau invalide"))
+}
+
 /// Un identifiant légal : un type du pack pays (`NINEA`, `RCCM`…) et sa valeur.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentifiantLegal {
@@ -312,12 +326,7 @@ impl ContexteDossier {
     /// # Errors
     /// [`ErreurBase::Donnee`] si le fuseau stocké n'est pas dans le pack.
     pub fn decalage(&self) -> Result<UtcOffset, ErreurBase> {
-        let pack = PackPays::officiel().map_err(|_| ErreurBase::Donnee("pack pays invalide"))?;
-        let fuseau = pack
-            .fuseau(&self.fuseau)
-            .ok_or(ErreurBase::Donnee("fuseau du dossier inconnu"))?;
-        UtcOffset::from_whole_seconds(i32::from(fuseau.decalage_minutes()) * 60)
-            .map_err(|_| ErreurBase::Donnee("décalage du fuseau invalide"))
+        decalage_du_fuseau(&self.fuseau)
     }
 
     /// Date du jour **dans le fuseau du dossier** (jamais celle d'UTC) pour un instant donné.

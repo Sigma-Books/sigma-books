@@ -76,10 +76,52 @@ pub fn version_depuis_ligne(
     registre: &Registre,
     ligne: &VersionPropre,
 ) -> Result<ParametresFiscaux, ErreurBase> {
+    version_depuis_colonnes(
+        registre,
+        &ColonnesVersion {
+            numero: ligne.numero,
+            pays: &ligne.pays,
+            version: &ligne.version,
+            date_effet: ligne.date_effet,
+            date_fin: ligne.date_fin,
+            contenu: &ligne.contenu,
+            empreinte: &ligne.empreinte,
+        },
+    )
+}
+
+/// Les colonnes d'une version propre qui suffisent à la rebâtir et à la contrôler (pour qui n'a pas
+/// le droit de lire les autres, comme le dépôt par courriel).
+#[derive(Debug, Clone, Copy)]
+pub struct ColonnesVersion<'a> {
+    /// Numéro dans le dossier.
+    pub numero: i32,
+    /// Pays.
+    pub pays: &'a str,
+    /// Version de base du paquet.
+    pub version: &'a str,
+    /// Premier jour d'application.
+    pub date_effet: time::Date,
+    /// Dernier jour d'application.
+    pub date_fin: Option<time::Date>,
+    /// Contenu complet.
+    pub contenu: &'a str,
+    /// SHA-256 du contenu.
+    pub empreinte: &'a [u8],
+}
+
+/// Version propre rebâtie de ses colonnes et **contrôlée** (voir [`version_depuis_ligne`]).
+///
+/// # Errors
+/// [`ErreurBase::VersionParametresIllisible`] si la ligne n'est pas celle qu'a écrite le cas d'usage.
+pub fn version_depuis_colonnes(
+    registre: &Registre,
+    ligne: &ColonnesVersion<'_>,
+) -> Result<ParametresFiscaux, ErreurBase> {
     let incoherent = || ErreurBase::VersionParametresIllisible;
     let numero = u32::try_from(ligne.numero).map_err(|_| incoherent())?;
     let p =
-        ParametresFiscaux::depuis_texte(registre.socle(), Portee::Dossier(numero), &ligne.contenu)
+        ParametresFiscaux::depuis_texte(registre.socle(), Portee::Dossier(numero), ligne.contenu)
             .map_err(|_| incoherent())?;
     let identifiant = format!(
         "{}-{}+d{numero}",
@@ -92,7 +134,7 @@ pub fn version_depuis_ligne(
         || p.identifiant() != identifiant
         || p.date_effet() != ligne.date_effet
         || p.date_fin() != ligne.date_fin
-        || empreinte.octets().as_slice() != ligne.empreinte.as_slice()
+        || empreinte.octets().as_slice() != ligne.empreinte
     {
         return Err(incoherent());
     }
