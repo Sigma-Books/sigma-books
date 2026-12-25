@@ -1,0 +1,947 @@
+//! Traitement d'un message de la file : de la prise à la suppression (ADR 0044 amendement du
+//! 2026-12-24, « Atomicité du travailleur »).
+//!
+//! Trois transactions, comme l'ADR le fixe : **prise** (transaction de travail), **dépôt**
+//! (transaction du tenant : courriel reçu, registre, pièces, traitement, tâche, audit), puis
+//! **suppression** (transaction de travail). Un arrêt entre les deux dernières rejoue le message :
+//! l'unicité de `courriel_recu` le rend sans effet.
+//!
+//! Ordre des contrôles dans la transaction du dépôt (refus par défaut) : décision Cedar du
+//! principal `DepotCourriel` → verrou de réception du dossier (non bloquant) → rejeu → plafonds
+//! par adresse et par dossier (avant toute analyse) → analyse MIME (`formats::courriel`, hors du
+//! fil asynchrone) → plafond par expéditeur indiqué → verdicts du relais (marquer ou rejeter) →
+//! doublons par empreinte (couche 1) → objets sous rétention → `courriel_recu`, pièces, registre.
+//!
+//! **Données non fiables** : le corps, les en-têtes, l'expéditeur et les noms n'entrent dans aucun
+//! journal ni aucune erreur, ni à l'audit (qui n'a que des codes, des identifiants et des
+//! empreintes) ; seuls le type, par la signature, et le nom assaini d'un libellé sont retenus.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use authz::{
+    ActionCourriel, Autorisation, Decision, IdCabinet as AzCabinet, IdDepotCourriel,
+    IdDossier as AzDossier, Verdict,
+};
+use formats::courriel::{self, Motif, PieceJointe, Refus};
+use integrite::Empreinte;
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::abandon::{MessageAbandonne, consigner_abandon};
+use super::config::ReglagesReception;
+use super::{Commun, Echec, depuis_base, hex, identite_depot, micro};
+use crate::alertes::delai_de_rejeu;
+use crate::base::audit::PorteeAudit;
+use crate::base::portail::recevoir_piece;
+use crate::base::reception_courriel::{
+    AdresseTrouvee, CodeCompteur, DossierCourriel, IssueCourriel, LigneRegistre, MotifAbandon,
+    NouveauCourrielRecu, PerimetrePlafond, Prise, VerdictPiece, VerdictRelais, compter_recus,
+    compter_traces, deja_recu, essayer_verrou_reception, inserer_courriel_recu, inserer_registre,
+    lire_dossier, lire_propres_courriel, ouvrir_transaction_courriel, piece_recue_par_courriel,
+    rechercher_adresse,
+};
+use crate::base::{
+    ContexteTenant, ErreurBase, IdCabinet, IdDossier, TransactionTenant, ouvrir_transaction,
+};
+use crate::contexte_dossier::decalage_du_fuseau;
+use crate::parametres_fiscaux::ParametresDuDossier;
+use crate::pieces::base::{NouvellePiece, inserer_piece};
+use crate::pieces::{Nature, Pieces, SourcePiece, TypePiece};
+use crate::serveur::audit::{ActeurCourriel, Trace, inscrire_traces_courriel};
+use crate::serveur::erreur::{CategorieErreur, ErreurApi};
+use crate::serveur::journal::CIBLE;
+use crate::serveur::routes::pieces::ecrire_objet;
+use crate::serveur::session::Horloge;
+
+/// Attente avant de reprendre un message dont le dossier est occupé par une autre réception.
+const ATTENTE_DOSSIER_OCCUPE: time::Duration = time::Duration::seconds(5);
+/// Attente avant de reprendre un message après une erreur qui ne s'absorbe pas (droits,
+/// configuration) : le temps de la corriger, sans compter la tentative.
+const PAUSE_ERREUR_FATALE: time::Duration = time::Duration::minutes(5);
+/// Séparation de domaine de l'empreinte du `Message-ID` (indicatif, jamais une clé seul).
+const DOMAINE_IDENTIFIANT: &[u8] = b"sigma-books courriel-id v1\0";
+
+/// Bilan d'un passage du travailleur.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Bilan {
+    /// Messages pris.
+    pub prises: u32,
+    /// Messages terminés (supprimés de la file).
+    pub traites: u32,
+    /// Messages rendus à la file.
+    pub reportes: u32,
+}
+
+/// Composants du travailleur.
+pub struct Composants {
+    /// Pool du rôle `sigma_courriel` (contrôlé à l'ouverture).
+    pub pool: PgPool,
+    /// Pool applicatif : sert à résoudre l'utilisateur technique, rien d'autre.
+    pub pool_application: PgPool,
+    /// Stockage des pièces : **sa propre** instance, dont l'analyse est activée seulement si le
+    /// pipeline d'analyse tourne (échec fermé : aucun dépôt externe sans bac à sable).
+    pub pieces: Arc<Pieces>,
+    /// Paramètres fiscaux par pays (rétention des pièces).
+    pub registre: Arc<fiscal::Registre>,
+    /// Politiques Cedar.
+    pub autorisation: Arc<Autorisation>,
+    /// Horloge.
+    pub horloge: Arc<dyn Horloge>,
+    /// Réglages d'instance.
+    pub reglages: ReglagesReception,
+}
+
+/// Le travailleur de traitement du courriel reçu.
+#[derive(Clone)]
+pub struct Traiteur {
+    commun: Commun,
+    pieces: Arc<Pieces>,
+    registre: Arc<fiscal::Registre>,
+    autorisation: Arc<Autorisation>,
+}
+
+impl std::fmt::Debug for Traiteur {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Traiteur(..)")
+    }
+}
+
+/// Suite d'un message.
+enum Fin {
+    /// Terminé : la ligne est supprimée ; compteur éventuel à incrémenter.
+    Termine(Option<CodeCompteur>),
+    /// À reprendre plus tard, sans compter de tentative.
+    Reporte(time::Duration),
+}
+
+/// Partie d'un message, décidée avant toute écriture.
+enum Partie<'a> {
+    Deposer {
+        piece: &'a PieceJointe,
+        type_piece: TypePiece,
+        empreinte: Empreinte,
+    },
+    Doublon {
+        piece: &'a PieceJointe,
+        type_piece: TypePiece,
+        empreinte: Empreinte,
+        de: Uuid,
+    },
+    Ecartee {
+        rang: i32,
+        nom: Option<&'a str>,
+        motif: &'static str,
+    },
+}
+
+const fn code_refus(r: Refus) -> &'static str {
+    match r {
+        Refus::Vide => "vide",
+        Refus::TropGrand => "trop_grand",
+        Refus::EntetesTropGrands => "entetes_trop_gros",
+        Refus::TropProfond => "trop_profond",
+        Refus::TropDeParties => "trop_de_parties",
+        Refus::TropDePieces => "trop_de_pieces",
+        Refus::PieceTropGrande => "piece_trop_grande",
+        Refus::PiecesTropGrandes => "pieces_trop_grandes",
+    }
+}
+
+const fn code_motif(m: Motif) -> &'static str {
+    match m {
+        Motif::TypeNonAdmis => "type_non_admis",
+        Motif::CodageInconnu => "codage_inconnu",
+        Motif::Illisible => "illisible",
+        Motif::EnLigneTropGrande => "en_ligne_trop_grande",
+        Motif::EnLignePlafond => "en_ligne_plafond",
+    }
+}
+
+/// Un nom que la base accepte (1 à 255 octets, sans caractère de contrôle) ; sinon aucun nom.
+fn nom_stockable(nom: &str) -> Option<&str> {
+    ((1..=255).contains(&nom.len()) && !nom.chars().any(char::is_control)).then_some(nom)
+}
+
+/// Un expéditeur que la base accepte (3 à 254 octets, ASCII imprimable sans espace).
+fn expediteur_stockable(e: &str) -> Option<&str> {
+    ((3..=254).contains(&e.len()) && e.bytes().all(|b| (0x21..=0x7e).contains(&b))).then_some(e)
+}
+
+/// Échec d'authentification de l'expéditeur : au moins un des trois verdicts du relais vaut
+/// `fail` (choix Sigma, L4.md ligne 65 : « en échec » ; `temperror`, `permerror`, `none` et
+/// `neutral` ne sont pas des échecs).
+fn echec_authentification(p: &Prise) -> bool {
+    [p.spf, p.dkim, p.dmarc].contains(&VerdictRelais::Fail)
+}
+
+fn depuis_api(e: &ErreurApi) -> Echec {
+    match e {
+        ErreurApi::Interne(CategorieErreur::Stockage) => Echec::Transitoire("stockage"),
+        ErreurApi::Interne(CategorieErreur::Base) => Echec::Transitoire("base"),
+        ErreurApi::Interne(CategorieErreur::Audit) => Echec::Fatale("audit"),
+        _ => Echec::Fatale("donnee"),
+    }
+}
+
+fn rang(n: usize) -> Result<i32, Echec> {
+    i32::try_from(n).map_err(|_| Echec::Fatale("donnee"))
+}
+
+impl Traiteur {
+    /// Travailleur sur ces composants ; l'utilisateur technique `depot_courriel` est résolu ici
+    /// avec le pool applicatif : **aucun identifiant de déposant ne se passe de l'extérieur**.
+    ///
+    /// # Errors
+    /// Erreur de base, ou utilisateur technique absent (instance non migrée).
+    pub async fn nouveau(c: Composants) -> Result<Self, ErreurBase> {
+        let depot = identite_depot(&c.pool_application).await?;
+        Ok(Self {
+            commun: Commun {
+                pool: c.pool,
+                depot,
+                horloge: c.horloge,
+                reglages: c.reglages,
+            },
+            pieces: c.pieces,
+            registre: c.registre,
+            autorisation: c.autorisation,
+        })
+    }
+
+    /// L'utilisateur sous lequel ce travailleur dépose (l'utilisateur technique, jamais autre).
+    #[must_use]
+    pub fn deposant(&self) -> crate::base::IdUtilisateur {
+        self.commun.depot
+    }
+
+    /// Un passage : les messages échus, un à la fois. Sans analyse active, **rien n'est pris**
+    /// (échec fermé : un dépôt externe ne passe jamais hors du bac à sable, ADR 0035).
+    ///
+    /// # Errors
+    /// [`Echec::Fatale`] : droits, configuration, audit, décision Cedar refusée. Le message en
+    /// cause est rendu à la file sans compter la tentative.
+    pub async fn passer(&self) -> Result<Bilan, Echec> {
+        let c = &self.commun;
+        let mut bilan = Bilan::default();
+        if !self.pieces.analyse_active() {
+            return Ok(bilan);
+        }
+        for _ in 0..c.reglages.lot {
+            let mut tx = ouvrir_transaction_courriel(&c.pool)
+                .await
+                .map_err(|e| depuis_base(&e))?;
+            let prises = tx
+                .prendre(c.horloge.maintenant(), c.reglages.bail, 1)
+                .await
+                .map_err(|e| depuis_base(&e))?;
+            tx.confirmer().await.map_err(|e| depuis_base(&e))?;
+            let Some(prise) = prises.into_iter().next() else {
+                break;
+            };
+            bilan.prises += 1;
+            let (id, jeton, tentatives) = (prise.id, prise.prise, prise.tentatives);
+            match self.traiter(prise).await {
+                Ok(Fin::Termine(code)) => {
+                    let mut tx = ouvrir_transaction_courriel(&c.pool)
+                        .await
+                        .map_err(|e| depuis_base(&e))?;
+                    if let Some(code) = code {
+                        tx.compter(code, c.horloge.maintenant())
+                            .await
+                            .map_err(|e| depuis_base(&e))?;
+                    }
+                    tx.supprimer(id, jeton).await.map_err(|e| depuis_base(&e))?;
+                    tx.confirmer().await.map_err(|e| depuis_base(&e))?;
+                    bilan.traites += 1;
+                }
+                Ok(Fin::Reporte(delai)) => {
+                    self.reporter(id, jeton, delai, tentatives - 1).await?;
+                    bilan.reportes += 1;
+                }
+                Err(Echec::Transitoire(code)) => {
+                    tracing::warn!(
+                        target: CIBLE,
+                        erreur = code,
+                        "traitement d'un courriel reporté"
+                    );
+                    let delai = delai_de_rejeu(tentatives);
+                    self.reporter(id, jeton, delai, tentatives).await?;
+                    bilan.reportes += 1;
+                }
+                Err(fatale @ Echec::Fatale(_)) => {
+                    self.reporter(id, jeton, PAUSE_ERREUR_FATALE, tentatives - 1)
+                        .await?;
+                    return Err(fatale);
+                }
+            }
+        }
+        Ok(bilan)
+    }
+
+    async fn reporter(
+        &self,
+        id: Uuid,
+        prise: Uuid,
+        delai: time::Duration,
+        tentatives: i32,
+    ) -> Result<(), Echec> {
+        let c = &self.commun;
+        let mut tx = ouvrir_transaction_courriel(&c.pool)
+            .await
+            .map_err(|e| depuis_base(&e))?;
+        tx.reporter(id, prise, c.horloge.maintenant() + delai, tentatives)
+            .await
+            .map_err(|e| depuis_base(&e))?;
+        tx.confirmer().await.map_err(|e| depuis_base(&e))?;
+        Ok(())
+    }
+
+    async fn abandonner(&self, p: &Prise, motif: MotifAbandon) -> Result<Fin, Echec> {
+        let code = consigner_abandon(
+            &self.commun,
+            &MessageAbandonne {
+                jeton_hache: &p.jeton_hache,
+                empreinte: &p.empreinte,
+                spf: p.spf,
+                dkim: p.dkim,
+                dmarc: p.dmarc,
+                recu_le: p.recu_le,
+                motif,
+            },
+        )
+        .await?;
+        Ok(Fin::Termine(code))
+    }
+
+    async fn traiter(&self, mut p: Prise) -> Result<Fin, Echec> {
+        if p.tentatives > self.commun.reglages.tentatives_max {
+            return self.abandonner(&p, MotifAbandon::Tentatives).await;
+        }
+        // La file ne doit pas avoir altéré le corps depuis la réception.
+        if Sha256::digest(&p.corps).as_slice() != p.empreinte.as_slice() {
+            return self.abandonner(&p, MotifAbandon::Illisible).await;
+        }
+        let Some(adresse) = rechercher_adresse(&self.commun.pool, &p.jeton_hache)
+            .await
+            .map_err(|e| depuis_base(&e))?
+        else {
+            // Jeton inconnu : le message n'est **jamais lu**, il n'y a aucun dossier où écrire.
+            return Ok(Fin::Termine(Some(CodeCompteur::AdresseInconnue)));
+        };
+        let corps = std::mem::take(&mut p.corps);
+        if adresse.vivante {
+            self.vivante(&p, &adresse, corps).await
+        } else {
+            self.revoquee(&p, &adresse).await
+        }
+    }
+
+    fn contexte(&self, a: &AdresseTrouvee) -> ContexteTenant {
+        ContexteTenant::dossier(
+            IdCabinet::depuis_uuid(a.cabinet),
+            IdDossier::depuis_uuid(a.dossier),
+            self.commun.depot,
+        )
+    }
+
+    /// Adresse fermée : rien du message n'est lu ni gardé ; une ligne, plafonnée par adresse et par
+    /// heure (au-delà, le seul compteur `trace_plafonnee`), sans décision de Cedar (aucun dépôt).
+    async fn revoquee(&self, p: &Prise, a: &AdresseTrouvee) -> Result<Fin, Echec> {
+        let c = &self.commun;
+        let b = |e: ErreurBase| depuis_base(&e);
+        let maintenant = micro(c.horloge.maintenant());
+        let mut tx = ouvrir_transaction(&c.pool, self.contexte(a))
+            .await
+            .map_err(b)?;
+        let deja = compter_traces(
+            &mut tx,
+            a.id,
+            IssueCourriel::AdresseRevoquee,
+            maintenant - time::Duration::HOUR,
+        )
+        .await
+        .map_err(b)?;
+        if deja >= c.reglages.plafond_traces_heure {
+            tx.annuler().await.map_err(b)?;
+            return Ok(Fin::Termine(Some(CodeCompteur::TracePlafonnee)));
+        }
+        let nouveau = NouveauCourrielRecu {
+            id: Uuid::new_v4(),
+            adresse: a.id,
+            recu_le: micro(p.recu_le),
+            issue: IssueCourriel::AdresseRevoquee,
+            motif_abandon: None,
+            refus: None,
+            empreinte: None,
+            identifiant_hache: None,
+            expediteur: None,
+            spf: p.spf,
+            dkim: p.dkim,
+            dmarc: p.dmarc,
+            marque: false,
+            deposees: 0,
+            ecartees: 0,
+        };
+        inserer_courriel_recu(&mut tx, &nouveau).await.map_err(b)?;
+        let trace = trace_courriel(a.dossier, &nouveau);
+        inscrire_traces_courriel(
+            &mut tx,
+            c.depot,
+            ActeurCourriel::Systeme {
+                action: "consigner_courriel_revoque",
+            },
+            maintenant,
+            vec![trace],
+        )
+        .await
+        .map_err(b)?;
+        tx.confirmer().await.map_err(b)?;
+        Ok(Fin::Termine(None))
+    }
+
+    /// Décision Cedar du principal `DepotCourriel` : refus par défaut, jamais absorbé.
+    fn decider(&self, dossier: &DossierCourriel, a: &AdresseTrouvee) -> Result<Verdict, Echec> {
+        let donnee = |_| Echec::Fatale("donnee");
+        let v = self.autorisation.verdict_depot_courriel(
+            IdDepotCourriel::new(self.commun.depot.uuid()).map_err(donnee)?,
+            ActionCourriel::DeposerPieceParCourriel,
+            AzDossier::new(dossier.id).map_err(donnee)?,
+            AzCabinet::new(dossier.cabinet).map_err(donnee)?,
+            AzDossier::new(a.dossier).map_err(donnee)?,
+            AzCabinet::new(a.cabinet).map_err(donnee)?,
+            a.vivante,
+        );
+        if v.decision == Decision::Autorise {
+            Ok(v)
+        } else {
+            Err(Echec::Fatale("cedar_refuse"))
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // Une transaction, une suite de contrôles ordonnés.
+    async fn vivante(
+        &self,
+        prise: &Prise,
+        adr: &AdresseTrouvee,
+        corps: Vec<u8>,
+    ) -> Result<Fin, Echec> {
+        let cx = &self.commun;
+        let rg = &cx.reglages;
+        let bd = |e: ErreurBase| depuis_base(&e);
+        let mut tx = ouvrir_transaction(&cx.pool, self.contexte(adr))
+            .await
+            .map_err(bd)?;
+        let dossier = lire_dossier(&mut tx)
+            .await
+            .map_err(bd)?
+            .ok_or(Echec::Fatale("dossier"))?;
+        let verdict = self.decider(&dossier, adr)?;
+        if !essayer_verrou_reception(&mut tx).await.map_err(bd)? {
+            tx.annuler().await.map_err(bd)?;
+            return Ok(Fin::Reporte(ATTENTE_DOSSIER_OCCUPE));
+        }
+        if deja_recu(&mut tx, adr.id, &prise.empreinte)
+            .await
+            .map_err(bd)?
+        {
+            tx.annuler().await.map_err(bd)?;
+            return Ok(Fin::Termine(Some(CodeCompteur::Rejeu)));
+        }
+        let maintenant = micro(cx.horloge.maintenant());
+        // Plafonds par adresse et par dossier, **avant** toute analyse.
+        let heure = maintenant - time::Duration::HOUR;
+        let jour = maintenant - time::Duration::DAY;
+        if compter_recus(&mut tx, PerimetrePlafond::Adresse(adr.id), heure)
+            .await
+            .map_err(bd)?
+            >= rg.plafond_adresse_heure
+            || compter_recus(&mut tx, PerimetrePlafond::Dossier, jour)
+                .await
+                .map_err(bd)?
+                >= rg.plafond_dossier_jour
+        {
+            return self.quota(tx, prise, adr, &verdict, None).await;
+        }
+        // Analyse : hors du fil asynchrone (de l'ordre de 135 ms à la taille maximale).
+        let limites = rg.limites;
+        let analyse =
+            tokio::task::spawn_blocking(move || courriel::analyser(&corps, &limites)).await;
+        let message = match analyse {
+            Ok(Ok(mess)) => mess,
+            Ok(Err(refus)) => {
+                return self
+                    .ligne_simple(
+                        tx,
+                        prise,
+                        adr,
+                        &verdict,
+                        IssueCourriel::RefusAnalyseur,
+                        |n| {
+                            n.refus = Some(code_refus(refus));
+                        },
+                    )
+                    .await;
+            }
+            Err(_) => {
+                // L'analyseur ne panique pas ; si un message l'y faisait quand même, il est
+                // abandonné (`illisible`), jamais rejoué en boucle.
+                tx.annuler().await.map_err(bd)?;
+                tracing::error!(
+                    target: CIBLE,
+                    erreur = "analyse",
+                    "analyse d'un courriel interrompue, message abandonné"
+                );
+                return self.abandonner(prise, MotifAbandon::Illisible).await;
+            }
+        };
+        let expediteur = message.expediteur.as_deref().and_then(expediteur_stockable);
+        if let Some(e) = expediteur
+            && compter_recus(&mut tx, PerimetrePlafond::Expediteur(e), heure)
+                .await
+                .map_err(bd)?
+                >= rg.plafond_expediteur_heure
+        {
+            return self.quota(tx, prise, adr, &verdict, Some(e)).await;
+        }
+        let identifiant = message.identifiant_message.as_deref().map(|i| {
+            let mut hach = Sha256::new();
+            hach.update(DOMAINE_IDENTIFIANT);
+            hach.update(i.as_bytes());
+            hach.finalize().to_vec()
+        });
+        let echec_auth = echec_authentification(prise);
+        if echec_auth && rg.rejeter_echec_auth {
+            return self
+                .ligne_simple(
+                    tx,
+                    prise,
+                    adr,
+                    &verdict,
+                    IssueCourriel::VerdictRejete,
+                    |n| {
+                        n.expediteur = expediteur;
+                        n.identifiant_hache = identifiant.as_deref();
+                    },
+                )
+                .await;
+        }
+        // Décision de chaque partie, avant toute écriture.
+        let mut vues: HashMap<[u8; 32], Uuid> = HashMap::new();
+        let mut parties: Vec<(i32, Partie<'_>)> = Vec::new();
+        for pj in &message.pieces {
+            let Some(type_piece) = TypePiece::reconnaitre(&pj.octets)
+                .filter(|t| matches!(t, TypePiece::Pdf | TypePiece::Jpeg | TypePiece::Png))
+            else {
+                parties.push((
+                    rang(pj.rang)?,
+                    Partie::Ecartee {
+                        rang: rang(pj.rang)?,
+                        nom: nom_stockable(&pj.nom),
+                        motif: code_motif(Motif::TypeNonAdmis),
+                    },
+                ));
+                continue;
+            };
+            let empreinte = Empreinte::calculer(&pj.octets);
+            let connue = match vues.get(empreinte.octets()) {
+                Some(id) => Some(*id),
+                None => piece_recue_par_courriel(&mut tx, empreinte.octets().as_slice())
+                    .await
+                    .map_err(bd)?,
+            };
+            let partie = if let Some(de) = connue {
+                Partie::Doublon {
+                    piece: pj,
+                    type_piece,
+                    empreinte,
+                    de,
+                }
+            } else {
+                // Identifiant tiré ici : le même que celui de la pièce, pour le doublon intra-message.
+                vues.insert(*empreinte.octets(), Uuid::new_v4());
+                Partie::Deposer {
+                    piece: pj,
+                    type_piece,
+                    empreinte,
+                }
+            };
+            parties.push((rang(pj.rang)?, partie));
+        }
+        for e in &message.ecarts {
+            parties.push((
+                rang(e.rang)?,
+                Partie::Ecartee {
+                    rang: rang(e.rang)?,
+                    nom: e.nom.as_deref().and_then(nom_stockable),
+                    motif: code_motif(e.motif),
+                },
+            ));
+        }
+        parties.sort_by_key(|(rg, _)| *rg);
+        let deposees = parties
+            .iter()
+            .filter(|(_, x)| matches!(x, Partie::Deposer { .. }))
+            .count();
+        let ecartees = parties.len() - deposees;
+        let issue = if deposees > 0 {
+            IssueCourriel::Depose
+        } else {
+            IssueCourriel::SansPiece
+        };
+        // Objets sous rétention (réseau), puis lignes de base.
+        let instant = micro(cx.horloge.maintenant());
+        let annees = if deposees == 0 {
+            0
+        } else {
+            let propres = lire_propres_courriel(&mut tx, &self.registre)
+                .await
+                .map_err(bd)?;
+            let jour = instant
+                .to_offset(decalage_du_fuseau(&dossier.fuseau).map_err(bd)?)
+                .date();
+            ParametresDuDossier::nouveau(&self.registre, &dossier.pays, &propres)
+                .retention_des_pieces(jour)
+        };
+        let mut stockees = Vec::new();
+        for (_, partie) in &parties {
+            if let Partie::Deposer {
+                piece,
+                type_piece,
+                empreinte,
+            } = partie
+            {
+                let objet = ecrire_objet(
+                    &self.pieces,
+                    IdCabinet::depuis_uuid(adr.cabinet),
+                    IdDossier::depuis_uuid(adr.dossier),
+                    &piece.octets,
+                    *empreinte,
+                    *type_piece,
+                    instant,
+                    annees,
+                )
+                .await
+                .map_err(|e| depuis_api(&e))?;
+                stockees.push(objet);
+            }
+        }
+        let nouveau = NouveauCourrielRecu {
+            id: Uuid::new_v4(),
+            adresse: adr.id,
+            recu_le: micro(prise.recu_le),
+            issue,
+            motif_abandon: None,
+            refus: None,
+            empreinte: Some(&prise.empreinte),
+            identifiant_hache: identifiant.as_deref(),
+            expediteur,
+            spf: prise.spf,
+            dkim: prise.dkim,
+            dmarc: prise.dmarc,
+            marque: echec_auth,
+            deposees: rang(deposees)?,
+            ecartees: rang(ecartees)?,
+        };
+        inserer_courriel_recu(&mut tx, &nouveau).await.map_err(bd)?;
+        let mut traces = vec![trace_courriel(adr.dossier, &nouveau)];
+        let mut objets = stockees.into_iter();
+        let mut ids: HashMap<[u8; 32], Uuid> = HashMap::new();
+        for (rg, partie) in &parties {
+            match partie {
+                Partie::Deposer {
+                    piece,
+                    type_piece,
+                    empreinte,
+                } => {
+                    let objet = objets.next().ok_or(Echec::Fatale("donnee"))?;
+                    let id = vues
+                        .get(empreinte.octets())
+                        .copied()
+                        .ok_or(Echec::Fatale("donnee"))?;
+                    ids.insert(*empreinte.octets(), id);
+                    let taille =
+                        u64::try_from(piece.octets.len()).map_err(|_| Echec::Fatale("donnee"))?;
+                    inserer_piece(
+                        &mut tx,
+                        &NouvellePiece {
+                            id,
+                            nature: Nature::Externe,
+                            type_piece: *type_piece,
+                            taille,
+                            empreinte: *empreinte,
+                            nom_origine: nom_stockable(&piece.nom).map(str::to_owned),
+                            cle: objet.cle,
+                            version: objet.version,
+                            retenue_jusqu_au: objet.retenue,
+                            deposee_le: objet.instant,
+                            source: SourcePiece::Courriel,
+                        },
+                    )
+                    .await
+                    .map_err(bd)?;
+                    inserer_registre(
+                        &mut tx,
+                        &LigneRegistre {
+                            courriel: nouveau.id,
+                            rang: *rg,
+                            verdict: VerdictPiece::Deposee,
+                            motif: None,
+                            nom: nom_stockable(&piece.nom),
+                            empreinte: Some(empreinte.octets().as_slice()),
+                            type_contenu: Some(type_piece.mime()),
+                            taille: Some(
+                                i64::try_from(taille).map_err(|_| Echec::Fatale("donnee"))?,
+                            ),
+                            en_ligne: piece.en_ligne,
+                            piece: Some(id),
+                            doublon_de: None,
+                        },
+                    )
+                    .await
+                    .map_err(bd)?;
+                    recevoir_piece(&mut tx, id, objet.instant)
+                        .await
+                        .map_err(bd)?;
+                    traces.push(trace_piece(
+                        adr.dossier,
+                        id,
+                        *type_piece,
+                        taille,
+                        *empreinte,
+                    ));
+                }
+                Partie::Doublon {
+                    piece,
+                    type_piece,
+                    empreinte,
+                    de,
+                } => {
+                    inserer_registre(
+                        &mut tx,
+                        &LigneRegistre {
+                            courriel: nouveau.id,
+                            rang: *rg,
+                            verdict: VerdictPiece::Doublon,
+                            motif: None,
+                            nom: nom_stockable(&piece.nom),
+                            empreinte: Some(empreinte.octets().as_slice()),
+                            type_contenu: Some(type_piece.mime()),
+                            taille: Some(
+                                i64::try_from(piece.octets.len())
+                                    .map_err(|_| Echec::Fatale("donnee"))?,
+                            ),
+                            en_ligne: piece.en_ligne,
+                            piece: None,
+                            doublon_de: Some(*de),
+                        },
+                    )
+                    .await
+                    .map_err(bd)?;
+                }
+                Partie::Ecartee {
+                    rang: rg2,
+                    nom,
+                    motif,
+                } => {
+                    inserer_registre(
+                        &mut tx,
+                        &LigneRegistre {
+                            courriel: nouveau.id,
+                            rang: *rg2,
+                            verdict: VerdictPiece::Ecartee,
+                            motif: Some(motif),
+                            nom: *nom,
+                            empreinte: None,
+                            type_contenu: None,
+                            taille: None,
+                            en_ligne: false,
+                            piece: None,
+                            doublon_de: None,
+                        },
+                    )
+                    .await
+                    .map_err(bd)?;
+                }
+            }
+        }
+        inscrire_traces_courriel(
+            &mut tx,
+            cx.depot,
+            ActeurCourriel::Decide {
+                action: ActionCourriel::DeposerPieceParCourriel,
+                verdict: &verdict,
+            },
+            instant,
+            traces,
+        )
+        .await
+        .map_err(bd)?;
+        tx.confirmer().await.map_err(bd)?;
+        Ok(Fin::Termine(None))
+    }
+
+    /// Plafond de dépôt atteint : une ligne `quota` (empreinte et verdicts, jamais le corps),
+    /// plafonnée par adresse et par heure ; au-delà, le seul compteur `trace_plafonnee`.
+    async fn quota(
+        &self,
+        mut tx: TransactionTenant,
+        p: &Prise,
+        a: &AdresseTrouvee,
+        verdict: &Verdict,
+        expediteur: Option<&str>,
+    ) -> Result<Fin, Echec> {
+        let c = &self.commun;
+        let b = |e: ErreurBase| depuis_base(&e);
+        let maintenant = micro(c.horloge.maintenant());
+        let deja = compter_traces(
+            &mut tx,
+            a.id,
+            IssueCourriel::Quota,
+            maintenant - time::Duration::HOUR,
+        )
+        .await
+        .map_err(b)?;
+        if deja >= c.reglages.plafond_traces_heure {
+            tx.annuler().await.map_err(b)?;
+            return Ok(Fin::Termine(Some(CodeCompteur::TracePlafonnee)));
+        }
+        self.ligne_simple(tx, p, a, verdict, IssueCourriel::Quota, |n| {
+            n.expediteur = expediteur;
+        })
+        .await
+    }
+
+    /// Une ligne sans pièce (refus de l'analyseur, verdict rejeté, quota) : `courriel_recu` et son
+    /// audit, dans la transaction, puis validation.
+    async fn ligne_simple<'x>(
+        &self,
+        mut tx: TransactionTenant,
+        p: &'x Prise,
+        a: &AdresseTrouvee,
+        verdict: &Verdict,
+        issue: IssueCourriel,
+        regler: impl FnOnce(&mut NouveauCourrielRecu<'x>),
+    ) -> Result<Fin, Echec> {
+        let c = &self.commun;
+        let b = |e: ErreurBase| depuis_base(&e);
+        let mut nouveau = NouveauCourrielRecu {
+            id: Uuid::new_v4(),
+            adresse: a.id,
+            recu_le: micro(p.recu_le),
+            issue,
+            motif_abandon: None,
+            refus: None,
+            empreinte: Some(&p.empreinte),
+            identifiant_hache: None,
+            expediteur: None,
+            spf: p.spf,
+            dkim: p.dkim,
+            dmarc: p.dmarc,
+            marque: false,
+            deposees: 0,
+            ecartees: 0,
+        };
+        regler(&mut nouveau);
+        inserer_courriel_recu(&mut tx, &nouveau).await.map_err(b)?;
+        inscrire_traces_courriel(
+            &mut tx,
+            c.depot,
+            ActeurCourriel::Decide {
+                action: ActionCourriel::DeposerPieceParCourriel,
+                verdict,
+            },
+            micro(c.horloge.maintenant()),
+            vec![trace_courriel(a.dossier, &nouveau)],
+        )
+        .await
+        .map_err(b)?;
+        tx.confirmer().await.map_err(b)?;
+        Ok(Fin::Termine(None))
+    }
+
+    /// Boucle jusqu'à ce que `arret` se termine. Une erreur est journalisée (code seul) et la
+    /// boucle continue : le message en cause est déjà rendu à la file.
+    pub async fn boucler(&self, arret: impl std::future::Future<Output = ()>) {
+        tokio::pin!(arret);
+        loop {
+            if let Err(e) = self.passer().await {
+                tracing::error!(
+                    target: CIBLE,
+                    erreur = e.code(),
+                    "passage du traitement du courriel interrompu"
+                );
+            }
+            tokio::select! {
+                () = &mut arret => return,
+                () = tokio::time::sleep(self.commun.reglages.periode_traitement) => {}
+            }
+        }
+    }
+
+    /// Supervise la boucle : relancée après un arrêt inattendu (panique).
+    pub async fn superviser(&self) {
+        loop {
+            let boucle = self.clone();
+            let mut issue = crate::alertes::AbandonAuDrop(tokio::spawn(async move {
+                boucle.boucler(std::future::pending()).await;
+            }));
+            let _ = (&mut issue.0).await;
+            tracing::error!(
+                target: CIBLE,
+                erreur = "traitement_courriel",
+                "boucle de traitement du courriel arrêtée, relance"
+            );
+            tokio::time::sleep(self.commun.reglages.relance).await;
+        }
+    }
+}
+
+/// Trace d'un courriel reçu : **que des codes, des identifiants et l'empreinte du message** (ni
+/// expéditeur, ni identifiant de message, ni objet, ni nom).
+fn trace_courriel(dossier: Uuid, n: &NouveauCourrielRecu<'_>) -> Trace {
+    let mut t = Trace::new(
+        PorteeAudit::Dossier(IdDossier::depuis_uuid(dossier)),
+        "courriel",
+        n.id,
+    );
+    t.donnees.push(("issue", n.issue.nom().to_owned()));
+    t.donnees.push(("spf", n.spf.nom().to_owned()));
+    t.donnees.push(("dkim", n.dkim.nom().to_owned()));
+    t.donnees.push(("dmarc", n.dmarc.nom().to_owned()));
+    t.donnees
+        .push(("marque", if n.marque { "oui" } else { "non" }.to_owned()));
+    t.donnees.push(("deposees", n.deposees.to_string()));
+    t.donnees.push(("ecartees", n.ecartees.to_string()));
+    if let Some(e) = n.empreinte {
+        t.donnees.push(("empreinte", hex(e)));
+    }
+    if let Some(refus) = n.refus {
+        t.donnees.push(("refus", refus.to_owned()));
+    }
+    t
+}
+
+/// Trace d'une pièce déposée : type, taille et empreinte (ni nom de fichier ni contenu), comme le
+/// dépôt du portail.
+fn trace_piece(
+    dossier: Uuid,
+    id: Uuid,
+    type_piece: TypePiece,
+    taille: u64,
+    empreinte: Empreinte,
+) -> Trace {
+    let mut t = Trace::new(
+        PorteeAudit::Dossier(IdDossier::depuis_uuid(dossier)),
+        "piece",
+        id,
+    );
+    t.champs
+        .push(("type", None, Some(type_piece.mime().to_owned())));
+    t.champs.push(("taille", None, Some(taille.to_string())));
+    t.champs
+        .push(("empreinte", None, Some(empreinte.to_string())));
+    t.donnees.push(("source", "courriel".to_owned()));
+    t
+}

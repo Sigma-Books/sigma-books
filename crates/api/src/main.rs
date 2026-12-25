@@ -156,6 +156,59 @@ async fn demarrer_analyse(
     }
 }
 
+/// Démarre la réception du courriel : la purge, puis le traitement si l'analyse des pièces tourne.
+/// Le traitement a **sa propre** instance de [`Pieces`], dont l'analyse n'est déclarée active que
+/// si le pipeline d'analyse tourne : sans bac à sable, aucun message n'est traité (ils attendent,
+/// puis la purge les abandonne à l'échéance).
+async fn demarrer_reception_courriel(
+    reception: &api::reception_courriel::config::ConfigurationReception,
+    pool_application: &sqlx::PgPool,
+    stockage: &Arc<dyn api::pieces::Stockage>,
+    config: &Configuration,
+    autorisation: &Arc<Autorisation>,
+    analyse_active: bool,
+) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
+    use api::reception_courriel::{Composants, Purgeur, Traiteur};
+    let pool = api::base::reception_courriel::ouvrir_pool_courriel(
+        reception.url.as_str(),
+        ReglagesPool::default(),
+    )
+    .await
+    .map_err(|e| format!("base de données (courriel) : {e}"))?;
+    let horloge: Arc<dyn api::serveur::session::Horloge> = Arc::new(HorlogeSysteme);
+    let purgeur = Purgeur::nouveau(
+        pool.clone(),
+        pool_application,
+        Arc::clone(&horloge),
+        reception.reglages,
+    )
+    .await
+    .map_err(|e| format!("courriel : {e}"))?;
+    let mut boucles = vec![tokio::spawn(async move { purgeur.superviser().await })];
+    if analyse_active {
+        let pieces = Pieces::new(Arc::clone(stockage), config.pieces.reglages);
+        pieces.activer_analyse();
+        let traiteur = Traiteur::nouveau(Composants {
+            pool,
+            pool_application: pool_application.clone(),
+            pieces: Arc::new(pieces),
+            registre: Arc::new(fiscal::Registre::officiel().map_err(|e| e.to_string())?),
+            autorisation: Arc::clone(autorisation),
+            horloge,
+            reglages: reception.reglages,
+        })
+        .await
+        .map_err(|e| format!("courriel : {e}"))?;
+        boucles.push(tokio::spawn(async move { traiteur.superviser().await }));
+    } else {
+        tracing::warn!(
+            target: journal::CIBLE,
+            "réception du courriel : analyse des pièces inactive, aucun message n'est traité"
+        );
+    }
+    Ok(boucles)
+}
+
 /// Compartiment des dérivés de l'analyse (partagé par le superviseur et le pipeline d'extraction).
 fn derives_de_l_analyse(config: &Configuration) -> Option<Arc<dyn api::pieces::StockageDerives>> {
     let analyse = config.analyse.as_ref()?;
@@ -285,6 +338,7 @@ async fn demarrer() -> Result<(), String> {
     let pool_surveillant = pool.clone();
     let pool_lettrage = pool.clone();
     let pool_analyse = pool.clone();
+    let pool_courriel = pool.clone();
     let travailleur = Travailleur::new(
         pool.clone(),
         Arc::new(client),
@@ -353,6 +407,28 @@ async fn demarrer() -> Result<(), String> {
             "portail client désactivé (SIGMA_URL_BASE_PORTAIL absente)"
         );
     }
+    // Réception du courriel (L4 PR 14b-2b) : pool du rôle `sigma_courriel`, contrôlé à l'ouverture
+    // (échec fermé). La purge démarre **toujours** avec la réception, indépendante du traitement
+    // (qui, lui, n'a de sens qu'avec le pipeline d'analyse). Non configurée : réception inactive.
+    let boucles_courriel = if let Some(reception) = config.reception_courriel.clone() {
+        Some(
+            demarrer_reception_courriel(
+                &reception,
+                &pool_courriel,
+                &stockage,
+                &config,
+                &autorisation,
+                boucle_analyse.is_some(),
+            )
+            .await?,
+        )
+    } else {
+        tracing::warn!(
+            target: journal::CIBLE,
+            "réception du courriel désactivée (SIGMA_URL_BASE_COURRIEL absente)"
+        );
+        None
+    };
     let routeur = routeur(&application);
     let ecouteur = TcpListener::bind(config.adresse_ecoute)
         .await
@@ -397,6 +473,9 @@ async fn demarrer() -> Result<(), String> {
     .await;
     boucle.abort();
     boucle_alertes.abort();
+    if let Some(boucles) = boucles_courriel {
+        boucles.iter().for_each(tokio::task::JoinHandle::abort);
+    }
     if let Some(b) = boucle_analyse {
         b.abort();
     }
