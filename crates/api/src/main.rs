@@ -156,6 +156,27 @@ async fn demarrer_analyse(
     }
 }
 
+/// Démarre la réception du courriel : la **purge** de la file, seule boucle de cette PR (le
+/// traitement des messages est la PR suivante ; aucune route ne consigne encore de message). Pool
+/// du rôle `sigma_courriel` contrôlé à l'ouverture (échec fermé).
+async fn demarrer_reception_courriel(
+    reception: &api::reception_courriel::config::ConfigurationReception,
+    pool_application: &sqlx::PgPool,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    use api::reception_courriel::Purgeur;
+    let pool = api::base::reception_courriel::ouvrir_pool_courriel(
+        reception.url.as_str(),
+        ReglagesPool::default(),
+    )
+    .await
+    .map_err(|e| format!("base de données (courriel) : {e}"))?;
+    let horloge: Arc<dyn api::serveur::session::Horloge> = Arc::new(HorlogeSysteme);
+    let purgeur = Purgeur::nouveau(pool, pool_application, horloge, reception.reglages)
+        .await
+        .map_err(|e| format!("courriel : {e}"))?;
+    Ok(tokio::spawn(async move { purgeur.superviser().await }))
+}
+
 /// Compartiment des dérivés de l'analyse (partagé par le superviseur et le pipeline d'extraction).
 fn derives_de_l_analyse(config: &Configuration) -> Option<Arc<dyn api::pieces::StockageDerives>> {
     let analyse = config.analyse.as_ref()?;
@@ -285,6 +306,7 @@ async fn demarrer() -> Result<(), String> {
     let pool_surveillant = pool.clone();
     let pool_lettrage = pool.clone();
     let pool_analyse = pool.clone();
+    let pool_identite_courriel = pool.clone();
     let travailleur = Travailleur::new(
         pool.clone(),
         Arc::new(client),
@@ -353,6 +375,17 @@ async fn demarrer() -> Result<(), String> {
             "portail client désactivé (SIGMA_URL_BASE_PORTAIL absente)"
         );
     }
+    // Réception du courriel (L4 PR 14b-2b-1) : la purge démarre dès que la réception est
+    // configurée. Non configurée : réception inactive.
+    let boucle_courriel = if let Some(reception) = &config.reception_courriel {
+        Some(demarrer_reception_courriel(reception, &pool_identite_courriel).await?)
+    } else {
+        tracing::warn!(
+            target: journal::CIBLE,
+            "réception du courriel désactivée (SIGMA_URL_BASE_COURRIEL absente)"
+        );
+        None
+    };
     let routeur = routeur(&application);
     let ecouteur = TcpListener::bind(config.adresse_ecoute)
         .await
@@ -397,6 +430,9 @@ async fn demarrer() -> Result<(), String> {
     .await;
     boucle.abort();
     boucle_alertes.abort();
+    if let Some(b) = boucle_courriel {
+        b.abort();
+    }
     if let Some(b) = boucle_analyse {
         b.abort();
     }
