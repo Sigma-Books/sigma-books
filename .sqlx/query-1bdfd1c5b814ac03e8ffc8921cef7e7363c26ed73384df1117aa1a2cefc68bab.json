@@ -1,0 +1,139 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH choisies AS MATERIALIZED ( SELECT id FROM courriel_attente WHERE expire_le > $1 AND ((etat = 'en_attente' AND prochaine_tentative <= $1) OR (etat = 'en_cours' AND reserve_jusqua <= $1)) ORDER BY prochaine_tentative, id LIMIT $3 FOR UPDATE SKIP LOCKED) UPDATE courriel_attente a SET etat = 'en_cours', reserve_jusqua = $2, prise = $4, tentatives = a.tentatives + 1 FROM choisies WHERE a.id = choisies.id RETURNING a.id, a.jeton_hache, a.spf, a.dkim, a.dmarc, a.empreinte, a.corps, a.recu_le, a.expire_le, a.tentatives",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "jeton_hache",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "jeton_hache"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "spf",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "spf"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "dkim",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "dkim"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "dmarc",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "dmarc"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "empreinte",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "empreinte"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "corps",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "corps"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "recu_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "recu_le"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "expire_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "expire_le"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "tentatives",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "tentatives"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "1bdfd1c5b814ac03e8ffc8921cef7e7363c26ed73384df1117aa1a2cefc68bab"
+}

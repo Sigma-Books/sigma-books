@@ -368,6 +368,41 @@ impl std::fmt::Debug for NouvelleAttente<'_> {
     }
 }
 
+/// Message pris dans la file par un travailleur. `Debug` ne montre ni le corps, ni le jeton, ni
+/// l'empreinte.
+pub struct Prise {
+    /// Identifiant de la ligne.
+    pub id: Uuid,
+    /// Jeton de prise de ce passage : seul celui qui l'a tiré termine ou reporte la ligne.
+    pub prise: Uuid,
+    /// Empreinte du jeton présenté.
+    pub jeton_hache: Vec<u8>,
+    /// Verdict SPF du relais.
+    pub spf: VerdictRelais,
+    /// Verdict DKIM du relais.
+    pub dkim: VerdictRelais,
+    /// Verdict DMARC du relais.
+    pub dmarc: VerdictRelais,
+    /// SHA-256 du corps, calculée à la réception.
+    pub empreinte: Vec<u8>,
+    /// Corps brut. **Donnée non fiable** : jamais journalisé ni interprété comme instruction.
+    pub corps: Vec<u8>,
+    /// Instant de la réception.
+    pub recu_le: OffsetDateTime,
+    /// Fin de vie.
+    pub expire_le: OffsetDateTime,
+    /// Nombre de prises, celle-ci comprise.
+    pub tentatives: i32,
+}
+
+impl std::fmt::Debug for Prise {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prise")
+            .field("tentatives", &self.tentatives)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Message expiré pris pour être purgé : aucun corps, seulement de quoi consigner son abandon.
 pub struct Expiree {
     /// Identifiant de la ligne.
@@ -520,8 +555,61 @@ impl TransactionCourriel {
         Ok(consignation)
     }
 
+    /// Prend au plus `limite` messages **non expirés** et échus (en attente à l'échéance, ou en
+    /// cours dont le bail est passé), les marque en cours jusqu'à `maintenant + bail` avec un
+    /// jeton de prise neuf et comptent la tentative. `SKIP LOCKED` : deux travailleurs ne prennent
+    /// jamais le même message.
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL ou ligne incohérente.
+    pub async fn prendre(
+        &mut self,
+        maintenant: OffsetDateTime,
+        bail: time::Duration,
+        limite: i64,
+    ) -> Result<Vec<Prise>, ErreurBase> {
+        let prise = Uuid::new_v4();
+        let lignes = sqlx::query!(
+            "WITH choisies AS MATERIALIZED ( \
+                 SELECT id FROM courriel_attente \
+                 WHERE expire_le > $1 \
+                   AND ((etat = 'en_attente' AND prochaine_tentative <= $1) \
+                        OR (etat = 'en_cours' AND reserve_jusqua <= $1)) \
+                 ORDER BY prochaine_tentative, id LIMIT $3 FOR UPDATE SKIP LOCKED) \
+             UPDATE courriel_attente a SET etat = 'en_cours', reserve_jusqua = $2, prise = $4, \
+                                           tentatives = a.tentatives + 1 \
+             FROM choisies WHERE a.id = choisies.id \
+             RETURNING a.id, a.jeton_hache, a.spf, a.dkim, a.dmarc, a.empreinte, a.corps, \
+                       a.recu_le, a.expire_le, a.tentatives",
+            maintenant,
+            maintenant + bail,
+            limite,
+            prise,
+        )
+        .fetch_all(self.connexion())
+        .await?;
+        lignes
+            .into_iter()
+            .map(|l| {
+                Ok(Prise {
+                    id: l.id,
+                    prise,
+                    jeton_hache: l.jeton_hache,
+                    spf: verdict(&l.spf)?,
+                    dkim: verdict(&l.dkim)?,
+                    dmarc: verdict(&l.dmarc)?,
+                    empreinte: l.empreinte,
+                    corps: l.corps,
+                    recu_le: l.recu_le,
+                    expire_le: l.expire_le,
+                    tentatives: l.tentatives,
+                })
+            })
+            .collect()
+    }
+
     /// Prend au plus `limite` messages **expirés** non réservés pour la purge (même bail, même
-    /// jeton de prise) et compte la prise : aucun corps n'est lu.
+    /// jeton de prise) : aucun corps n'est lu.
     ///
     /// # Errors
     /// Erreur de PostgreSQL.
@@ -566,6 +654,36 @@ impl TransactionCourriel {
                 })
             })
             .collect()
+    }
+
+    /// Rend un message à la file, à rejouer à `prochaine`, avec `tentatives` tentatives comptées
+    /// (la valeur que l'appelant choisit : l'actuelle pour un échec compté, une de moins pour un
+    /// passage qui n'a rien tenté). Sans effet si la prise n'est plus la sienne (bail repris par un
+    /// autre travailleur) ; rend alors faux.
+    ///
+    /// # Errors
+    /// Erreur de PostgreSQL.
+    pub async fn reporter(
+        &mut self,
+        id: Uuid,
+        prise: Uuid,
+        prochaine: OffsetDateTime,
+        tentatives: i32,
+    ) -> Result<bool, ErreurBase> {
+        let n = sqlx::query!(
+            "UPDATE courriel_attente \
+             SET etat = 'en_attente', reserve_jusqua = NULL, prise = NULL, \
+                 prochaine_tentative = $3, tentatives = $4 \
+             WHERE id = $1 AND prise = $2",
+            id,
+            prise,
+            prochaine,
+            tentatives.max(0),
+        )
+        .execute(self.connexion())
+        .await?
+        .rows_affected();
+        Ok(n == 1)
     }
 
     /// Supprime le message traité (ou abandonné, ou purgé). Faux si la prise n'est plus la
@@ -663,6 +781,134 @@ fn tenant(tx: &TransactionTenant) -> Result<(Uuid, Uuid), ErreurBase> {
     Ok((contexte.id_cabinet().uuid(), dossier.uuid()))
 }
 
+/// Ce que le dépôt par courriel lit du dossier : son pays (paquet du pays) et son fuseau (date du
+/// jour du dossier, ADR 0027).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DossierCourriel {
+    /// Cabinet du dossier, relu en base sous RLS (décision Cedar).
+    pub cabinet: Uuid,
+    /// Identifiant du dossier, relu en base sous RLS.
+    pub id: Uuid,
+    /// Pays (ISO 3166-1 alpha-2).
+    pub pays: String,
+    /// Fuseau (nom IANA du pack).
+    pub fuseau: String,
+}
+
+/// Le dossier du contexte (colonnes que le rôle a le droit de lire : `0684`, `0685`).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn lire_dossier(
+    tx: &mut TransactionTenant,
+) -> Result<Option<DossierCourriel>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let l = sqlx::query!(
+        "SELECT cabinet_id, id, pays, fuseau FROM dossier WHERE cabinet_id = $1 AND id = $2",
+        cabinet,
+        dossier,
+    )
+    .fetch_optional(tx.connexion())
+    .await?;
+    Ok(l.map(|l| DossierCourriel {
+        cabinet: l.cabinet_id,
+        id: l.id,
+        pays: l.pays,
+        fuseau: l.fuseau,
+    }))
+}
+
+/// Versions propres de paramètres fiscaux du dossier du contexte, rebâties et **contrôlées** (ADR
+/// 0030 : l'empreinte du contenu doit être celle de la colonne), par numéro croissant. Lit les
+/// **seules colonnes accordées** au rôle (`0684`, `0685`) : ni `id`, ni `motif`, ni auteur.
+///
+/// # Errors
+/// [`ErreurBase::VersionParametresIllisible`] si une ligne est altérée ; hors du contexte d'un
+/// dossier, ou erreur de PostgreSQL.
+pub async fn lire_propres_courriel(
+    tx: &mut TransactionTenant,
+    registre: &fiscal::Registre,
+) -> Result<Vec<fiscal::ParametresFiscaux>, ErreurBase> {
+    let (cabinet, dossier) = {
+        let c = tx.contexte();
+        (
+            c.id_cabinet().uuid(),
+            c.id_dossier().ok_or(ErreurBase::ContexteDeDossier)?.uuid(),
+        )
+    };
+    let lignes = sqlx::query!(
+        "SELECT numero, pays, version, date_effet, date_fin, contenu, empreinte \
+         FROM parametres_fiscaux_dossier WHERE cabinet_id = $1 AND dossier_id = $2 ORDER BY numero",
+        cabinet,
+        dossier,
+    )
+    .fetch_all(tx.connexion())
+    .await?;
+    lignes
+        .iter()
+        .map(|l| {
+            crate::parametres_fiscaux::version_depuis_colonnes(
+                registre,
+                &crate::parametres_fiscaux::ColonnesVersion {
+                    numero: l.numero,
+                    pays: &l.pays,
+                    version: &l.version,
+                    date_effet: l.date_effet,
+                    date_fin: l.date_fin,
+                    contenu: &l.contenu,
+                    empreinte: &l.empreinte,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Tente de prendre le verrou **non bloquant** de réception du dossier (tenu jusqu'à la fin de la
+/// transaction) : une réception à la fois par dossier, pour que rejeu, plafonds et doublons se
+/// lisent sur un état stable. Faux si une autre réception est en cours : l'appelant reporte le
+/// message (aucune connexion ne dort sur un verrou). Espace de clés propre au courriel,
+/// borné au dossier (F3.5). Le verrou de ligne du dossier (`FOR NO KEY UPDATE`) n'est pas
+/// utilisable : le rôle n'a aucun `UPDATE` sur `dossier`.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn essayer_verrou_reception(tx: &mut TransactionTenant) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let pris = sqlx::query_scalar!(
+        r#"SELECT pg_try_advisory_xact_lock(hashtextextended('courriel:' || $1::text || ':' || $2::text, 0)) AS "pris!""#,
+        cabinet.to_string(),
+        dossier.to_string(),
+    )
+    .fetch_one(tx.connexion())
+    .await?;
+    Ok(pris)
+}
+
+/// Le message d'empreinte `empreinte` est-il déjà consigné pour cette adresse (rejeu) ? Les
+/// messages abandonnés n'y comptent pas : leur relivraison est un nouvel essai.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn deja_recu(
+    tx: &mut TransactionTenant,
+    adresse: Uuid,
+    empreinte: &[u8],
+) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let existe = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM courriel_recu
+                          WHERE cabinet_id = $1 AND dossier_id = $2 AND adresse_id = $3
+                            AND empreinte = $4 AND issue <> 'abandonne') AS "existe!""#,
+        cabinet,
+        dossier,
+        adresse,
+        empreinte,
+    )
+    .fetch_one(tx.connexion())
+    .await?;
+    Ok(existe)
+}
+
 /// L'abandon de ce message est-il déjà consigné (reprise après un arrêt entre la consignation et
 /// la suppression de la ligne) ?
 ///
@@ -686,6 +932,79 @@ pub async fn abandon_deja_consigne(
     .fetch_one(tx.connexion())
     .await?;
     Ok(existe)
+}
+
+/// Plafond mesuré : par quoi on compte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerimetrePlafond<'a> {
+    /// Messages lus de l'adresse.
+    Adresse(Uuid),
+    /// Messages lus du dossier (toutes adresses).
+    Dossier,
+    /// Messages lus de l'expéditeur indiqué (dans le dossier). Donnée personnelle : jamais
+    /// journalisée.
+    Expediteur(&'a str),
+}
+
+/// Nombre de courriels **lus** (hors adresse fermée et abandonné, qui n'ont rien consommé) reçus
+/// depuis `depuis`, dans le périmètre donné, pour les plafonds de dépôt (F3.4).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn compter_recus(
+    tx: &mut TransactionTenant,
+    perimetre: PerimetrePlafond<'_>,
+    depuis: OffsetDateTime,
+) -> Result<i64, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let (adresse, expediteur) = match perimetre {
+        PerimetrePlafond::Adresse(a) => (Some(a), None),
+        PerimetrePlafond::Dossier => (None, None),
+        PerimetrePlafond::Expediteur(e) => (None, Some(e)),
+    };
+    let n = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM courriel_recu
+           WHERE cabinet_id = $1 AND dossier_id = $2 AND recu_le >= $3
+             AND issue NOT IN ('adresse_revoquee', 'abandonne')
+             AND ($4::uuid IS NULL OR adresse_id = $4)
+             AND ($5::text IS NULL OR expediteur = $5)"#,
+        cabinet,
+        dossier,
+        depuis,
+        adresse,
+        expediteur,
+    )
+    .fetch_one(tx.connexion())
+    .await?;
+    Ok(n)
+}
+
+/// Nombre de lignes d'une même issue de trace (`adresse_revoquee`, `quota`) consignées pour cette
+/// adresse depuis `depuis` : le plafond des traces (la table ne doit pas grossir au gré de celui
+/// qui connaît une adresse fermée ou qui inonde une adresse).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn compter_traces(
+    tx: &mut TransactionTenant,
+    adresse: Uuid,
+    issue: IssueCourriel,
+    depuis: OffsetDateTime,
+) -> Result<i64, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let n = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM courriel_recu
+           WHERE cabinet_id = $1 AND dossier_id = $2 AND adresse_id = $3
+             AND issue = $4 AND recu_le >= $5"#,
+        cabinet,
+        dossier,
+        adresse,
+        issue.nom(),
+        depuis,
+    )
+    .fetch_one(tx.connexion())
+    .await?;
+    Ok(n)
 }
 
 /// Un courriel reçu à consigner (`courriel_recu`, `0681`). Les contraintes de la base (une issue
@@ -768,4 +1087,138 @@ pub async fn inserer_courriel_recu(
     .execute(tx.connexion())
     .await?;
     Ok(())
+}
+
+/// Verdict d'une partie du message (`courriel_recu_piece.verdict`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictPiece {
+    /// Pièce déposée.
+    Deposee,
+    /// Doublon d'une pièce du dossier déjà reçue par courriel.
+    Doublon,
+    /// Partie écartée.
+    Ecartee,
+}
+
+impl VerdictPiece {
+    const fn nom(self) -> &'static str {
+        match self {
+            Self::Deposee => "deposee",
+            Self::Doublon => "doublon",
+            Self::Ecartee => "ecartee",
+        }
+    }
+}
+
+/// Ligne du registre d'un courriel : une partie du message.
+#[derive(Clone, Copy)]
+pub struct LigneRegistre<'a> {
+    /// Courriel reçu.
+    pub courriel: Uuid,
+    /// Rang de la partie (celui de l'analyseur).
+    pub rang: i32,
+    /// Verdict.
+    pub verdict: VerdictPiece,
+    /// Motif de l'écart (liste fermée de la base), pour une partie écartée.
+    pub motif: Option<&'static str>,
+    /// Nom assaini (libellé non fiable, jamais un chemin).
+    pub nom: Option<&'a str>,
+    /// Empreinte de la pièce.
+    pub empreinte: Option<&'a [u8]>,
+    /// Type réel (MIME canonique).
+    pub type_contenu: Option<&'static str>,
+    /// Taille.
+    pub taille: Option<i64>,
+    /// Image « en ligne ».
+    pub en_ligne: bool,
+    /// Pièce déposée.
+    pub piece: Option<Uuid>,
+    /// Pièce déjà reçue dont celle-ci est le doublon.
+    pub doublon_de: Option<Uuid>,
+}
+
+impl std::fmt::Debug for LigneRegistre<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LigneRegistre")
+            .field("rang", &self.rang)
+            .field("verdict", &self.verdict)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Inscrit une ligne du registre. Une pièce déposée porte la source `courriel` et le déposant
+/// **de la transaction** (l'utilisateur technique), jamais un identifiant passé par l'appelant.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn inserer_registre(
+    tx: &mut TransactionTenant,
+    l: &LigneRegistre<'_>,
+) -> Result<(), ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let deposant = tx.contexte().id_utilisateur().uuid();
+    let (source, deposee_par) = if l.piece.is_some() {
+        (Some("courriel"), Some(deposant))
+    } else {
+        (None, None)
+    };
+    sqlx::query!(
+        "INSERT INTO courriel_recu_piece (cabinet_id, dossier_id, courriel_id, rang, verdict, \
+                                          motif, nom, empreinte, type_contenu, taille, en_ligne, \
+                                          piece_id, source, deposee_par, doublon_de) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+        cabinet,
+        dossier,
+        l.courriel,
+        l.rang,
+        l.verdict.nom(),
+        l.motif,
+        l.nom,
+        l.empreinte,
+        l.type_contenu,
+        l.taille,
+        l.en_ligne,
+        l.piece,
+        source,
+        deposee_par,
+        l.doublon_de,
+    )
+    .execute(tx.connexion())
+    .await?;
+    Ok(())
+}
+
+/// Pièce **déjà reçue par courriel** et **acceptée** dans le dossier du contexte, de même
+/// empreinte (doublon de couche 1, ADR 0040 point 1) : le registre seulement, jamais une pièce du
+/// cabinet ni du portail, jamais un autre dossier (F3.5, choix Sigma : le rôle n'a aucune lecture
+/// de `piece`). La plus ancienne.
+///
+/// **Acceptée** = déposée (verdict `deposee`) et dont la dernière ligne de traitement n'est ni
+/// `refusee` (type, antivirus) ni `quarantaine` : un fichier renvoyé après un refus n'est **pas**
+/// avalé comme doublon d'une pièce que le cabinet n'a jamais reçue. Les parties écartées ou
+/// signalées doublon n'y comptent jamais (le registre ne leur donne pas de pièce).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn piece_recue_par_courriel(
+    tx: &mut TransactionTenant,
+    empreinte: &[u8],
+) -> Result<Option<Uuid>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let id = sqlx::query_scalar!(
+        "SELECT r.piece_id AS \"piece_id!\" FROM courriel_recu_piece r \
+         WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.empreinte = $3 \
+           AND r.verdict = 'deposee' \
+           AND COALESCE((SELECT t.etat FROM traitement_piece t \
+                          WHERE t.cabinet_id = r.cabinet_id AND t.dossier_id = r.dossier_id \
+                            AND t.piece_id = r.piece_id \
+                          ORDER BY t.rang DESC LIMIT 1), 'recue') NOT IN ('refusee', 'quarantaine') \
+         ORDER BY r.courriel_id, r.rang LIMIT 1",
+        cabinet,
+        dossier,
+        empreinte,
+    )
+    .fetch_optional(tx.connexion())
+    .await?;
+    Ok(id)
 }

@@ -1,0 +1,101 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT numero, pays, version, date_effet, date_fin, contenu, empreinte FROM parametres_fiscaux_dossier WHERE cabinet_id = $1 AND dossier_id = $2 ORDER BY numero",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "numero",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametres_fiscaux_dossier",
+            "name": "numero"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "pays",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "parametres_fiscaux_dossier",
+            "name": "pays"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "parametres_fiscaux_dossier",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "date_effet",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "parametres_fiscaux_dossier",
+            "name": "date_effet"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "date_fin",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "parametres_fiscaux_dossier",
+            "name": "date_fin"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "contenu",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "parametres_fiscaux_dossier",
+            "name": "contenu"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "empreinte",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "parametres_fiscaux_dossier",
+            "name": "empreinte"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "4611150da82e7767e4ee9d55862c652a3ec8712c34597e017e94bbaa038ee205"
+}

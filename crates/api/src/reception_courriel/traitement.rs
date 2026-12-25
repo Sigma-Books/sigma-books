@@ -169,11 +169,17 @@ fn expediteur_stockable(e: &str) -> Option<&str> {
     ((3..=254).contains(&e.len()) && e.bytes().all(|b| (0x21..=0x7e).contains(&b))).then_some(e)
 }
 
-/// Échec d'authentification de l'expéditeur : au moins un des trois verdicts du relais vaut
-/// `fail` (choix Sigma, L4.md ligne 65 : « en échec » ; `temperror`, `permerror`, `none` et
-/// `neutral` ne sont pas des échecs).
-fn echec_authentification(p: &Prise) -> bool {
-    [p.spf, p.dkim, p.dmarc].contains(&VerdictRelais::Fail)
+/// Échec d'authentification **de l'expéditeur** (verdicts du relais, **indicatifs** : l'adresse
+/// n'est jamais authentifiée ; sans rapport avec la signature HMAC du relais, 14b-2b-2). Choix
+/// Sigma : quand DMARC a un verdict net (`pass` ou `fail`), il décide (un transfert légitime peut
+/// faire échouer SPF sans faire échouer DMARC) ; sinon, l'échec est que **ni SPF ni DKIM** ne
+/// passent.
+fn echec_authentification_expediteur(p: &Prise) -> bool {
+    match p.dmarc {
+        VerdictRelais::Pass => false,
+        VerdictRelais::Fail => true,
+        _ => p.spf != VerdictRelais::Pass && p.dkim != VerdictRelais::Pass,
+    }
 }
 
 fn depuis_api(e: &ErreurApi) -> Echec {
@@ -220,11 +226,13 @@ impl Traiteur {
     /// (échec fermé : un dépôt externe ne passe jamais hors du bac à sable, ADR 0035).
     ///
     /// # Errors
-    /// [`Echec::Fatale`] : droits, configuration, audit, décision Cedar refusée. Le message en
-    /// cause est rendu à la file sans compter la tentative.
+    /// [`Echec::Fatale`] : droits, rôle, audit, décision Cedar refusée (le message en cause est
+    /// rendu à la file sans compter la tentative, le passage s'arrête) ; ou la première erreur
+    /// propre à un message (comptée, rendue après le passage des autres).
     pub async fn passer(&self) -> Result<Bilan, Echec> {
         let c = &self.commun;
         let mut bilan = Bilan::default();
+        let mut premiere: Option<Echec> = None;
         if !self.pieces.analyse_active() {
             return Ok(bilan);
         }
@@ -270,6 +278,18 @@ impl Traiteur {
                     self.reporter(id, jeton, delai, tentatives).await?;
                     bilan.reportes += 1;
                 }
+                // Erreur propre à ce message (contrainte, donnée incohérente) : comptée comme une
+                // tentative, sinon un message empoisonné serait rejoué sans fin (et laisserait ses
+                // objets à chaque tour) jusqu'à son expiration. Au-delà de `tentatives_max`, il est
+                // abandonné. L'erreur reste **rendue** (après les autres messages).
+                Err(e @ Echec::Fatale(_)) if e.propre_au_message() => {
+                    let delai = delai_de_rejeu(tentatives);
+                    self.reporter(id, jeton, delai, tentatives).await?;
+                    bilan.reportes += 1;
+                    premiere.get_or_insert(e);
+                }
+                // Droit refusé, audit, rôle, décision Cedar refusée : rien du message n'est en
+                // cause, la tentative n'est pas comptée, le passage s'arrête et l'erreur remonte.
                 Err(fatale @ Echec::Fatale(_)) => {
                     self.reporter(id, jeton, PAUSE_ERREUR_FATALE, tentatives - 1)
                         .await?;
@@ -277,7 +297,7 @@ impl Traiteur {
                 }
             }
         }
-        Ok(bilan)
+        premiere.map_or(Ok(bilan), Err)
     }
 
     async fn reporter(
@@ -466,11 +486,14 @@ impl Traiteur {
         }
         // Analyse : hors du fil asynchrone (de l'ordre de 135 ms à la taille maximale).
         let limites = rg.limites;
-        let analyse =
-            tokio::task::spawn_blocking(move || courriel::analyser(&corps, &limites)).await;
-        let message = match analyse {
-            Ok(Ok(mess)) => mess,
-            Ok(Err(refus)) => {
+        let tache = tokio::task::spawn_blocking(move || courriel::analyser(&corps, &limites));
+        // Délai maximal : une tâche bloquante ne s'interrompt pas, mais le travailleur ne l'attend
+        // pas au-delà ; un message dont l'analyse dépasse le délai est abandonné (`illisible`), jamais
+        // rejoué. L'analyseur est borné (de l'ordre de 135 ms à la taille maximale) : la tâche
+        // finit seule, sans file qui s'allonge (un seul message est traité à la fois).
+        let message = match tokio::time::timeout(rg.delai_analyse, tache).await {
+            Ok(Ok(Ok(mess))) => mess,
+            Ok(Ok(Err(refus))) => {
                 return self
                     .ligne_simple(
                         tx,
@@ -484,9 +507,8 @@ impl Traiteur {
                     )
                     .await;
             }
-            Err(_) => {
-                // L'analyseur ne panique pas ; si un message l'y faisait quand même, il est
-                // abandonné (`illisible`), jamais rejoué en boucle.
+            // Panique de la tâche, ou délai dépassé.
+            Ok(Err(_)) | Err(_) => {
                 tx.annuler().await.map_err(bd)?;
                 tracing::error!(
                     target: CIBLE,
@@ -511,8 +533,8 @@ impl Traiteur {
             hach.update(i.as_bytes());
             hach.finalize().to_vec()
         });
-        let echec_auth = echec_authentification(prise);
-        if echec_auth && rg.rejeter_echec_auth {
+        let echec_auth = echec_authentification_expediteur(prise);
+        if echec_auth && rg.rejeter_echec_expediteur {
             return self
                 .ligne_simple(
                     tx,
@@ -604,29 +626,6 @@ impl Traiteur {
             ParametresDuDossier::nouveau(&self.registre, &dossier.pays, &propres)
                 .retention_des_pieces(jour)
         };
-        let mut stockees = Vec::new();
-        for (_, partie) in &parties {
-            if let Partie::Deposer {
-                piece,
-                type_piece,
-                empreinte,
-            } = partie
-            {
-                let objet = ecrire_objet(
-                    &self.pieces,
-                    IdCabinet::depuis_uuid(adr.cabinet),
-                    IdDossier::depuis_uuid(adr.dossier),
-                    &piece.octets,
-                    *empreinte,
-                    *type_piece,
-                    instant,
-                    annees,
-                )
-                .await
-                .map_err(|e| depuis_api(&e))?;
-                stockees.push(objet);
-            }
-        }
         let nouveau = NouveauCourrielRecu {
             id: Uuid::new_v4(),
             adresse: adr.id,
@@ -646,64 +645,23 @@ impl Traiteur {
         };
         inserer_courriel_recu(&mut tx, &nouveau).await.map_err(bd)?;
         let mut traces = vec![trace_courriel(adr.dossier, &nouveau)];
-        let mut objets = stockees.into_iter();
-        let mut ids: HashMap<[u8; 32], Uuid> = HashMap::new();
-        for (rg, partie) in &parties {
+        // 1. Tout ce qui ne dépend pas d'un objet : lignes du registre des parties écartées, traces d'audit (les pièces déposées sont connues par leur identifiant, leur
+        //    type, leur taille et leur empreinte), **avant** d'écrire le moindre objet : l'objet est
+        //    sous verrou de rétention et ne s'efface pas, il ne doit pas précéder un échec que la
+        //    base peut déjà donner.
+        for (_, partie) in &parties {
             match partie {
                 Partie::Deposer {
                     piece,
                     type_piece,
                     empreinte,
                 } => {
-                    let objet = objets.next().ok_or(Echec::Fatale("donnee"))?;
                     let id = vues
                         .get(empreinte.octets())
                         .copied()
                         .ok_or(Echec::Fatale("donnee"))?;
-                    ids.insert(*empreinte.octets(), id);
                     let taille =
                         u64::try_from(piece.octets.len()).map_err(|_| Echec::Fatale("donnee"))?;
-                    inserer_piece(
-                        &mut tx,
-                        &NouvellePiece {
-                            id,
-                            nature: Nature::Externe,
-                            type_piece: *type_piece,
-                            taille,
-                            empreinte: *empreinte,
-                            nom_origine: nom_stockable(&piece.nom).map(str::to_owned),
-                            cle: objet.cle,
-                            version: objet.version,
-                            retenue_jusqu_au: objet.retenue,
-                            deposee_le: objet.instant,
-                            source: SourcePiece::Courriel,
-                        },
-                    )
-                    .await
-                    .map_err(bd)?;
-                    inserer_registre(
-                        &mut tx,
-                        &LigneRegistre {
-                            courriel: nouveau.id,
-                            rang: *rg,
-                            verdict: VerdictPiece::Deposee,
-                            motif: None,
-                            nom: nom_stockable(&piece.nom),
-                            empreinte: Some(empreinte.octets().as_slice()),
-                            type_contenu: Some(type_piece.mime()),
-                            taille: Some(
-                                i64::try_from(taille).map_err(|_| Echec::Fatale("donnee"))?,
-                            ),
-                            en_ligne: piece.en_ligne,
-                            piece: Some(id),
-                            doublon_de: None,
-                        },
-                    )
-                    .await
-                    .map_err(bd)?;
-                    recevoir_piece(&mut tx, id, objet.instant)
-                        .await
-                        .map_err(bd)?;
                     traces.push(trace_piece(
                         adr.dossier,
                         id,
@@ -712,34 +670,7 @@ impl Traiteur {
                         *empreinte,
                     ));
                 }
-                Partie::Doublon {
-                    piece,
-                    type_piece,
-                    empreinte,
-                    de,
-                } => {
-                    inserer_registre(
-                        &mut tx,
-                        &LigneRegistre {
-                            courriel: nouveau.id,
-                            rang: *rg,
-                            verdict: VerdictPiece::Doublon,
-                            motif: None,
-                            nom: nom_stockable(&piece.nom),
-                            empreinte: Some(empreinte.octets().as_slice()),
-                            type_contenu: Some(type_piece.mime()),
-                            taille: Some(
-                                i64::try_from(piece.octets.len())
-                                    .map_err(|_| Echec::Fatale("donnee"))?,
-                            ),
-                            en_ligne: piece.en_ligne,
-                            piece: None,
-                            doublon_de: Some(*de),
-                        },
-                    )
-                    .await
-                    .map_err(bd)?;
-                }
+                Partie::Doublon { .. } => {}
                 Partie::Ecartee {
                     rang: rg2,
                     nom,
@@ -778,6 +709,108 @@ impl Traiteur {
         )
         .await
         .map_err(bd)?;
+        // 2. Les pièces, une à une : objet sous rétention, puis ligne de la pièce, ligne du
+        //    registre, première ligne de traitement et tâche d'analyse (chemin du portail). Seuls
+        //    des échecs **entre** l'écriture d'un objet et la validation peuvent laisser un objet
+        //    orphelin (clé aléatoire, sous verrou jusqu'à la fin de la rétention) : le nombre de
+        //    prises est borné par `tentatives_max`, y compris pour les erreurs propres au message.
+        for (rg, partie) in &parties {
+            let (piece, type_piece, empreinte) = match partie {
+                Partie::Deposer {
+                    piece,
+                    type_piece,
+                    empreinte,
+                } => (piece, type_piece, empreinte),
+                // Après la pièce d'origine quand elle est du même message (clé étrangère, ordre
+                // des rangs) : le renvoi se pose ici, jamais avant.
+                Partie::Doublon {
+                    piece,
+                    type_piece,
+                    empreinte,
+                    de,
+                } => {
+                    inserer_registre(
+                        &mut tx,
+                        &LigneRegistre {
+                            courriel: nouveau.id,
+                            rang: *rg,
+                            verdict: VerdictPiece::Doublon,
+                            motif: None,
+                            nom: nom_stockable(&piece.nom),
+                            empreinte: Some(empreinte.octets().as_slice()),
+                            type_contenu: Some(type_piece.mime()),
+                            taille: Some(
+                                i64::try_from(piece.octets.len())
+                                    .map_err(|_| Echec::Fatale("donnee"))?,
+                            ),
+                            en_ligne: piece.en_ligne,
+                            piece: None,
+                            doublon_de: Some(*de),
+                        },
+                    )
+                    .await
+                    .map_err(bd)?;
+                    continue;
+                }
+                Partie::Ecartee { .. } => continue,
+            };
+            let id = vues
+                .get(empreinte.octets())
+                .copied()
+                .ok_or(Echec::Fatale("donnee"))?;
+            let taille = u64::try_from(piece.octets.len()).map_err(|_| Echec::Fatale("donnee"))?;
+            let objet = ecrire_objet(
+                &self.pieces,
+                IdCabinet::depuis_uuid(adr.cabinet),
+                IdDossier::depuis_uuid(adr.dossier),
+                &piece.octets,
+                *empreinte,
+                *type_piece,
+                instant,
+                annees,
+            )
+            .await
+            .map_err(|e| depuis_api(&e))?;
+            inserer_piece(
+                &mut tx,
+                &NouvellePiece {
+                    id,
+                    nature: Nature::Externe,
+                    type_piece: *type_piece,
+                    taille,
+                    empreinte: *empreinte,
+                    nom_origine: nom_stockable(&piece.nom).map(str::to_owned),
+                    cle: objet.cle,
+                    version: objet.version,
+                    retenue_jusqu_au: objet.retenue,
+                    deposee_le: objet.instant,
+                    source: SourcePiece::Courriel,
+                },
+            )
+            .await
+            .map_err(bd)?;
+            inserer_registre(
+                &mut tx,
+                &LigneRegistre {
+                    courriel: nouveau.id,
+                    rang: *rg,
+                    verdict: VerdictPiece::Deposee,
+                    motif: None,
+                    nom: nom_stockable(&piece.nom),
+                    empreinte: Some(empreinte.octets().as_slice()),
+                    type_contenu: Some(type_piece.mime()),
+                    taille: Some(i64::try_from(taille).map_err(|_| Echec::Fatale("donnee"))?),
+                    en_ligne: piece.en_ligne,
+                    piece: Some(id),
+                    doublon_de: None,
+                },
+            )
+            .await
+            .map_err(bd)?;
+            recevoir_piece(&mut tx, id, objet.instant)
+                .await
+                .map_err(bd)?;
+        }
         tx.confirmer().await.map_err(bd)?;
         Ok(Fin::Termine(None))
     }

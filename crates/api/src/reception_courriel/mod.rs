@@ -5,6 +5,11 @@
 //! Le webhook (PR 14b-2b-2) **consigne** le message brut dans `courriel_attente` et répond 202
 //! sans chercher l'adresse. Le traitement du message (analyse, dépôt des pièces, verdicts) est la
 //! PR suivante ; ce module livre ce qui doit exister **avant** toute route : la purge.
+//! - [`Traiteur`] : prend les messages un à un (bail, jeton de prise), cherche l'adresse par
+//!   l'empreinte du jeton, décide par Cedar (`DepotCourriel`), contrôle rejeu et plafonds,
+//!   analyse le message (`formats::courriel`), consigne le verdict de chaque partie et dépose
+//!   chaque pièce admise **par le même chemin que tout dépôt**, au nom de l'utilisateur technique
+//!   `depot_courriel`, **jamais** d'un autre identifiant ;
 //! - [`Purgeur`] : supprime les messages dont `expire_le` est passé et consigne leur abandon
 //!   (`courriel_recu`, issue `abandonne`, motif `expire`, ou le compteur `abandon` quand
 //!   l'adresse est inconnue). **Aucun message ne peut y survivre au-delà de sa vie**, que le
@@ -22,12 +27,14 @@ pub mod config;
 
 mod abandon;
 mod purge;
+mod traitement;
 
 use std::sync::Arc;
 
 use sqlx::PgPool;
 
 pub use purge::{BilanPurge, Purgeur};
+pub use traitement::{Bilan, Composants, Traiteur};
 
 use crate::base::acteur_ia::{FonctionTechnique, utilisateur_technique};
 use crate::base::{ErreurBase, IdUtilisateur};
@@ -46,6 +53,15 @@ pub enum Echec {
 }
 
 impl Echec {
+    /// Erreur qui tient au **message** (contrainte, donnée incohérente, dossier incohérent) et non
+    /// à l'instance : elle compte comme une tentative, pour qu'un message empoisonné finisse
+    /// abandonné. Les autres erreurs fatales (droit refusé, audit, rôle, décision Cedar refusée)
+    /// n'en sont pas : elles ne comptent pas.
+    #[must_use]
+    pub fn propre_au_message(self) -> bool {
+        matches!(self, Self::Fatale("contrainte" | "donnee" | "dossier"))
+    }
+
     /// Code stable (journal technique) : jamais une valeur du message.
     #[must_use]
     pub const fn code(self) -> &'static str {
