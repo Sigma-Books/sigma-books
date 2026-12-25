@@ -156,9 +156,12 @@ pub const SEUILS_CRITIQUES: [SeuilCritique; 4] = [
     SeuilCritique {
         domaine: "Confiance",
         metrique: "Correction au niveau « élevé »",
-        echec_max_pour_cent: 3,
+        echec_max_pour_cent: ECHEC_MAX_CONFIANCE_POUR_CENT,
     },
 ];
+
+/// Taux d'échec maximal de « Correction au niveau « élevé » » : 3 % (`L4.md:394`, spec §22.2).
+pub const ECHEC_MAX_CONFIANCE_POUR_CENT: u32 = 3;
 
 /// Taille minimale d'un jeu **sans aucun échec** pour que la borne haute passe sous `seuil`
 /// (`1 - alpha^(1/n) <= seuil`) : 299 pour 1 %, 149 pour 2 %, 99 pour 3 %, 59 pour 5 %.

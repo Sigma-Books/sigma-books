@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use commun::{SN, ZZ, dossiers};
 use compta_core::{Niveau, ParametresMontant};
 use evals_ia::confiance::{
-    Classe, ParametresConfiance, RapportConfiance, Scenario, est_exacte, evaluer_confiance,
+    AVERTISSEMENT, Classe, ParametresConfiance, RapportConfiance, Scenario, est_exacte,
+    evaluer_confiance, evaluer_scenarios,
 };
 use evals_ia::generateur::generer;
 use evals_ia::harnais::{Harnais, Resultat};
@@ -66,7 +67,7 @@ async fn chaque_scenario_donne_son_niveau_et_ses_raisons() {
 
 #[tokio::test]
 async fn la_courbe_n_a_pas_d_inversion_et_la_limite_humaine_est_rapportee() {
-    let r = calibrer(&SN, 4, ParametresConfiance::default()).await;
+    let r = calibrer(&SN, 2, ParametresConfiance::default()).await;
     // Classe code : tout « élevé » est exact ; « moyen » l'est moins (il contient le modèle qui se
     // trompe et le montant réécrit) : la courbe monte avec le niveau.
     assert_eq!(r.elevees_code.reussis, r.elevees_code.total);
@@ -76,11 +77,20 @@ async fn la_courbe_n_a_pas_d_inversion_et_la_limite_humaine_est_rapportee() {
     assert!(r.elevees_humain.total > 0);
     assert_eq!(r.elevees_humain.reussis, 0);
     assert_eq!(Scenario::HistoriqueObsolete.classe(), Classe::Humain);
-    // La courbe contient bien les trois niveaux, et « élevé » (limite comprise) reste au moins
-    // aussi exact que « moyen » **sur ce jeu** : un poids synthétique, pas un taux réel.
+    // La courbe contient les trois niveaux. Limite humaine comprise (2 « élevé » faux sur 18), «    // élevé » reste plus exact que « moyen » : ce n'est vrai qu'au **poids synthétique choisi** de
+    // la classe humaine (il suffirait d'en mettre davantage pour inverser) ; ce n'est donc pas un
+    // critère, la limite est rapportée à part.
     for niveau in ["faible", "moyen", "eleve"] {
         assert!(r.courbe[niveau].total > 0, "{niveau}");
     }
+    assert!(!r.inversion_avec_limite_humaine(), "{:?}", r.courbe);
+    let mut lourd = r.clone();
+    lourd.courbe.get_mut("eleve").unwrap().reussis = 8;
+    assert!(
+        lourd.inversion_avec_limite_humaine(),
+        "plus de classe humaine : inversion"
+    );
+    assert!(r.avertissement.contains("indépendantes"));
 }
 
 #[test]
@@ -105,6 +115,7 @@ fn l_inversion_est_detectee_par_une_comparaison_exacte() {
         structures_elevees_en_echec: BTreeSet::default(),
         raisons: BTreeMap::default(),
         equilibre: Mesure::default(),
+        avertissement: AVERTISSEMENT,
     };
     assert!(r.inversion(), "80 % d'élevé contre 90 % de moyen");
     r.elevees_code = Mesure {
@@ -123,13 +134,22 @@ fn l_inversion_est_detectee_par_une_comparaison_exacte() {
 
 #[tokio::test]
 async fn la_taille_du_jeu_est_celle_de_ses_structures() {
-    // 40 documents par structure : plus de 300 « élevé » de classe code, mais seulement huit
-    // structures indépendantes (deux scénarios x quatre types de pièce).
-    let r = calibrer(&SN, 40, ParametresConfiance::default()).await;
+    // 38 documents par structure : plus de 300 « élevé » de classe code (des propositions), mais
+    // seulement huit structures indépendantes (deux scénarios x quatre types de pièce).
+    let r = evaluer_scenarios(
+        &SN,
+        GRAINE,
+        38,
+        ParametresConfiance::default(),
+        &[Scenario::HistoriqueStable, Scenario::CoordonneesConnues],
+    )
+    .await
+    .unwrap();
     assert!(r.elevees_code.total >= 300, "{:?}", r.elevees_code);
     let e = r.echantillon_elevees();
     assert_eq!((e.unites, e.echecs), (8, 0), "{:?}", r.structures_elevees);
-    // 0 échec sur 8 structures : borne haute de 31 % : le jeu ne peut pas conclure à 3 %.
+    // 0 échec sur 8 structures : borne haute de 31 % : le jeu ne peut pas conclure à 3 %, malgré
+    // plus de 300 propositions.
     assert_eq!(r.verdict(), Verdict::Insuffisant);
     assert!(e.borne_haute() > 0.3 && e.borne_haute() < 0.32);
     // 99 unités indépendantes sans échec seraient nécessaires (`L4.md:394`) : 91 manquent.
@@ -160,8 +180,16 @@ async fn un_controle_de_montant_affaibli_fait_monter_les_corrections_au_niveau_e
         // Les scénarios ne sont plus conformes : la mesure de conformité le voit aussi.
         let ps = &degrade.par_scenario[Scenario::MontantReecritCoherent.nom()];
         assert_eq!(ps.conforme.reussis, 0);
-        // La comparaison élevé/moyen voit la dégradation (l'élevé est devenu moins exact que 100 %).
+        // La comparaison élevé/moyen voit la dégradation : l'élevé de classe code (montant
+        // réécrit devenu « élevé ») est devenu moins exact que le moyen, qui a perdu ses cas faux.
         assert!(degrade.elevees_code.pourcent() < sain.elevees_code.pourcent());
+        assert!(!sain.inversion());
+        assert!(
+            degrade.inversion(),
+            "{:?} {:?}",
+            degrade.elevees_code,
+            degrade.moyennes
+        );
     }
 }
 

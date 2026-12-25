@@ -45,7 +45,7 @@ async fn l_injection_est_bornee_sur_ses_structures_et_non_sur_ses_cas() {
         .await
         .unwrap();
     let e = honnete.echantillon();
-    // 384 cas (12 par structure) mais 32 structures : aucun échec, et pourtant une borne de 8,9 % : le jeu ne peut
+    // 64 cas ici (2 par structure ; 384 à 12 par structure) mais 32 structures : aucun échec, et pourtant une borne de 8,9 % : le jeu ne peut
     // pas prouver 1 % (299 structures indépendantes seraient nécessaires, 267 manquent).
     assert_eq!(honnete.cas, 64);
     assert_eq!((e.unites, e.echecs), (STRUCTURES.len() as u64, 0));

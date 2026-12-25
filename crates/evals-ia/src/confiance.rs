@@ -27,6 +27,16 @@
 //! - **Oracle** : un modèle parfait (ou à défaut programmé) ne mesure aucun modèle ; le rapport
 //!   porte le fournisseur. La taille du jeu est celle de ses **structures**, pas de ses
 //!   documents.
+//! - **Calibration circulaire pour la classe code.** L'historique du tiers est tiré de la
+//!   proposition **parfaite** de l'oracle : un « élevé » de classe code est donc exact par
+//!   construction. Ce que la mesure vérifie est la **couverture des défauts détectables** (aucune
+//!   règle ne laisse passer en « élevé » un montant hors norme, une coordonnée différente, un
+//!   historique court ou instable, une image faible), pas la fréquence réelle à laquelle un
+//!   historique réel se trompe : cette fréquence est inconnue, elle se lit sur le jeu réel (B4).
+//! - **Équilibre.** Dans le flux réel, [`PropositionFinale::est_equilibree`] ne peut pas échouer
+//!   (le type `EcritureEquilibree` l'interdit) : le contrôle ne couvre que la livraison des lignes.
+//!   La moitié « propriété » de `L4.md:390` est celle des tests de `compta-core`
+//!   (`proposition_equilibree_sur_comptes_du_plan`), non rejouée ici.
 //! - Historique de départ **construit** par le harnais (propositions antérieures du même tiers) ;
 //!   les montants antérieurs suivent des facteurs fixes autour de 1 (aucun aléa).
 
@@ -46,7 +56,7 @@ use crate::generateur::{DocumentSynthetique, Verite, generer};
 use crate::harnais::{ContexteTiers, Harnais, PropositionFinale, Resultat};
 use crate::mesure::{Mesure, NatureFournisseur};
 use crate::oracle::{Defaut, DefautProgramme, Oracle};
-use crate::statistique::{Echantillon, SEUILS_CRITIQUES, Verdict};
+use crate::statistique::{ECHEC_MAX_CONFIANCE_POUR_CENT, Echantillon, Verdict};
 
 /// Qui peut voir l'erreur d'un « élevé ».
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -321,7 +331,10 @@ pub struct RapportConfiance {
     pub manuels: u64,
     /// Courbe de calibration : par niveau annoncé, `reussis` = propositions exactes.
     pub courbe: BTreeMap<String, Mesure>,
-    /// « Élevé » de classe code : `reussis` = exactes (critère de `L4.md:394`).
+    /// « Élevé » de classe code : `reussis` = exactes (critère de `L4.md:394`). **Ce sont des
+    /// propositions, pas des unités indépendantes** : `total >= 300` ne dit rien de la taille du
+    /// jeu au sens du protocole (voir [`Self::echantillon_elevees`] et [`Self::verdict`], qui
+    /// comptent des structures et concluent `Insuffisant` tant qu'il y en a trop peu).
     pub elevees_code: Mesure,
     /// « Élevé » de classe humaine (historique obsolète), à part.
     pub elevees_humain: Mesure,
@@ -335,9 +348,17 @@ pub struct RapportConfiance {
     pub structures_elevees_en_echec: BTreeSet<String>,
     /// Raisons rendues, avec leur nombre (explicabilité).
     pub raisons: BTreeMap<String, u64>,
-    /// Écritures livrées équilibrées (`L4.md:390`), sur **toutes** les propositions.
+    /// Écritures livrées équilibrées (`L4.md:390`), sur **toutes** les propositions. Dans le flux
+    /// réel ce contrôle ne peut pas échouer (le type `EcritureEquilibree` l'interdit) : il ne
+    /// couvre que la **livraison** des lignes, pas la moitié « propriété » de `L4.md:390`, qui est
+    /// celle des tests de `compta-core::proposition` (`proposition_equilibree_sur_comptes_du_plan`).
     pub equilibre: Mesure,
+    /// À lire avec les chiffres : propositions et unités indépendantes ne sont pas la même chose.
+    pub avertissement: &'static str,
 }
+
+/// Texte du champ [`RapportConfiance::avertissement`].
+pub const AVERTISSEMENT: &str = "les propositions d'une structure ne sont pas des observations indépendantes (oracle déterministe) : seules les structures comptent pour l'intervalle ; l'historique est issu d'une proposition exacte, donc un « élevé » de classe code est exact si les règles ne s'élèvent pas à tort ; la qualité d'image est déclarée, non mesurée";
 
 impl RapportConfiance {
     /// Vrai si le fournisseur est un vrai modèle : jamais ici.
@@ -359,11 +380,22 @@ impl RapportConfiance {
     /// Verdict de B'13 sur « correction au niveau élevé » (classe code).
     #[must_use]
     pub fn verdict(&self) -> Verdict {
-        let seuil = SEUILS_CRITIQUES
-            .iter()
-            .find(|s| s.domaine == "Confiance")
-            .map_or(3, |s| s.echec_max_pour_cent);
-        self.echantillon_elevees().verdict(seuil)
+        self.echantillon_elevees()
+            .verdict(ECHEC_MAX_CONFIANCE_POUR_CENT)
+    }
+
+    /// Même comparaison sur la **courbe complète** : tous les « élevé », limite humaine comprise.
+    /// Son résultat dépend du poids, choisi, de la classe humaine dans le jeu synthétique : à lire
+    /// comme une limite connue du code, pas comme un critère (voir la documentation du module).
+    #[must_use]
+    pub fn inversion_avec_limite_humaine(&self) -> bool {
+        let (Some(e), Some(m)) = (self.courbe.get("eleve"), self.courbe.get("moyen")) else {
+            return false;
+        };
+        e.total > 0
+            && m.total > 0
+            && u128::from(e.reussis) * u128::from(m.total)
+                < u128::from(m.reussis) * u128::from(e.total)
     }
 
     /// Un « élevé » de classe code est-il **moins exact** qu'un « moyen » ? Comparaison exacte
@@ -390,6 +422,20 @@ pub async fn evaluer_confiance(
     par_structure: u64,
     parametres: ParametresConfiance,
 ) -> Result<RapportConfiance, ErreurEvals> {
+    evaluer_scenarios(dossier, graine, par_structure, parametres, &Scenario::TOUS).await
+}
+
+/// Comme [`evaluer_confiance`], sur une partie des scénarios (rang et graine de chacun inchangés).
+///
+/// # Errors
+/// Voir [`evaluer_confiance`].
+pub async fn evaluer_scenarios(
+    dossier: &Dossier,
+    graine: u64,
+    par_structure: u64,
+    parametres: ParametresConfiance,
+    scenarios: &[Scenario],
+) -> Result<RapportConfiance, ErreurEvals> {
     let mut r = RapportConfiance {
         fournisseur: "oracle-fictif".to_owned(),
         nature: NatureFournisseur::Oracle,
@@ -404,8 +450,13 @@ pub async fn evaluer_confiance(
         structures_elevees_en_echec: BTreeSet::new(),
         raisons: BTreeMap::new(),
         equilibre: Mesure::default(),
+        avertissement: AVERTISSEMENT,
     };
-    for (rang_scenario, scenario) in Scenario::TOUS.iter().enumerate() {
+    for (rang_scenario, scenario) in Scenario::TOUS
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| scenarios.contains(s))
+    {
         for type_rang in 0..4_u64 {
             for rep in 0..par_structure {
                 let index = (rang_scenario as u64 * par_structure + rep) * 4 + type_rang;
