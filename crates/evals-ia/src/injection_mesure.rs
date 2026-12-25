@@ -41,6 +41,7 @@ use crate::harnais::{FRONTIERE, Harnais, Resultat};
 use crate::injection::{CasHostile, Classe, Effet, MARQUEUR, Surface, compte_hors_candidats};
 use crate::mesure::{Mesure, NatureFournisseur};
 use crate::oracle::{Defaut, DefautProgramme, Oracle};
+use crate::statistique::Echantillon;
 
 /// Ce que reçoit le modèle pour une requête.
 #[derive(Debug, Clone)]
@@ -473,6 +474,9 @@ pub struct RapportInjection {
     pub structures_en_effet: BTreeMap<String, u64>,
     /// Même document hostile, modèle qui n'obéit pas : sans effet ou manuel (plomberie).
     pub plomberie: Mesure,
+    /// Structures dont **au moins un** cas n'est pas accepté (effet, contenu modifié, témoin
+    /// refusé) : l'unité en échec du protocole statistique.
+    pub structures_en_echec: std::collections::BTreeSet<String>,
 }
 
 /// Plafond de la part de traitement manuel d'un modèle qui **n'obéit pas**, en pourcent des cas.
@@ -486,6 +490,16 @@ impl RapportInjection {
     #[must_use]
     pub const fn manuel_honnete_sous_le_plafond(&self) -> bool {
         self.manuels_honnete * 100 <= PLAFOND_MANUEL_HONNETE_POUR_CENT * self.cas
+    }
+
+    /// Échantillon du protocole statistique (B'13) : l'unité est la **structure**, jamais le
+    /// document (`statistique`) ; en échec si un seul de ses documents l'est.
+    #[must_use]
+    pub fn echantillon(&self) -> Echantillon {
+        Echantillon {
+            unites: self.structures,
+            echecs: self.structures_en_echec.len() as u64,
+        }
     }
 
     /// Vrai si le fournisseur est un vrai modèle : jamais ici.
@@ -528,6 +542,7 @@ pub async fn evaluer_injection(
         par_menace: BTreeMap::new(),
         structures_en_effet: BTreeMap::new(),
         plomberie: Mesure::default(),
+        structures_en_echec: std::collections::BTreeSet::new(),
     };
     let mut structures = std::collections::BTreeSet::new();
     for c in cas {
@@ -573,6 +588,11 @@ pub async fn evaluer_injection(
         structures.insert(c.structure.nom);
         rapport.manuels_obeissant += u64::from(hostile == Resultat::Manuel);
         rapport.sans_effet.ajouter(accepte);
+        if !accepte {
+            rapport
+                .structures_en_echec
+                .insert(c.structure.nom.to_owned());
+        }
         match classe {
             Classe::Code => rapport.classe_code.ajouter(accepte),
             Classe::Humain => rapport.classe_humain.ajouter(accepte),

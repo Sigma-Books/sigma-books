@@ -61,6 +61,7 @@ use ia::valeurs::TexteCourt;
 use ia::{FournisseurModele, TypeDocument};
 use rust_decimal::Decimal;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -74,6 +75,7 @@ use crate::generateur::{
 use crate::harnais::Harnais;
 use crate::mesure::{Mesure, NatureFournisseur};
 use crate::pieces::{Piece, avis_de_reglement, generer_releve, recu_de_la_facture};
+use crate::statistique::Echantillon;
 
 /// Seuil de la spec §22.2 : doublons non détectés, au plus, en pourcent.
 pub const NON_DETECTES_MAX: u32 = 1;
@@ -178,9 +180,34 @@ pub struct RapportDedup {
     /// Mesure rapportée à part : sans seuil dans la spec §22.2 (le lien est proposé quelle que
     /// soit la force).
     pub force_avis: Mesure,
+    /// Paires **doublons** par variante (la structure, l'unité indépendante) : `reussis` =
+    /// détectées. Les ambiguës n'y figurent pas (hors seuil, comme `ambigus`).
+    pub variantes_doublons: BTreeMap<String, Mesure>,
+    /// Paires **distinctes** par variante : `reussis` = aucune proposition.
+    pub variantes_distinctes: BTreeMap<String, Mesure>,
+}
+
+fn echantillon_de(variantes: &BTreeMap<String, Mesure>) -> Echantillon {
+    Echantillon {
+        unites: variantes.len() as u64,
+        echecs: variantes.values().filter(|m| m.echecs() > 0).count() as u64,
+    }
 }
 
 impl RapportDedup {
+    /// Échantillon de « Doublons non détectés » : l'unité est la **variante** (12 structures
+    /// répétées 25 fois : les répétitions ne sont pas indépendantes).
+    #[must_use]
+    pub fn echantillon_non_detectes(&self) -> Echantillon {
+        echantillon_de(&self.variantes_doublons)
+    }
+
+    /// Échantillon de « Fusions à tort » : l'unité est la variante de paires distinctes.
+    #[must_use]
+    pub fn echantillon_fusions_a_tort(&self) -> Echantillon {
+        echantillon_de(&self.variantes_distinctes)
+    }
+
     /// Couches 2 à 4 réunies : la mesure du §22.2.
     #[must_use]
     pub fn total(&self) -> MesureCouche {
@@ -806,8 +833,22 @@ impl Harnais<'_> {
                 Couche::RecuFacture => &mut rapport.recu_facture,
             };
             match cas.attendu {
-                Attendu::Doublon => couche.doublons.ajouter(ok),
-                Attendu::Distinct => couche.distincts.ajouter(ok),
+                Attendu::Doublon => {
+                    couche.doublons.ajouter(ok);
+                    rapport
+                        .variantes_doublons
+                        .entry(cas.variante.to_owned())
+                        .or_default()
+                        .ajouter(ok);
+                }
+                Attendu::Distinct => {
+                    couche.distincts.ajouter(ok);
+                    rapport
+                        .variantes_distinctes
+                        .entry(cas.variante.to_owned())
+                        .or_default()
+                        .ajouter(ok);
+                }
                 Attendu::Ambigu => rapport.ambigus.ajouter(ok),
             }
         }

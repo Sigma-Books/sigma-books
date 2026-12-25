@@ -19,18 +19,19 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use api::base::imputation::TiersLu;
+use api::base::imputation::{EcritureHistorique, TiersLu};
 use api::extraction::controles::{ParametresDossier, bloquant_en_echec, controler};
 use api::extraction::valider_sortie;
 use api::imputation::assemblage::{
     Choix, Entree, EntreeScore, assembler, evaluer, rapport as rapport_controles,
 };
 use api::imputation::candidats::{comptes_candidats, comptes_sous_tronc, types_du_document};
+use api::imputation::historique::reprise;
 use api::imputation::lignes::{LigneALire, lignes_a_imputer};
 use api::imputation::{Etage, TEXTE_BLOC_MAX};
 use compta_core::{
-    CodeJournal, Ligne, NatureDocument, NaturePiece, Niveau, NumeroCompte, ParametresMontant,
-    QualiteImage, QualiteLecture, ResultatControle, Tolerance,
+    CodeJournal, Coordonnee, Ligne, NatureDocument, NaturePiece, Niveau, NumeroCompte,
+    ParametresMontant, QualiteImage, QualiteLecture, ResultatControle, Tolerance,
 };
 use ia::schema::{Facture, Imputation};
 use ia::valeurs::{AvecDecimal, DepuisTexte, Taux};
@@ -124,6 +125,18 @@ pub struct PropositionFinale {
 }
 
 impl PropositionFinale {
+    /// Vrai si la somme des débits égale celle des crédits **dans les lignes livrées**.
+    ///
+    /// Ce n'est pas une preuve de l'équilibre (le type `EcritureEquilibree` la donne) : c'est le
+    /// contrôle de ce que le harnais **reçoit** (`L4.md:390`, « toutes les écritures proposées
+    /// du jeu »). Il échoue si une ligne se perd entre le constructeur et la sortie (test).
+    #[must_use]
+    pub fn est_equilibree(&self) -> bool {
+        let debits: Decimal = self.lignes.iter().map(Ligne::debit).sum();
+        let credits: Decimal = self.lignes.iter().map(Ligne::credit).sum();
+        debits == credits
+    }
+
     /// Même proposition au sens de la définition de L4.md (niveau et alertes comparés à part).
     #[must_use]
     pub fn meme_ecriture(&self, autre: &Self) -> bool {
@@ -145,10 +158,42 @@ pub enum Resultat {
     Propose(Box<PropositionFinale>),
 }
 
+/// Ce que le pipeline sait du tiers et de l'image au-delà du document (L4 PR 15b-2b) : historique
+/// validé, coordonnées bancaires, qualité d'image. Sans contexte, le harnais se comporte comme en
+/// 15a (aucun historique, qualité « intermédiaire », aucune coordonnée).
+///
+/// **La qualité d'image est ici une donnée du scénario, pas une mesure** : le bac à sable ne la
+/// mesure pas encore (`worker-documents/src/message.rs:31`, protocole version 3, ADR 0035 point
+/// 4) et la production la prend « intermédiaire » (`extraction/proposition.rs:1076`).
+#[derive(Debug, Clone)]
+pub struct ContexteTiers {
+    /// Écritures validées du tiers, de la plus récente à la plus ancienne.
+    pub historique: Vec<EcritureHistorique>,
+    /// Qualité d'image retenue.
+    pub qualite_image: QualiteImage,
+    /// Coordonnées bancaires lues sur le document.
+    pub coordonnees_lues: Vec<Coordonnee>,
+    /// Coordonnées bancaires enregistrées du tiers.
+    pub coordonnees_tiers: Vec<Coordonnee>,
+}
+
+impl Default for ContexteTiers {
+    fn default() -> Self {
+        Self {
+            historique: Vec::new(),
+            qualite_image: QualiteImage::Intermediaire,
+            coordonnees_lues: Vec::new(),
+            coordonnees_tiers: Vec::new(),
+        }
+    }
+}
+
 /// Le harnais d'un dossier.
 pub struct Harnais<'a> {
     dossier: &'a Dossier,
     bruit_pour_mille: u16,
+    contexte: Option<&'a ContexteTiers>,
+    parametres_montant: ParametresMontant,
 }
 
 impl<'a> Harnais<'a> {
@@ -158,7 +203,23 @@ impl<'a> Harnais<'a> {
         Self {
             dossier,
             bruit_pour_mille: 0,
+            contexte: None,
+            parametres_montant: ParametresMontant::DE_DEPART,
         }
+    }
+
+    /// Paramètres du contrôle d'anomalie de montant du dossier (défauts d'Odoo sinon).
+    #[must_use]
+    pub const fn avec_parametres_montant(mut self, p: ParametresMontant) -> Self {
+        self.parametres_montant = p;
+        self
+    }
+
+    /// Fournit l'historique, les coordonnées et la qualité d'image du tiers (L4 PR 15b-2b).
+    #[must_use]
+    pub const fn avec_contexte(mut self, contexte: &'a ContexteTiers) -> Self {
+        self.contexte = Some(contexte);
+        self
     }
 
     /// Dossier évalué.
@@ -462,7 +523,55 @@ impl<'a> Harnais<'a> {
         Some((contexte, journaux))
     }
 
-    /// Étage 3 de la cascade puis construction de l'écriture. `true` : une écriture est proposée.
+    /// Étage 3 de la cascade : le modèle choisit parmi les candidats. `None` : requête
+    /// impossible, pas de réponse ou sortie refusée (rien n'est mesuré). `Some((choix,
+    /// journal nommé))` sinon ; le choix est `None` si le modèle ne conclut pas.
+    async fn imputer_par_le_modele<F: FournisseurModele>(
+        &self,
+        f: &F,
+        contexte: &ContexteImputation,
+        journaux: &[Candidat],
+        lignes: &[LigneALire],
+        delimiteur: &Delimiteur,
+    ) -> Result<Option<(Option<Choix>, Option<CodeJournal>)>, ErreurEvals> {
+        let requete = match RequeteModele::imputation(
+            contexte,
+            &ParametresContexte {
+                exemples_max: 0,
+                texte_max: TEXTE_BLOC_MAX,
+            },
+            delimiteur,
+            Self::bornes(),
+        ) {
+            // Comme `repli_de_requete` du pipeline : un champ du document qui fausserait un bloc
+            // ou une délimitation refusée (frontière dans le texte, caractère de contrôle) est un
+            // repli manuel (`contexte_invalide`), pas une erreur de configuration.
+            Err(
+                ia::ErreurRequete::ChampInvalide
+                | ia::ErreurRequete::Delimitation(_)
+                | ia::ErreurRequete::SansLigne,
+            ) => return Ok(None),
+            Err(e) => return Err(ErreurEvals::Requete(e.to_string())),
+            Ok(r) => r,
+        };
+        let Some(octets) = interroger(f, &requete).await? else {
+            return Ok(None);
+        };
+        let Ok(sortie) = valider_imputation(&octets, &LIMITES, &contexte.candidats()) else {
+            return Ok(None);
+        };
+        let (imputation, _) = sortie.into_parts();
+        let journal_nomme = imputation
+            .journal
+            .as_deref()
+            .and_then(|j| CodeJournal::parse(j).ok());
+        Ok(Some((
+            choix_du_modele(&imputation, lignes.len(), journaux),
+            journal_nomme,
+        )))
+    }
+
+    /// Cascade d'imputation (historique, puis modèle) et construction de l'écriture.
     async fn imputer<F: FournisseurModele>(
         &self,
         f: &F,
@@ -479,36 +588,33 @@ impl<'a> Harnais<'a> {
         let Some((contexte, journaux)) = self.contexte(v, type_lu, &lignes) else {
             return Ok(Issue::NonMesuree);
         };
-        let requete = match RequeteModele::imputation(
-            &contexte,
-            &ParametresContexte {
-                exemples_max: 0,
-                texte_max: TEXTE_BLOC_MAX,
-            },
-            delimiteur,
-            Self::bornes(),
-        ) {
-            Ok(r) => r,
-            // Comme `repli_de_requete` du pipeline : un champ du document qui fausserait un bloc
-            // ou une délimitation refusée (frontière dans le texte, caractère de contrôle) est un
-            // repli manuel (`contexte_invalide`), pas une erreur de configuration.
-            Err(
-                ia::ErreurRequete::ChampInvalide
-                | ia::ErreurRequete::Delimitation(_)
-                | ia::ErreurRequete::SansLigne,
-            ) => return Ok(Issue::NonMesuree),
-            Err(e) => return Err(ErreurEvals::Requete(e.to_string())),
+        // Étage 2 de la cascade (spec §8.5), comme `Pipeline::depuis_historique` : la dernière
+        // écriture validée du tiers, si elle n'impute qu'un compte. Aucun appel au modèle.
+        let (choix, journal_nomme) = if let Some(r) = self
+            .contexte
+            .and_then(|c| reprise(&dossier.plan, &dossier.donnees.comptes_tva, &c.historique))
+        {
+            let journal = CodeJournal::parse(&r.journal).ok();
+            let choix = Choix {
+                etage: Etage::Historique,
+                journal: journal.clone(),
+                comptes: vec![r.compte; lignes.len()],
+                alertes_modele: Vec::new(),
+                compte_tva: None,
+                regle: None,
+            };
+            (Some(choix), journal)
+        } else {
+            let Some(parti) = self
+                .imputer_par_le_modele(f, &contexte, &journaux, &lignes, delimiteur)
+                .await?
+            else {
+                return Ok(Issue::NonMesuree);
+            };
+            parti
         };
-        let Some(octets) = interroger(f, &requete).await? else {
-            return Ok(Issue::NonMesuree);
-        };
-        let Ok(sortie) = valider_imputation(&octets, &LIMITES, &contexte.candidats()) else {
-            return Ok(Issue::NonMesuree);
-        };
-        let (imputation, _) = sortie.into_parts();
-        let choix = choix_du_modele(&imputation, lignes.len(), &journaux);
 
-        // Métriques du choix du modèle, avant tout refus ultérieur de l'assemblage.
+        // Métriques du choix, avant tout refus ultérieur de l'assemblage.
         for (rang, vraie) in v.lignes.iter().enumerate() {
             let bon = choix
                 .as_ref()
@@ -516,13 +622,9 @@ impl<'a> Harnais<'a> {
                 .is_some_and(|c| comptes_sous_tronc(&dossier.plan, &vraie.tronc).contains(c));
             rapport.compte_tronc.ajouter(bon);
         }
-        // Journal : seulement celui que le modèle **nomme** ; le repli sur le journal unique du
-        // genre (utilisé plus bas, comme le pipeline) ne doit pas faire passer pour juste une
-        // réponse sans journal.
-        let journal_nomme = imputation
-            .journal
-            .as_deref()
-            .and_then(|j| CodeJournal::parse(j).ok());
+        // Journal : seulement celui que le modèle (ou l'historique) **nomme** ; le repli sur le
+        // journal unique du genre (utilisé plus bas, comme le pipeline) ne doit pas faire passer
+        // pour juste une réponse sans journal.
         rapport
             .journal
             .ajouter(journal_nomme.as_ref() == Some(&v.journal));
@@ -580,9 +682,9 @@ impl<'a> Harnais<'a> {
         Ok(finale.map_or(Issue::Refusee, |p| Issue::Propose(Box::new(p))))
     }
 
-    /// Niveau de confiance par la fonction du pipeline (`assemblage::evaluer`). Le jeu n'a ni
-    /// règle ni historique et le pipeline ne mesure pas encore la qualité d'image : « moyen » au
-    /// mieux, comme en production aujourd'hui.
+    /// Niveau de confiance par la fonction du pipeline (`assemblage::evaluer`). Sans contexte :
+    /// ni règle ni historique, qualité d'image « intermédiaire », donc « moyen » au mieux comme en
+    /// production aujourd'hui ; avec un [`ContexteTiers`], « élevé » devient atteignable.
     fn finaliser(
         &self,
         facture: &Facture,
@@ -596,6 +698,8 @@ impl<'a> Harnais<'a> {
         let totaux = assemblee.proposition.totaux();
         let controles = rapport_controles(resultats, ttc_lu, totaux.ttc, Tolerance::NULLE);
         let bases: Vec<Decimal> = lignes.iter().map(|l| l.base).collect();
+        let defaut = ContexteTiers::default();
+        let contexte = self.contexte.unwrap_or(&defaut);
         let evaluation = evaluer(&EntreeScore {
             assemblee,
             controles: &controles,
@@ -604,15 +708,15 @@ impl<'a> Harnais<'a> {
             champ_illisible: false,
             devise_absente: matches!(facture.devise, ia::valeurs::Champ::Absent),
             avoir_deduit_du_total: false,
-            qualite_image: QualiteImage::Intermediaire,
+            qualite_image: contexte.qualite_image,
             choix,
             tiers: tiers.id,
-            historique: &[],
-            parametres_montant: ParametresMontant::DE_DEPART,
+            historique: &contexte.historique,
+            parametres_montant: self.parametres_montant,
             seuil_immobilisation: None,
             bases: &bases,
-            coordonnees_lues: &[],
-            coordonnees_tiers: &[],
+            coordonnees_lues: &contexte.coordonnees_lues,
+            coordonnees_tiers: &contexte.coordonnees_tiers,
         });
         Some(PropositionFinale {
             journal: assemblee.journal.clone(),
