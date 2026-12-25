@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO courriel_compteur (heure, code, nombre) VALUES (date_trunc('hour', $1::timestamptz, 'UTC'), $2, 1) ON CONFLICT (heure, code) DO UPDATE SET nombre = courriel_compteur.nombre + 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a29f4e1cfcc4dc79f4d8fa79e596e30c148df686f4a8ee808d178bdff46d78b3"
+}

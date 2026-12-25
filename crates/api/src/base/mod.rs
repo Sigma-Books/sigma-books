@@ -65,6 +65,7 @@ pub mod passkeys;
 pub mod portail;
 pub mod prelevements;
 pub mod rapprochement;
+pub mod reception_courriel;
 pub mod referentiel;
 pub mod regles;
 pub mod releve_extrait;

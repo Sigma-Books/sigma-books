@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM courriel_recu\n                          WHERE cabinet_id = $1 AND dossier_id = $2 AND adresse_id = $3\n                            AND empreinte = $4 AND issue = 'abandonne') AS \"existe!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "existe!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3e2a97e7f5a940d73d108601b8f2c0ca5d8ee04977bc44c5f6b961ed857e6cc6"
+}

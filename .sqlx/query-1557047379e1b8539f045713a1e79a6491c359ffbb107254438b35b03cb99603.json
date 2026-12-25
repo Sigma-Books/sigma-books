@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT piece_id AS \"piece_id!\" FROM courriel_recu_piece WHERE cabinet_id = $1 AND dossier_id = $2 AND empreinte = $3 AND verdict = 'deposee' ORDER BY courriel_id, rang LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "piece_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "courriel_recu_piece",
+            "name": "piece_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "1557047379e1b8539f045713a1e79a6491c359ffbb107254438b35b03cb99603"
+}

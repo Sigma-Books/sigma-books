@@ -1,0 +1,103 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH choisies AS MATERIALIZED ( SELECT id FROM courriel_attente WHERE expire_le <= $1 AND (etat = 'en_attente' OR reserve_jusqua <= $1) ORDER BY expire_le, id LIMIT $3 FOR UPDATE SKIP LOCKED) UPDATE courriel_attente a SET etat = 'en_cours', reserve_jusqua = $2, prise = $4 FROM choisies WHERE a.id = choisies.id RETURNING a.id, a.jeton_hache, a.empreinte, a.spf, a.dkim, a.dmarc, a.recu_le",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "jeton_hache",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "jeton_hache"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "empreinte",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "empreinte"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "spf",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "spf"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "dkim",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "dkim"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "dmarc",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "dmarc"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "recu_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "courriel_attente",
+            "name": "recu_le"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "086512f04f03f81228c21563bfcf6f1ca1fc9dcd606ff3215b7292874a054ce8"
+}

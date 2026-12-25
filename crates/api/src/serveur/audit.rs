@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-use authz::{ActionIa, Decision, Verdict};
+use authz::{ActionCourriel, ActionIa, Decision, Verdict};
 use axum::Json;
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
@@ -268,6 +268,104 @@ pub async fn inscrire_traces_systeme(
             return Err(ErreurApi::Interne(CategorieErreur::Audit));
         };
         let evenement = evenement_systeme(action, &trace)?;
+        inscrire(tx, trace.portee, instant, evenement).await?;
+    }
+    Ok(())
+}
+
+/// Rôle porté à l'audit par l'utilisateur technique du dépôt par courriel : il n'est dans aucun
+/// cabinet (ni appartenance, ni session).
+const ROLE_COURRIEL: &str = "depot_courriel";
+
+/// Acteur d'une trace du dépôt par courriel.
+#[derive(Debug, Clone, Copy)]
+pub enum ActeurCourriel<'a> {
+    /// Action **décidée** par Cedar pour le principal `DepotCourriel` : acteur utilisateur
+    /// technique `depot_courriel`, décision `verdict`.
+    Decide {
+        /// L'action décidée.
+        action: ActionCourriel,
+        /// La décision (refusée : rien n'est écrit).
+        verdict: &'a Verdict,
+    },
+    /// Action sans décision de Cedar (adresse fermée, message abandonné : rien n'est lu ni
+    /// déposé) : acteur « système » (audit v1), action `action`.
+    Systeme {
+        /// Nom de l'action.
+        action: &'static str,
+    },
+}
+
+/// Événement d'une trace du **dépôt par courriel** (ADR 0044 point 6 ; ADR 0037 point 4 : l'acteur
+/// de l'audit est l'utilisateur technique). Format `audit v1` conservé : acteur utilisateur dont
+/// le rôle est `depot_courriel`, **session nulle** (l'appelant est authentifié par la signature
+/// du relais, il n'a pas de session) et la décision de Cedar de l'action unique du principal.
+fn evenement_courriel(
+    depot: IdUtilisateur,
+    acteur: ActeurCourriel<'_>,
+    trace: &Trace,
+) -> Result<Evenement, ErreurApi> {
+    let (acteur, action) = match acteur {
+        ActeurCourriel::Decide { action, verdict } => {
+            if verdict.decision != Decision::Autorise {
+                return Err(ErreurApi::Interne(CategorieErreur::Audit));
+            }
+            let politiques = verdict
+                .politiques
+                .iter()
+                .map(|p| Symbole::parse(p))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(invalide)?;
+            let decision =
+                DecisionCedar::new(politiques, version_politiques(), false).map_err(invalide)?;
+            (
+                Acteur::Utilisateur {
+                    id: uuid_audit(depot.uuid()),
+                    role: Symbole::parse(ROLE_COURRIEL).map_err(invalide)?,
+                    session: uuid_audit(uuid::Uuid::nil()),
+                    decision,
+                },
+                action.nom(),
+            )
+        }
+        ActeurCourriel::Systeme { action } => (Acteur::Systeme, action),
+    };
+    completer(
+        Evenement::new(
+            acteur,
+            Symbole::parse(action).map_err(invalide)?,
+            Ressource {
+                genre: Symbole::parse(trace.genre).map_err(invalide)?,
+                id: uuid_audit(trace.ressource),
+            },
+        ),
+        trace,
+    )
+}
+
+/// Inscrit, dans la transaction du dépôt par courriel (pool `sigma_courriel`), les traces d'une
+/// action du courriel. Le contexte de la transaction est celui d'un seul dossier ; une trace du
+/// cabinet est refusée (le rôle n'a aucun droit sur l'audit du cabinet). Les traces ne portent
+/// **aucune valeur personnelle** (ni expéditeur, ni objet, ni nom de fichier) : l'appelant n'y met
+/// que des codes, des identifiants et des empreintes. L'erreur est une [`ErreurBase`] : un refus
+/// de droit (`42501`) ne se confond pas avec une panne passagère.
+///
+/// # Errors
+/// Trace incohérente, décision refusée ou inscription impossible : l'appelant abandonne la
+/// transaction.
+pub async fn inscrire_traces_courriel(
+    tx: &mut TransactionTenant,
+    depot: IdUtilisateur,
+    acteur: ActeurCourriel<'_>,
+    instant: OffsetDateTime,
+    traces: Vec<Trace>,
+) -> Result<(), crate::base::ErreurBase> {
+    for trace in traces {
+        let PorteeAudit::Dossier(_) = trace.portee else {
+            return Err(crate::base::ErreurBase::Audit("portée du courriel"));
+        };
+        let evenement = evenement_courriel(depot, acteur, &trace)
+            .map_err(|_| crate::base::ErreurBase::Audit("événement du courriel"))?;
         inscrire(tx, trace.portee, instant, evenement).await?;
     }
     Ok(())
