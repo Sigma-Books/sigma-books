@@ -26,7 +26,7 @@ pub struct BilanPurge {
     /// Messages expirés supprimés (abandon consigné ou compteur), forcés compris.
     pub purges: u32,
     /// Messages supprimés **sans** que leur abandon ait pu être consigné (après `tentatives_max`
-    /// essais) : seul le compteur anonyme `abandon` en garde la trace.
+    /// essais) : seul le compteur anonyme `abandon` en garde la trace (et ce bilan).
     pub forcees: u32,
 }
 
@@ -111,22 +111,80 @@ impl Purgeur {
                     (Some(CodeCompteur::Abandon), true)
                 }
             };
-            let mut tx = ouvrir_transaction_courriel(&c.pool)
-                .await
-                .map_err(|e| depuis_base(&e))?;
-            if let Some(code) = compteur {
-                tx.compter(code, c.horloge.maintenant())
-                    .await
-                    .map_err(|e| depuis_base(&e))?;
+            let mut a_compter = compteur;
+            if !forcee {
+                // Cas normal : le compteur éventuel et la suppression dans une même transaction.
+                match self.supprimer(&m, compteur).await {
+                    Ok(()) => {
+                        bilan.purges += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        premiere.get_or_insert(e);
+                        if m.tentatives < c.reglages.tentatives_max {
+                            continue;
+                        }
+                        // Dernière prise : la suppression ne dépend plus du compteur.
+                        a_compter = Some(CodeCompteur::Abandon);
+                    }
+                }
             }
-            tx.supprimer(m.id, m.prise)
-                .await
-                .map_err(|e| depuis_base(&e))?;
-            tx.confirmer().await.map_err(|e| depuis_base(&e))?;
+            // **Borne dure absolue** : on supprime D'ABORD, sans compteur dans la même transaction ;
+            // un compteur qu'on ne peut pas écrire (droit refusé, contrainte) ne garde jamais un
+            // corps. Le compteur vient ensuite ; son échec est journalisé (code seul), rendu à
+            // la fin du passage, et n'arrête pas le lot.
+            if let Err(e) = self.supprimer(&m, None).await {
+                premiere.get_or_insert(e);
+                continue;
+            }
             bilan.purges += 1;
-            bilan.forcees += u32::from(forcee);
+            bilan.forcees += 1;
+            if let Some(code) = a_compter
+                && let Err(e) = self.compter(code).await
+            {
+                tracing::error!(
+                    target: CIBLE,
+                    erreur = e.code(),
+                    "compteur de la purge du courriel non écrit"
+                );
+                premiere.get_or_insert(e);
+            }
         }
         premiere.map_or(Ok(bilan), Err)
+    }
+
+    /// Supprime la ligne prise (au jeton de prise), avec son compteur éventuel dans la même
+    /// transaction.
+    async fn supprimer(
+        &self,
+        m: &crate::base::reception_courriel::Expiree,
+        compteur: Option<CodeCompteur>,
+    ) -> Result<(), Echec> {
+        let c = &self.0;
+        let mut tx = ouvrir_transaction_courriel(&c.pool)
+            .await
+            .map_err(|e| depuis_base(&e))?;
+        if let Some(code) = compteur {
+            tx.compter(code, c.horloge.maintenant())
+                .await
+                .map_err(|e| depuis_base(&e))?;
+        }
+        tx.supprimer(m.id, m.prise)
+            .await
+            .map_err(|e| depuis_base(&e))?;
+        tx.confirmer().await.map_err(|e| depuis_base(&e))
+    }
+
+    /// Incrémente un compteur anonyme, seul.
+    async fn compter(&self, code: CodeCompteur) -> Result<(), Echec> {
+        let c = &self.0;
+        let mut tx = ouvrir_transaction_courriel(&c.pool)
+            .await
+            .map_err(|e| depuis_base(&e))?;
+        tx.compter(code, c.horloge.maintenant())
+            .await
+            .map_err(|e| depuis_base(&e))?;
+        tx.confirmer().await.map_err(|e| depuis_base(&e))
     }
 
     /// Supervise la boucle : relancée après un arrêt inattendu (panique).

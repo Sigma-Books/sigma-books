@@ -21,6 +21,7 @@
 //! | `SIGMA_COURRIEL_REJETER_ECHEC_EXPEDITEUR` | `0` | `1` : un courriel dont l'authentification **de l'expéditeur** échoue (indicatif ; sans rapport avec la signature du relais) n'est pas déposé (verdict stocké) ; `0` : déposé **marqué** |
 //! | `SIGMA_COURRIEL_TENTATIVES_MAX` | 5 | prises d'un message avant son abandon |
 //! | `SIGMA_COURRIEL_BAIL_SECONDES` | 600 | bail d'un message pris |
+//! | `SIGMA_COURRIEL_LOT` | 20 | messages pris par passage (de 1 à 1 000) |
 //! | `SIGMA_COURRIEL_PERIODE_TRAITEMENT_SECONDES` | 5 | délai entre deux passages du travailleur |
 //! | `SIGMA_COURRIEL_PERIODE_PURGE_SECONDES` | 60 | délai entre deux passages de la purge |
 //!

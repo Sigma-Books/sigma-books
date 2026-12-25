@@ -279,6 +279,7 @@ async fn la_purge_supprime_les_messages_expires_et_garde_les_autres() {
     assert!(matches!(r, Consignation::Consignee(_)));
     assert_eq!(b.file().await, 3);
     let abandons = b.compteur(CodeCompteur::Abandon).await;
+    let inconnues = b.compteur(CodeCompteur::AdresseInconnue).await;
 
     let bilan = purgeur.passer().await.unwrap();
     assert_eq!((bilan.purges, bilan.forcees), (2, 0));
@@ -302,7 +303,13 @@ async fn la_purge_supprime_les_messages_expires_et_garde_les_autres() {
     .await
     .unwrap();
     assert_eq!(sans_donnee, 0);
-    assert_eq!(b.compteur(CodeCompteur::Abandon).await, abandons + 1);
+    // Compteurs distincts : jeton sans adresse = `adresse_inconnue` ; `abandon` est réservé aux
+    // suppressions forcées.
+    assert_eq!(
+        b.compteur(CodeCompteur::AdresseInconnue).await,
+        inconnues + 1
+    );
+    assert_eq!(b.compteur(CodeCompteur::Abandon).await, abandons);
     let audit = b.audit(c.dossier.uuid()).await;
     assert!(audit.contains("consigner_abandon_courriel"), "{audit}");
     for personnelle in ["secret.expediteur", "objet secret", "exemple.org"] {
@@ -393,6 +400,103 @@ async fn un_abandon_impossible_n_garde_pas_le_corps_au_dela_des_tentatives() {
     assert_eq!(b.recus(c.dossier.uuid()).await.len(), 0);
     assert_eq!(b.compteur(CodeCompteur::Abandon).await, abandons + 1);
     reparer_consignation(&b.admin, &trigger).await;
+}
+
+/// Un déclencheur qui refuse toute écriture des compteurs (`XX001`).
+async fn casser_compteurs(admin: &PgPool) -> String {
+    let nom = "test_courriel_compteurs".to_owned();
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE FUNCTION {nom}() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'echec du test' USING ERRCODE = 'XX001'; END $$"
+    )))
+    .execute(admin)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE TRIGGER {nom} BEFORE INSERT OR UPDATE ON courriel_compteur FOR EACH ROW \
+         EXECUTE FUNCTION {nom}()"
+    )))
+    .execute(admin)
+    .await
+    .unwrap();
+    nom
+}
+
+async fn reparer_compteurs(admin: &PgPool, nom: &str) {
+    sqlx::query(AssertSqlSafe(format!(
+        "DROP TRIGGER {nom} ON courriel_compteur"
+    )))
+    .execute(admin)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!("DROP FUNCTION {nom}()")))
+        .execute(admin)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn un_compteur_impossible_ne_garde_jamais_le_corps_et_n_arrete_pas_le_lot() {
+    let mut reglages = reglages_de_test();
+    reglages.tentatives_max = 2;
+    let b = banc_avec(reglages).await;
+    let purgeur = b.purgeur().await;
+    let c = creer_cabinet(&b.admin, "Cabinet courriel compteur").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    let autre = adresse(&b.admin, &c, c.autre_dossier.uuid(), true).await;
+    let inconnue = Adresse {
+        id: Uuid::new_v4(),
+        jeton: jeton_neuf(),
+    };
+    // (1) Abandon impossible à consigner **et** compteur impossible à écrire (suppression forcée).
+    let abandon = casser_consignation(&b.admin, c.dossier.uuid()).await;
+    let compteurs = casser_compteurs(&b.admin).await;
+    b.consigner_expire(&a, b"message empoisonne").await;
+    // (2) Jeton sans adresse : le compteur `adresse_inconnue` est impossible à écrire.
+    b.consigner_expire(&inconnue, b"message pour une adresse inventee")
+        .await;
+    // (3) Un message sain du lot : purgé quoi qu'il arrive aux autres.
+    b.consigner_expire(&autre, b"message sain").await;
+    let avant = b.compteur(CodeCompteur::Abandon).await;
+
+    let e = purgeur.passer().await.unwrap_err();
+    assert_eq!(e, Echec::Fatale("contrainte"));
+    assert_eq!(
+        b.file().await,
+        2,
+        "les deux messages en échec restent un bail"
+    );
+    assert_eq!(b.recus(c.autre_dossier.uuid()).await.len(), 1);
+    b.horloge
+        .avancer(b.reglages.bail + time::Duration::seconds(1));
+    // Dernière prise : les corps disparaissent, même si ni l'abandon ni le compteur ne passent ;
+    // l'erreur reste rendue (jamais absorbée).
+    let e = purgeur.passer().await.unwrap_err();
+    assert_eq!(e, Echec::Fatale("contrainte"));
+    assert_eq!(b.file().await, 0);
+    assert_eq!(b.compteur(CodeCompteur::Abandon).await, avant);
+    reparer_compteurs(&b.admin, &compteurs).await;
+    reparer_consignation(&b.admin, &abandon).await;
+}
+
+#[tokio::test]
+async fn un_message_identique_deja_abandonne_est_compte_comme_un_rejeu() {
+    let b = banc().await;
+    let purgeur = b.purgeur().await;
+    let c = creer_cabinet(&b.admin, "Cabinet courriel abandon double").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    let corps = b"message identique";
+    b.consigner_expire(&a, corps).await;
+    assert_eq!(purgeur.passer().await.unwrap().purges, 1);
+    assert_eq!(b.recus(c.dossier.uuid()).await.len(), 1);
+    // Le même message (même jeton, même corps) arrive de nouveau puis expire : pas de seconde
+    // ligne (index d'unicité), mais jamais une perte silencieuse : compteur `rejeu`.
+    let rejeux = b.compteur(CodeCompteur::Rejeu).await;
+    b.consigner_expire(&a, corps).await;
+    assert_eq!(purgeur.passer().await.unwrap().purges, 1);
+    assert_eq!(b.file().await, 0);
+    assert_eq!(b.recus(c.dossier.uuid()).await.len(), 1);
+    assert_eq!(b.compteur(CodeCompteur::Rejeu).await, rejeux + 1);
 }
 
 #[tokio::test]
@@ -639,8 +743,18 @@ async fn l_audit_du_courriel_a_pour_acteur_l_utilisateur_technique_et_refuse_san
     .unwrap();
     tx.confirmer().await.unwrap();
     let audit = b.audit(c.dossier.uuid()).await;
-    assert!(audit.contains(&technique.to_string()), "{audit}");
-    assert!(audit.contains("depot_courriel"), "{audit}");
+    // Le champ acteur de l'audit est l'UUID de l'utilisateur technique, et lui seul.
+    assert_eq!(
+        champs(&audit, "acteur"),
+        vec![technique.to_string()],
+        "{audit}"
+    );
+    assert_eq!(champs(&audit, "role"), vec!["depot_courriel"], "{audit}");
+    assert_eq!(
+        champs(&audit, "session"),
+        vec![Uuid::nil().to_string()],
+        "{audit}"
+    );
     for autre in [c.administrateur.uuid(), c.collaborateur.uuid()] {
         assert!(
             !audit.contains(&autre.to_string()),
@@ -682,4 +796,19 @@ async fn l_audit_du_courriel_a_pour_acteur_l_utilisateur_technique_et_refuse_san
     tx.confirmer().await.unwrap();
     let audit = b.audit(c.dossier.uuid()).await;
     assert!(audit.contains("consigner_abandon_courriel"), "{audit}");
+    // La ligne sans décision n'a pas pour acteur l'utilisateur technique : deux lignes, deux acteurs.
+    let acteurs = champs(&audit, "acteur");
+    assert_eq!(acteurs.len(), 2, "{audit}");
+    assert_eq!(acteurs[0], technique.to_string());
+    assert_ne!(acteurs[1], technique.to_string());
+}
+
+/// Valeurs (dans l'ordre) du champ `nom=` des lignes d'audit.
+fn champs(audit: &str, nom: &str) -> Vec<String> {
+    let debut = format!("{nom}=");
+    audit
+        .lines()
+        .filter_map(|l| l.strip_prefix(&debut))
+        .map(str::to_owned)
+        .collect()
 }

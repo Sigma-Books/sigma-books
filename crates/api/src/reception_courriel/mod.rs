@@ -56,7 +56,8 @@ impl Echec {
 }
 
 /// Classe une erreur de base : panne passagère (le message est rejoué) ou erreur qui ne s'absorbe
-/// **jamais** (refus de droit, configuration, audit : le message est rendu sans compter de tentative).
+/// **jamais** (refus de droit, configuration, audit : le message reste en file, repris au bail
+/// suivant ; chaque prise est comptée, ce qui borne les reprises).
 #[must_use]
 pub fn depuis_base(e: &ErreurBase) -> Echec {
     match e {
@@ -80,7 +81,7 @@ pub fn depuis_base(e: &ErreurBase) -> Echec {
     }
 }
 
-/// Ce que les deux boucles partagent.
+/// Ce que les boucles de la réception partagent (la purge ici, le traitement ensuite).
 #[derive(Clone)]
 pub(crate) struct Commun {
     pub(crate) pool: PgPool,

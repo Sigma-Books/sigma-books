@@ -1,7 +1,7 @@
-//! Réception du dépôt par courriel côté base (L4, PR 14b-2b ; migrations `0681` à `0685` ; ADR 0044
+//! Réception du dépôt par courriel côté base (L4, PR 14b-2b ; migrations `0681` à `0684` ; ADR 0044
 //! amendements du 2026-12-23, du 2026-12-24 et du 2026-12-25) : pool distinct sous le rôle
 //! **`sigma_courriel`**, contrôle de ce rôle au démarrage, file transitoire `courriel_attente`
-//! (consigner, prendre, reporter, supprimer, purger), compteurs agrégés, et lignes de
+//! (consigner, prendre les messages expirés, supprimer), compteurs agrégés, et lignes de
 //! `courriel_recu` et de son registre.
 //!
 //! Trois contextes de RLS, trois sortes de transactions :
@@ -239,7 +239,10 @@ pub enum CodeCompteur {
     AttentePleine,
     /// Plafond du jeton présenté atteint : message non consigné.
     AttenteJetonPlein,
-    /// Message mis en file puis jamais traité, sans adresse où le consigner.
+    /// Message supprimé de la file **sans** que son abandon ait pu être consigné (suppression
+    /// forcée de la purge après `tentatives_max` essais). Le jeton sans adresse est compté
+    /// `AdresseInconnue`, un message identique déjà abandonné `Rejeu` : le code ne se mélange pas
+    /// (la colonne `code` est contrainte par `0682`, aucun code de plus sans migration).
     Abandon,
 }
 

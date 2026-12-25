@@ -27,8 +27,11 @@ pub(crate) struct MessageAbandonne<'a> {
 }
 
 /// Consigne l'abandon sur l'adresse du jeton présenté, **une seule fois** (reprise après un arrêt
-/// entre la consignation et la suppression de la ligne). Rend le compteur à incrémenter quand
-/// l'adresse est introuvable (aucun dossier où écrire) : `Some(Abandon)` ; `None` sinon.
+/// entre la consignation et la suppression de la ligne). Rend le **compteur anonyme** à incrémenter
+/// quand rien n'a été écrit dans un dossier : `Some(AdresseInconnue)` (jeton sans adresse, aucun
+/// dossier où écrire) ; `Some(Rejeu)` (message identique, même jeton et même corps, dont
+/// l'abandon est déjà consigné : il n'est pas perdu en silence, il est compté comme un rejeu) ;
+/// `None` quand l'abandon vient d'être consigné.
 ///
 /// # Errors
 /// [`Echec`] : base, droits, audit.
@@ -40,7 +43,7 @@ pub(crate) async fn consigner_abandon(
         .await
         .map_err(|e| depuis_base(&e))?
     else {
-        return Ok(Some(CodeCompteur::Abandon));
+        return Ok(Some(CodeCompteur::AdresseInconnue));
     };
     let contexte = ContexteTenant::dossier(
         IdCabinet::depuis_uuid(adresse.cabinet),
@@ -55,7 +58,7 @@ pub(crate) async fn consigner_abandon(
         .map_err(|e| depuis_base(&e))?
     {
         tx.annuler().await.map_err(|e| depuis_base(&e))?;
-        return Ok(None);
+        return Ok(Some(CodeCompteur::Rejeu));
     }
     let id = Uuid::new_v4();
     inserer_courriel_recu(
