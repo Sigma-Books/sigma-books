@@ -18,7 +18,7 @@
 //! | `SIGMA_COURRIEL_PLAFOND_DOSSIER_JOUR` | 500 | courriels lus par dossier et par 24 heures |
 //! | `SIGMA_COURRIEL_PLAFOND_EXPEDITEUR_HEURE` | 20 | courriels lus d'un même expéditeur indiqué, par heure |
 //! | `SIGMA_COURRIEL_PLAFOND_TRACES_HEURE` | 10 | lignes de trace (adresse fermée, plafond atteint) par adresse et par heure |
-//! | `SIGMA_COURRIEL_REJETER_ECHEC_AUTH` | `0` | `1` : un courriel dont un verdict du relais vaut `fail` n'est pas déposé (verdict stocké) ; `0` : déposé **marqué** |
+//! | `SIGMA_COURRIEL_REJETER_ECHEC_EXPEDITEUR` | `0` | `1` : un courriel dont l'authentification **de l'expéditeur** échoue (indicatif ; sans rapport avec la signature du relais) n'est pas déposé (verdict stocké) ; `0` : déposé **marqué** |
 //! | `SIGMA_COURRIEL_TENTATIVES_MAX` | 5 | prises d'un message avant son abandon |
 //! | `SIGMA_COURRIEL_BAIL_SECONDES` | 600 | bail d'un message pris |
 //! | `SIGMA_COURRIEL_PERIODE_TRAITEMENT_SECONDES` | 5 | délai entre deux passages du travailleur |
@@ -63,8 +63,10 @@ pub struct ReglagesReception {
     pub plafond_expediteur_heure: i64,
     /// Lignes de trace (adresse fermée, plafond atteint) par adresse et par heure.
     pub plafond_traces_heure: i64,
-    /// Rejeter (au lieu de marquer) un courriel dont un verdict du relais vaut `fail`.
-    pub rejeter_echec_auth: bool,
+    /// Rejeter (au lieu de marquer) un courriel dont l'authentification de l'**expéditeur** échoue
+    /// (verdicts SPF, DKIM, DMARC du relais ; indicatif). Sans rapport avec l'échec de signature
+    /// HMAC du webhook (14b-2b-2).
+    pub rejeter_echec_expediteur: bool,
     /// Prises d'un message avant son abandon (traitement) ou, pour la purge, avant sa suppression
     /// forcée quand son abandon ne peut pas être consigné.
     pub tentatives_max: i32,
@@ -104,7 +106,7 @@ impl ReglagesReception {
             plafond_dossier_jour: 500,
             plafond_expediteur_heure: 20,
             plafond_traces_heure: 10,
-            rejeter_echec_auth: false,
+            rejeter_echec_expediteur: false,
             tentatives_max: 5,
             bail: time::Duration::minutes(10),
             periode_traitement: Duration::from_secs(5),
@@ -282,8 +284,8 @@ pub fn configurer(
     if let Some(n) = entier(env, "SIGMA_COURRIEL_PLAFOND_TRACES_HEURE", 1..=10_000)? {
         r.plafond_traces_heure = n;
     }
-    if let Some(n) = entier(env, "SIGMA_COURRIEL_REJETER_ECHEC_AUTH", 0..=1)? {
-        r.rejeter_echec_auth = n == 1;
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_REJETER_ECHEC_EXPEDITEUR", 0..=1)? {
+        r.rejeter_echec_expediteur = n == 1;
     }
     if let Some(n) = entier(env, "SIGMA_COURRIEL_TENTATIVES_MAX", 1..=50)? {
         r.tentatives_max = i32::try_from(n)
@@ -371,7 +373,7 @@ mod tests {
             ("SIGMA_COURRIEL_NOM_LONGUEUR_MAX", "256"),
             ("SIGMA_COURRIEL_ATTENTE_VIE_HEURES", "169"),
             ("SIGMA_COURRIEL_ATTENTE_VIE_HEURES", "0"),
-            ("SIGMA_COURRIEL_REJETER_ECHEC_AUTH", "oui"),
+            ("SIGMA_COURRIEL_REJETER_ECHEC_EXPEDITEUR", "oui"),
             ("SIGMA_COURRIEL_TENTATIVES_MAX", "x"),
         ] {
             let paires: &'static [(&str, &str)] = Box::leak(Box::new([(nom, valeur)]));
