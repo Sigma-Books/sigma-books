@@ -17,6 +17,7 @@
 
 pub mod alea;
 pub mod cassette;
+pub mod confiance;
 pub mod dedup;
 pub mod dossier;
 pub mod erreur;
@@ -29,5 +30,6 @@ pub mod mesure;
 pub mod oracle;
 pub mod pieces;
 pub mod rendu;
+pub mod statistique;
 
 pub use erreur::ErreurEvals;
