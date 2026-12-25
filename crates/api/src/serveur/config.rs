@@ -130,6 +130,9 @@ pub struct Configuration {
     /// URL du rôle `sigma_portail` (`SIGMA_URL_BASE_PORTAIL`) ; `None` : portail inactif, ses
     /// routes répondent 404.
     pub url_portail: Option<super::routes::portail::UrlBasePortail>,
+    /// Réception du dépôt par courriel (PR 14b-2b) : présente seulement si `SIGMA_URL_BASE_COURRIEL`
+    /// est donnée ; sinon la réception est **inactive** (ni purge, ni travailleur, ni route).
+    pub reception_courriel: Option<crate::reception_courriel::config::ConfigurationReception>,
 }
 
 impl Configuration {
@@ -186,6 +189,12 @@ impl Configuration {
         let url_portail = super::routes::portail::configurer(&env, &mut reglages.portail)?;
         // Voie L4, dépôt par courriel (PR 14b-1) : domaine des adresses de dépôt.
         super::routes::depot_courriel::configurer(&env, &mut reglages.depot_courriel)?;
+        // Voie L4, réception du courriel (PR 14b-2b) : bornes des messages, purge et plafonds.
+        let reception_courriel = crate::reception_courriel::config::configurer(
+            &env,
+            pieces.reglages.taille_max,
+            reglages.depot_courriel.domaine.as_deref(),
+        )?;
         let mut lettrage_evenements =
             crate::serveur::routes::lettrage::evenements::configurer(&env)?;
         lettrage_evenements.calcul = reglages.lettrage;
@@ -202,6 +211,7 @@ impl Configuration {
             ia,
             extraction,
             url_portail,
+            reception_courriel,
         })
     }
 }

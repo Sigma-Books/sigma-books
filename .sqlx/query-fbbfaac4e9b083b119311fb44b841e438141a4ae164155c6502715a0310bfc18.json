@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO courriel_recu (cabinet_id, dossier_id, id, adresse_id, recu_le, issue, motif_abandon, refus, empreinte, identifiant_hache, expediteur, spf, dkim, dmarc, marque, pieces_deposees, pieces_ecartees) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Text",
+        "Text",
+        "Text",
+        "Bytea",
+        "Bytea",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fbbfaac4e9b083b119311fb44b841e438141a4ae164155c6502715a0310bfc18"
+}

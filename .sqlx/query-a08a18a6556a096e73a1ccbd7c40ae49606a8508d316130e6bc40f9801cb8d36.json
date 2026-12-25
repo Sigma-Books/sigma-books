@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM courriel_attente WHERE id = $1 AND prise = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a08a18a6556a096e73a1ccbd7c40ae49606a8508d316130e6bc40f9801cb8d36"
+}

@@ -32,6 +32,7 @@ pub mod imputation;
 pub mod instance;
 pub mod parametres_fiscaux;
 pub mod pieces;
+pub mod reception_courriel;
 pub mod serveur;
 pub mod superviseur;
 pub mod verification;

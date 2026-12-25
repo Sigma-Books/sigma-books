@@ -1,0 +1,120 @@
+//! Réception du dépôt par courriel : configuration, purge de la file et consignation des abandons
+//! (L4, PR 14b-2b-1 ; ADR 0044 amendements du 2026-12-23, du 2026-12-24 et du 2026-12-25 ;
+//! ADR 0022 ; menaces F10.1 à F10.5, F3.4, F3.5).
+//!
+//! Le webhook (PR 14b-2b-2) **consigne** le message brut dans `courriel_attente` et répond 202
+//! sans chercher l'adresse. Le traitement du message (analyse, dépôt des pièces, verdicts) est la
+//! PR suivante ; ce module livre ce qui doit exister **avant** toute route : la purge.
+//! - [`Purgeur`] : supprime les messages dont `expire_le` est passé et consigne leur abandon
+//!   (`courriel_recu`, issue `abandonne`, motif `expire`, ou le compteur `abandon` quand
+//!   l'adresse est inconnue). **Aucun message ne peut y survivre au-delà de sa vie**, que le
+//!   traitement tourne ou non, et même quand l'abandon ne peut pas être consigné : après
+//!   `tentatives_max` essais la ligne et son corps sont supprimés et seul le compteur anonyme
+//!   `abandon` reste. La file n'est active que si la purge l'est.
+//!
+//! Règles tenues partout : le message est une **donnée non fiable**, jamais journalisé ni
+//! interprété comme instruction ; **aucune donnée personnelle** à l'audit ni aux journaux ; aucun
+//! courriel n'est envoyé (ni réponse, ni accusé, ni rebond) ; un refus de droit (`42501`), une
+//! erreur de configuration ou d'audit **ne s'absorbe jamais** (la boucle journalise un code et
+//! rend l'erreur).
+
+pub mod config;
+
+mod abandon;
+mod purge;
+
+use std::sync::Arc;
+
+use sqlx::PgPool;
+
+pub use purge::{BilanPurge, Purgeur};
+
+use crate::base::acteur_ia::{FonctionTechnique, utilisateur_technique};
+use crate::base::{ErreurBase, IdUtilisateur};
+use crate::serveur::session::Horloge;
+use config::ReglagesReception;
+
+/// Échec d'un passage sur un message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Echec {
+    /// Panne passagère (base) : le message reste en file, repris au bail suivant.
+    Transitoire(&'static str),
+    /// Refus de droit, donnée incohérente, audit refusé, contrainte : **jamais absorbé**, l'erreur
+    /// remonte à la boucle qui journalise son code. La purge ne s'en sert pas pour garder un
+    /// corps : voir `Purgeur` (suppression forcée après `tentatives_max` essais).
+    Fatale(&'static str),
+}
+
+impl Echec {
+    /// Code stable (journal technique) : jamais une valeur du message.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Transitoire(c) | Self::Fatale(c) => c,
+        }
+    }
+}
+
+/// Classe une erreur de base : panne passagère (le message est rejoué) ou erreur qui ne s'absorbe
+/// **jamais** (refus de droit, configuration, audit : le message reste en file, repris au bail
+/// suivant ; chaque prise est comptée, ce qui borne les reprises).
+#[must_use]
+pub fn depuis_base(e: &ErreurBase) -> Echec {
+    match e {
+        ErreurBase::Sqlx(sqlx::Error::Database(d)) => match d.code().as_deref() {
+            Some("42501") => Echec::Fatale("droit_refuse"),
+            Some(c)
+                if c.starts_with("08")
+                    || c.starts_with("40")
+                    || c.starts_with("53")
+                    || c.starts_with("57") =>
+            {
+                Echec::Transitoire("base")
+            }
+            Some(_) => Echec::Fatale("contrainte"),
+            None => Echec::Transitoire("base"),
+        },
+        ErreurBase::Sqlx(_) => Echec::Transitoire("base"),
+        ErreurBase::Audit(_) => Echec::Fatale("audit"),
+        ErreurBase::RoleTropPrivilegie(_) => Echec::Fatale("role"),
+        _ => Echec::Fatale("donnee"),
+    }
+}
+
+/// Ce que les boucles de la réception partagent (la purge ici, le traitement ensuite).
+#[derive(Clone)]
+pub(crate) struct Commun {
+    pub(crate) pool: PgPool,
+    /// L'utilisateur technique `depot_courriel`, résolu **une fois** au démarrage par
+    /// `identite_depot` : le seul identifiant sous lequel ce module écrit.
+    pub(crate) depot: IdUtilisateur,
+    pub(crate) horloge: Arc<dyn Horloge>,
+    pub(crate) reglages: ReglagesReception,
+}
+
+/// L'utilisateur technique du dépôt par courriel (ADR 0037 point 4), lu avec le pool **applicatif**
+/// (le rôle du courriel n'a aucun droit sur `utilisateur`).
+///
+/// # Errors
+/// Erreur de base, ou utilisateur absent (instance non migrée) : la réception ne démarre pas.
+pub(crate) async fn identite_depot(pool_application: &PgPool) -> Result<IdUtilisateur, ErreurBase> {
+    utilisateur_technique(pool_application, FonctionTechnique::DepotCourriel)
+        .await?
+        .ok_or(ErreurBase::Donnee(
+            "utilisateur technique du courriel absent",
+        ))
+}
+
+/// Instant tronqué à la microseconde (précision de PostgreSQL).
+pub(crate) fn micro(i: time::OffsetDateTime) -> time::OffsetDateTime {
+    i.replace_nanosecond(i.nanosecond() / 1000 * 1000)
+        .unwrap_or(i)
+}
+
+pub(crate) fn hex(octets: &[u8]) -> String {
+    use std::fmt::Write as _;
+    octets.iter().fold(String::new(), |mut s, o| {
+        let _ = write!(s, "{o:02x}");
+        s
+    })
+}

@@ -1,0 +1,451 @@
+//! Réglages du dépôt par courriel côté réception (L4, PR 14b-2b ; ADR 0044 amendements du
+//! 2026-12-23 et du 2026-12-24). **Aucune valeur propre à un pays** : tout est un réglage d'instance
+//! (variables `SIGMA_COURRIEL_*`), borné à la lecture **et** contre les bornes dures de la base
+//! (`0681`, `0682`) : un réglage au-dessus d'une borne dure refuse le démarrage, pour qu'il ne
+//! devienne jamais une violation de contrainte en production.
+//!
+//! | Variable | Défaut (choix Sigma) | Contenu |
+//! |---|---|---|
+//! | `SIGMA_URL_BASE_COURRIEL` | absente : **réception inactive** | URL du rôle `sigma_courriel` (mot de passe : jamais affichée) |
+//! | `SIGMA_COURRIEL_DEPOT_DOMAINE` | — | exigé si la réception est active |
+//! | `SIGMA_COURRIEL_TAILLE_MAX` | 40 Mio | taille maximale du message brut, en octets (au plus 64 Mio) |
+//! | `SIGMA_COURRIEL_PIECES_TAILLE_MAX` | 28 Mio | taille cumulée des pièces décodées |
+//! | `SIGMA_COURRIEL_PIECES_MAX` | 20 | pièces jointes admises par message (au plus 1 000) |
+//! | `SIGMA_COURRIEL_PARTIES_MAX` | 200 | parties MIME par message (au plus 1 000) |
+//! | `SIGMA_COURRIEL_NOM_LONGUEUR_MAX` | 120 | longueur d'un nom de fichier assaini, en octets (au plus 255) |
+//! | `SIGMA_COURRIEL_ATTENTE_VIE_HEURES` | 24 | vie d'un message en file (de 1 à 168 : la base borne à 7 jours) |
+//! | `SIGMA_COURRIEL_PLAFOND_ADRESSE_HEURE` | 60 | courriels lus par adresse et par heure (F3.4) |
+//! | `SIGMA_COURRIEL_PLAFOND_DOSSIER_JOUR` | 500 | courriels lus par dossier et par 24 heures |
+//! | `SIGMA_COURRIEL_PLAFOND_EXPEDITEUR_HEURE` | 20 | courriels lus d'un même expéditeur indiqué, par heure |
+//! | `SIGMA_COURRIEL_PLAFOND_TRACES_HEURE` | 10 | lignes de trace (adresse fermée, plafond atteint) par adresse et par heure |
+//! | `SIGMA_COURRIEL_REJETER_ECHEC_EXPEDITEUR` | `0` | `1` : un courriel dont l'authentification **de l'expéditeur** échoue (indicatif ; sans rapport avec la signature du relais) n'est pas déposé (verdict stocké) ; `0` : déposé **marqué** |
+//! | `SIGMA_COURRIEL_TENTATIVES_MAX` | 5 | prises d'un message avant son abandon |
+//! | `SIGMA_COURRIEL_BAIL_SECONDES` | 600 | bail d'un message pris |
+//! | `SIGMA_COURRIEL_LOT` | 20 | messages pris par passage (de 1 à 1 000) |
+//! | `SIGMA_COURRIEL_PERIODE_TRAITEMENT_SECONDES` | 5 | délai entre deux passages du travailleur |
+//! | `SIGMA_COURRIEL_PERIODE_PURGE_SECONDES` | 60 | délai entre deux passages de la purge |
+//!
+//! Les bornes de l'analyseur qui ne sont pas listées ci-dessus (taille et nombre des en-têtes,
+//! profondeur, images en ligne) sont des constantes de [`ReglagesReception::default`] (choix
+//! Sigma, valeurs de départ de l'ADR 0044 point 2) ; la taille d'une pièce est celle de
+//! `SIGMA_PIECES_TAILLE_MAX` (une seule source).
+
+use std::time::Duration;
+
+use formats::courriel::Limites;
+
+use crate::serveur::config::{Environnement, ErreurConfiguration};
+
+/// Taille maximale du corps d'une ligne de la file (contrainte de colonne de `0682`).
+pub const BORNE_BASE_TAILLE_MESSAGE: usize = 67_108_864;
+/// Parties et pièces par message (contraintes de `0681` : `rang`, `pieces_deposees`).
+pub const BORNE_BASE_PARTIES: usize = 1_000;
+/// Longueur d'un nom de pièce, en octets (contrainte de `0681`, comme `piece.nom_origine`).
+pub const BORNE_BASE_NOM: usize = 255;
+/// Vie maximale d'un message en file (contrainte de `0682`).
+pub const BORNE_BASE_VIE: time::Duration = time::Duration::days(7);
+/// Marge du corps texte et des en-têtes dans le calcul de la taille minimale du message
+/// (ADR 0044 point 4).
+const MARGE_CORPS: usize = 64 * 1024;
+
+/// Réglages de la réception. `Debug` n'affiche rien de sensible (aucun secret n'y figure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReglagesReception {
+    /// Bornes de l'analyseur MIME (la même taille de message pour le refus 413 du webhook et
+    /// pour l'analyseur : une seule source).
+    pub limites: Limites,
+    /// Vie d'un message en file.
+    pub vie: time::Duration,
+    /// Courriels lus par adresse et par heure.
+    pub plafond_adresse_heure: i64,
+    /// Courriels lus par dossier et par 24 heures.
+    pub plafond_dossier_jour: i64,
+    /// Courriels lus d'un même expéditeur indiqué, par heure.
+    pub plafond_expediteur_heure: i64,
+    /// Lignes de trace (adresse fermée, plafond atteint) par adresse et par heure.
+    pub plafond_traces_heure: i64,
+    /// Rejeter (au lieu de marquer) un courriel dont l'authentification de l'**expéditeur** échoue
+    /// (verdicts SPF, DKIM, DMARC du relais ; indicatif). Sans rapport avec l'échec de signature
+    /// HMAC du webhook (14b-2b-2).
+    pub rejeter_echec_expediteur: bool,
+    /// Prises d'un message avant son abandon (traitement) ou, pour la purge, avant sa suppression
+    /// forcée quand son abandon ne peut pas être consigné.
+    pub tentatives_max: i32,
+    /// Bail d'un message pris.
+    pub bail: time::Duration,
+    /// Délai entre deux passages du travailleur.
+    pub periode_traitement: Duration,
+    /// Délai entre deux passages de la purge.
+    pub periode_purge: Duration,
+    /// Messages pris par passage.
+    pub lot: i64,
+    /// Attente avant de relancer une boucle arrêtée (panique).
+    pub relance: Duration,
+}
+
+impl ReglagesReception {
+    /// Valeurs de départ, pour une taille de pièce donnée (`SIGMA_PIECES_TAILLE_MAX`).
+    #[must_use]
+    pub const fn pour(taille_piece: usize) -> Self {
+        Self {
+            limites: Limites {
+                taille_message: 40 * 1024 * 1024,
+                taille_entetes_message: 64 * 1024,
+                nombre_entetes_message: 500,
+                profondeur: 8,
+                parties: 200,
+                taille_entetes: 4 * 1024,
+                nombre_entetes: 50,
+                pieces: 20,
+                pieces_en_ligne: 10,
+                taille_piece,
+                taille_pieces: 28 * 1024 * 1024,
+                longueur_nom: 120,
+            },
+            vie: time::Duration::hours(24),
+            plafond_adresse_heure: 60,
+            plafond_dossier_jour: 500,
+            plafond_expediteur_heure: 20,
+            plafond_traces_heure: 10,
+            rejeter_echec_expediteur: false,
+            tentatives_max: 5,
+            bail: time::Duration::minutes(10),
+            periode_traitement: Duration::from_secs(5),
+            periode_purge: Duration::from_secs(60),
+            lot: 20,
+            relance: Duration::from_secs(30),
+        }
+    }
+
+    /// Contrôle les réglages contre les bornes dures de la base et leur cohérence mutuelle.
+    ///
+    /// # Errors
+    /// [`ErreurConfiguration::Invalide`] avec le nom du réglage fautif.
+    pub fn valider(&self) -> Result<(), ErreurConfiguration> {
+        let l = &self.limites;
+        let ok = |condition: bool, nom: &'static str| {
+            condition
+                .then_some(())
+                .ok_or(ErreurConfiguration::Invalide(nom))
+        };
+        ok(
+            (1..=BORNE_BASE_TAILLE_MESSAGE).contains(&l.taille_message),
+            "SIGMA_COURRIEL_TAILLE_MAX",
+        )?;
+        ok(
+            (1..=BORNE_BASE_PARTIES).contains(&l.parties),
+            "SIGMA_COURRIEL_PARTIES_MAX",
+        )?;
+        ok(
+            (1..=BORNE_BASE_PARTIES).contains(&l.pieces) && l.pieces_en_ligne <= BORNE_BASE_PARTIES,
+            "SIGMA_COURRIEL_PIECES_MAX",
+        )?;
+        ok(
+            (1..=BORNE_BASE_NOM).contains(&l.longueur_nom),
+            "SIGMA_COURRIEL_NOM_LONGUEUR_MAX",
+        )?;
+        ok(
+            l.taille_piece >= 1 && l.taille_pieces >= l.taille_piece,
+            "SIGMA_COURRIEL_PIECES_TAILLE_MAX",
+        )?;
+        // Un message dont les pièces tiennent dans leurs bornes n'est jamais refusé pour sa seule
+        // taille : base64 en lignes de 76 caractères (78/57), en-têtes et corps texte (ADR 0044
+        // point 4).
+        let minimum = l
+            .taille_pieces
+            .div_ceil(57)
+            .checked_mul(78)
+            .and_then(|n| n.checked_add(l.taille_entetes_message))
+            .and_then(|n| n.checked_add(MARGE_CORPS))
+            .ok_or(ErreurConfiguration::Invalide("SIGMA_COURRIEL_TAILLE_MAX"))?;
+        ok(l.taille_message >= minimum, "SIGMA_COURRIEL_TAILLE_MAX")?;
+        ok(
+            self.vie >= time::Duration::HOUR && self.vie <= BORNE_BASE_VIE,
+            "SIGMA_COURRIEL_ATTENTE_VIE_HEURES",
+        )?;
+        ok(
+            self.plafond_adresse_heure >= 1,
+            "SIGMA_COURRIEL_PLAFOND_ADRESSE_HEURE",
+        )?;
+        ok(
+            self.plafond_dossier_jour >= 1,
+            "SIGMA_COURRIEL_PLAFOND_DOSSIER_JOUR",
+        )?;
+        ok(
+            self.plafond_expediteur_heure >= 1,
+            "SIGMA_COURRIEL_PLAFOND_EXPEDITEUR_HEURE",
+        )?;
+        ok(
+            self.plafond_traces_heure >= 1,
+            "SIGMA_COURRIEL_PLAFOND_TRACES_HEURE",
+        )?;
+        ok(self.tentatives_max >= 1, "SIGMA_COURRIEL_TENTATIVES_MAX")?;
+        ok(self.bail.is_positive(), "SIGMA_COURRIEL_BAIL_SECONDES")?;
+        ok(self.lot >= 1, "SIGMA_COURRIEL_LOT")?;
+        Ok(())
+    }
+}
+
+/// URL de la base du rôle `sigma_courriel` : contient un mot de passe, jamais affichée.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UrlBaseCourriel(String);
+
+impl UrlBaseCourriel {
+    /// L'URL, pour ouvrir le pool.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for UrlBaseCourriel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UrlBaseCourriel(..)")
+    }
+}
+
+/// Configuration de la réception : pool du rôle et réglages. Présente seulement si l'exploitant
+/// a donné `SIGMA_URL_BASE_COURRIEL` (et le domaine des adresses).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigurationReception {
+    /// URL du rôle `sigma_courriel`.
+    pub url: UrlBaseCourriel,
+    /// Réglages.
+    pub reglages: ReglagesReception,
+}
+
+fn entier(
+    env: &Environnement<'_>,
+    nom: &'static str,
+    bornes: std::ops::RangeInclusive<i64>,
+) -> Result<Option<i64>, ErreurConfiguration> {
+    env.facultative(nom)
+        .map(|v| {
+            v.trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|n| bornes.contains(n))
+                .ok_or(ErreurConfiguration::Invalide(nom))
+        })
+        .transpose()
+}
+
+fn taille(
+    env: &Environnement<'_>,
+    nom: &'static str,
+    bornes: std::ops::RangeInclusive<i64>,
+) -> Result<Option<usize>, ErreurConfiguration> {
+    entier(env, nom, bornes)?
+        .map(|n| usize::try_from(n).map_err(|_| ErreurConfiguration::Invalide(nom)))
+        .transpose()
+}
+
+/// Lit la configuration de la réception. `None` : `SIGMA_URL_BASE_COURRIEL` absente, **réception
+/// inactive** (le dépôt par courriel n'a ni travailleur, ni purge, ni route). Active sans le domaine
+/// des adresses (`depot_domaine`), ou avec un réglage hors bornes : refus de démarrer.
+///
+/// # Errors
+/// [`ErreurConfiguration`] : réglage illisible, hors bornes ou incohérent.
+pub fn configurer(
+    env: &Environnement<'_>,
+    taille_piece: usize,
+    depot_domaine: Option<&str>,
+) -> Result<Option<ConfigurationReception>, ErreurConfiguration> {
+    // Chaque réglage est lu (donc validé) même quand la réception est inactive : une faute de
+    // frappe ne dort pas jusqu'à l'activation.
+    let mut r = ReglagesReception::pour(taille_piece);
+    let borne = i64::try_from(BORNE_BASE_TAILLE_MESSAGE).unwrap_or(i64::MAX);
+    if let Some(n) = taille(env, "SIGMA_COURRIEL_TAILLE_MAX", 1..=borne)? {
+        r.limites.taille_message = n;
+    }
+    if let Some(n) = taille(env, "SIGMA_COURRIEL_PIECES_TAILLE_MAX", 1..=borne)? {
+        r.limites.taille_pieces = n;
+    }
+    if let Some(n) = taille(env, "SIGMA_COURRIEL_PIECES_MAX", 1..=1_000)? {
+        r.limites.pieces = n;
+    }
+    if let Some(n) = taille(env, "SIGMA_COURRIEL_PARTIES_MAX", 1..=1_000)? {
+        r.limites.parties = n;
+    }
+    if let Some(n) = taille(env, "SIGMA_COURRIEL_NOM_LONGUEUR_MAX", 1..=255)? {
+        r.limites.longueur_nom = n;
+    }
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_ATTENTE_VIE_HEURES", 1..=168)? {
+        r.vie = time::Duration::hours(n);
+    }
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_PLAFOND_ADRESSE_HEURE", 1..=100_000)? {
+        r.plafond_adresse_heure = n;
+    }
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_PLAFOND_DOSSIER_JOUR", 1..=1_000_000)? {
+        r.plafond_dossier_jour = n;
+    }
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_PLAFOND_EXPEDITEUR_HEURE", 1..=100_000)? {
+        r.plafond_expediteur_heure = n;
+    }
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_PLAFOND_TRACES_HEURE", 1..=10_000)? {
+        r.plafond_traces_heure = n;
+    }
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_REJETER_ECHEC_EXPEDITEUR", 0..=1)? {
+        r.rejeter_echec_expediteur = n == 1;
+    }
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_TENTATIVES_MAX", 1..=50)? {
+        r.tentatives_max = i32::try_from(n)
+            .map_err(|_| ErreurConfiguration::Invalide("SIGMA_COURRIEL_TENTATIVES_MAX"))?;
+    }
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_BAIL_SECONDES", 30..=3_600)? {
+        r.bail = time::Duration::seconds(n);
+    }
+    let secondes = |n: i64| Duration::from_secs(u64::try_from(n).unwrap_or(1));
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_PERIODE_TRAITEMENT_SECONDES", 1..=3_600)? {
+        r.periode_traitement = secondes(n);
+    }
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_PERIODE_PURGE_SECONDES", 1..=3_600)? {
+        r.periode_purge = secondes(n);
+    }
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_LOT", 1..=1_000)? {
+        r.lot = n;
+    }
+    r.valider()?;
+    let Some(url) = env.facultative("SIGMA_URL_BASE_COURRIEL") else {
+        return Ok(None);
+    };
+    if depot_domaine.is_none() {
+        // Réception sans adresse émissible : incohérent, échec fermé.
+        return Err(ErreurConfiguration::Manquante(
+            "SIGMA_COURRIEL_DEPOT_DOMAINE",
+        ));
+    }
+    Ok(Some(ConfigurationReception {
+        url: UrlBaseCourriel(url.trim().to_owned()),
+        reglages: r,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIECE: usize = 20 * 1024 * 1024;
+
+    fn lire(
+        paires: &'static [(&'static str, &'static str)],
+        domaine: Option<&str>,
+    ) -> Result<Option<ConfigurationReception>, ErreurConfiguration> {
+        let f = move |nom: &str| {
+            paires
+                .iter()
+                .find(|(n, _)| *n == nom)
+                .map(|(_, v)| (*v).to_owned())
+        };
+        configurer(&Environnement::new(&f), PIECE, domaine)
+    }
+
+    #[test]
+    fn les_valeurs_de_depart_respectent_les_bornes_de_la_base() {
+        assert_eq!(ReglagesReception::pour(PIECE).valider(), Ok(()));
+    }
+
+    #[test]
+    fn sans_url_la_reception_est_inactive() {
+        assert_eq!(lire(&[], Some("depot.exemple.invalid")), Ok(None));
+    }
+
+    #[test]
+    fn avec_url_le_domaine_est_exige() {
+        const URL: &[(&str, &str)] = &[("SIGMA_URL_BASE_COURRIEL", "postgres://x")];
+        assert_eq!(
+            lire(URL, None),
+            Err(ErreurConfiguration::Manquante(
+                "SIGMA_COURRIEL_DEPOT_DOMAINE"
+            ))
+        );
+        let c = lire(URL, Some("depot.exemple.invalid")).unwrap().unwrap();
+        assert_eq!(c.reglages, ReglagesReception::pour(PIECE));
+        // Le mot de passe de l'URL ne sort pas dans `Debug`.
+        assert!(!format!("{c:?}").contains("postgres"));
+    }
+
+    #[test]
+    fn un_reglage_au_dessus_d_une_borne_dure_refuse_le_demarrage() {
+        for (nom, valeur) in [
+            ("SIGMA_COURRIEL_TAILLE_MAX", "67108865"),
+            ("SIGMA_COURRIEL_PARTIES_MAX", "1001"),
+            ("SIGMA_COURRIEL_PIECES_MAX", "1001"),
+            ("SIGMA_COURRIEL_NOM_LONGUEUR_MAX", "256"),
+            ("SIGMA_COURRIEL_ATTENTE_VIE_HEURES", "169"),
+            ("SIGMA_COURRIEL_ATTENTE_VIE_HEURES", "0"),
+            ("SIGMA_COURRIEL_REJETER_ECHEC_EXPEDITEUR", "oui"),
+            ("SIGMA_COURRIEL_TENTATIVES_MAX", "x"),
+        ] {
+            let paires: &'static [(&str, &str)] = Box::leak(Box::new([(nom, valeur)]));
+            assert_eq!(
+                lire(paires, Some("d.exemple.invalid")),
+                Err(ErreurConfiguration::Invalide(nom)),
+                "{nom}={valeur}"
+            );
+        }
+    }
+
+    #[test]
+    fn la_taille_du_message_couvre_les_pieces_en_base64() {
+        // 28 Mio de pièces : 40 Mio ne suffisent plus quand le cumul passe à 40 Mio.
+        let paires: &'static [(&str, &str)] = &[("SIGMA_COURRIEL_PIECES_TAILLE_MAX", "41943040")];
+        assert_eq!(
+            lire(paires, None),
+            Err(ErreurConfiguration::Invalide("SIGMA_COURRIEL_TAILLE_MAX"))
+        );
+        // Un cumul inférieur à une pièce est incohérent.
+        let paires: &'static [(&str, &str)] = &[("SIGMA_COURRIEL_PIECES_TAILLE_MAX", "1024")];
+        assert_eq!(
+            lire(paires, None),
+            Err(ErreurConfiguration::Invalide(
+                "SIGMA_COURRIEL_PIECES_TAILLE_MAX"
+            ))
+        );
+    }
+
+    #[test]
+    fn la_formule_de_taille_minimale_est_exacte() {
+        let mut r = ReglagesReception::pour(PIECE);
+        let l = &mut r.limites;
+        l.taille_pieces = 57 * 1000;
+        l.taille_piece = 57 * 1000;
+        let minimum = 78 * 1000 + l.taille_entetes_message + MARGE_CORPS;
+        l.taille_message = minimum;
+        assert_eq!(r.valider(), Ok(()));
+        r.limites.taille_message = minimum - 1;
+        assert!(r.valider().is_err());
+    }
+
+    #[test]
+    fn chaque_reglage_invalide_porte_son_propre_nom() {
+        type Regle = fn(&mut ReglagesReception);
+        let cas: [(&str, Regle); 6] = [
+            ("SIGMA_COURRIEL_PLAFOND_ADRESSE_HEURE", |r| {
+                r.plafond_adresse_heure = 0;
+            }),
+            ("SIGMA_COURRIEL_PLAFOND_DOSSIER_JOUR", |r| {
+                r.plafond_dossier_jour = 0;
+            }),
+            ("SIGMA_COURRIEL_PLAFOND_EXPEDITEUR_HEURE", |r| {
+                r.plafond_expediteur_heure = 0;
+            }),
+            ("SIGMA_COURRIEL_PLAFOND_TRACES_HEURE", |r| {
+                r.plafond_traces_heure = 0;
+            }),
+            ("SIGMA_COURRIEL_LOT", |r| r.lot = 0),
+            ("SIGMA_COURRIEL_BAIL_SECONDES", |r| {
+                r.bail = time::Duration::ZERO;
+            }),
+        ];
+        for (nom, regle) in cas {
+            let mut r = ReglagesReception::pour(PIECE);
+            regle(&mut r);
+            assert_eq!(
+                r.valider(),
+                Err(ErreurConfiguration::Invalide(nom)),
+                "{nom}"
+            );
+        }
+    }
+}
