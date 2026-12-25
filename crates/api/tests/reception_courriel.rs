@@ -351,14 +351,14 @@ async fn un_message_depose_ses_pieces_au_nom_de_l_utilisateur_technique() {
     // Aucune donnée personnelle à l'audit : ni expéditeur, ni identifiant, ni objet, ni nom.
     let audit = b.audit(c.dossier.uuid()).await;
     assert!(audit.contains("depot_courriel"), "{audit}");
-    for secret in [
+    for personnelle in [
         "secret.expediteur",
         "id-secret",
         "objet secret",
         "facture-secrete",
         "scan.png",
     ] {
-        assert!(!audit.contains(secret), "audit : {secret}");
+        assert!(!audit.contains(personnelle), "donnée personnelle à l'audit");
     }
 }
 
@@ -823,8 +823,8 @@ async fn un_message_trop_repris_ou_altere_est_abandonne_sans_donnee_personnelle(
     );
     assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 0);
     let audit = b.audit(c.dossier.uuid()).await;
-    for secret in ["x@exemple.org", "t1", "t2", "f.pdf", "objet secret"] {
-        assert!(!audit.contains(secret), "audit : {secret}");
+    for personnelle in ["x@exemple.org", "t1", "t2", "f.pdf", "objet secret"] {
+        assert!(!audit.contains(personnelle), "donnée personnelle à l'audit");
     }
 }
 
@@ -992,8 +992,8 @@ async fn la_purge_supprime_les_messages_expires_et_garde_les_autres() {
     );
     assert_eq!(b.compteur(CodeCompteur::Abandon).await, abandons + 1);
     let audit = b.audit(c.dossier.uuid()).await;
-    for secret in ["secret.expediteur", "purge-1", "f.pdf", "objet secret"] {
-        assert!(!audit.contains(secret), "audit : {secret}");
+    for personnelle in ["secret.expediteur", "purge-1", "f.pdf", "objet secret"] {
+        assert!(!audit.contains(personnelle), "donnée personnelle à l'audit");
     }
     // Un second passage ne trouve plus rien (idempotent), et le travailleur, inactif, ne prend rien.
     assert_eq!(purgeur.passer().await.unwrap().purges, 0);
