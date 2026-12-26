@@ -10,6 +10,14 @@
 //!    règle ni historique. Les alertes du modèle sont ignorées (aucune ne change une métrique
 //!    de cette PR ; la confiance est mesurée en PR 15b).
 //!
+//! # Coordonnées bancaires : une copie, pas la production
+//! La lecture des coordonnées du document (`finaliser`) **recopie** celle de
+//! `api::extraction::proposition::construire_ecriture` (`proposition.rs:1061`) : le contrôle
+//! F1.26 est exercé sur `compta_core::comparer_coordonnees` par `assemblage::evaluer` (le code du
+//! pipeline), mais la **construction de la liste lue** est ici. Une dérive de la production
+//! (une coordonnée ignorée, une autre normalisation) **ne serait pas détectée** par ce harnais ;
+//! la contre-épreuve `sans_lecture_des_coordonnees` simule une régression, elle ne la détecte pas.
+//!
 //! # Erreurs
 //! Une panne **transitoire** du fournisseur (transport, délai, indisponibilité, refus, réponse
 //! trop grande) est une mesure : la pièce passe en traitement manuel, comme en production. Toute
@@ -23,7 +31,8 @@ use api::base::imputation::{EcritureHistorique, TiersLu};
 use api::extraction::controles::{ParametresDossier, bloquant_en_echec, controler};
 use api::extraction::valider_sortie;
 use api::imputation::assemblage::{
-    Choix, Entree, EntreeScore, assembler, evaluer, rapport as rapport_controles,
+    Choix, Entree, EntreeScore, assembler, code_alerte_modele, evaluer,
+    rapport as rapport_controles,
 };
 use api::imputation::candidats::{comptes_candidats, comptes_sous_tronc, types_du_document};
 use api::imputation::historique::reprise;
@@ -120,8 +129,13 @@ pub struct PropositionFinale {
     pub niveau: Niveau,
     /// Raisons du niveau (codes stables).
     pub raisons: Vec<&'static str>,
-    /// Alertes calculées par le code.
+    /// Alertes de l'évaluation (code et, en production, modèle).
     pub alertes: Vec<String>,
+    /// Alertes **posées par le code** seulement (sans celles du modèle, consultatives,
+    /// `L4.md:60`) : celles qui comptent pour « dégradé accepté » (`L4.md:395`). Le harnais ne
+    /// conserve aucune alerte du modèle (`alertes_modele` vide), donc elle égale `alertes` ici ;
+    /// le champ garde la distinction si cela change.
+    pub alertes_code: Vec<String>,
 }
 
 impl PropositionFinale {
@@ -750,6 +764,17 @@ impl<'a> Harnais<'a> {
             ttc: totaux.ttc,
             niveau: evaluation.niveau,
             raisons: evaluation.raisons,
+            alertes_code: evaluation
+                .alertes
+                .iter()
+                .filter(|a| {
+                    !choix
+                        .alertes_modele
+                        .iter()
+                        .any(|m| code_alerte_modele(*m) == a.as_str())
+                })
+                .cloned()
+                .collect(),
             alertes: evaluation.alertes,
         })
     }
