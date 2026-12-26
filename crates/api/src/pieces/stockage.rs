@@ -28,6 +28,20 @@ impl CleObjet {
         Self(format!("{cabinet}/{dossier}/{}", Uuid::new_v4()))
     }
 
+    /// Clé **déterministe** du dossier `dossier` du cabinet `cabinet`, dont l'UUID est tiré des
+    /// 16 premiers octets de `graine` (un condensat SHA-256) : le même message redonne la même clé,
+    /// donc une reprise ne réécrit pas l'objet que la tentative précédente a déjà écrit sous
+    /// rétention (dépôt par courriel, ADR 0044). L'UUID porte les bits de version 4 et de variante
+    /// (même forme que [`Self::nouvelle`], donc relisible par [`Self::relue`]) ; la graine n'est
+    /// jamais un secret ni une donnée personnelle : un condensat.
+    #[must_use]
+    pub fn deterministe(cabinet: IdCabinet, dossier: IdDossier, graine: &[u8; 32]) -> Self {
+        let mut octets = [0_u8; 16];
+        octets.copy_from_slice(&graine[..16]);
+        let uuid = uuid::Builder::from_random_bytes(octets).into_uuid();
+        Self(format!("{cabinet}/{dossier}/{uuid}"))
+    }
+
     /// Clé d'un objet sentinelle (`sentinelle/<UUID v4>`), hors de tout cabinet : sert au seul
     /// contrôle de démarrage ([`super::s3::StockageS3::verifier_worm`]).
     #[must_use]
@@ -79,6 +93,16 @@ pub struct Depot {
     pub version: String,
 }
 
+/// Objet déjà écrit, repris par [`Stockage::reprendre`] : sa version et la fin de rétention **lue**
+/// sur le service (jamais celle qu'on demande).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjetRepris {
+    /// Version de l'objet écrit.
+    pub version: String,
+    /// Fin de rétention posée sur cette version, à la seconde.
+    pub retenue: OffsetDateTime,
+}
+
 /// Échec du stockage. Aucun message ne recopie une URL, un identifiant ni une réponse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ErreurStockage {
@@ -122,6 +146,24 @@ pub trait Stockage: Send + Sync + 'static {
     /// existante. Rend la version écrite.
     fn deposer<'a>(&'a self, objet: ObjetADeposer<'a>) -> Futur<'a, Result<Depot, ErreurStockage>>;
 
+    /// Reprend l'objet **déjà écrit** sous `cle` (clé déterministe, après un refus d'écraser) : la
+    /// version courante, de `taille` octets, sous mode gouvernance avec une fin de rétention au
+    /// moins égale à `retenue_min`. Rend `None` si l'objet est absent. Par défaut : refusé (un
+    /// stockage qui ne sait pas reprendre ne reprend jamais).
+    ///
+    /// # Errors
+    /// [`ErreurStockage`] : service injoignable, taille différente, rétention absente ou plus
+    /// courte que `retenue_min`.
+    fn reprendre<'a>(
+        &'a self,
+        cle: &'a CleObjet,
+        taille: usize,
+        retenue_min: OffsetDateTime,
+    ) -> Futur<'a, Result<Option<ObjetRepris>, ErreurStockage>> {
+        let _ = (cle, taille, retenue_min);
+        Box::pin(async { Err(ErreurStockage::Refus(501)) })
+    }
+
     /// Lit la version `version` de l'objet `cle`, au plus `taille_max` octets.
     fn lire<'a>(
         &'a self,
@@ -150,5 +192,18 @@ mod tests {
             None
         );
         assert_eq!(format!("{a:?}"), "CleObjet(..)");
+    }
+
+    #[test]
+    fn la_cle_deterministe_est_stable_relisible_et_propre_au_dossier() {
+        let (c, d) = (IdCabinet::nouveau(), IdDossier::nouveau());
+        let graine = [7_u8; 32];
+        let a = CleObjet::deterministe(c, d, &graine);
+        assert_eq!(a, CleObjet::deterministe(c, d, &graine));
+        assert_ne!(a, CleObjet::deterministe(c, d, &[8_u8; 32]));
+        assert_ne!(a, CleObjet::deterministe(c, IdDossier::nouveau(), &graine));
+        assert!(a.as_str().starts_with(&format!("{c}/{d}/")));
+        // Même forme qu'une clé tirée au hasard : relisible, UUID canonique en version 4.
+        assert_eq!(CleObjet::relue(a.as_str(), c, d), Some(a));
     }
 }

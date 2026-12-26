@@ -547,35 +547,8 @@ pub(crate) async fn stocker_objet(
     let propres = lire_propres(tx, registre).await?;
     let fiscal = ParametresDuDossier::nouveau(registre, &dossier.contexte().pays, &propres);
     let annees = fiscal.retention_des_pieces(dossier.contexte().date_du_jour(instant)?);
-    ecrire_objet(
-        pieces,
-        cabinet,
-        dossier.id(),
-        octets,
-        empreinte,
-        type_piece,
-        instant,
-        annees,
-    )
-    .await
-}
-
-/// Écriture de l'objet sous verrou, une fois les `annees` de rétention du paquet du pays connues :
-/// la partie commune au dépôt du cabinet, du portail et du courriel (qui n'a pas de décision
-/// d'utilisateur à relire et lit ses paramètres lui-même, sous son rôle).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn ecrire_objet(
-    pieces: &Pieces,
-    cabinet: crate::base::IdCabinet,
-    dossier: crate::base::IdDossier,
-    octets: &[u8],
-    empreinte: Empreinte,
-    type_piece: TypePiece,
-    instant: OffsetDateTime,
-    annees: u16,
-) -> Result<ObjetStocke, ErreurApi> {
     let retenue = pieces.fin_de_retention(instant, annees);
-    let cle = CleObjet::nouvelle(cabinet, dossier);
+    let cle = CleObjet::nouvelle(cabinet, dossier.id());
     let depot = pieces
         .stockage()
         .deposer(ObjetADeposer {
