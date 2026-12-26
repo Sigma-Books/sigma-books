@@ -717,10 +717,10 @@ async fn un_fichier_joint_est_toujours_depose_meme_en_double() {
         vec![("depose".to_owned(), 2, 0, false)]
     );
     // Le doublon du même message est **signalé à l'audit** comme au portail
-    // (`doublon_confirme_de`, un seul identifiant : la pièce du rang 0), sur la seule pièce du
+    // (`meme_empreinte_que`, un seul identifiant : la pièce du rang 0), sur la seule pièce du
     // rang 1 ; la pièce du rang 0 n'en porte aucun.
     let audit = b.audit(c.dossier.uuid()).await;
-    assert_eq!(audit.matches("doublon_confirme_de").count(), 1, "{audit}");
+    assert_eq!(audit.matches("meme_empreinte_que").count(), 1, "{audit}");
     // Le même fichier dans un autre message : une pièce de plus (même empreinte, signalée à
     // l'audit avec les deux pièces d'origine), jamais un message `sans_piece`.
     b.envoyer(
@@ -748,12 +748,12 @@ async fn un_fichier_joint_est_toujours_depose_meme_en_double() {
     .unwrap();
     assert_eq!(memes, 1);
     let audit = b.audit(c.dossier.uuid()).await;
-    assert_eq!(audit.matches("doublon_confirme_de").count(), 2, "{audit}");
+    assert_eq!(audit.matches("meme_empreinte_que").count(), 2, "{audit}");
     // La trace du troisième dépôt liste les **deux** pièces d'origine ; aucune donnée personnelle.
     let lignes: Vec<&str> = audit.lines().collect();
     let mut nombres: Vec<usize> = lignes
         .windows(2)
-        .filter(|w| w[0] == "donnee=doublon_confirme_de")
+        .filter(|w| w[0] == "donnee=meme_empreinte_que")
         .map(|w| w[1].trim_start_matches("valeur=").split(',').count())
         .collect();
     nombres.sort_unstable();
@@ -1724,6 +1724,92 @@ impl Banc {
         .await
         .unwrap()
     }
+}
+
+/// Nom de fichier hostile (U+2028, U+2029, U+202E, U+0085) : l'analyseur et `nom_stockable`
+/// l'assainissent, la base **réelle** accepte la pièce et le registre (`CHECK` de `0300` et `0681`).
+#[tokio::test]
+async fn un_nom_hostile_est_assaini_et_la_base_l_accepte() {
+    let b = banc().await;
+    let c = creer_cabinet(&b.admin, "Cabinet courriel nom hostile").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    let hostile = "a\u{2028}b\u{2029}c\u{202E}d\u{85}e.pdf";
+    let encode = format!("=?UTF-8?B?{}?=", Base64::encode_string(hostile.as_bytes()));
+    b.envoyer(
+        &a,
+        &message(
+            "x@exemple.org",
+            "nom-hostile",
+            &[("application/pdf", &encode, &pdf_neuf())],
+        ),
+    )
+    .await;
+    b.traiter().await;
+    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 1);
+    let noms: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT nom_origine FROM piece WHERE dossier_id = $1")
+            .bind(c.dossier.uuid())
+            .fetch_all(&b.admin)
+            .await
+            .unwrap();
+    for nom in noms.into_iter().chain(
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT nom FROM courriel_recu_piece WHERE dossier_id = $1",
+        )
+        .bind(c.dossier.uuid())
+        .fetch_all(&b.admin)
+        .await
+        .unwrap(),
+    ) {
+        let nom = nom.expect("un nom");
+        assert!(
+            !nom.chars()
+                .any(|c| matches!(c, '\u{2028}' | '\u{2029}' | '\u{202E}' | '\u{85}')),
+            "{nom:?}"
+        );
+    }
+    // La base a vérifié ses propres contraintes à l'écriture ; relecture explicite.
+    let hors_regle: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM piece WHERE dossier_id = $1 \
+           AND NOT (octet_length(nom_origine) BETWEEN 1 AND 255 AND nom_origine !~ '[[:cntrl:]]')",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_one(&b.admin)
+    .await
+    .unwrap();
+    assert_eq!(hors_regle, 0);
+}
+
+/// Le même message reçu deux fois **après un abandon** (la ligne de file est supprimée, l'objet de
+/// la première réception reste orphelin) : la clé dérive de l'identifiant de la ligne de file, la
+/// seconde réception écrit son propre objet au lieu de reprendre un objet dont la rétention
+/// (calculée depuis l'ancienne date de réception) serait plus courte que celle qu'elle exige.
+#[tokio::test]
+async fn un_meme_message_recu_deux_fois_apres_un_abandon_ecrit_un_nouvel_objet() {
+    let b = banc().await;
+    let c = creer_cabinet(&b.admin, "Cabinet courriel renvoi apres abandon").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    let declencheur = casser(&b.admin, "piece", c.dossier.uuid(), "42501").await;
+    let corps = message(
+        "x@exemple.org",
+        "renvoi-1",
+        &[("application/pdf", "f.pdf", &pdf_neuf())],
+    );
+    b.envoyer(&a, &corps).await;
+    assert!(b.traiteur.passer().await.is_err());
+    assert_eq!(b.stockage.nombre(), 1, "l'objet de la première réception");
+    // Abandon (purge à `expire_le`) : la ligne de file disparaît, l'objet reste.
+    b.vider().await;
+    reparer(&b.admin, "piece", &declencheur).await;
+    b.reprise();
+    b.envoyer(&a, &corps).await;
+    b.traiter().await;
+    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 1);
+    assert_eq!(
+        b.stockage.nombre(),
+        2,
+        "un objet neuf, l'orphelin n'est pas repris"
+    );
 }
 
 // --- Erreurs d'instance : jamais d'abandon ; objets orphelins bornés ------------------------------

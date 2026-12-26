@@ -61,7 +61,7 @@ const ATTENTE_DOSSIER_OCCUPE: time::Duration = time::Duration::seconds(5);
 /// configuration) : le temps de la corriger, sans compter la tentative.
 const PAUSE_ERREUR_FATALE: time::Duration = time::Duration::minutes(5);
 /// Attente avant de reprendre un message après une panne passagère (base, stockage), sans compter
-/// la tentative : le message n'y est pour rien, une panne d'une heure ne l'abandonne pas.
+/// la tentative : le message n'y est pour rien, le travailleur ne l'abandonne pas pour une panne (sa vie reste bornée par `expire_le`).
 const PAUSE_PANNE_PASSAGERE: time::Duration = time::Duration::minutes(1);
 /// Séparation de domaine de la clé déterministe des objets du courriel.
 const DOMAINE_CLE_OBJET: &[u8] = b"sigma-books courriel-objet v1\0";
@@ -121,9 +121,10 @@ struct ObjetEcrit {
 }
 
 /// Clé **déterministe** de l'objet d'une pièce : un condensat (SHA-256) de l'adresse, de
-/// l'empreinte du message brut, du rang de la pièce et de son empreinte, sous le préfixe habituel
-/// `<cabinet>/<dossier>/`. Rien du message n'y entre en clair, et un même message redonne la même
-/// clé à chaque reprise.
+/// l'identifiant de la **ligne de file** (`prise.id` : stable entre les reprises d'un même
+/// message, distinct entre deux réceptions du même contenu, y compris un renvoi après un abandon),
+/// du rang de la pièce et de son empreinte, sous le préfixe habituel `<cabinet>/<dossier>/`. Rien
+/// du message n'y entre en clair.
 fn cle_deterministe(
     adr: &AdresseTrouvee,
     prise: &Prise,
@@ -133,7 +134,7 @@ fn cle_deterministe(
     let mut h = Sha256::new();
     h.update(DOMAINE_CLE_OBJET);
     h.update(adr.id.as_bytes());
-    h.update(&prise.empreinte);
+    h.update(prise.id.as_bytes());
     h.update(rang.to_be_bytes());
     h.update(empreinte.octets());
     CleObjet::deterministe(
@@ -172,7 +173,7 @@ enum Partie<'a> {
     },
     Ecartee {
         rang: i32,
-        nom: Option<&'a str>,
+        nom: Option<String>,
         motif: &'static str,
     },
 }
@@ -200,9 +201,27 @@ const fn code_motif(m: Motif) -> &'static str {
     }
 }
 
-/// Un nom que la base accepte (1 à 255 octets, sans caractère de contrôle) ; sinon aucun nom.
-fn nom_stockable(nom: &str) -> Option<&str> {
-    ((1..=255).contains(&nom.len()) && !nom.chars().any(char::is_control)).then_some(nom)
+/// Un nom que la base accepte, **assaini au-delà du minimum** (`CHECK` de `0300` et `0681` : 1 à
+/// 255 octets et `!~ '[[:cntrl:]]'`, dont la portée dépend de la locale de la base) : l'analyseur
+/// a déjà nettoyé le nom, mais ce code ne s'y fie pas. Ne subsistent que les lettres, les chiffres
+/// (Unicode), l'espace et l'ASCII imprimable ; tout autre caractère (contrôles `Cc`, formats `Cf`
+/// dont les bidirectionnels, séparateurs de ligne et de paragraphe `Zl`/`Zp`, non attribués,
+/// usage privé, espaces insécables) devient `_`. Coupé à 255 octets sur une frontière de
+/// caractère ; aucun nom si rien n'en reste.
+fn nom_stockable(nom: &str) -> Option<String> {
+    let mut propre = String::with_capacity(nom.len().min(255));
+    for c in nom.chars() {
+        let c = if c == ' ' || c.is_ascii_graphic() || c.is_alphanumeric() {
+            c
+        } else {
+            '_'
+        };
+        if propre.len() + c.len_utf8() > 255 {
+            break;
+        }
+        propre.push(c);
+    }
+    (!propre.is_empty()).then_some(propre)
 }
 
 /// Un expéditeur que la base accepte (3 à 254 octets, ASCII imprimable sans espace).
@@ -305,7 +324,7 @@ impl Traiteur {
                 }
                 // Panne passagère (connexion, sérialisation, verrou mort, ressources, délai du pool,
                 // stockage injoignable) : le message n'y est pour rien. La tentative n'est **pas**
-                // comptée : une panne d'une heure, d'un jour, n'abandonne aucun message (la purge
+                // comptée : une panne d'une heure, d'un jour, n'abandonne pas le message (la purge
                 // borne sa vie par `expire_le`).
                 Err(Echec::Transitoire(code)) => {
                     tracing::warn!(
@@ -331,7 +350,7 @@ impl Traiteur {
                 // Toute autre erreur fatale (droit refusé, schéma décalé, garde de configuration,
                 // audit, rôle, décision Cedar refusée), avant ou après l'écriture d'un objet : rien
                 // du message n'est en cause, la tentative n'est **jamais** comptée et le message
-                // n'est **jamais** abandonné pour elle. Les objets déjà écrits sont repris à la
+                // n'est **jamais** abandonné par le travailleur pour elle (sa vie reste bornée par `expire_le`). Les objets déjà écrits sont repris à la
                 // clé déterministe du message (aucun orphelin de plus) ; le passage s'arrête et
                 // l'erreur remonte.
                 Err(fatale @ Echec::Fatale(_)) => {
@@ -660,7 +679,7 @@ impl Traiteur {
             // Tryton `document_incoming/document.py:211-219` et Odoo `mail_thread.py:2466-2498`
             // créent une pièce par fichier, sans contrôle d'empreinte) : un fichier joint est
             // **toujours déposé**, et son doublon est **signalé à l'audit** comme le portail
-            // (`doublon_confirme_de`, `portail.rs`), pour les pièces de ce message et celles du
+            // (`meme_empreinte_que`), pour les pièces de ce message et celles du
             // registre du courriel. Seules les images **en ligne** (logos, signatures répétés) ne
             // sont pas redéposées.
             let connues: Vec<Uuid> = {
@@ -790,7 +809,7 @@ impl Traiteur {
                             rang: *rg2,
                             verdict: VerdictPiece::Ecartee,
                             motif: Some(motif),
-                            nom: *nom,
+                            nom: nom.as_deref(),
                             empreinte: None,
                             type_contenu: None,
                             taille: None,
@@ -846,7 +865,7 @@ impl Traiteur {
                             rang: *rg,
                             verdict: VerdictPiece::Doublon,
                             motif: None,
-                            nom: nom_stockable(&piece.nom),
+                            nom: nom_stockable(&piece.nom).as_deref(),
                             empreinte: Some(empreinte.octets().as_slice()),
                             type_contenu: Some(type_piece.mime()),
                             taille: Some(
@@ -884,7 +903,7 @@ impl Traiteur {
                     type_piece: *type_piece,
                     taille,
                     empreinte: *empreinte,
-                    nom_origine: nom_stockable(&piece.nom).map(str::to_owned),
+                    nom_origine: nom_stockable(&piece.nom),
                     cle: objet.cle,
                     version: objet.version,
                     retenue_jusqu_au: objet.retenue,
@@ -901,7 +920,7 @@ impl Traiteur {
                     rang: *rg,
                     verdict: VerdictPiece::Deposee,
                     motif: None,
-                    nom: nom_stockable(&piece.nom),
+                    nom: nom_stockable(&piece.nom).as_deref(),
                     empreinte: Some(empreinte.octets().as_slice()),
                     type_contenu: Some(type_piece.mime()),
                     taille: Some(i64::try_from(taille).map_err(|_| Echec::Fatale("donnee"))?),
@@ -1080,12 +1099,12 @@ fn trace_piece(
     t.champs
         .push(("empreinte", None, Some(empreinte.to_string())));
     t.donnees.push(("source", "courriel".to_owned()));
-    // Même donnée que la trace du dépôt au portail (`trace_du_depot`) : les pièces de même
-    // empreinte, par identifiant. Ici, aucun humain ne confirme : la pièce est déposée quand même
-    // (ADR 0040, un avertissement jamais un blocage).
+    // Les pièces de même empreinte, par identifiant (le portail trace `doublon_confirme_de` après
+    // une **confirmation** humaine ; ici personne ne confirme : la pièce est déposée quand même,
+    // ADR 0040, un avertissement jamais un blocage, d'où un autre nom).
     if !doublons.is_empty() {
         t.donnees.push((
-            "doublon_confirme_de",
+            "meme_empreinte_que",
             doublons
                 .iter()
                 .map(Uuid::to_string)
@@ -1094,4 +1113,32 @@ fn trace_piece(
         ));
     }
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nom_stockable;
+
+    #[test]
+    fn un_nom_hostile_est_assaini_au_dela_du_minimum() {
+        // U+2028, U+2029 (séparateurs), U+202E (bidirectionnel), U+0085 (contrôle C1), U+200B
+        // (largeur nulle), U+00A0 (insécable), U+E000 (usage privé), U+0378 (non attribué).
+        let nom = nom_stockable(
+            "a\u{2028}b\u{2029}c\u{202E}d\u{85}e\u{200B}f\u{A0}g\u{E000}h\u{378}i.pdf",
+        )
+        .expect("un nom");
+        assert_eq!(nom, "a_b_c_d_e_f_g_h_i.pdf");
+        assert!(
+            nom.chars()
+                .all(|c| c == ' ' || c.is_ascii_graphic() || c.is_alphanumeric())
+        );
+        // Lettres et chiffres Unicode conservés ; coupe à 255 octets sur une frontière.
+        assert_eq!(
+            nom_stockable("relevé 2026.pdf").as_deref(),
+            Some("relevé 2026.pdf")
+        );
+        let long = nom_stockable(&"é".repeat(300)).expect("un nom");
+        assert!(long.len() <= 255 && long.chars().all(|c| c == 'é'));
+        assert_eq!(nom_stockable(""), None);
+    }
 }

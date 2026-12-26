@@ -1193,7 +1193,7 @@ pub const PLAFOND_DOUBLONS: i64 = 20;
 
 /// Pièces **déjà reçues par courriel** et **acceptées** dans le dossier du contexte, de même
 /// empreinte (au plus [`PLAFOND_DOUBLONS`]) : sert à **signaler** un doublon à l'audit (comme le
-/// portail, `doublon_confirme_de`) et à ne pas redéposer les **images en ligne** répétées (logos,
+/// portail, avec un autre nom : `meme_empreinte_que`) et à ne pas redéposer les **images en ligne** répétées (logos,
 /// signatures) ; un fichier joint, lui, est toujours déposé (ADR 0015 point 3). Le registre
 /// seulement, jamais une pièce du cabinet ni du portail, jamais un autre dossier (F3.5, choix
 /// Sigma : le rôle n'a aucune lecture de `piece`). Ordre **déterministe mais sans ordre

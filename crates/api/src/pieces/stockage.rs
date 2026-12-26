@@ -37,7 +37,9 @@ impl CleObjet {
     #[must_use]
     pub fn deterministe(cabinet: IdCabinet, dossier: IdDossier, graine: &[u8; 32]) -> Self {
         let mut octets = [0_u8; 16];
-        octets.copy_from_slice(&graine[..16]);
+        for (d, o) in octets.iter_mut().zip(graine) {
+            *d = *o;
+        }
         let uuid = uuid::Builder::from_random_bytes(octets).into_uuid();
         Self(format!("{cabinet}/{dossier}/{uuid}"))
     }
