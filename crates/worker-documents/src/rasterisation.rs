@@ -32,14 +32,16 @@ use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use crate::entete::Dimensions;
 use crate::erreur::CodeErreur;
 use crate::limites::Limites;
-use crate::message::{FormatImage, ImagePage, Succes};
+use crate::message::{FormatImage, ImagePage, LONGUEUR_INDICATEURS, Succes};
+use crate::mesure::mesurer;
 use crate::type_reel::TypeReel;
 
 /// Octets de messages réservés hors des images : version, corrélation, étiquette, type,
 /// pages, nombre d'images.
 const OCTETS_FIXES_MESSAGE: u64 = 2 + 8 + 1 + 1 + 4 + 4;
-/// Octets de message par image hors de ses octets : format, largeur, hauteur, longueur.
-const OCTETS_PAR_IMAGE: u64 = 1 + 4 + 4 + 4;
+/// Octets de message par image hors de ses octets : format, largeur, hauteur, indicateurs de
+/// qualité, longueur.
+const OCTETS_PAR_IMAGE: u64 = 1 + 4 + 4 + LONGUEUR_INDICATEURS as u64 + 4;
 /// Points par pouce d'une unité PDF (une unité utilisateur par défaut = 1/72 pouce).
 const UNITES_PAR_POUCE: f32 = 72.0;
 /// Nombre maximal de réductions de l'échelle (1 % chacune) pour faire entrer une page dans les
@@ -320,7 +322,8 @@ fn decoder_jpeg(fichier: &[u8], attendu: Dimensions) -> Result<(u32, u32, Vec<u8
     Ok((annonce.largeur, annonce.hauteur, rvb))
 }
 
-/// Encode un PNG RVB 8 bits **minimal** (en-tête, données, fin) et le décompte du budget.
+/// Encode un PNG RVB 8 bits **minimal** (en-tête, données, fin), mesure la qualité de la page
+/// sur les mêmes pixels, et décompte le budget.
 fn encoder_png(
     largeur: u32,
     hauteur: u32,
@@ -345,6 +348,7 @@ fn encoder_png(
         format: FormatImage::Png,
         largeur,
         hauteur,
+        indicateurs: mesurer(largeur, hauteur, rvb),
         octets,
     })
 }
