@@ -44,6 +44,10 @@ fuzz_target!(|octets: &[u8]| {
             let dimensions = lire_dimensions(type_reel, &image.octets).expect("en-tête relu");
             assert_eq!((dimensions.largeur, dimensions.hauteur), (image.largeur, image.hauteur));
             assert!(limites.verifier_dimensions(dimensions).is_ok());
+            // Indicateurs de qualité : absents (page non mesurée) ou dans leurs bornes.
+            assert!(image.indicateurs.is_none_or(|i| i.dans_les_bornes()));
         }
+        // L'agrégation au pire des pages ne panique jamais et reste dans les bornes.
+        assert!(succes.indicateurs().mesure.is_none_or(|m| m.dans_les_bornes()));
     }
 });

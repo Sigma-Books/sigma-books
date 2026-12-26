@@ -28,7 +28,7 @@ cargo +nightly fuzz run rasterisation fuzz/corpus/rasterisation fuzz/seeds/raste
 Les semences `fuzz/seeds/` sont **synthétiques** : en-têtes PNG et JPEG minimaux fabriqués,
 quelques octets de PDF inventés, messages valides et invalides construits à la main (aucun
 document réel, aucun fichier de test d'antivirus). Elles portent leurs octets de bornes en tête
-(deux pour `type_reel`, quatre pour `reponse`, aucun pour `rasterisation` : le fichier seul ; `requete` : en-tête de 66 octets, version 2), puis le fichier ou le message.
+(deux pour `type_reel`, quatre pour `reponse`, aucun pour `rasterisation` : le fichier seul ; `requete` : en-tête de 66 octets, version 3 ; `tests/graines.rs` vérifie la version des semences), puis le fichier ou le message.
 
 `fuzz/Cargo.lock` est **versionné** (comme pour `crates/formats/fuzz`) : le régénérer à partir de
 celui du workspace après un changement des dépendances du crate :

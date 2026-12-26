@@ -344,11 +344,20 @@ async fn le_vrai_worker_rasterise_un_pdf_et_un_png_et_refuse_le_reste() {
     };
     assert_eq!((p.type_reel, p.pages), (TypeReel::Pdf, 1));
     assert_eq!(p.images.len(), 1);
+    // Les indicateurs de qualité mesurés par le worker (protocole 3, ADR 0035 section M) arrivent
+    // au superviseur, qui les a revalidés : une page de PDF est mesurée.
+    let i = p.indicateurs();
+    assert_eq!(i.pages, 1);
+    assert!(i.cote_court > 0 && i.mesure.is_some(), "{i:?}");
     let t = bac.traiter(&png_de_controle()).await.unwrap();
     let Issue::Pages(p) = t.issue else {
         panic!("{:?}", t.issue)
     };
     assert_eq!(p.type_reel, TypeReel::Png);
+    // Une image de 1 × 1 pixel est admise mais trop petite pour être mesurée : « non mesurée »,
+    // jamais une qualité par défaut.
+    assert_eq!(p.indicateurs().mesure, None);
+    assert_eq!(p.indicateurs().cote_court, 1);
     // Un exécutable nommé comme on veut, un PDF tronqué, un fichier vide.
     for (octets, attendu) in [
         (
