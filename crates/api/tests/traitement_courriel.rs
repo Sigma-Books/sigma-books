@@ -692,12 +692,13 @@ async fn un_echec_d_authentification_de_l_expediteur_marque_ou_rejette_selon_le_
 // --- Doublons -------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn une_piece_deja_recue_n_est_pas_redeposee() {
+async fn un_fichier_joint_est_toujours_depose_meme_en_double() {
     let b = banc().await;
     let c = creer_cabinet(&b.admin, "Cabinet courriel doublons").await;
     let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
     let pdf = pdf_neuf();
-    // Deux fois la même pièce dans un message : une pièce, un doublon.
+    // ADR 0015 point 3 et ADR 0040 : un doublon est un avertissement, jamais un blocage. Deux fois
+    // le même fichier dans un message : deux pièces.
     b.envoyer(
         &a,
         &message(
@@ -713,9 +714,10 @@ async fn une_piece_deja_recue_n_est_pas_redeposee() {
     b.traiter().await;
     assert_eq!(
         b.recus(c.dossier.uuid()).await,
-        vec![("depose".to_owned(), 1, 1, false)]
+        vec![("depose".to_owned(), 2, 0, false)]
     );
-    // Même pièce dans un autre message : plus rien de déposé.
+    // Le même fichier dans un autre message : une pièce de plus (le comptable voit le doublon par
+    // la couche 1 du dossier : même empreinte), jamais un message `sans_piece`.
     b.envoyer(
         &a,
         &message("x@exemple.org", "d2", &[("application/pdf", "c.pdf", &pdf)]),
@@ -729,18 +731,117 @@ async fn une_piece_deja_recue_n_est_pas_redeposee() {
         .map(|r| r.0)
         .collect();
     issues.sort();
-    assert_eq!(issues, vec!["depose".to_owned(), "sans_piece".to_owned()]);
-    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 1);
-    let doublons: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM courriel_recu_piece WHERE dossier_id = $1 AND verdict = 'doublon' \
-         AND doublon_de IS NOT NULL AND piece_id IS NULL",
+    assert_eq!(issues, vec!["depose".to_owned(), "depose".to_owned()]);
+    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 3);
+    let memes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (SELECT empreinte FROM piece WHERE dossier_id = $1 \
+         GROUP BY empreinte HAVING count(*) = 3) t",
     )
     .bind(c.dossier.uuid())
     .fetch_one(&b.admin)
     .await
     .unwrap();
-    assert_eq!(doublons, 2);
-    assert_eq!(b.stockage.nombre(), 1);
+    assert_eq!(memes, 1);
+    let verdicts: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT verdict FROM courriel_recu_piece WHERE dossier_id = $1",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_all(&b.admin)
+    .await
+    .unwrap();
+    assert_eq!(verdicts, vec!["deposee".to_owned()]);
+    assert_eq!(b.stockage.nombre(), 3);
+}
+
+/// Message avec un logo **en ligne** (image avec `Content-ID`, sans disposition « attachment »)
+/// et des fichiers joints.
+fn message_avec_logo(identifiant: &str, jointes: &[(&str, &str, &[u8])]) -> Vec<u8> {
+    let mut m = String::from_utf8(message("x@exemple.org", identifiant, jointes)).unwrap();
+    let logo = Base64::encode_string(PNG);
+    let partie = format!(
+        "--FR\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n\
+         Content-ID: <logo@exemple.org>\r\nContent-Disposition: inline\r\n\r\n{logo}\r\n"
+    );
+    let fin = m.rfind("--FR--").unwrap();
+    m.insert_str(fin, &partie);
+    m.into_bytes()
+}
+
+/// Seules les images **en ligne** (logos, signatures répétés) ne sont pas redéposées, et seulement
+/// contre une pièce **acceptée** : une pièce en quarantaine n'est pas une pièce que le cabinet a.
+#[tokio::test]
+async fn une_image_en_ligne_repetee_n_est_pas_redeposee_sauf_si_la_premiere_est_refusee() {
+    let b = banc().await;
+    let c = creer_cabinet(&b.admin, "Cabinet courriel logo").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    let verdicts = || async {
+        sqlx::query_as::<_, (i32, String, Option<Uuid>)>(
+            "SELECT rang, verdict, doublon_de FROM courriel_recu_piece WHERE dossier_id = $1 \
+             AND en_ligne ORDER BY (SELECT recu_le FROM courriel_recu r WHERE r.id = courriel_id), rang",
+        )
+        .bind(c.dossier.uuid())
+        .fetch_all(&b.admin)
+        .await
+        .unwrap()
+    };
+    // Message 1 : le logo est déposé (première occurrence), ainsi que la facture.
+    b.envoyer(
+        &a,
+        &message_avec_logo("l1", &[("application/pdf", "f1.pdf", &pdf_neuf())]),
+    )
+    .await;
+    b.traiter().await;
+    let pieces = b.pieces_ids(c.dossier.uuid()).await;
+    assert_eq!(pieces.len(), 2);
+    // Message 2 : le même logo n'est pas redéposé (verdict `doublon`, renvoi vers la première),
+    // la nouvelle facture l'est.
+    b.horloge.avancer(time::Duration::seconds(2));
+    b.envoyer(
+        &a,
+        &message_avec_logo("l2", &[("application/pdf", "f2.pdf", &pdf_neuf())]),
+    )
+    .await;
+    b.traiter().await;
+    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 3);
+    let v = verdicts().await;
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert_eq!(v[0].1, "deposee");
+    assert_eq!(v[1].1, "doublon");
+    let logo: Uuid = sqlx::query_scalar(
+        "SELECT piece_id FROM courriel_recu_piece WHERE dossier_id = $1 AND en_ligne \
+         AND verdict = 'deposee'",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_one(&b.admin)
+    .await
+    .unwrap();
+    assert_eq!(v[1].2, Some(logo));
+    // Message avec le seul logo : `sans_piece` (rien d'autre à déposer), jamais perdu en silence.
+    b.horloge.avancer(time::Duration::seconds(2));
+    b.envoyer(&a, &message_avec_logo("l3", &[])).await;
+    b.traiter().await;
+    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 3);
+    assert!(
+        b.recus(c.dossier.uuid())
+            .await
+            .iter()
+            .any(|r| r.0 == "sans_piece")
+    );
+    // La première occurrence du logo passe en quarantaine : un nouveau logo est déposé.
+    sqlx::query(
+        "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, etat, \
+         code, cree_le) VALUES ($1, $2, $3, 2, 1, 'quarantaine', 'infecte', now())",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .bind(logo)
+    .execute(&b.admin)
+    .await
+    .unwrap();
+    b.horloge.avancer(time::Duration::seconds(2));
+    b.envoyer(&a, &message_avec_logo("l4", &[])).await;
+    b.traiter().await;
+    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 4);
 }
 
 // --- Travailleur : échecs, abandons ---------------------------------------------------------
@@ -915,13 +1016,12 @@ fn hex(o: &[u8]) -> String {
     })
 }
 
-/// Un déclencheur qui refuse toute insertion dans `table` pour ce dossier (`XX001` : une erreur
-/// que le classement range en « contrainte », donc propre au message).
-async fn casser(admin: &PgPool, table: &str, dossier: Uuid) -> String {
+/// Un déclencheur qui refuse toute insertion dans `table` pour ce dossier (erreur SQL du code `code`).
+async fn casser(admin: &PgPool, table: &str, dossier: Uuid, code: &str) -> String {
     let nom = format!("test_courriel_{table}_{}", dossier.simple());
     sqlx::query(AssertSqlSafe(format!(
         "CREATE FUNCTION {nom}() RETURNS trigger LANGUAGE plpgsql AS \
-         $$ BEGIN RAISE EXCEPTION 'echec du test' USING ERRCODE = 'XX001'; END $$"
+         $$ BEGIN RAISE EXCEPTION 'echec du test' USING ERRCODE = '{code}'; END $$"
     )))
     .execute(admin)
     .await
@@ -992,7 +1092,7 @@ async fn une_erreur_propre_au_message_est_comptee_puis_le_message_est_abandonne(
     let c = creer_cabinet(&b.admin, "Cabinet courriel empoisonne").await;
     let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
     // La base refuse l'écriture du courriel reçu : aucune pièce n'est écrite, aucun objet.
-    let declencheur = casser(&b.admin, "courriel_recu", c.dossier.uuid()).await;
+    let declencheur = casser(&b.admin, "courriel_recu", c.dossier.uuid(), "23514").await;
     b.envoyer(
         &a,
         &message(
@@ -1036,7 +1136,7 @@ async fn un_message_dont_la_piece_est_refusee_par_la_base_laisse_au_plus_un_obje
     let b = banc_avec(reglages, true).await;
     let c = creer_cabinet(&b.admin, "Cabinet courriel orphelins").await;
     let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
-    let declencheur = casser(&b.admin, "piece", c.dossier.uuid()).await;
+    let declencheur = casser(&b.admin, "piece", c.dossier.uuid(), "23514").await;
     b.envoyer(
         &a,
         &message(
@@ -1200,7 +1300,7 @@ async fn les_journaux_du_travailleur_ne_portent_que_des_codes() {
     let b = banc_avec(reglages, true).await;
     let c = creer_cabinet(&b.admin, "Cabinet courriel journaux travailleur").await;
     let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
-    let declencheur = casser(&b.admin, "courriel_recu", c.dossier.uuid()).await;
+    let declencheur = casser(&b.admin, "courriel_recu", c.dossier.uuid(), "23514").await;
     let secret_du_corps = "corps-tres-confidentiel-9876";
     let pdf = pdf_neuf();
     let mut corps = message(
@@ -1214,19 +1314,15 @@ async fn les_journaux_du_travailleur_ne_portent_que_des_codes() {
         .boucler(tokio::time::sleep(std::time::Duration::from_millis(400)))
         .await;
     reparer(&b.admin, "courriel_recu", &declencheur).await;
-    let evenements: Vec<_> = capture
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| {
-            e.champs
-                .iter()
-                .any(|(c, v)| c == "erreur" && v == "contrainte")
-        })
-        .cloned()
-        .collect();
-    assert!(!evenements.is_empty(), "l'erreur doit être journalisée");
+    let evenements: Vec<_> = capture.0.lock().unwrap().iter().cloned().collect();
+    // **Tous** les événements capturés passent la liste blanche, pas seulement l'erreur attendue.
+    assert!(
+        evenements.iter().any(|e| e
+            .champs
+            .iter()
+            .any(|(c, v)| c == "erreur" && v == "contrainte")),
+        "l'erreur doit être journalisée"
+    );
     verifier_liste_blanche(
         &evenements,
         &[
@@ -1345,55 +1441,6 @@ async fn un_fichier_au_type_refuse_est_ecarte_de_bout_en_bout() {
     assert!(verdicts.iter().all(|(v, m)| v == "ecartee" && m.is_some()));
 }
 
-/// Une pièce refusée ou mise en quarantaine par l'analyse (antivirus, type : écrite ici par le
-/// super-utilisateur, la chaîne d'analyse a ses propres tests) n'est plus une pièce **acceptée** :
-/// le même fichier renvoyé n'est pas avalé comme doublon d'une pièce que le cabinet n'a jamais eue.
-#[tokio::test]
-async fn un_fichier_renvoye_apres_un_refus_n_est_pas_un_doublon() {
-    let b = banc().await;
-    let c = creer_cabinet(&b.admin, "Cabinet courriel renvoi").await;
-    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
-    let pdf = pdf_neuf();
-    let envoi =
-        |id: &'static str| message("x@exemple.org", id, &[("application/pdf", "f.pdf", &pdf)]);
-    b.envoyer(&a, &envoi("r1")).await;
-    b.traiter().await;
-    let premiere: Uuid = b.pieces_ids(c.dossier.uuid()).await.remove(0);
-    // L'antivirus met la première pièce en quarantaine.
-    sqlx::query(
-        "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, etat, \
-         code, cree_le) VALUES ($1, $2, $3, 2, 1, 'quarantaine', 'virus', now())",
-    )
-    .bind(c.cabinet.uuid())
-    .bind(c.dossier.uuid())
-    .bind(premiere)
-    .execute(&b.admin)
-    .await
-    .unwrap();
-    // Le même fichier, renvoyé : déposé de nouveau (la première n'est pas acceptée).
-    b.envoyer(&a, &envoi("r2")).await;
-    b.traiter().await;
-    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 2);
-    // Renvoyé une troisième fois : doublon de la **deuxième** (la première est écartée), et le
-    // doublon est visible au registre avec son rang, son nom et la pièce d'origine.
-    b.envoyer(&a, &envoi("r3")).await;
-    b.traiter().await;
-    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 2);
-    let deuxieme: Uuid = b.pieces_ids(c.dossier.uuid()).await.remove(1);
-    let doublons: Vec<(i32, Option<String>, Option<Uuid>)> = sqlx::query_as(
-        "SELECT rang, nom, doublon_de FROM courriel_recu_piece \
-         WHERE dossier_id = $1 AND verdict = 'doublon'",
-    )
-    .bind(c.dossier.uuid())
-    .fetch_all(&b.admin)
-    .await
-    .unwrap();
-    assert_eq!(
-        doublons,
-        vec![(3, Some("f.pdf".to_owned()), Some(deuxieme))]
-    );
-}
-
 impl Banc {
     async fn pieces_ids(&self, dossier: Uuid) -> Vec<Uuid> {
         sqlx::query_scalar("SELECT id FROM piece WHERE dossier_id = $1 ORDER BY deposee_le, id")
@@ -1409,12 +1456,47 @@ impl Banc {
 #[tokio::test]
 async fn le_classement_des_erreurs_du_travailleur_distingue_message_et_instance() {
     assert!(Echec::Fatale("contrainte").propre_au_message());
-    assert!(Echec::Fatale("donnee").propre_au_message());
-    for non in ["droit_refuse", "audit", "role", "cedar_refuse"] {
+    for non in [
+        "donnee",
+        "dossier",
+        "base_inattendue",
+        "droit_refuse",
+        "audit",
+        "role",
+        "cedar_refuse",
+    ] {
         assert!(!Echec::Fatale(non).propre_au_message(), "{non}");
     }
     assert!(!Echec::Transitoire("base").propre_au_message());
     assert_eq!(depuis_base(&ErreurBase::Audit("x")), Echec::Fatale("audit"));
+}
+
+/// Seules les classes 22 (donnée) et 23 (contrainte) imputent l'erreur au message.
+#[tokio::test]
+async fn le_classement_par_sqlstate_n_impute_au_message_que_les_classes_22_et_23() {
+    let b = banc().await;
+    for (code, attendu) in [
+        ("22001", Echec::Fatale("contrainte")),
+        ("23505", Echec::Fatale("contrainte")),
+        ("23514", Echec::Fatale("contrainte")),
+        ("42P01", Echec::Fatale("base_inattendue")),
+        ("42703", Echec::Fatale("base_inattendue")),
+        ("0A000", Echec::Fatale("base_inattendue")),
+        ("55000", Echec::Fatale("base_inattendue")),
+        ("XX000", Echec::Fatale("base_inattendue")),
+        ("42501", Echec::Fatale("droit_refuse")),
+        ("40001", Echec::Transitoire("base")),
+        ("53300", Echec::Transitoire("base")),
+    ] {
+        let erreur = sqlx::query(AssertSqlSafe(format!(
+            "DO $$ BEGIN RAISE EXCEPTION 'test' USING ERRCODE = '{code}'; END $$"
+        )))
+        .execute(&b.admin)
+        .await
+        .expect_err(code);
+        assert_eq!(code_sql(&erreur).as_deref(), Some(code));
+        assert_eq!(depuis_base(&ErreurBase::Sqlx(erreur)), attendu, "{code}");
+    }
 }
 
 // --- Pièce infectée, de bout en bout -----------------------------------------------------------
@@ -1435,8 +1517,8 @@ impl Antivirus for FauxAntivirus {
 
 /// Le chemin complet, sans simuler l'état : dépôt par courriel, **vrai** bac à sable (se saute si
 /// le worker est absent, comme les essais du superviseur, sauf `SIGMA_BAC_A_SABLE_EXIGE`), antivirus
-/// de test qui rend « infecté », quarantaine ; le même fichier renvoyé est de nouveau déposé (la
-/// première pièce n'est pas acceptée) ; une fois une pièce saine, un renvoi est un doublon visible.
+/// de test qui rend « infecté », quarantaine ; le même fichier renvoyé est de nouveau déposé, puis
+/// encore (jamais avalé comme doublon).
 /// Limite : le verdict de l'antivirus est celui d'un faux (le client réel de `ClamAV` a ses propres
 /// essais contre un vrai `clamd`, `tests/clamav.rs`).
 #[tokio::test]
@@ -1490,26 +1572,18 @@ async fn une_piece_infectee_par_courriel_est_mise_en_quarantaine_puis_un_renvoi_
         b.etat_courant(c.dossier.uuid(), 0).await,
         ("quarantaine".to_owned(), Some("infecte".to_owned()))
     );
-    // 2. Le même fichier, renvoyé : pas un doublon, déposé de nouveau ; cette fois il est sain.
+    // 2. Le même fichier, renvoyé : déposé de nouveau ; cette fois il est sain.
     b.envoyer(&a, &envoi("i2")).await;
     b.traiter().await;
     assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 2);
     let bilan = superviseur(Verdict::Sain).await.passer().await.unwrap();
     assert_eq!((bilan.quarantaines, bilan.analysees), (0, 1));
     assert_eq!(b.etat_courant(c.dossier.uuid(), 1).await.0, "analysee");
-    // 3. Renvoyé encore : doublon de la pièce **saine**, jamais de la pièce en quarantaine.
+    // 3. Renvoyé encore : toujours déposé (un doublon n'est qu'un avertissement, ADR 0015) ; la
+    //    pièce infectée n'y change rien.
     b.envoyer(&a, &envoi("i3")).await;
     b.traiter().await;
-    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 2);
-    let ids = b.pieces_ids(c.dossier.uuid()).await;
-    let doublon_de: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT doublon_de FROM courriel_recu_piece WHERE dossier_id = $1 AND verdict = 'doublon'",
-    )
-    .bind(c.dossier.uuid())
-    .fetch_all(&b.admin)
-    .await
-    .unwrap();
-    assert_eq!(doublon_de, vec![ids[1]]);
+    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 3);
     sqlx::query("DELETE FROM tache WHERE nature IN ('analyse', 'purge')")
         .execute(&b.admin)
         .await
@@ -1528,4 +1602,116 @@ impl Banc {
         .await
         .unwrap()
     }
+}
+
+// --- Erreurs d'instance : jamais d'abandon ; objets orphelins bornés ------------------------------
+
+#[tokio::test]
+async fn un_schema_decale_n_abandonne_jamais_un_message() {
+    let mut reglages = reglages_de_test();
+    reglages.tentatives_max = 2;
+    let b = banc_avec(reglages, true).await;
+    let c = creer_cabinet(&b.admin, "Cabinet courriel schema").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    // Table absente (42P01) : une erreur de configuration, pas celle du message.
+    let declencheur = casser(&b.admin, "courriel_recu", c.dossier.uuid(), "42P01").await;
+    b.envoyer(
+        &a,
+        &message(
+            "x@exemple.org",
+            "schema-1",
+            &[("application/pdf", "f.pdf", &pdf_neuf())],
+        ),
+    )
+    .await;
+    // Bien plus de passages que `tentatives_max` : le message reste, intact, sans tentative comptée.
+    for _ in 0..6 {
+        assert_eq!(
+            b.traiteur.passer().await.unwrap_err(),
+            Echec::Fatale("base_inattendue")
+        );
+        b.reprise();
+    }
+    assert_eq!(b.file().await, 1);
+    let (etat, tentatives): (String, i32) =
+        sqlx::query_as("SELECT etat, tentatives FROM courriel_attente")
+            .fetch_one(&b.admin)
+            .await
+            .unwrap();
+    assert_eq!((etat.as_str(), tentatives), ("en_attente", 0));
+    assert_eq!(b.abandons(c.dossier.uuid()).await.len(), 0);
+    assert_eq!(b.stockage.nombre(), 0);
+    // La migration est faite : le message est traité normalement, rien n'a été perdu.
+    reparer(&b.admin, "courriel_recu", &declencheur).await;
+    b.traiter().await;
+    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 1);
+}
+
+#[tokio::test]
+async fn un_droit_refuse_apres_l_ecriture_d_un_objet_compte_la_tentative() {
+    let mut reglages = reglages_de_test();
+    reglages.tentatives_max = 2;
+    let b = banc_avec(reglages, true).await;
+    let c = creer_cabinet(&b.admin, "Cabinet courriel orphelins droit").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    // Un `42501` levé par l'écriture de la pièce, donc **après** l'objet sous rétention.
+    let declencheur = casser(&b.admin, "piece", c.dossier.uuid(), "42501").await;
+    b.envoyer(
+        &a,
+        &message(
+            "x@exemple.org",
+            "orphelin-1",
+            &[
+                ("application/pdf", "f.pdf", &pdf_neuf()),
+                ("application/pdf", "g.pdf", &pdf_neuf()),
+            ],
+        ),
+    )
+    .await;
+    let mut erreurs = 0;
+    for _ in 0..8 {
+        match b.traiteur.passer().await {
+            Err(e) => {
+                assert_eq!(e, Echec::Fatale("droit_refuse"));
+                erreurs += 1;
+            }
+            Ok(_) if b.file().await == 0 => break,
+            Ok(_) => {}
+        }
+        b.reprise();
+    }
+    reparer(&b.admin, "piece", &declencheur).await;
+    // Chaque reprise est comptée : `tentatives_max` essais, puis l'abandon ; au plus une pièce
+    // orpheline par essai (l'écriture s'arrête à la première erreur), jamais une par tour de boucle.
+    assert_eq!(erreurs, 2);
+    assert_eq!(b.file().await, 0);
+    assert!(b.stockage.nombre() <= 2, "{}", b.stockage.nombre());
+    assert_eq!(b.abandons(c.dossier.uuid()).await, vec!["tentatives"]);
+    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 0);
+}
+
+#[tokio::test]
+async fn une_analyse_trop_longue_abandonne_le_message_sans_rien_deposer() {
+    let mut reglages = reglages_de_test();
+    reglages.delai_analyse = std::time::Duration::from_nanos(1);
+    let b = banc_avec(reglages, true).await;
+    let c = creer_cabinet(&b.admin, "Cabinet courriel delai").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    // Une pièce de 8 Mio : l'analyse (décodage, signature) dépasse largement une nanoseconde.
+    let mut gros = b"%PDF-1.4\n".to_vec();
+    gros.resize(8 * 1024 * 1024, b'x');
+    b.envoyer(
+        &a,
+        &message(
+            "x@exemple.org",
+            "lent-1",
+            &[("application/pdf", "f.pdf", &gros)],
+        ),
+    )
+    .await;
+    b.traiter().await;
+    assert_eq!(b.file().await, 0);
+    assert_eq!(b.abandons(c.dossier.uuid()).await, vec!["illisible"]);
+    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 0);
+    assert_eq!(b.stockage.nombre(), 0);
 }
