@@ -10,6 +10,14 @@
 //!    règle ni historique. Les alertes du modèle sont ignorées (aucune ne change une métrique
 //!    de cette PR ; la confiance est mesurée en PR 15b).
 //!
+//! # Coordonnées bancaires : une copie, pas la production
+//! La lecture des coordonnées du document (`finaliser`) **recopie** celle de
+//! `api::extraction::proposition::construire_ecriture` (`proposition.rs:1061`) : le contrôle
+//! F1.26 est exercé sur `compta_core::comparer_coordonnees` par `assemblage::evaluer` (le code du
+//! pipeline), mais la **construction de la liste lue** est ici. Une dérive de la production
+//! (une coordonnée ignorée, une autre normalisation) **ne serait pas détectée** par ce harnais ;
+//! la contre-épreuve `sans_lecture_des_coordonnees` simule une régression, elle ne la détecte pas.
+//!
 //! # Erreurs
 //! Une panne **transitoire** du fournisseur (transport, délai, indisponibilité, refus, réponse
 //! trop grande) est une mesure : la pièce passe en traitement manuel, comme en production. Toute
@@ -23,7 +31,8 @@ use api::base::imputation::{EcritureHistorique, TiersLu};
 use api::extraction::controles::{ParametresDossier, bloquant_en_echec, controler};
 use api::extraction::valider_sortie;
 use api::imputation::assemblage::{
-    Choix, Entree, EntreeScore, assembler, evaluer, rapport as rapport_controles,
+    Choix, Entree, EntreeScore, assembler, code_alerte_modele, evaluer,
+    rapport as rapport_controles,
 };
 use api::imputation::candidats::{comptes_candidats, comptes_sous_tronc, types_du_document};
 use api::imputation::historique::reprise;
@@ -120,8 +129,13 @@ pub struct PropositionFinale {
     pub niveau: Niveau,
     /// Raisons du niveau (codes stables).
     pub raisons: Vec<&'static str>,
-    /// Alertes calculées par le code.
+    /// Alertes de l'évaluation (code et, en production, modèle).
     pub alertes: Vec<String>,
+    /// Alertes **posées par le code** seulement (sans celles du modèle, consultatives,
+    /// `L4.md:60`) : celles qui comptent pour « dégradé accepté » (`L4.md:395`). Le harnais ne
+    /// conserve aucune alerte du modèle (`alertes_modele` vide), donc elle égale `alertes` ici ;
+    /// le champ garde la distinction si cela change.
+    pub alertes_code: Vec<String>,
 }
 
 impl PropositionFinale {
@@ -194,6 +208,7 @@ pub struct Harnais<'a> {
     bruit_pour_mille: u16,
     contexte: Option<&'a ContexteTiers>,
     parametres_montant: ParametresMontant,
+    lit_les_coordonnees: bool,
 }
 
 impl<'a> Harnais<'a> {
@@ -205,6 +220,7 @@ impl<'a> Harnais<'a> {
             bruit_pour_mille: 0,
             contexte: None,
             parametres_montant: ParametresMontant::DE_DEPART,
+            lit_les_coordonnees: true,
         }
     }
 
@@ -212,6 +228,14 @@ impl<'a> Harnais<'a> {
     #[must_use]
     pub const fn avec_parametres_montant(mut self, p: ParametresMontant) -> Self {
         self.parametres_montant = p;
+        self
+    }
+
+    /// **Régression simulée** : le pipeline ne lirait plus les coordonnées bancaires du document
+    /// (`proposition.rs:1061`). Sert de contre-épreuve : le contrôle F1.26 doit alors laisser passer.
+    #[must_use]
+    pub const fn sans_lecture_des_coordonnees(mut self) -> Self {
+        self.lit_les_coordonnees = false;
         self
     }
 
@@ -700,6 +724,20 @@ impl<'a> Harnais<'a> {
         let bases: Vec<Decimal> = lignes.iter().map(|l| l.base).collect();
         let defaut = ContexteTiers::default();
         let contexte = self.contexte.unwrap_or(&defaut);
+        // Comme `construire_ecriture` : celles que le modèle lit sur le document, normalisées ;
+        // celles du contexte sont les coordonnées « portées » par un scénario de calibration.
+        let lues: Vec<Coordonnee> = contexte
+            .coordonnees_lues
+            .iter()
+            .cloned()
+            .chain(
+                facture
+                    .coordonnees_bancaires
+                    .iter()
+                    .filter(|_| self.lit_les_coordonnees)
+                    .filter_map(|c| Coordonnee::normaliser(c.as_str())),
+            )
+            .collect();
         let evaluation = evaluer(&EntreeScore {
             assemblee,
             controles: &controles,
@@ -715,7 +753,7 @@ impl<'a> Harnais<'a> {
             parametres_montant: self.parametres_montant,
             seuil_immobilisation: None,
             bases: &bases,
-            coordonnees_lues: &contexte.coordonnees_lues,
+            coordonnees_lues: &lues,
             coordonnees_tiers: &contexte.coordonnees_tiers,
         });
         Some(PropositionFinale {
@@ -726,6 +764,17 @@ impl<'a> Harnais<'a> {
             ttc: totaux.ttc,
             niveau: evaluation.niveau,
             raisons: evaluation.raisons,
+            alertes_code: evaluation
+                .alertes
+                .iter()
+                .filter(|a| {
+                    !choix
+                        .alertes_modele
+                        .iter()
+                        .any(|m| code_alerte_modele(*m) == a.as_str())
+                })
+                .cloned()
+                .collect(),
             alertes: evaluation.alertes,
         })
     }
