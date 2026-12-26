@@ -8,17 +8,22 @@
 // Fichier de test : les `expect`/`unwrap` y sont voulus.
 #![allow(clippy::expect_used, clippy::too_many_lines, clippy::unwrap_used)]
 
+mod aide_bac;
 mod commun;
 
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use aide_bac::{bac_reel, pdf_une_page};
 use api::base::ErreurBase;
 use api::base::reception_courriel::{
     CodeCompteur, Consignation, NouvelleAttente, VerdictRelais, ouvrir_transaction_courriel,
 };
+use api::pieces::stockage::Futur;
 use api::reception_courriel::config::ReglagesReception;
 use api::reception_courriel::{Composants, Echec, Purgeur, Traiteur, depuis_base};
+use api::superviseur::antivirus::{Antivirus, ErreurAntivirus, Verdict};
+use api::superviseur::{Reglages as ReglagesSuperviseur, demarrer};
 use authz::Autorisation;
 use base64ct::{Base64, Encoding};
 use commun::pieces::{StockageMemoire, pieces_memoire};
@@ -1410,4 +1415,117 @@ async fn le_classement_des_erreurs_du_travailleur_distingue_message_et_instance(
     }
     assert!(!Echec::Transitoire("base").propre_au_message());
     assert_eq!(depuis_base(&ErreurBase::Audit("x")), Echec::Fatale("audit"));
+}
+
+// --- Pièce infectée, de bout en bout -----------------------------------------------------------
+
+/// Antivirus de test : verdict fixe.
+#[derive(Debug)]
+struct FauxAntivirus(Verdict);
+
+impl Antivirus for FauxAntivirus {
+    fn analyser<'a>(&'a self, _octets: &'a [u8]) -> Futur<'a, Result<Verdict, ErreurAntivirus>> {
+        let verdict = self.0;
+        Box::pin(async move { Ok(verdict) })
+    }
+    fn verifier(&self) -> Futur<'_, Result<(), ErreurAntivirus>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Le chemin complet, sans simuler l'état : dépôt par courriel, **vrai** bac à sable (se saute si
+/// le worker est absent, comme les essais du superviseur, sauf `SIGMA_BAC_A_SABLE_EXIGE`), antivirus
+/// de test qui rend « infecté », quarantaine ; le même fichier renvoyé est de nouveau déposé (la
+/// première pièce n'est pas acceptée) ; une fois une pièce saine, un renvoi est un doublon visible.
+/// Limite : le verdict de l'antivirus est celui d'un faux (le client réel de `ClamAV` a ses propres
+/// essais contre un vrai `clamd`, `tests/clamav.rs`).
+#[tokio::test]
+async fn une_piece_infectee_par_courriel_est_mise_en_quarantaine_puis_un_renvoi_est_redepose() {
+    let Some(bac) = bac_reel().await else { return };
+    let b = banc().await;
+    sqlx::query("DELETE FROM tache WHERE nature IN ('analyse', 'purge')")
+        .execute(&b.admin)
+        .await
+        .unwrap();
+    let c = creer_cabinet(&b.admin, "Cabinet courriel infecte").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    let pdf = pdf_une_page();
+    let envoi =
+        |id: &'static str| message("x@exemple.org", id, &[("application/pdf", "f.pdf", &pdf)]);
+    let e = env().await;
+    let superviseur = |verdict: Verdict| {
+        let pool = e.application.clone();
+        let stockage = Arc::new(b.stockage.clone());
+        let bac = bac.clone();
+        let horloge = Arc::new(b.horloge.clone());
+        async move {
+            demarrer(
+                pool,
+                stockage,
+                Some(Arc::new(aide_bac::DerivesMemoire::default())),
+                bac,
+                Some(Arc::new(FauxAntivirus(verdict))),
+                horloge,
+                ReglagesSuperviseur {
+                    periode: std::time::Duration::from_secs(1),
+                    lot: 20,
+                    tentatives_max: 3,
+                    bail: time::Duration::minutes(10),
+                    relance: std::time::Duration::from_secs(1),
+                    delai_externe: std::time::Duration::from_secs(30),
+                    conservation_derives: time::Duration::hours(72),
+                },
+            )
+            .await
+            .expect("le pipeline démarre")
+        }
+    };
+    // 1. Dépôt, puis analyse : infecté, donc quarantaine.
+    b.envoyer(&a, &envoi("i1")).await;
+    b.traiter().await;
+    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 1);
+    let bilan = superviseur(Verdict::Infecte).await.passer().await.unwrap();
+    assert_eq!((bilan.quarantaines, bilan.analysees), (1, 0));
+    assert_eq!(
+        b.etat_courant(c.dossier.uuid(), 0).await,
+        ("quarantaine".to_owned(), Some("infecte".to_owned()))
+    );
+    // 2. Le même fichier, renvoyé : pas un doublon, déposé de nouveau ; cette fois il est sain.
+    b.envoyer(&a, &envoi("i2")).await;
+    b.traiter().await;
+    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 2);
+    let bilan = superviseur(Verdict::Sain).await.passer().await.unwrap();
+    assert_eq!((bilan.quarantaines, bilan.analysees), (0, 1));
+    assert_eq!(b.etat_courant(c.dossier.uuid(), 1).await.0, "analysee");
+    // 3. Renvoyé encore : doublon de la pièce **saine**, jamais de la pièce en quarantaine.
+    b.envoyer(&a, &envoi("i3")).await;
+    b.traiter().await;
+    assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 2);
+    let ids = b.pieces_ids(c.dossier.uuid()).await;
+    let doublon_de: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT doublon_de FROM courriel_recu_piece WHERE dossier_id = $1 AND verdict = 'doublon'",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_all(&b.admin)
+    .await
+    .unwrap();
+    assert_eq!(doublon_de, vec![ids[1]]);
+    sqlx::query("DELETE FROM tache WHERE nature IN ('analyse', 'purge')")
+        .execute(&b.admin)
+        .await
+        .unwrap();
+}
+
+impl Banc {
+    /// État courant (dernière ligne de traitement) et code de la pièce de rang `n` du dossier.
+    async fn etat_courant(&self, dossier: Uuid, n: usize) -> (String, Option<String>) {
+        let piece = self.pieces_ids(dossier).await[n];
+        sqlx::query_as(
+            "SELECT etat, code FROM traitement_piece WHERE piece_id = $1 ORDER BY rang DESC LIMIT 1",
+        )
+        .bind(piece)
+        .fetch_one(&self.admin)
+        .await
+        .unwrap()
+    }
 }
