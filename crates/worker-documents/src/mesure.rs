@@ -9,8 +9,10 @@
 //!
 //! # Sûreté
 //! L'entrée est un tampon RVB 8 bits dont la longueur est **contrôlée** contre les dimensions
-//! avant tout calcul ; la seule allocation est la grille réduite (au plus
-//! [`COTE_MESURE`]² octets, quelles que soient les dimensions de la page) ; aucun indice, aucune
+//! avant tout calcul ; les allocations sont **bornées par [`COTE_MESURE`], quelles que soient les
+//! dimensions de la page** : la grille réduite (au plus `COTE_MESURE`² octets), la ligne de
+//! sommes de la réduction (au plus `COTE_MESURE` entiers de 64 bits) et la liste des lignes de la
+//! grille pour la netteté (au plus `COTE_MESURE` références) ; aucun indice, aucune
 //! conversion tronquante, aucun débordement (arithmétique contrôlée ou assez large : `u64` et
 //! `i128`). Une page trop petite ou un tampon incohérent n'est **pas mesuré** (`None`), jamais
 //! une panique. Entiers seulement : mêmes octets, mêmes mesures.

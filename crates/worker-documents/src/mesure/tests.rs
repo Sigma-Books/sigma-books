@@ -209,6 +209,79 @@ fn les_mesures_sont_deterministes() {
     assert_eq!(mesurer(600, 800, &floue), mesurer(600, 800, &floue));
 }
 
+/// Valeurs de référence **calculées à part** (à la main, recoupées en `python3` par le relecteur).
+#[test]
+fn valeurs_de_reference_calculees_a_part() {
+    // Point noir au centre d'une page blanche 5 × 5. Les neuf pixels intérieurs ont pour
+    // laplacien : -1 020 (le point), +255 (ses quatre voisins), 0 (les quatre coins). Somme 0,
+    // somme des carrés 1 020² + 4 × 255² = 1 300 500, variance 9 × 1 300 500 / 81 = 144 500.
+    // Centiles : 1 % = 0 (un pixel noir sur 25), 99 % = 255 ; aucun pixel d'encre au bord.
+    let mut rvb = vec![255u8; 5 * 5 * 3];
+    rvb[(2 * 5 + 2) * 3..(2 * 5 + 2) * 3 + 3].copy_from_slice(&[0, 0, 0]);
+    assert_eq!(
+        mesurer(5, 5, &rvb),
+        Some(IndicateursPage {
+            nettete: 144_500,
+            contraste: 255,
+            rognage: 0
+        })
+    );
+    // Damier 3 × 3 : un seul pixel intérieur, donc une variance nulle (un seul échantillon).
+    let damier: Vec<u8> = (0..9)
+        .flat_map(|i| if i % 2 == 0 { [0u8; 3] } else { [255u8; 3] })
+        .collect();
+    let m = mesurer(3, 3, &damier).expect("mesurable");
+    assert_eq!(m.nettete, 0);
+}
+
+/// Réduction par blocs entiers **à part** : moyenne de la luminance de chaque bloc `f × f` (blocs
+/// de bord plus petits moyennés sur leurs seuls pixels), arrondie comme la mesure.
+fn reduire_a_part(rvb: &[u8], l: usize, h: usize, f: usize) -> (usize, usize, Vec<u8>) {
+    let (gl, gh) = (l.div_ceil(f), h.div_ceil(f));
+    let mut sortie = Vec::new();
+    for gy in 0..gh {
+        for gx in 0..gl {
+            let (mut somme, mut n) = (0u64, 0u64);
+            for y in gy * f..((gy + 1) * f).min(h) {
+                for x in gx * f..((gx + 1) * f).min(l) {
+                    let p = &rvb[(y * l + x) * 3..(y * l + x) * 3 + 3];
+                    somme += (299 * u64::from(p[0])
+                        + 587 * u64::from(p[1])
+                        + 114 * u64::from(p[2])
+                        + 500)
+                        / 1000;
+                    n += 1;
+                }
+            }
+            let v = u8::try_from((somme + n / 2) / n).unwrap();
+            sortie.extend_from_slice(&[v, v, v]);
+        }
+    }
+    (gl, gh, sortie)
+}
+
+#[test]
+fn un_bord_entierement_sombre_n_est_pas_compte_comme_rognage() {
+    // Limite documentée (ADR 0035, section M) : le rognage n'est pas monotone. Un bord sombre sur
+    // toute la hauteur (bord noir de scanner, tableau sombre) dépasse 900 ‰ dans sa bande et ne
+    // compte plus pour son côté (seules ses extrémités, vues par les bords haut et bas, restent) ;
+    // le même bord à moitié sombre (une ligne sur deux) compte, lui, pleinement.
+    let bord = |une_ligne_sur: usize| {
+        let mut rvb = page(L, H, 40);
+        for y in (0..H).step_by(une_ligne_sur) {
+            for x in 0..12 {
+                let i = (y * L + x) * 3;
+                rvb[i..i + 3].copy_from_slice(&[10, 10, 10]);
+            }
+        }
+        mesure(&rvb, L, H).rognage
+    };
+    let plein = bord(1);
+    let moitie = bord(2);
+    assert!(plein < 30, "bord plein : {plein}");
+    assert!(moitie > 300, "bord à moitié sombre : {moitie}");
+}
+
 trait PourLesTests {
     fn dans_les_bornes_pour_les_tests(&self) -> bool;
 }
@@ -220,10 +293,11 @@ impl PourLesTests for IndicateursPage {
 }
 
 proptest! {
-    /// Aucune panique, quelles que soient les dimensions et les octets ; une mesure rendue est
+    /// Aucune panique sur de petites dimensions (moins de 40 pixels de côté, grille non réduite)
+    /// et des octets quelconques, y compris un tampon de mauvaise longueur ; une mesure rendue est
     /// toujours dans ses bornes et ne dépend que des octets.
     #[test]
-    fn aucune_panique_sur_dimensions_et_octets_quelconques(
+    fn aucune_panique_sur_petites_dimensions_et_octets_quelconques(
         l in 0u32..40,
         h in 0u32..40,
         octets in proptest::collection::vec(any::<u8>(), 0..5_000),
@@ -233,6 +307,34 @@ proptest! {
         if let Some(m) = m {
             prop_assert!(m.nettete <= NETTETE_MAX);
             prop_assert!(m.rognage <= ROGNAGE_MAX);
+        }
+    }
+
+    /// Pages **larges** (réduction par blocs, `f > 1`, avec blocs de bord partiels : largeurs non
+    /// multiples de `f`) : la mesure est celle de la page réduite **à part**, jamais une panique,
+    /// toujours dans ses bornes ; non mesurée seulement si la grille a moins de 3 pixels de côté.
+    #[test]
+    fn reduction_par_blocs_avec_blocs_de_bord_partiels(
+        l in 1_601usize..5_000,
+        h in 3usize..30,
+        graine in any::<u8>(),
+    ) {
+        let rvb: Vec<u8> = (0..l * h * 3)
+            .map(|i| graine.wrapping_add(u8::try_from((i * 7 + i / 5) % 251).unwrap()))
+            .collect();
+        let f = l.max(h).div_ceil(COTE_MESURE);
+        prop_assert!(f >= 2);
+        let (gl, gh, reduite) = reduire_a_part(&rvb, l, h, f);
+        let m = mesurer(u32::try_from(l).unwrap(), u32::try_from(h).unwrap(), &rvb);
+        if gl < 3 || gh < 3 {
+            prop_assert_eq!(m, None);
+        } else {
+            prop_assert!(m.is_some());
+            // La page réduite tient dans la grille : sa propre réduction est l'identité.
+            prop_assert_eq!(
+                m,
+                mesurer(u32::try_from(gl).unwrap(), u32::try_from(gh).unwrap(), &reduite)
+            );
         }
     }
 
