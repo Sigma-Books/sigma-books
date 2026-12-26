@@ -194,6 +194,7 @@ pub struct Harnais<'a> {
     bruit_pour_mille: u16,
     contexte: Option<&'a ContexteTiers>,
     parametres_montant: ParametresMontant,
+    lit_les_coordonnees: bool,
 }
 
 impl<'a> Harnais<'a> {
@@ -205,6 +206,7 @@ impl<'a> Harnais<'a> {
             bruit_pour_mille: 0,
             contexte: None,
             parametres_montant: ParametresMontant::DE_DEPART,
+            lit_les_coordonnees: true,
         }
     }
 
@@ -212,6 +214,14 @@ impl<'a> Harnais<'a> {
     #[must_use]
     pub const fn avec_parametres_montant(mut self, p: ParametresMontant) -> Self {
         self.parametres_montant = p;
+        self
+    }
+
+    /// **Régression simulée** : le pipeline ne lirait plus les coordonnées bancaires du document
+    /// (`proposition.rs:1061`). Sert de contre-épreuve : le contrôle F1.26 doit alors laisser passer.
+    #[must_use]
+    pub const fn sans_lecture_des_coordonnees(mut self) -> Self {
+        self.lit_les_coordonnees = false;
         self
     }
 
@@ -700,6 +710,20 @@ impl<'a> Harnais<'a> {
         let bases: Vec<Decimal> = lignes.iter().map(|l| l.base).collect();
         let defaut = ContexteTiers::default();
         let contexte = self.contexte.unwrap_or(&defaut);
+        // Comme `construire_ecriture` : celles que le modèle lit sur le document, normalisées ;
+        // celles du contexte sont les coordonnées « portées » par un scénario de calibration.
+        let lues: Vec<Coordonnee> = contexte
+            .coordonnees_lues
+            .iter()
+            .cloned()
+            .chain(
+                facture
+                    .coordonnees_bancaires
+                    .iter()
+                    .filter(|_| self.lit_les_coordonnees)
+                    .filter_map(|c| Coordonnee::normaliser(c.as_str())),
+            )
+            .collect();
         let evaluation = evaluer(&EntreeScore {
             assemblee,
             controles: &controles,
@@ -715,7 +739,7 @@ impl<'a> Harnais<'a> {
             parametres_montant: self.parametres_montant,
             seuil_immobilisation: None,
             bases: &bases,
-            coordonnees_lues: &contexte.coordonnees_lues,
+            coordonnees_lues: &lues,
             coordonnees_tiers: &contexte.coordonnees_tiers,
         });
         Some(PropositionFinale {
