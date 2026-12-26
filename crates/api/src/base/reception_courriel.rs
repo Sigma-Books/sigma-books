@@ -1188,13 +1188,17 @@ pub async fn inserer_registre(
     Ok(())
 }
 
-/// Pièce **déjà reçue par courriel** et **acceptée** dans le dossier du contexte, de même
-/// empreinte : ne sert qu'aux **images en ligne** répétées (logos, signatures), que le traitement
-/// ne redépose pas ; un fichier joint, lui, est toujours déposé (ADR 0015 point 3). Le registre
+/// Nombre maximal de pièces de même empreinte rendues par [`pieces_recues_par_courriel`].
+pub const PLAFOND_DOUBLONS: i64 = 20;
+
+/// Pièces **déjà reçues par courriel** et **acceptées** dans le dossier du contexte, de même
+/// empreinte (au plus [`PLAFOND_DOUBLONS`]) : sert à **signaler** un doublon à l'audit (comme le
+/// portail, `doublon_confirme_de`) et à ne pas redéposer les **images en ligne** répétées (logos,
+/// signatures) ; un fichier joint, lui, est toujours déposé (ADR 0015 point 3). Le registre
 /// seulement, jamais une pièce du cabinet ni du portail, jamais un autre dossier (F3.5, choix
-/// Sigma : le rôle n'a aucune lecture de `piece`). Une seule pièce, **déterministe mais sans
-/// ordre chronologique** (plus petit `courriel_id`, un UUID aléatoire, puis rang) : pour un renvoi
-/// vers « une » pièce d'origine, cela suffit.
+/// Sigma : le rôle n'a aucune lecture de `piece`). Ordre **déterministe mais sans ordre
+/// chronologique** (plus petit `courriel_id`, un UUID aléatoire, puis rang) : pour un renvoi vers
+/// « une » pièce d'origine, cela suffit.
 ///
 /// **Acceptée** = déposée (verdict `deposee`) et dont la dernière ligne de traitement n'est ni
 /// `refusee` (type, antivirus) ni `quarantaine`. Les parties écartées ou signalées doublon n'y
@@ -1202,12 +1206,12 @@ pub async fn inserer_registre(
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
-pub async fn piece_recue_par_courriel(
+pub async fn pieces_recues_par_courriel(
     tx: &mut TransactionTenant,
     empreinte: &[u8],
-) -> Result<Option<Uuid>, ErreurBase> {
+) -> Result<Vec<Uuid>, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
-    let id = sqlx::query_scalar!(
+    let ids = sqlx::query_scalar!(
         "SELECT r.piece_id AS \"piece_id!\" FROM courriel_recu_piece r \
          WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.empreinte = $3 \
            AND r.verdict = 'deposee' \
@@ -1215,12 +1219,13 @@ pub async fn piece_recue_par_courriel(
                           WHERE t.cabinet_id = r.cabinet_id AND t.dossier_id = r.dossier_id \
                             AND t.piece_id = r.piece_id \
                           ORDER BY t.rang DESC LIMIT 1), 'recue') NOT IN ('refusee', 'quarantaine') \
-         ORDER BY r.courriel_id, r.rang LIMIT 1",
+         ORDER BY r.courriel_id, r.rang LIMIT $4",
         cabinet,
         dossier,
         empreinte,
+        PLAFOND_DOUBLONS,
     )
-    .fetch_optional(tx.connexion())
+    .fetch_all(tx.connexion())
     .await?;
-    Ok(id)
+    Ok(ids)
 }

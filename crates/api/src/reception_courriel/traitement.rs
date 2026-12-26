@@ -10,7 +10,7 @@
 //! principal `DepotCourriel` → verrou de réception du dossier (non bloquant) → rejeu → plafonds
 //! par adresse et par dossier (avant toute analyse) → analyse MIME (`formats::courriel`, hors du
 //! fil asynchrone) → plafond par expéditeur indiqué → verdicts du relais (marquer ou rejeter) →
-//! doublons par empreinte (couche 1) → objets sous rétention → `courriel_recu`, pièces, registre.
+//! doublons par empreinte (signalés à l'audit, jamais bloquants) → objets sous rétention → `courriel_recu`, pièces, registre.
 //!
 //! **Données non fiables** : le corps, les en-têtes, l'expéditeur et les noms n'entrent dans aucun
 //! journal ni aucune erreur, ni à l'audit (qui n'a que des codes, des identifiants et des
@@ -18,7 +18,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use authz::{
     ActionCourriel, Autorisation, Decision, IdCabinet as AzCabinet, IdDepotCourriel,
@@ -40,7 +39,7 @@ use crate::base::reception_courriel::{
     AdresseTrouvee, CodeCompteur, DossierCourriel, IssueCourriel, LigneRegistre, MotifAbandon,
     NouveauCourrielRecu, PerimetrePlafond, Prise, VerdictPiece, VerdictRelais, compter_recus,
     compter_traces, deja_recu, essayer_verrou_reception, inserer_courriel_recu, inserer_registre,
-    lire_dossier, lire_propres_courriel, ouvrir_transaction_courriel, piece_recue_par_courriel,
+    lire_dossier, lire_propres_courriel, ouvrir_transaction_courriel, pieces_recues_par_courriel,
     rechercher_adresse,
 };
 use crate::base::{
@@ -49,11 +48,11 @@ use crate::base::{
 use crate::contexte_dossier::decalage_du_fuseau;
 use crate::parametres_fiscaux::ParametresDuDossier;
 use crate::pieces::base::{NouvellePiece, inserer_piece};
-use crate::pieces::{Nature, Pieces, SourcePiece, TypePiece};
+use crate::pieces::{
+    CleObjet, ErreurStockage, Nature, ObjetADeposer, Pieces, SourcePiece, TypePiece,
+};
 use crate::serveur::audit::{ActeurCourriel, Trace, inscrire_traces_courriel};
-use crate::serveur::erreur::{CategorieErreur, ErreurApi};
 use crate::serveur::journal::CIBLE;
-use crate::serveur::routes::pieces::ecrire_objet;
 use crate::serveur::session::Horloge;
 
 /// Attente avant de reprendre un message dont le dossier est occupé par une autre réception.
@@ -61,6 +60,11 @@ const ATTENTE_DOSSIER_OCCUPE: time::Duration = time::Duration::seconds(5);
 /// Attente avant de reprendre un message après une erreur qui ne s'absorbe pas (droits,
 /// configuration) : le temps de la corriger, sans compter la tentative.
 const PAUSE_ERREUR_FATALE: time::Duration = time::Duration::minutes(5);
+/// Attente avant de reprendre un message après une panne passagère (base, stockage), sans compter
+/// la tentative : le message n'y est pour rien, une panne d'une heure ne l'abandonne pas.
+const PAUSE_PANNE_PASSAGERE: time::Duration = time::Duration::minutes(1);
+/// Séparation de domaine de la clé déterministe des objets du courriel.
+const DOMAINE_CLE_OBJET: &[u8] = b"sigma-books courriel-objet v1\0";
 /// Séparation de domaine de l'empreinte du `Message-ID` (indicatif, jamais une clé seul).
 const DOMAINE_IDENTIFIANT: &[u8] = b"sigma-books courriel-id v1\0";
 
@@ -109,6 +113,36 @@ impl std::fmt::Debug for Traiteur {
     }
 }
 
+/// Objet écrit (ou repris) sous rétention.
+struct ObjetEcrit {
+    cle: CleObjet,
+    version: String,
+    retenue: time::OffsetDateTime,
+}
+
+/// Clé **déterministe** de l'objet d'une pièce : un condensat (SHA-256) de l'adresse, de
+/// l'empreinte du message brut, du rang de la pièce et de son empreinte, sous le préfixe habituel
+/// `<cabinet>/<dossier>/`. Rien du message n'y entre en clair, et un même message redonne la même
+/// clé à chaque reprise.
+fn cle_deterministe(
+    adr: &AdresseTrouvee,
+    prise: &Prise,
+    rang: i32,
+    empreinte: &Empreinte,
+) -> CleObjet {
+    let mut h = Sha256::new();
+    h.update(DOMAINE_CLE_OBJET);
+    h.update(adr.id.as_bytes());
+    h.update(&prise.empreinte);
+    h.update(rang.to_be_bytes());
+    h.update(empreinte.octets());
+    CleObjet::deterministe(
+        IdCabinet::depuis_uuid(adr.cabinet),
+        IdDossier::depuis_uuid(adr.dossier),
+        &h.finalize().into(),
+    )
+}
+
 /// Suite d'un message.
 enum Fin {
     /// Terminé : la ligne est supprimée ; compteur éventuel à incrémenter.
@@ -124,6 +158,9 @@ enum Partie<'a> {
         piece: &'a PieceJointe,
         type_piece: TypePiece,
         empreinte: Empreinte,
+        /// Pièces de même empreinte déjà acceptées (registre du courriel) ou déposées plus haut
+        /// dans ce message : signalées à l'audit, la pièce est déposée quand même.
+        doublons: Vec<Uuid>,
     },
     /// Image **en ligne** déjà vue (même message, ou message précédent du dossier) : logos et
     /// signatures répétés, jamais redéposés.
@@ -186,15 +223,6 @@ fn echec_authentification_expediteur(p: &Prise) -> bool {
     }
 }
 
-fn depuis_api(e: &ErreurApi) -> Echec {
-    match e {
-        ErreurApi::Interne(CategorieErreur::Stockage) => Echec::Transitoire("stockage"),
-        ErreurApi::Interne(CategorieErreur::Base) => Echec::Transitoire("base"),
-        ErreurApi::Interne(CategorieErreur::Audit) => Echec::Fatale("audit"),
-        _ => Echec::Fatale("donnee"),
-    }
-}
-
 fn rang(n: usize) -> Result<i32, Echec> {
     i32::try_from(n).map_err(|_| Echec::Fatale("donnee"))
 }
@@ -230,9 +258,12 @@ impl Traiteur {
     /// (échec fermé : un dépôt externe ne passe jamais hors du bac à sable, ADR 0035).
     ///
     /// # Errors
-    /// [`Echec::Fatale`] : droits, rôle, audit, décision Cedar refusée (le message en cause est
-    /// rendu à la file sans compter la tentative, le passage s'arrête) ; ou la première erreur
-    /// propre à un message (comptée, rendue après le passage des autres).
+    /// [`Echec::Fatale`] : droits, rôle, audit, garde de configuration, décision Cedar refusée (le
+    /// message en cause est rendu à la file **sans compter** la tentative et n'est **jamais**
+    /// abandonné pour elle, y compris après l'écriture d'un objet : l'objet est repris à la clé
+    /// déterministe ; le passage s'arrête) ; ou la première erreur propre à un message (classe 22,
+    /// `23505`, `23502` : comptée, rendue après le passage des autres). Une panne passagère n'est
+    /// jamais rendue ni comptée.
     pub async fn passer(&self) -> Result<Bilan, Echec> {
         let c = &self.commun;
         let mut bilan = Bilan::default();
@@ -254,9 +285,7 @@ impl Traiteur {
             };
             bilan.prises += 1;
             let (id, jeton, tentatives) = (prise.id, prise.prise, prise.tentatives);
-            // Vrai dès qu'un objet de ce message a été écrit (sous rétention, donc irréversible).
-            let ecrit = AtomicBool::new(false);
-            match self.traiter(prise, &ecrit).await {
+            match self.traiter(prise).await {
                 Ok(Fin::Termine(code)) => {
                     let mut tx = ouvrir_transaction_courriel(&c.pool)
                         .await
@@ -274,38 +303,37 @@ impl Traiteur {
                     self.reporter(id, jeton, delai, tentatives - 1).await?;
                     bilan.reportes += 1;
                 }
+                // Panne passagère (connexion, sérialisation, verrou mort, ressources, délai du pool,
+                // stockage injoignable) : le message n'y est pour rien. La tentative n'est **pas**
+                // comptée : une panne d'une heure, d'un jour, n'abandonne aucun message (la purge
+                // borne sa vie par `expire_le`).
                 Err(Echec::Transitoire(code)) => {
                     tracing::warn!(
                         target: CIBLE,
                         erreur = code,
                         "traitement d'un courriel reporté"
                     );
-                    let delai = delai_de_rejeu(tentatives);
-                    self.reporter(id, jeton, delai, tentatives).await?;
+                    self.reporter(id, jeton, PAUSE_PANNE_PASSAGERE, tentatives - 1)
+                        .await?;
                     bilan.reportes += 1;
                 }
-                // Erreur propre à ce message (contrainte, donnée incohérente) : comptée comme une
-                // tentative, sinon un message empoisonné serait rejoué sans fin (et laisserait ses
-                // objets à chaque tour) jusqu'à son expiration. Au-delà de `tentatives_max`, il est
-                // abandonné. L'erreur reste **rendue** (après les autres messages).
+                // Erreur propre à ce message (donnée refusée par la base, valeur en double ou
+                // absente : classes 22, 23505 et 23502) : comptée comme une tentative, sinon un
+                // message empoisonné serait rejoué sans fin jusqu'à son expiration. Au-delà de
+                // `tentatives_max`, il est abandonné. L'erreur reste **rendue** (après les autres
+                // messages).
                 Err(e @ Echec::Fatale(_)) if e.propre_au_message() => {
                     let delai = delai_de_rejeu(tentatives);
                     self.reporter(id, jeton, delai, tentatives).await?;
                     bilan.reportes += 1;
                     premiere.get_or_insert(e);
                 }
-                // Erreur d'instance après l'écriture d'un objet (droit refusé, audit, schéma) : le
-                // message n'y est pour rien et n'est **jamais abandonné** pour elle, mais l'objet
-                // écrit est sous rétention et ne s'efface pas : **la tentative est comptée**, ce
-                // qui borne les objets orphelins à `tentatives_max` fois les pièces du message.
-                Err(fatale @ Echec::Fatale(_)) if ecrit.load(Ordering::SeqCst) => {
-                    let delai = delai_de_rejeu(tentatives);
-                    self.reporter(id, jeton, delai, tentatives).await?;
-                    return Err(fatale);
-                }
-                // Droit refusé, schéma décalé, audit, rôle, décision Cedar refusée, avant tout
-                // objet : rien du message n'est en cause, la tentative n'est pas comptée, le
-                // passage s'arrête et l'erreur remonte. Le message n'est **pas** abandonné.
+                // Toute autre erreur fatale (droit refusé, schéma décalé, garde de configuration,
+                // audit, rôle, décision Cedar refusée), avant ou après l'écriture d'un objet : rien
+                // du message n'est en cause, la tentative n'est **jamais** comptée et le message
+                // n'est **jamais** abandonné pour elle. Les objets déjà écrits sont repris à la
+                // clé déterministe du message (aucun orphelin de plus) ; le passage s'arrête et
+                // l'erreur remonte.
                 Err(fatale @ Echec::Fatale(_)) => {
                     self.reporter(id, jeton, PAUSE_ERREUR_FATALE, tentatives - 1)
                         .await?;
@@ -351,7 +379,7 @@ impl Traiteur {
         Ok(Fin::Termine(code))
     }
 
-    async fn traiter(&self, mut p: Prise, ecrit: &AtomicBool) -> Result<Fin, Echec> {
+    async fn traiter(&self, mut p: Prise) -> Result<Fin, Echec> {
         if p.tentatives > self.commun.reglages.tentatives_max {
             return self.abandonner(&p, MotifAbandon::Tentatives).await;
         }
@@ -368,9 +396,54 @@ impl Traiteur {
         };
         let corps = std::mem::take(&mut p.corps);
         if adresse.vivante {
-            self.vivante(&p, &adresse, corps, ecrit).await
+            self.vivante(&p, &adresse, corps).await
         } else {
             self.revoquee(&p, &adresse).await
+        }
+    }
+
+    /// Écrit l'objet sous rétention **à la clé déterministe** du message ; si l'objet existe déjà
+    /// (tentative précédente interrompue après l'écriture), le **reprend** au lieu de le réécrire :
+    /// une reprise ne laisse donc jamais un second objet (au plus un orphelin par pièce, quel que
+    /// soit le nombre de reprises). Toute panne du stockage est passagère.
+    async fn ecrire_objet(
+        &self,
+        cle: &CleObjet,
+        octets: &[u8],
+        empreinte: Empreinte,
+        type_piece: TypePiece,
+        depose_le: time::OffsetDateTime,
+        annees: u16,
+    ) -> Result<ObjetEcrit, Echec> {
+        let stockage = self.pieces.stockage();
+        let retenue = self.pieces.fin_de_retention(depose_le, annees);
+        match stockage
+            .deposer(ObjetADeposer {
+                cle,
+                contenu: octets,
+                empreinte,
+                type_contenu: type_piece.mime_servi(),
+                retenir_jusqu_au: retenue,
+            })
+            .await
+        {
+            Ok(depot) => Ok(ObjetEcrit {
+                cle: cle.clone(),
+                version: depot.version,
+                retenue,
+            }),
+            // Refus d'écraser : l'objet de la tentative précédente est là.
+            Err(ErreurStockage::Refus(412)) => {
+                match stockage.reprendre(cle, octets.len(), retenue).await {
+                    Ok(Some(repris)) => Ok(ObjetEcrit {
+                        cle: cle.clone(),
+                        version: repris.version,
+                        retenue: repris.retenue,
+                    }),
+                    _ => Err(Echec::Transitoire("stockage")),
+                }
+            }
+            Err(_) => Err(Echec::Transitoire("stockage")),
         }
     }
 
@@ -462,7 +535,6 @@ impl Traiteur {
         prise: &Prise,
         adr: &AdresseTrouvee,
         corps: Vec<u8>,
-        ecrit: &AtomicBool,
     ) -> Result<Fin, Echec> {
         let cx = &self.commun;
         let rg = &cx.reglages;
@@ -567,7 +639,7 @@ impl Traiteur {
                 .await;
         }
         // Décision de chaque partie, avant toute écriture.
-        let mut vues: HashMap<[u8; 32], Uuid> = HashMap::new();
+        let mut vues: HashMap<[u8; 32], Vec<Uuid>> = HashMap::new();
         let mut parties: Vec<(i32, Partie<'_>)> = Vec::new();
         for pj in &message.pieces {
             let Some(type_piece) = TypePiece::reconnaitre(&pj.octets)
@@ -587,35 +659,38 @@ impl Traiteur {
             // **Doublons** (ADR 0015 point 3, ADR 0040 : un avertissement, jamais un blocage ;
             // Tryton `document_incoming/document.py:211-219` et Odoo `mail_thread.py:2466-2498`
             // créent une pièce par fichier, sans contrôle d'empreinte) : un fichier joint est
-            // **toujours déposé** ; le comptable voit le doublon par la couche 1 du dossier. Seules
-            // les images **en ligne** (logos, signatures répétés) ne sont pas redéposées.
-            let connue = if pj.en_ligne {
-                match vues.get(empreinte.octets()) {
-                    Some(id) => Some(*id),
-                    None => piece_recue_par_courriel(&mut tx, empreinte.octets().as_slice())
-                        .await
-                        .map_err(bd)?,
+            // **toujours déposé**, et son doublon est **signalé à l'audit** comme le portail
+            // (`doublon_confirme_de`, `portail.rs`), pour les pièces de ce message et celles du
+            // registre du courriel. Seules les images **en ligne** (logos, signatures répétés) ne
+            // sont pas redéposées.
+            let connues: Vec<Uuid> = {
+                let mut ids = vues.get(empreinte.octets()).cloned().unwrap_or_default();
+                if ids.is_empty() || !pj.en_ligne {
+                    ids.extend(
+                        pieces_recues_par_courriel(&mut tx, empreinte.octets().as_slice())
+                            .await
+                            .map_err(bd)?,
+                    );
                 }
-            } else {
-                None
+                ids
             };
-            let partie = if let Some(de) = connue {
-                Partie::Doublon {
+            let partie = match connues.first() {
+                Some(de) if pj.en_ligne => Partie::Doublon {
                     piece: pj,
                     type_piece,
                     empreinte,
-                    de,
-                }
-            } else {
-                let id = Uuid::new_v4();
-                if pj.en_ligne {
-                    vues.insert(*empreinte.octets(), id);
-                }
-                Partie::Deposer {
-                    id,
-                    piece: pj,
-                    type_piece,
-                    empreinte,
+                    de: *de,
+                },
+                _ => {
+                    let id = Uuid::new_v4();
+                    vues.entry(*empreinte.octets()).or_default().push(id);
+                    Partie::Deposer {
+                        id,
+                        piece: pj,
+                        type_piece,
+                        empreinte,
+                        doublons: connues,
+                    }
                 }
             };
             parties.push((rang(pj.rang)?, partie));
@@ -643,13 +718,17 @@ impl Traiteur {
         };
         // Objets sous rétention (réseau), puis lignes de base.
         let instant = micro(cx.horloge.maintenant());
+        // Date de dépôt des pièces : celle de la **réception** du message, identique à chaque
+        // reprise (la rétention posée sur l'objet déjà écrit reste donc compatible avec la ligne de
+        // `piece`, dont `retenue_jusqu_au >= deposee_le + 10 ans`).
+        let depose_le = micro(prise.recu_le);
         let annees = if deposees == 0 {
             0
         } else {
             let propres = lire_propres_courriel(&mut tx, &self.registre)
                 .await
                 .map_err(bd)?;
-            let jour = instant
+            let jour = depose_le
                 .to_offset(decalage_du_fuseau(&dossier.fuseau).map_err(bd)?)
                 .date();
             ParametresDuDossier::nouveau(&self.registre, &dossier.pays, &propres)
@@ -685,6 +764,7 @@ impl Traiteur {
                     piece,
                     type_piece,
                     empreinte,
+                    doublons,
                 } => {
                     let taille =
                         u64::try_from(piece.octets.len()).map_err(|_| Echec::Fatale("donnee"))?;
@@ -694,6 +774,7 @@ impl Traiteur {
                         *type_piece,
                         taille,
                         *empreinte,
+                        doublons,
                     ));
                 }
                 Partie::Doublon { .. } => {}
@@ -738,8 +819,9 @@ impl Traiteur {
         // 2. Les pièces, une à une : objet sous rétention, puis ligne de la pièce, ligne du
         //    registre, première ligne de traitement et tâche d'analyse (chemin du portail). Seuls
         //    des échecs **entre** l'écriture d'un objet et la validation peuvent laisser un objet
-        //    orphelin (clé aléatoire, sous verrou jusqu'à la fin de la rétention) : le nombre de
-        //    prises est borné par `tentatives_max`, y compris pour les erreurs propres au message.
+        //    orphelin (sous verrou jusqu'à la fin de la rétention), mais sa clé est déterministe :
+        //    chaque reprise le **reprend** au lieu de le réécrire, donc **au plus un orphelin par
+        //    pièce**, quel que soit le nombre de reprises.
         for (rg, partie) in &parties {
             let (id, piece, type_piece, empreinte) = match partie {
                 Partie::Deposer {
@@ -747,6 +829,7 @@ impl Traiteur {
                     piece,
                     type_piece,
                     empreinte,
+                    ..
                 } => (*id, piece, type_piece, empreinte),
                 // Après la pièce d'origine quand elle est du même message (clé étrangère, ordre
                 // des rangs) : le renvoi se pose ici, jamais avant.
@@ -782,19 +865,17 @@ impl Traiteur {
                 Partie::Ecartee { .. } => continue,
             };
             let taille = u64::try_from(piece.octets.len()).map_err(|_| Echec::Fatale("donnee"))?;
-            let objet = ecrire_objet(
-                &self.pieces,
-                IdCabinet::depuis_uuid(adr.cabinet),
-                IdDossier::depuis_uuid(adr.dossier),
-                &piece.octets,
-                *empreinte,
-                *type_piece,
-                instant,
-                annees,
-            )
-            .await
-            .map_err(|e| depuis_api(&e))?;
-            ecrit.store(true, Ordering::SeqCst);
+            let cle = cle_deterministe(adr, prise, *rg, empreinte);
+            let objet = self
+                .ecrire_objet(
+                    &cle,
+                    &piece.octets,
+                    *empreinte,
+                    *type_piece,
+                    depose_le,
+                    annees,
+                )
+                .await?;
             inserer_piece(
                 &mut tx,
                 &NouvellePiece {
@@ -807,7 +888,7 @@ impl Traiteur {
                     cle: objet.cle,
                     version: objet.version,
                     retenue_jusqu_au: objet.retenue,
-                    deposee_le: objet.instant,
+                    deposee_le: depose_le,
                     source: SourcePiece::Courriel,
                 },
             )
@@ -831,9 +912,7 @@ impl Traiteur {
             )
             .await
             .map_err(bd)?;
-            recevoir_piece(&mut tx, id, objet.instant)
-                .await
-                .map_err(bd)?;
+            recevoir_piece(&mut tx, id, instant).await.map_err(bd)?;
         }
         tx.confirmer().await.map_err(bd)?;
         Ok(Fin::Termine(None))
@@ -988,6 +1067,7 @@ fn trace_piece(
     type_piece: TypePiece,
     taille: u64,
     empreinte: Empreinte,
+    doublons: &[Uuid],
 ) -> Trace {
     let mut t = Trace::new(
         PorteeAudit::Dossier(IdDossier::depuis_uuid(dossier)),
@@ -1000,5 +1080,18 @@ fn trace_piece(
     t.champs
         .push(("empreinte", None, Some(empreinte.to_string())));
     t.donnees.push(("source", "courriel".to_owned()));
+    // Même donnée que la trace du dépôt au portail (`trace_du_depot`) : les pièces de même
+    // empreinte, par identifiant. Ici, aucun humain ne confirme : la pièce est déposée quand même
+    // (ADR 0040, un avertissement jamais un blocage).
+    if !doublons.is_empty() {
+        t.donnees.push((
+            "doublon_confirme_de",
+            doublons
+                .iter()
+                .map(Uuid::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        ));
+    }
     t
 }
