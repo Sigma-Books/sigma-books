@@ -19,7 +19,7 @@
 //! | `SIGMA_COURRIEL_PLAFOND_EXPEDITEUR_HEURE` | 20 | courriels lus d'un même expéditeur indiqué, par heure |
 //! | `SIGMA_COURRIEL_PLAFOND_TRACES_HEURE` | 10 | lignes de trace (adresse fermée, plafond atteint) par adresse et par heure |
 //! | `SIGMA_COURRIEL_REJETER_ECHEC_EXPEDITEUR` | `0` | `1` : un courriel dont l'authentification **de l'expéditeur** échoue (indicatif ; sans rapport avec la signature du relais) n'est pas déposé (verdict stocké) ; `0` : déposé **marqué** |
-//! | `SIGMA_COURRIEL_ANALYSE_DELAI_SECONDES` | 30 | délai maximal de l'analyse d'un message (au-delà : abandon) |
+//! | `SIGMA_COURRIEL_ANALYSE_DELAI_SECONDES` | 30 | délai maximal de l'analyse d'un message (au-delà : abandon) ; strictement inférieur au bail |
 //! | `SIGMA_COURRIEL_TENTATIVES_MAX` | 5 | prises d'un message avant son abandon |
 //! | `SIGMA_COURRIEL_BAIL_SECONDES` | 600 | bail d'un message pris |
 //! | `SIGMA_COURRIEL_LOT` | 20 | messages pris par passage (de 1 à 1 000) |
@@ -186,8 +186,11 @@ impl ReglagesReception {
         ok(self.tentatives_max >= 1, "SIGMA_COURRIEL_TENTATIVES_MAX")?;
         ok(self.bail.is_positive(), "SIGMA_COURRIEL_BAIL_SECONDES")?;
         ok(self.lot >= 1, "SIGMA_COURRIEL_LOT")?;
+        // Le délai d'analyse tient **dans** le bail : sinon un autre travailleur reprendrait le
+        // message pendant qu'il s'analyse encore.
         ok(
-            self.delai_analyse >= Duration::from_secs(1),
+            self.delai_analyse >= Duration::from_secs(1)
+                && time::Duration::try_from(self.delai_analyse).is_ok_and(|d| d < self.bail),
             "SIGMA_COURRIEL_ANALYSE_DELAI_SECONDES",
         )?;
         Ok(())
@@ -431,7 +434,7 @@ mod tests {
     #[test]
     fn chaque_reglage_invalide_porte_son_propre_nom() {
         type Regle = fn(&mut ReglagesReception);
-        let cas: [(&str, Regle); 6] = [
+        let cas: [(&str, Regle); 8] = [
             ("SIGMA_COURRIEL_PLAFOND_ADRESSE_HEURE", |r| {
                 r.plafond_adresse_heure = 0;
             }),
@@ -447,6 +450,14 @@ mod tests {
             ("SIGMA_COURRIEL_LOT", |r| r.lot = 0),
             ("SIGMA_COURRIEL_BAIL_SECONDES", |r| {
                 r.bail = time::Duration::ZERO;
+            }),
+            // Un délai d'analyse qui ne tient pas dans le bail.
+            ("SIGMA_COURRIEL_ANALYSE_DELAI_SECONDES", |r| {
+                r.delai_analyse = Duration::from_secs(600);
+                r.bail = time::Duration::seconds(30);
+            }),
+            ("SIGMA_COURRIEL_ANALYSE_DELAI_SECONDES", |r| {
+                r.delai_analyse = Duration::ZERO;
             }),
         ];
         for (nom, regle) in cas {

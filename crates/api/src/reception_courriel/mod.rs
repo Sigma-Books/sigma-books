@@ -53,13 +53,14 @@ pub enum Echec {
 }
 
 impl Echec {
-    /// Erreur qui tient au **message** (contrainte, donnée incohérente, dossier incohérent) et non
-    /// à l'instance : elle compte comme une tentative, pour qu'un message empoisonné finisse
-    /// abandonné. Les autres erreurs fatales (droit refusé, audit, rôle, décision Cedar refusée)
-    /// n'en sont pas : elles ne comptent pas.
+    /// Erreur qui tient au **message** : une donnée refusée ou une contrainte violée (SQLSTATE des
+    /// classes 22 et 23, code `contrainte`). Elle compte comme une tentative, pour qu'un message
+    /// empoisonné finisse abandonné. **Toute autre** erreur fatale (droit refusé, schéma décalé,
+    /// audit, rôle, décision Cedar refusée, donnée du dossier) est une erreur d'instance : elle
+    /// n'abandonne jamais un message (voir `Traiteur::passer`).
     #[must_use]
     pub fn propre_au_message(self) -> bool {
-        matches!(self, Self::Fatale("contrainte" | "donnee" | "dossier"))
+        matches!(self, Self::Fatale("contrainte"))
     }
 
     /// Code stable (journal technique) : jamais une valeur du message.
@@ -87,7 +88,13 @@ pub fn depuis_base(e: &ErreurBase) -> Echec {
             {
                 Echec::Transitoire("base")
             }
-            Some(_) => Echec::Fatale("contrainte"),
+            // Donnée refusée par la base (classe 22) ou contrainte violée (classe 23) : le message
+            // ou sa suite en est la cause.
+            Some(c) if c.starts_with("22") || c.starts_with("23") => Echec::Fatale("contrainte"),
+            // Tout autre code (table ou colonne absente, droit, fonctionnalité, état de l'objet :
+            // schéma décalé, migration manquante) est une erreur **d'instance** : jamais imputée au
+            // message, jamais comptée contre lui.
+            Some(_) => Echec::Fatale("base_inattendue"),
             None => Echec::Transitoire("base"),
         },
         ErreurBase::Sqlx(_) => Echec::Transitoire("base"),

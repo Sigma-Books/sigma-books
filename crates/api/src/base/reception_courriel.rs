@@ -1189,14 +1189,16 @@ pub async fn inserer_registre(
 }
 
 /// Pièce **déjà reçue par courriel** et **acceptée** dans le dossier du contexte, de même
-/// empreinte (doublon de couche 1, ADR 0040 point 1) : le registre seulement, jamais une pièce du
-/// cabinet ni du portail, jamais un autre dossier (F3.5, choix Sigma : le rôle n'a aucune lecture
-/// de `piece`). La plus ancienne.
+/// empreinte : ne sert qu'aux **images en ligne** répétées (logos, signatures), que le traitement
+/// ne redépose pas ; un fichier joint, lui, est toujours déposé (ADR 0015 point 3). Le registre
+/// seulement, jamais une pièce du cabinet ni du portail, jamais un autre dossier (F3.5, choix
+/// Sigma : le rôle n'a aucune lecture de `piece`). Une seule pièce, **déterministe mais sans
+/// ordre chronologique** (plus petit `courriel_id`, un UUID aléatoire, puis rang) : pour un renvoi
+/// vers « une » pièce d'origine, cela suffit.
 ///
 /// **Acceptée** = déposée (verdict `deposee`) et dont la dernière ligne de traitement n'est ni
-/// `refusee` (type, antivirus) ni `quarantaine` : un fichier renvoyé après un refus n'est **pas**
-/// avalé comme doublon d'une pièce que le cabinet n'a jamais reçue. Les parties écartées ou
-/// signalées doublon n'y comptent jamais (le registre ne leur donne pas de pièce).
+/// `refusee` (type, antivirus) ni `quarantaine`. Les parties écartées ou signalées doublon n'y
+/// comptent jamais (le registre ne leur donne pas de pièce).
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
