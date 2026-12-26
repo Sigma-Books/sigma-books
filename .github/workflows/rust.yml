@@ -172,6 +172,20 @@ jobs:
           SQLX_OFFLINE: "true"
           SIGMA_TEST_ADMIN_URL: postgres://postgres@localhost:5432/sigma_books
           SIGMA_BAC_A_SABLE_EXIGE: "1"
+      # L4 PR 14b-2b-1b, AJOUT SEUL (même autorisation du mainteneur : ajout seul dans
+      # `.github/workflows/` pour les PR de L4, jamais un contrôle affaibli ; l'étape ci-dessus est
+      # laissée telle quelle). L'essai de la pièce infectée reçue par courriel lance le vrai worker
+      # confiné et se saute sans confinement : ici il est REJOUÉ avec `SIGMA_BAC_A_SABLE_EXIGE=1`,
+      # un worker introuvable ou un noyau qui refuse le confinement le fait échouer au lieu de le
+      # sauter.
+      - name: Essais du dépôt par courriel (confinement exigé, jamais sauté)
+        run: |
+          export SIGMA_TEST_APPLICATION_URL="postgres://sigma_application:${SIGMA_MDP_APPLICATION}@localhost:5432/sigma_books"
+          cargo test -p api --all-features --locked --test traitement_courriel
+        env:
+          SQLX_OFFLINE: "true"
+          SIGMA_TEST_ADMIN_URL: postgres://postgres@localhost:5432/sigma_books
+          SIGMA_BAC_A_SABLE_EXIGE: "1"
       # Tests des pièces contre un vrai stockage S3 avec verrouillage d'objet (ADR 0015). Silo est
       # lancé par `docker run` et non comme service du job : `server /data` est une commande de
       # démarrage, que `services:` ne permet pas de fournir (seules `options` du conteneur le

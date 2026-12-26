@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT pg_try_advisory_xact_lock(hashtextextended('courriel:' || $1::text || ':' || $2::text, 0)) AS \"pris!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pris!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ad93087cec32abb15296a06f4c160f9424b039aa4a89543010802116459452f9"
+}

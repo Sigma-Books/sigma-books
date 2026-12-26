@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE courriel_attente SET etat = 'en_attente', reserve_jusqua = NULL, prise = NULL, prochaine_tentative = $3, tentatives = $4 WHERE id = $1 AND prise = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4377f5479d4d5a99505a680417247d21953a181066e039da93e36048bec3785a"
+}

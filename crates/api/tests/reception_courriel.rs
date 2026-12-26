@@ -225,7 +225,7 @@ async fn casser_consignation(admin: &PgPool, dossier: Uuid) -> String {
     let nom = format!("test_courriel_{}", dossier.simple());
     sqlx::query(AssertSqlSafe(format!(
         "CREATE FUNCTION {nom}() RETURNS trigger LANGUAGE plpgsql AS \
-         $$ BEGIN RAISE EXCEPTION 'echec du test' USING ERRCODE = 'XX001'; END $$"
+         $$ BEGIN RAISE EXCEPTION 'echec du test' USING ERRCODE = '23505'; END $$"
     )))
     .execute(admin)
     .await
@@ -402,12 +402,12 @@ async fn un_abandon_impossible_n_garde_pas_le_corps_au_dela_des_tentatives() {
     reparer_consignation(&b.admin, &trigger).await;
 }
 
-/// Un déclencheur qui refuse toute écriture des compteurs (`XX001`).
+/// Un déclencheur qui refuse toute écriture des compteurs (`23505`, unicité).
 async fn casser_compteurs(admin: &PgPool) -> String {
     let nom = "test_courriel_compteurs".to_owned();
     sqlx::query(AssertSqlSafe(format!(
         "CREATE FUNCTION {nom}() RETURNS trigger LANGUAGE plpgsql AS \
-         $$ BEGIN RAISE EXCEPTION 'echec du test' USING ERRCODE = 'XX001'; END $$"
+         $$ BEGIN RAISE EXCEPTION 'echec du test' USING ERRCODE = '23505'; END $$"
     )))
     .execute(admin)
     .await

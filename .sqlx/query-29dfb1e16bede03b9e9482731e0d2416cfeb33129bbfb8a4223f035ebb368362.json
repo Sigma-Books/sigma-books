@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM courriel_recu\n           WHERE cabinet_id = $1 AND dossier_id = $2 AND recu_le >= $3\n             AND issue NOT IN ('adresse_revoquee', 'abandonne')\n             AND ($4::uuid IS NULL OR adresse_id = $4)\n             AND ($5::text IS NULL OR expediteur = $5)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "29dfb1e16bede03b9e9482731e0d2416cfeb33129bbfb8a4223f035ebb368362"
+}

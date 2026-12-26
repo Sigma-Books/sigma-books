@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.piece_id AS \"piece_id!\" FROM courriel_recu_piece r WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.empreinte = $3 AND r.verdict = 'deposee' AND COALESCE((SELECT t.etat FROM traitement_piece t WHERE t.cabinet_id = r.cabinet_id AND t.dossier_id = r.dossier_id AND t.piece_id = r.piece_id ORDER BY t.rang DESC LIMIT 1), 'recue') NOT IN ('refusee', 'quarantaine') ORDER BY r.courriel_id, r.rang LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "piece_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "courriel_recu_piece",
+            "name": "piece_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "4011016de7a3d0852db3c5677fded271e3b71e816f3c43ecaf4935ce6ff8c9a4"
+}

@@ -11,8 +11,9 @@ use sqlx::PgPool;
 
 use api::pieces::stockage::Futur;
 use api::pieces::{
-    CleObjet, Depot, ErreurStockage, ObjetADeposer, Pieces, ReglagesPieces, Stockage,
+    CleObjet, Depot, ErreurStockage, ObjetADeposer, ObjetRepris, Pieces, ReglagesPieces, Stockage,
 };
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Objets par (clé, version).
@@ -69,6 +70,28 @@ impl Stockage for StockageMemoire {
                 objet.contenu.to_vec(),
             );
             Ok(Depot { version })
+        })
+    }
+
+    fn reprendre<'a>(
+        &'a self,
+        cle: &'a CleObjet,
+        taille: usize,
+        retenue_min: OffsetDateTime,
+    ) -> Futur<'a, Result<Option<ObjetRepris>, ErreurStockage>> {
+        Box::pin(async move {
+            let objets = self.0.lock().expect("objets");
+            let Some(((_, version), contenu)) = objets.iter().find(|((c, _), _)| c == cle.as_str())
+            else {
+                return Ok(None);
+            };
+            if contenu.len() != taille {
+                return Err(ErreurStockage::ReponseInattendue);
+            }
+            Ok(Some(ObjetRepris {
+                version: version.clone(),
+                retenue: retenue_min,
+            }))
         })
     }
 

@@ -179,6 +179,9 @@ impl TypeContenu {
 /// `Debug` n'affiche ni le contenu ni le nom : seulement le type et la taille.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PieceJointe {
+    /// Rang de la partie dans le message (même numérotation que [`Ecart::rang`] : unique dans le
+    /// message, pièces et parties écartées confondues).
+    pub rang: usize,
     /// Nom de fichier assaini, extension imposée par le contenu.
     pub nom: String,
     /// Type réel, d'après la signature.
@@ -192,6 +195,7 @@ pub struct PieceJointe {
 impl fmt::Debug for PieceJointe {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PieceJointe")
+            .field("rang", &self.rang)
             .field("type_contenu", &self.type_contenu)
             .field("taille", &self.octets.len())
             .field("en_ligne", &self.en_ligne)
@@ -477,6 +481,7 @@ impl Lecture<'_> {
             self.limites.longueur_nom,
         );
         self.pieces.push(PieceJointe {
+            rang,
             nom,
             type_contenu: type_reel,
             octets,
