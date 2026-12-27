@@ -1,0 +1,79 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT cote_court, nettete, contraste, rognage, mesure_protocole FROM analyse_piece WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND tentative = $4 AND bac_issue = 'admis'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cote_court",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "analyse_piece",
+            "name": "cote_court"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "nettete",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "analyse_piece",
+            "name": "nettete"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "contraste",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "analyse_piece",
+            "name": "contraste"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "rognage",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "analyse_piece",
+            "name": "rognage"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "mesure_protocole",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "analyse_piece",
+            "name": "mesure_protocole"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "e7156d3f57a3951f2a4074ca50e9a33d5d9d4193a3c770ee95cf2bd8970dcd8e"
+}

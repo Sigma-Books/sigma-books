@@ -26,7 +26,7 @@ nom = "analyse_piece"
 justification = """
 Verdict du bac à sable et de l'antivirus pour une tentative d'analyse (ADR 0035 points 4 et 5) : \
 INSERT et SELECT seuls pour le rôle applicatif ; un verdict n'est jamais récrit. Ne porte ni nom de \
-fichier ni contenu : type réel, nombre de pages, dimensions, code stable."""
+fichier ni contenu : type réel, nombre de pages, dimensions, indicateurs de qualité d'image (entiers, `0686`), code stable."""
 
 [[ajout_seul]]
 nom = "extraction"

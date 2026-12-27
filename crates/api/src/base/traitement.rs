@@ -15,6 +15,7 @@
 //!
 //! Aucune donnée du contenu : des états, des codes stables (`^[a-z0-9_]{1,40}$`), des nombres.
 
+use compta_core::MesureImage;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -446,6 +447,9 @@ pub enum IssueBacASable {
         hauteur_max: u32,
         /// Verdict de l'antivirus sur les octets de la pièce.
         antivirus: VerdictAntivirus,
+        /// Qualité d'image mesurée par le worker, au pire des pages ; `None` : non mesurée
+        /// (jamais « suffisante », ADR 0039 amendement de la PR 4d-2).
+        qualite: Option<MesureImage>,
     },
     /// Le bac à sable a refusé le fichier : code d'erreur du worker (identifiant stable).
     Refuse(&'static str),
@@ -508,6 +512,7 @@ pub async fn inserer_analyse(
             largeur_max,
             hauteur_max,
             antivirus,
+            ..
         } => (
             "admis",
             None,
@@ -520,11 +525,28 @@ pub async fn inserer_analyse(
         IssueBacASable::Refuse(code) => ("refuse", Some(*code), None, None, None, None, None),
         IssueBacASable::Echec(code) => ("echec", Some(*code), None, None, None, None, None),
     };
+    // Les cinq colonnes de la mesure : toutes renseignées ou toutes nulles (CHECK de `0686`).
+    let (cote_court, nettete, contraste, rognage, protocole) = match &analyse.issue {
+        IssueBacASable::Admis {
+            qualite: Some(m), ..
+        } => (
+            Some(entier(m.cote_court())?),
+            Some(entier(m.nettete())?),
+            Some(i16::from(m.contraste())),
+            Some(i16::try_from(m.rognage()).map_err(|_| ErreurBase::Donnee("analyse : rognage"))?),
+            Some(
+                i16::try_from(worker_documents::VERSION_PROTOCOLE)
+                    .map_err(|_| ErreurBase::Donnee("analyse : protocole"))?,
+            ),
+        ),
+        _ => (None, None, None, None, None),
+    };
     sqlx::query!(
         "INSERT INTO analyse_piece (cabinet_id, dossier_id, piece_id, tentative, analysee_le, \
                                     bac_issue, code_erreur, type_reel, pages, largeur_max, \
-                                    hauteur_max, antivirus, duree_ms) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                                    hauteur_max, antivirus, duree_ms, cote_court, nettete, \
+                                    contraste, rognage, mesure_protocole) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
         cabinet.uuid(),
         dossier.uuid(),
         analyse.piece,
@@ -538,6 +560,11 @@ pub async fn inserer_analyse(
         hauteur,
         antivirus,
         entier(analyse.duree_ms)?,
+        cote_court,
+        nettete,
+        contraste,
+        rognage,
+        protocole,
     )
     .execute(tx.connexion())
     .await?;
@@ -587,6 +614,47 @@ pub async fn lire_analyse(
             })
         })
         .transpose()
+}
+
+/// Qualité d'image mesurée de la tentative, **relue** de `analyse_piece` (écrite par le superviseur
+/// seul, d'après le worker confiné ; l'API ne la recalcule ni ne l'accepte d'ailleurs).
+///
+/// `None` dans tous les cas de **défaut sûr** : analyse absente, mesure absente (non mesurée,
+/// analyse d'avant la migration `0686`), mesure d'une autre version du protocole, valeur hors des
+/// bornes. Jamais une valeur « par défaut » favorable.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn lire_mesure_qualite(
+    tx: &mut TransactionTenant,
+    piece: Uuid,
+    tentative: i32,
+) -> Result<Option<MesureImage>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let ligne = sqlx::query!(
+        "SELECT cote_court, nettete, contraste, rognage, mesure_protocole \
+         FROM analyse_piece \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND tentative = $4 \
+           AND bac_issue = 'admis'",
+        cabinet.uuid(),
+        dossier.uuid(),
+        piece,
+        tentative,
+    )
+    .fetch_optional(tx.connexion())
+    .await?;
+    Ok(ligne.and_then(|l| {
+        let protocole = u16::try_from(l.mesure_protocole?).ok()?;
+        if protocole != worker_documents::VERSION_PROTOCOLE {
+            return None;
+        }
+        MesureImage::nouvelle(
+            u32::try_from(l.cote_court?).ok()?,
+            u32::try_from(l.nettete?).ok()?,
+            u8::try_from(l.contraste?).ok()?,
+            u16::try_from(l.rognage?).ok()?,
+        )
+    }))
 }
 
 /// Issue d'une libération de la quarantaine.
