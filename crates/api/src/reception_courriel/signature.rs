@@ -24,6 +24,8 @@ use zeroize::Zeroizing;
 pub const OCTETS_SECRET_MIN: usize = 32;
 /// Taille maximale d'un secret du relais, en octets (borne la lecture du fichier).
 pub const OCTETS_SECRET_MAX: usize = 1024;
+/// Octets lus au plus dans un fichier de secret (base64 de 1024 octets : 1368 caractères).
+const LECTURE_MAX: usize = 2048;
 /// Préfixe de la chaîne signée (séparation de domaine).
 const DOMAINE: &[u8] = b"sigma-books courriel v1\n";
 
@@ -59,16 +61,26 @@ impl SecretRelais {
     }
 
     /// Lit le secret dans un fichier ordinaire, sans aucun droit pour le groupe ni pour les
-    /// autres (0600 ou 0400), qui contient du base64 de 32 à 1024 octets (espaces de début et de
-    /// fin ignorés). Même modèle que la clé de l'instance (`SIGMA_FICHIER_CLE_INSTANCE`).
+    /// autres (0600 ou 0400), qui contient du base64 de 32 à 1024 octets **sur une seule ligne**
+    /// (espaces de début et de fin ignorés). Le fichier est ouvert **une seule fois** : le type
+    /// et les droits sont lus sur le **descripteur** ouvert (`fstat`), puis au plus
+    /// [`LECTURE_MAX`] octets sont lus sur ce même descripteur : aucun intervalle où le chemin
+    /// pourrait désigner autre chose entre le contrôle et la lecture. Même modèle que la clé de
+    /// l'instance (`SIGMA_FICHIER_CLE_INSTANCE`).
     ///
     /// # Errors
     /// [`ErreurSecret`].
     pub fn lire_fichier(chemin: &Path) -> Result<Self, ErreurSecret> {
-        verifier_droits(chemin)?;
-        let texte = Zeroizing::new(std::fs::read(chemin).map_err(|_| ErreurSecret::Illisible)?);
-        // Le fichier est borné avant tout décodage : base64 de 1024 octets au plus, plus la marge.
-        if texte.len() > OCTETS_SECRET_MAX * 2 {
+        use std::io::Read;
+        let mut fichier = std::fs::File::open(chemin).map_err(|_| ErreurSecret::Illisible)?;
+        verifier_droits(&fichier)?;
+        let mut texte = Zeroizing::new(Vec::with_capacity(LECTURE_MAX));
+        // Une lecture bornée : un octet de plus que le maximum révèle un fichier trop long.
+        (&mut fichier)
+            .take(LECTURE_MAX as u64 + 1)
+            .read_to_end(&mut texte)
+            .map_err(|_| ErreurSecret::Illisible)?;
+        if texte.len() > LECTURE_MAX {
             return Err(ErreurSecret::Format);
         }
         let texte = std::str::from_utf8(&texte).map_err(|_| ErreurSecret::Format)?;
@@ -107,10 +119,11 @@ impl PartialEq for SecretRelais {
 impl Eq for SecretRelais {}
 
 #[cfg(unix)]
-fn verifier_droits(chemin: &Path) -> Result<(), ErreurSecret> {
+fn verifier_droits(fichier: &std::fs::File) -> Result<(), ErreurSecret> {
     use std::os::unix::fs::PermissionsExt;
-    // Le lien symbolique est suivi : ce sont les droits du fichier lu qui comptent.
-    let meta = std::fs::metadata(chemin).map_err(|_| ErreurSecret::Illisible)?;
+    // `fstat` sur le descripteur ouvert ; un lien symbolique a déjà été suivi à l'ouverture : ce
+    // sont les droits du fichier lu qui comptent.
+    let meta = fichier.metadata().map_err(|_| ErreurSecret::Illisible)?;
     if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
         return Err(ErreurSecret::DroitsTropLarges);
     }
@@ -118,7 +131,7 @@ fn verifier_droits(chemin: &Path) -> Result<(), ErreurSecret> {
 }
 
 #[cfg(not(unix))]
-fn verifier_droits(_chemin: &Path) -> Result<(), ErreurSecret> {
+fn verifier_droits(_fichier: &std::fs::File) -> Result<(), ErreurSecret> {
     // Droits non vérifiables : refus (l'instance tourne sous Linux, Fondations §3.3).
     Err(ErreurSecret::DroitsTropLarges)
 }
@@ -129,6 +142,14 @@ fn verifier_droits(_chemin: &Path) -> Result<(), ErreurSecret> {
 pub struct SecretsRelais {
     courant: SecretRelais,
     precedent: Option<SecretRelais>,
+}
+
+impl SecretsRelais {
+    /// Une rotation est-elle en cours (un secret précédent est-il accepté) ?
+    #[must_use]
+    pub fn a_un_precedent(&self) -> bool {
+        self.precedent.is_some()
+    }
 }
 
 /// Secret sous lequel une signature valide a été reconnue (compteurs `secret_courant` et

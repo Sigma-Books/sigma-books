@@ -435,10 +435,32 @@ async fn demarrer() -> Result<(), String> {
                     secrets: Arc::clone(secrets),
                     domaine: domaine.clone(),
                     en_tete_adresse_client: config.reglages.en_tete_adresse_client.clone(),
+                    mandataires_confiance: config.reglages.mandataires_confiance.clone(),
+                    adresses_relais: reception.adresses_relais.clone(),
                 },
             );
             if application.brancher_webhook_courriel(webhook).is_err() {
                 return Err("webhook du courriel : déjà branché".to_owned());
+            }
+            tracing::info!(
+                target: journal::CIBLE,
+                rotation = reception.secrets.as_ref().is_some_and(|s| s.a_un_precedent()),
+                liste_du_relais = !reception.adresses_relais.est_vide(),
+                "webhook du courriel actif"
+            );
+            if reception.adresses_relais.est_vide() {
+                tracing::warn!(
+                    target: journal::CIBLE,
+                    "webhook du courriel : SIGMA_COURRIEL_ADRESSES_RELAIS absente (liste du relais conseillée en production)"
+                );
+            }
+            if config.reglages.en_tete_adresse_client.is_some()
+                && config.reglages.mandataires_confiance.est_vide()
+            {
+                tracing::warn!(
+                    target: journal::CIBLE,
+                    "en-tête d'adresse du client cru de tout pair : SIGMA_MANDATAIRES_CONFIANCE absente (l'API ne doit écouter que derrière le mandataire)"
+                );
             }
             if boucle_analyse.is_none() {
                 tracing::warn!(

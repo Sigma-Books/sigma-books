@@ -30,8 +30,12 @@
 //! | `SIGMA_COURRIEL_FENETRE_HORODATAGE_SECONDES` | 300 | écart admis entre l'horodatage signé et l'horloge du serveur, **passé et futur** (de 1 à 3 600) |
 //! | `SIGMA_COURRIEL_DEBIT_REQUETES_MINUTE` | 600 | requêtes du webhook par source (adresse du relais) et par minute, **avant** la lecture du corps ; au-delà : 429 |
 //! | `SIGMA_COURRIEL_DEBIT_DEPOT_MINUTE` | 120 | messages signés pris en compte par source et par minute (au plus le débit des requêtes) ; au-delà : 202 **sans consigner** et compteur `debit_source` |
-//! | `SIGMA_COURRIEL_LECTURES_SIMULTANEES` | 4 | corps lus en même temps (borne la mémoire : au plus ce nombre × la taille maximale) ; au-delà : 429 |
-//! | `SIGMA_COURRIEL_DELAI_CORPS_SECONDES` | 60 | durée maximale de réception du corps (connexion lente) |
+//! | `SIGMA_COURRIEL_LECTURES_SIMULTANEES` | 8 | corps lus en même temps (borne la mémoire : au plus ce nombre × la taille maximale) ; au-delà : 429 |
+//! | `SIGMA_COURRIEL_LECTURES_PAR_SOURCE` | 2 | corps lus en même temps **par source** (au plus le réglage précédent) ; au-delà : 429 |
+//! | `SIGMA_COURRIEL_DELAI_CORPS_SECONDES` | 60 | durée maximale de réception du corps |
+//! | `SIGMA_COURRIEL_ATTENTE_TRAME_SECONDES` | 5 | silence maximal entre deux morceaux du corps, et délai avant que le débit minimal soit exigé |
+//! | `SIGMA_COURRIEL_DEBIT_CORPS_MIN_OCTETS_SECONDE` | 65536 | débit minimal de réception du corps ; un client plus lent est abandonné |
+//! | `SIGMA_COURRIEL_ADRESSES_RELAIS` | absente | plages CIDR du relais, **conseillée en production** : toute autre source reçoit un refus uniforme dès l'étape 0 |
 //!
 //! Les bornes de l'analyseur qui ne sont pas listées ci-dessus (taille et nombre des en-têtes,
 //! profondeur, images en ligne) sont des constantes de [`ReglagesReception::default`] (choix
@@ -44,6 +48,7 @@ use formats::courriel::Limites;
 
 use super::signature::{SecretRelais, SecretsRelais};
 use crate::serveur::config::{Environnement, ErreurConfiguration};
+use crate::serveur::reseaux::ListeReseaux;
 
 /// Taille maximale du corps d'une ligne de la file (contrainte de colonne de `0682`).
 pub const BORNE_BASE_TAILLE_MESSAGE: usize = 67_108_864;
@@ -105,10 +110,19 @@ pub struct ReglagesWebhook {
     pub debit_requetes_minute: u32,
     /// Messages signés pris en compte par source et par minute (au-delà : 202 sans consigner).
     pub debit_depot_minute: u32,
-    /// Corps lus simultanément.
+    /// Corps lus simultanément, toutes sources confondues.
     pub lectures_simultanees: usize,
+    /// Corps lus simultanément **par source** (au plus [`Self::lectures_simultanees`]) : une
+    /// source qui lit lentement ne peut pas occuper toutes les places.
+    pub lectures_par_source: usize,
     /// Durée maximale de réception d'un corps.
     pub delai_corps: Duration,
+    /// Silence maximal entre deux morceaux du corps ; au-delà, la connexion est abandonnée.
+    pub attente_trame: Duration,
+    /// Débit minimal de réception du corps, en octets par seconde, exigé une fois
+    /// [`Self::attente_trame`] écoulée : un client plus lent est abandonné (corps « au
+    /// goutte-à-goutte »).
+    pub debit_corps_min: u64,
 }
 
 impl Default for ReglagesWebhook {
@@ -118,8 +132,11 @@ impl Default for ReglagesWebhook {
             fenetre_horodatage: time::Duration::seconds(300),
             debit_requetes_minute: 600,
             debit_depot_minute: 120,
-            lectures_simultanees: 4,
+            lectures_simultanees: 8,
+            lectures_par_source: 2,
             delai_corps: Duration::from_secs(60),
+            attente_trame: Duration::from_secs(5),
+            debit_corps_min: 64 * 1024,
         }
     }
 }
@@ -154,9 +171,22 @@ impl ReglagesWebhook {
             "SIGMA_COURRIEL_LECTURES_SIMULTANEES",
         )?;
         ok(
+            self.lectures_par_source >= 1 && self.lectures_par_source <= self.lectures_simultanees,
+            "SIGMA_COURRIEL_LECTURES_PAR_SOURCE",
+        )?;
+        ok(
             self.delai_corps >= Duration::from_secs(1),
             "SIGMA_COURRIEL_DELAI_CORPS_SECONDES",
-        )
+        )?;
+        ok(
+            self.attente_trame >= Duration::from_secs(1) && self.attente_trame <= self.delai_corps,
+            "SIGMA_COURRIEL_ATTENTE_TRAME_SECONDES",
+        )?;
+        ok(
+            self.debit_corps_min >= 1,
+            "SIGMA_COURRIEL_DEBIT_CORPS_MIN_OCTETS_SECONDE",
+        )?;
+        Ok(())
     }
 }
 
@@ -303,6 +333,10 @@ pub struct ConfigurationReception {
     /// webhook n'existe pas** (404) ; la purge et le traitement tournent quand même (ils vident
     /// la file). `Debug` ne montre rien.
     pub secrets: Option<std::sync::Arc<SecretsRelais>>,
+    /// Adresses du relais (plages CIDR, `SIGMA_COURRIEL_ADRESSES_RELAIS`), **facultative et
+    /// conseillée en production** : si elle est renseignée, toute requête d'une autre source reçoit
+    /// un refus uniforme avant même le débit et la lecture du corps. Vide : non configurée.
+    pub adresses_relais: ListeReseaux,
 }
 
 fn entier(
@@ -400,6 +434,39 @@ pub fn configurer(
         r.lot = n;
     }
     r.valider()?;
+    let webhook = reglages_webhook(env)?;
+    let adresses_relais = match env.facultative("SIGMA_COURRIEL_ADRESSES_RELAIS") {
+        Some(liste) => ListeReseaux::lire(&liste)
+            .map_err(|_| ErreurConfiguration::Invalide("SIGMA_COURRIEL_ADRESSES_RELAIS"))?,
+        None => ListeReseaux::default(),
+    };
+    let secrets = secrets_du_relais(env)?;
+    let Some(url) = env.facultative("SIGMA_URL_BASE_COURRIEL") else {
+        // Un secret sans réception : le secret serait lu puis ignoré, la route absente sans
+        // que l'exploitant le sache. Échec fermé, comme pour le secret précédent seul.
+        if secrets.is_some() {
+            return Err(ErreurConfiguration::Manquante("SIGMA_URL_BASE_COURRIEL"));
+        }
+        return Ok(None);
+    };
+    if depot_domaine.is_none() {
+        // Réception sans adresse émissible : incohérent, échec fermé.
+        return Err(ErreurConfiguration::Manquante(
+            "SIGMA_COURRIEL_DEPOT_DOMAINE",
+        ));
+    }
+    Ok(Some(ConfigurationReception {
+        url: UrlBaseCourriel(url.trim().to_owned()),
+        reglages: r,
+        webhook,
+        secrets,
+        adresses_relais,
+    }))
+}
+
+/// Lit les réglages du webhook (valeurs de départ, bornes, cohérence).
+fn reglages_webhook(env: &Environnement<'_>) -> Result<ReglagesWebhook, ErreurConfiguration> {
+    let secondes = |n: i64| Duration::from_secs(u64::try_from(n).unwrap_or(1));
     let mut webhook = ReglagesWebhook::default();
     if let Some(n) = entier(env, "SIGMA_COURRIEL_FENETRE_HORODATAGE_SECONDES", 1..=3_600)? {
         webhook.fenetre_horodatage = time::Duration::seconds(n);
@@ -415,26 +482,26 @@ pub fn configurer(
     if let Some(n) = taille(env, "SIGMA_COURRIEL_LECTURES_SIMULTANEES", 1..=64)? {
         webhook.lectures_simultanees = n;
     }
+    if let Some(n) = taille(env, "SIGMA_COURRIEL_LECTURES_PAR_SOURCE", 1..=64)? {
+        webhook.lectures_par_source = n;
+    }
     if let Some(n) = entier(env, "SIGMA_COURRIEL_DELAI_CORPS_SECONDES", 1..=600)? {
         webhook.delai_corps = secondes(n);
     }
-    webhook.valider()?;
-    let secrets = secrets_du_relais(env)?;
-    let Some(url) = env.facultative("SIGMA_URL_BASE_COURRIEL") else {
-        return Ok(None);
-    };
-    if depot_domaine.is_none() {
-        // Réception sans adresse émissible : incohérent, échec fermé.
-        return Err(ErreurConfiguration::Manquante(
-            "SIGMA_COURRIEL_DEPOT_DOMAINE",
-        ));
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_ATTENTE_TRAME_SECONDES", 1..=600)? {
+        webhook.attente_trame = secondes(n);
     }
-    Ok(Some(ConfigurationReception {
-        url: UrlBaseCourriel(url.trim().to_owned()),
-        reglages: r,
-        webhook,
-        secrets,
-    }))
+    if let Some(n) = entier(
+        env,
+        "SIGMA_COURRIEL_DEBIT_CORPS_MIN_OCTETS_SECONDE",
+        1..=1_000_000_000,
+    )? {
+        webhook.debit_corps_min = u64::try_from(n).map_err(|_| {
+            ErreurConfiguration::Invalide("SIGMA_COURRIEL_DEBIT_CORPS_MIN_OCTETS_SECONDE")
+        })?;
+    }
+    webhook.valider()?;
+    Ok(webhook)
 }
 
 /// Lit les fichiers des secrets du relais. Aucun : `None` (route absente). Le secret précédent
@@ -668,6 +735,84 @@ mod tests {
         }
 
         #[test]
+        fn un_secret_sans_reception_refuse_le_demarrage() {
+            let f = Fichiers::nouveau();
+            let bon = f.ecrire("bon", &[1; 32], 0o600);
+            // Le secret serait lu puis ignoré (route absente à l'insu de l'exploitant).
+            assert_eq!(
+                lire_avec(vec![("SIGMA_COURRIEL_FICHIER_SECRET", bon)]),
+                Err(ErreurConfiguration::Manquante("SIGMA_URL_BASE_COURRIEL"))
+            );
+            // Ni secret ni réception : inactive, sans erreur.
+            assert_eq!(lire_avec(vec![]).unwrap().map(|_| ()), None);
+        }
+
+        #[test]
+        fn les_adresses_du_relais_sont_facultatives_et_validees() {
+            let c = lire_avec(vec![(URL.0, URL.1.to_owned())]).unwrap().unwrap();
+            assert!(c.adresses_relais.est_vide());
+            let c = lire_avec(vec![
+                (URL.0, URL.1.to_owned()),
+                (
+                    "SIGMA_COURRIEL_ADRESSES_RELAIS",
+                    "192.0.2.0/24, 2001:db8::/32".to_owned(),
+                ),
+            ])
+            .unwrap()
+            .unwrap();
+            assert!(c.adresses_relais.contient("192.0.2.5".parse().unwrap()));
+            assert_eq!(
+                lire_avec(vec![
+                    (URL.0, URL.1.to_owned()),
+                    ("SIGMA_COURRIEL_ADRESSES_RELAIS", "pas-une-plage".to_owned()),
+                ])
+                .map(|_| ()),
+                Err(ErreurConfiguration::Invalide(
+                    "SIGMA_COURRIEL_ADRESSES_RELAIS"
+                ))
+            );
+        }
+
+        #[test]
+        fn un_secret_sur_plusieurs_lignes_ou_trop_long_est_refuse() {
+            let f = Fichiers::nouveau();
+            let var = |chemin: String| {
+                vec![
+                    (URL.0, URL.1.to_owned()),
+                    ("SIGMA_COURRIEL_FICHIER_SECRET", chemin),
+                ]
+            };
+            let attendu = Err(ErreurConfiguration::Invalide(
+                "SIGMA_COURRIEL_FICHIER_SECRET",
+            ));
+            // Base64 coupé en lignes (`openssl rand -base64 96`) : refusé, jamais tronqué.
+            let coupe = f.0.join("coupe");
+            std::fs::write(
+                &coupe,
+                format!("{}\n{}\n", "QUJD".repeat(16), "QUJD".repeat(16)),
+            )
+            .unwrap();
+            std::fs::set_permissions(&coupe, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                lire_avec(var(coupe.to_str().unwrap().to_owned())).map(|_| ()),
+                attendu
+            );
+            // Fichier démesuré : lu au plus 2 049 octets, refusé.
+            let long = f.0.join("long");
+            std::fs::write(&long, "A".repeat(10_000_000)).unwrap();
+            std::fs::set_permissions(&long, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                lire_avec(var(long.to_str().unwrap().to_owned())).map(|_| ()),
+                attendu
+            );
+            // Une seule ligne, avec retour à la ligne final : accepté.
+            let une = f.0.join("une");
+            std::fs::write(&une, format!("{}\n", "QUJD".repeat(16))).unwrap();
+            std::fs::set_permissions(&une, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(lire_avec(var(une.to_str().unwrap().to_owned())).is_ok());
+        }
+
+        #[test]
         fn un_secret_douteux_refuse_le_demarrage_sans_citer_sa_valeur() {
             let f = Fichiers::nouveau();
             let bon = f.ecrire("bon", &[1; 32], 0o600);
@@ -719,7 +864,7 @@ mod tests {
     #[test]
     fn les_reglages_du_webhook_ont_chacun_leur_nom_d_erreur() {
         type Regle = fn(&mut ReglagesWebhook);
-        let cas: [(&str, Regle); 5] = [
+        let cas: [(&str, Regle); 8] = [
             ("SIGMA_COURRIEL_FENETRE_HORODATAGE_SECONDES", |r| {
                 r.fenetre_horodatage = time::Duration::ZERO;
             }),
@@ -735,6 +880,16 @@ mod tests {
             }),
             ("SIGMA_COURRIEL_DELAI_CORPS_SECONDES", |r| {
                 r.delai_corps = Duration::ZERO;
+            }),
+            // Par source : au moins une, au plus le total.
+            ("SIGMA_COURRIEL_LECTURES_PAR_SOURCE", |r| {
+                r.lectures_par_source = r.lectures_simultanees + 1;
+            }),
+            ("SIGMA_COURRIEL_ATTENTE_TRAME_SECONDES", |r| {
+                r.attente_trame = r.delai_corps + Duration::from_secs(1);
+            }),
+            ("SIGMA_COURRIEL_DEBIT_CORPS_MIN_OCTETS_SECONDE", |r| {
+                r.debit_corps_min = 0;
             }),
         ];
         for (nom, regle) in cas {

@@ -46,6 +46,7 @@ mod moi;
 mod passkeys;
 pub mod pipeline;
 pub mod plancher;
+pub mod reseaux;
 pub mod routes;
 pub mod session;
 mod statique;
@@ -83,7 +84,7 @@ use crate::base::session::DureesSession;
 use crate::pieces::Pieces;
 use crate::reception_courriel;
 use crate::reception_courriel::webhook::Webhook;
-use limites::{CleAdresse, LimiteurDebit, adresse_client};
+use limites::{CleAdresse, LimiteurDebit, adresse_client_verifiee};
 
 /// Réglages du serveur. [`Reglages::new`] donne les valeurs par défaut documentées.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +97,10 @@ pub struct Reglages {
     /// En-tête de confiance qui porte l'adresse du client derrière un mandataire inverse (L9).
     /// Absent par défaut : l'adresse de la connexion fait foi.
     pub en_tete_adresse_client: Option<HeaderName>,
+    /// Mandataires de confiance (`SIGMA_MANDATAIRES_CONFIANCE`, plages CIDR) : s'ils sont
+    /// configurés, l'en-tête ci-dessus n'est cru que d'un pair de la liste. Vide par défaut :
+    /// l'en-tête est cru de tout pair, et l'API ne doit écouter que derrière le mandataire.
+    pub mandataires_confiance: reseaux::ListeReseaux,
     /// Débit par adresse.
     pub debit_adresse: ReglageDebit,
     /// Débit par utilisateur authentifié.
@@ -142,6 +147,7 @@ impl Reglages {
             origine,
             repertoire_web: None,
             en_tete_adresse_client: None,
+            mandataires_confiance: reseaux::ListeReseaux::default(),
             debit_adresse: ReglageDebit {
                 capacite: 600,
                 periode: Duration::from_secs(60),
@@ -505,7 +511,11 @@ async fn recopier_route(requete: Request, suivant: Next) -> Response {
 
 /// Débit par adresse, puis taille annoncée du corps.
 async fn limiter(State(etat): State<Etat>, requete: Request, suivant: Next) -> Response {
-    let cle = adresse_client(&requete, etat.reglages.en_tete_adresse_client.as_ref());
+    let cle = adresse_client_verifiee(
+        &requete,
+        etat.reglages.en_tete_adresse_client.as_ref(),
+        &etat.reglages.mandataires_confiance,
+    );
     if let Err(reessayer_dans) = etat.limiteur_adresse.verifier(cle, Instant::now()) {
         return ErreurApi::TropDeRequetes { reessayer_dans }.into_response();
     }

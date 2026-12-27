@@ -28,6 +28,7 @@
 //! | `SIGMA_ORIGINE` | oui | Origine publique (`https://compta.exemple.sn`), contrôlée par l'anti-CSRF |
 //! | `SIGMA_REPERTOIRE_WEB` | non | Répertoire de l'interface compilée ; doit exister |
 //! | `SIGMA_EN_TETE_ADRESSE_CLIENT` | non | En-tête de confiance du mandataire inverse (L9) ; **absent par défaut** |
+//! | `SIGMA_MANDATAIRES_CONFIANCE` | non | Plages CIDR des mandataires (`10.0.0.0/8,2001:db8::/32`) : si présent, l'en-tête ci-dessus n'est cru que d'un pair de la liste. **Absent : l'en-tête est cru de tout pair, l'API ne doit écouter que derrière le mandataire** |
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -35,6 +36,7 @@ use std::path::PathBuf;
 use axum::http::HeaderName;
 
 use super::Reglages;
+use super::reseaux::ListeReseaux;
 use crate::base::config::ConfigurationBase;
 use crate::horodatage::Autorite;
 
@@ -241,6 +243,10 @@ fn reglages(env: &Environnement<'_>) -> Result<Reglages, ErreurConfiguration> {
             HeaderName::try_from(nom.trim())
                 .map_err(|_| ErreurConfiguration::Invalide("SIGMA_EN_TETE_ADRESSE_CLIENT"))?,
         );
+    }
+    if let Some(liste) = env.facultative("SIGMA_MANDATAIRES_CONFIANCE") {
+        reglages.mandataires_confiance = ListeReseaux::lire(&liste)
+            .map_err(|_| ErreurConfiguration::Invalide("SIGMA_MANDATAIRES_CONFIANCE"))?;
     }
     Ok(reglages)
 }

@@ -4,24 +4,31 @@
 //! la signature HMAC de la requête (module [`super::signature`]), jamais par un compte.
 //!
 //! Ordre des contrôles (chacun avant le suivant, aucun ne dépend de l'adresse) :
+//! 0. **liste des adresses du relais** (facultative, conseillée) : une source hors liste reçoit un
+//!    403 uniforme, avant même le débit ; ce 403 est celui que l'API rend à toute mutation sans
+//!    en-têtes anti-CSRF, donc à un `POST` sur ce chemin quand la route est absente ;
 //! 1. débit **par source** (adresse du relais, `limites`) avant toute lecture : 429 ;
 //! 2. **forme** : `Transfer-Encoding` présent ou `Content-Length` absent ou dupliqué : 411 ;
 //!    `Content-Length` supérieur à la taille maximale : **413 sans lire le corps** ; chacun des
 //!    cinq `X-Sigma-*` signés et la signature présents **une seule fois** et bien formés, sinon
 //!    401 ;
 //! 3. lecture du corps brut, **exactement** `Content-Length` octets, jamais plus (flux borné,
-//!    délai, nombre de lectures simultanées borné) ;
+//!    **places de lecture** limitées au total et **par source**, délai total, silence maximal
+//!    entre deux morceaux et débit minimal : un corps « au goutte-à-goutte » est abandonné) ;
 //! 4. **signature** sur le corps brut, contre tous les secrets actifs, temps constant : 401 ;
 //! 5. **fenêtre d'horodatage** (passé et futur) : 401 ;
-//! 6. **seulement alors** : lecture de l'adresse (forme, domaine de l'instance), des verdicts
-//!    (liste fermée), débit par source des messages, puis **consignation** du message brut dans
-//!    `courriel_attente` ; le webhook **ne cherche pas l'adresse** (le travailleur le fait).
+//! 6. **débit des messages par source** : au-delà, **429** (le relais garde le message et
+//!    réessaie : rien n'est perdu) ; ce contrôle suit la signature et ne consulte pas l'adresse,
+//!    il n'apprend donc rien sur elle ;
+//! 7. **seulement alors** : lecture de l'adresse (forme, domaine de l'instance), des verdicts
+//!    (liste fermée), puis **consignation** du message brut dans `courriel_attente` ; le webhook
+//!    **ne cherche pas l'adresse** (le travailleur le fait).
 //!
-//! Tout ce qui suit une signature valide rend **le même 202** (statut, en-têtes, corps vides) :
+//! Tout ce qui suit le débit des messages rend **le même 202** (statut, en-têtes, corps vides) :
 //! adresse inconnue, révoquée ou valide, rejeu, destinataire ou verdict invalide, plafond de la
-//! file, plafond du jeton, débit de la source. Aucun message n'est envoyé (ni réponse, ni
-//! accusé, ni rebond). `recu_le` est l'**horloge du serveur** : jamais l'en-tête `Date:` du
-//! message ni une valeur fournie par le relais.
+//! file, plafond du jeton. Aucun message n'est envoyé (ni réponse, ni accusé, ni rebond).
+//! `recu_le` est l'**horloge du serveur** : jamais l'en-tête `Date:` du message ni une valeur
+//! fournie par le relais.
 //!
 //! **Limite de temps** : la réponse ne dépend pas de l'adresse (elle n'est pas consultée), mais
 //! sa durée varie un peu avec le chemin de consignation (une ligne insérée, un rejeu, un plafond
@@ -32,8 +39,9 @@
 //! Rien du message, des en-têtes ni de l'adresse n'est journalisé ni écrit à l'audit : seuls des
 //! codes d'une liste fermée sortent d'ici (F2.11).
 
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -45,7 +53,7 @@ use axum::routing::post;
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::config::{ReglagesReception, ReglagesWebhook};
 use super::signature::{
@@ -59,7 +67,10 @@ use crate::base::reception_courriel::{
 };
 use crate::serveur::erreur::{CategorieErreur, ErreurApi, pour_statut};
 use crate::serveur::journal;
-use crate::serveur::limites::{CleAdresse, LimiteurDebit, ReglageDebit, adresse_client};
+use crate::serveur::limites::{
+    CleAdresse, LimiteurDebit, ReglageDebit, adresse_client_verifiee, ip_client,
+};
+use crate::serveur::reseaux::ListeReseaux;
 use crate::serveur::session::Horloge;
 
 /// Chemin du webhook (contrat de l'ADR 0044 point 3).
@@ -87,6 +98,12 @@ pub struct Composants {
     /// En-tête de confiance qui porte l'adresse du client derrière un mandataire inverse ; absent
     /// par défaut (`SIGMA_EN_TETE_ADRESSE_CLIENT`).
     pub en_tete_adresse_client: Option<HeaderName>,
+    /// Mandataires de confiance (`SIGMA_MANDATAIRES_CONFIANCE`) : si la liste n'est pas vide,
+    /// l'en-tête ci-dessus n'est cru que d'un pair de la liste.
+    pub mandataires_confiance: ListeReseaux,
+    /// Adresses du relais (`SIGMA_COURRIEL_ADRESSES_RELAIS`) : si la liste n'est pas vide, toute
+    /// autre source reçoit un 403 uniforme à l'étape 0. Vide : non configurée.
+    pub adresses_relais: ListeReseaux,
 }
 
 /// État du webhook : une instance par serveur.
@@ -98,9 +115,13 @@ pub struct Webhook {
     secrets: Arc<SecretsRelais>,
     domaine: String,
     en_tete_adresse_client: Option<HeaderName>,
+    mandataires_confiance: ListeReseaux,
+    adresses_relais: ListeReseaux,
     limiteur_requetes: LimiteurDebit<CleAdresse>,
     limiteur_depots: LimiteurDebit<CleAdresse>,
     lectures: Semaphore,
+    /// Lectures de corps en cours, par source (une entrée tant qu'une lecture est en cours).
+    lectures_par_source: Mutex<HashMap<CleAdresse, usize>>,
 }
 
 impl Webhook {
@@ -126,7 +147,57 @@ impl Webhook {
             secrets: c.secrets,
             domaine: c.domaine,
             en_tete_adresse_client: c.en_tete_adresse_client,
+            mandataires_confiance: c.mandataires_confiance,
+            adresses_relais: c.adresses_relais,
+            lectures_par_source: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Réserve une place de lecture : une place globale **et** une place de la source. `None` :
+    /// toutes prises (429). Libérée à la destruction de [`Place`].
+    fn prendre_place(&self, source: CleAdresse) -> Option<Place<'_>> {
+        let globale = self.lectures.try_acquire().ok()?;
+        let mut par_source = self
+            .lectures_par_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let n = par_source.entry(source).or_insert(0);
+        if *n >= self.debits.lectures_par_source {
+            // Entrée créée à vide par `or_insert` : retirée (borne la taille de la table).
+            if *n == 0 {
+                par_source.remove(&source);
+            }
+            return None;
+        }
+        *n += 1;
+        Some(Place {
+            webhook: self,
+            source,
+            _globale: globale,
+        })
+    }
+}
+
+/// Une place de lecture de corps ; rendue (globale et de la source) à la destruction.
+struct Place<'a> {
+    webhook: &'a Webhook,
+    source: CleAdresse,
+    _globale: SemaphorePermit<'a>,
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        let mut par_source = self
+            .webhook
+            .lectures_par_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = par_source.get_mut(&self.source) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                par_source.remove(&self.source);
+            }
+        }
     }
 }
 
@@ -139,10 +210,16 @@ pub fn routeur(webhook: Arc<Webhook>) -> Router {
         .with_state(webhook)
 }
 
+/// Marge de traitement après la lecture du corps (signature, transaction) : le délai total d'une
+/// requête est celui du corps plus cette marge ; au-delà, 503 et la transaction est annulée.
+const MARGE_TRAITEMENT: Duration = Duration::from_secs(30);
+
 async fn recevoir(State(webhook): State<Arc<Webhook>>, requete: Request) -> Response {
-    match webhook.traiter(requete).await {
-        Ok(reponse) => reponse,
-        Err(refus) => *refus.0,
+    let delai = webhook.debits.delai_corps + MARGE_TRAITEMENT;
+    match tokio::time::timeout(delai, webhook.traiter(requete)).await {
+        Ok(Ok(reponse)) => reponse,
+        Ok(Err(refus)) => *refus.0,
+        Err(_) => ErreurApi::DelaiDepasse.into_response(),
     }
 }
 
@@ -198,10 +275,19 @@ fn longueur_annoncee(entetes: &HeaderMap) -> Result<usize, Refus> {
 
 /// Lit **exactement** `longueur` octets, jamais un de plus. La mémoire n'est réservée qu'à
 /// mesure que les octets arrivent (jamais `longueur` d'avance pour un client qui n'envoie rien),
-/// et la capacité finale ne dépasse jamais `longueur`.
-async fn lire_borne(mut corps: Body, longueur: usize) -> Option<Vec<u8>> {
+/// et la capacité finale ne dépasse jamais `longueur`. Un silence de plus de `attente` entre deux
+/// morceaux abandonne la lecture ; une fois `attente` écoulée, le débit moyen doit atteindre
+/// `debit_min` octets par seconde tant que le corps n'est pas complet (un envoi au goutte-à-goutte
+/// ne garde pas une place de lecture).
+async fn lire_borne(
+    mut corps: Body,
+    longueur: usize,
+    attente: Duration,
+    debit_min: u64,
+) -> Option<Vec<u8>> {
+    let debut = tokio::time::Instant::now();
     let mut lu: Vec<u8> = Vec::new();
-    while let Some(trame) = corps.frame().await {
+    while let Some(trame) = tokio::time::timeout(attente, corps.frame()).await.ok()? {
         let Ok(donnees) = trame.ok()?.into_data() else {
             continue;
         };
@@ -215,6 +301,17 @@ async fn lire_borne(mut corps: Body, longueur: usize) -> Option<Vec<u8>> {
             lu.try_reserve_exact(croissance).ok()?;
         }
         lu.extend_from_slice(&donnees);
+        if lu.len() < longueur
+            && let Some(ecoule) = debut.elapsed().checked_sub(attente)
+        {
+            let exige = u64::try_from(ecoule.as_millis())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(debit_min)
+                / 1000;
+            if u64::try_from(lu.len()).ok()? < exige {
+                return None;
+            }
+        }
     }
     (lu.len() == longueur).then_some(lu)
 }
@@ -232,8 +329,16 @@ fn jeton_du_destinataire(destinataire: &str, domaine: &str) -> Option<JetonDepot
 
 impl Webhook {
     async fn traiter(&self, requete: Request) -> Result<Response, Refus> {
+        // 0. Liste facultative des adresses du relais : une autre source est refusée avant tout.
+        let en_tete = self.en_tete_adresse_client.as_ref();
+        if !self.adresses_relais.est_vide()
+            && !ip_client(&requete, en_tete, &self.mandataires_confiance)
+                .is_some_and(|ip| self.adresses_relais.contient(ip))
+        {
+            return Err(refus(ErreurApi::Interdit));
+        }
         // 1. Débit par source, avant toute autre étape.
-        let source = adresse_client(&requete, self.en_tete_adresse_client.as_ref());
+        let source = adresse_client_verifiee(&requete, en_tete, &self.mandataires_confiance);
         self.limiteur_requetes
             .verifier(source, Instant::now())
             .map_err(|reessayer_dans| refus(ErreurApi::TropDeRequetes { reessayer_dans }))?;
@@ -259,15 +364,23 @@ impl Webhook {
             .ok_or_else(forme)?;
         let horodatage = lire_horodatage(horodatage_texte).ok_or_else(forme)?;
 
-        // 3. Corps brut, borné. Le permis couvre la lecture et le calcul de la signature.
-        let Ok(_permis) = self.lectures.try_acquire() else {
+        // 3. Corps brut, borné. La place couvre la lecture et le calcul de la signature.
+        let Some(_place) = self.prendre_place(source) else {
             return Err(refus(ErreurApi::TropDeRequetes { reessayer_dans: 1 }));
         };
-        let corps = tokio::time::timeout(self.debits.delai_corps, lire_borne(corps, longueur))
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| refus(ErreurApi::RequeteInvalide))?;
+        let corps = tokio::time::timeout(
+            self.debits.delai_corps,
+            lire_borne(
+                corps,
+                longueur,
+                self.debits.attente_trame,
+                self.debits.debit_corps_min,
+            ),
+        )
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| refus(ErreurApi::RequeteInvalide))?;
 
         // 4. Signature sur le corps brut (et empreinte du message, seulement si elle est valide).
         let secrets = Arc::clone(&self.secrets);
@@ -298,10 +411,19 @@ impl Webhook {
             return Err(refuser(RefusRelais::Horodatage));
         }
 
-        // 6. Consignation : tout ce qui suit rend le même 202.
+        // 6. Débit des messages de la source : 429 (le relais garde le message et réessaie). Le
+        // contrôle suit la signature et ne consulte pas l'adresse : aucune information sur elle.
+        if let Err(reessayer_dans) = self.limiteur_depots.verifier(source, Instant::now()) {
+            return match self.compter_debit(secret).await {
+                Ok(()) => Err(refus(ErreurApi::TropDeRequetes { reessayer_dans })),
+                Err(e) => Err(echec(&e)),
+            };
+        }
+
+        // 7. Consignation : tout ce qui suit rend le même 202.
         let verdicts = [spf, dkim, dmarc];
         match self
-            .enregistrer(source, secret, destinataire, verdicts, &empreinte, &corps)
+            .enregistrer(secret, destinataire, verdicts, &empreinte, &corps)
             .await
         {
             Ok(()) => Ok(acceptee()),
@@ -309,12 +431,22 @@ impl Webhook {
         }
     }
 
-    /// Compte la signature, applique le débit par source, lit le destinataire et les verdicts,
-    /// puis consigne : **une seule transaction**. Aucun message n'est consigné si l'un des
-    /// contrôles échoue (un compteur anonyme le dit).
+    /// Compte la signature et le débit dépassé : deux lignes de compteurs, aucun message.
+    async fn compter_debit(&self, secret: SecretUtilise) -> Result<(), ErreurBase> {
+        let maintenant = micro(self.horloge.maintenant());
+        let mut tx = ouvrir_transaction_courriel(&self.pool).await?;
+        tx.compter(code_secret(secret), maintenant).await?;
+        tx.compter(CodeCompteur::DebitSource, maintenant).await?;
+        tx.confirmer().await
+    }
+
+    /// Lit le destinataire et les verdicts, puis consigne : **une seule transaction**. Aucun
+    /// message n'est consigné si l'un des contrôles échoue (un compteur anonyme le dit). Les
+    /// compteurs sont écrits **en dernier**, juste avant la validation : leur ligne est verrouillée
+    /// jusqu'à la fin de la transaction, et ne doit pas retenir les autres consignations pendant
+    /// l'écriture d'un corps de plusieurs dizaines de Mio.
     async fn enregistrer(
         &self,
-        source: CleAdresse,
         secret: SecretUtilise,
         destinataire: &str,
         verdicts: [&str; 3],
@@ -323,50 +455,38 @@ impl Webhook {
     ) -> Result<(), ErreurBase> {
         // `recu_le` : l'horloge du serveur, tronquée à la microseconde de PostgreSQL.
         let recu_le = micro(self.horloge.maintenant());
-        let mut tx = ouvrir_transaction_courriel(&self.pool).await?;
-        tx.compter(
-            match secret {
-                SecretUtilise::Courant => CodeCompteur::SecretCourant,
-                SecretUtilise::Precedent => CodeCompteur::SecretPrecedent,
-            },
-            recu_le,
-        )
-        .await?;
         let verdicts = verdicts.map(VerdictRelais::depuis_nom);
         let jeton = jeton_du_destinataire(destinataire, &self.domaine);
-        let refus = if self
-            .limiteur_depots
-            .verifier(source, Instant::now())
-            .is_err()
-        {
-            Some(CodeCompteur::DebitSource)
-        } else if jeton.is_none() {
-            Some(CodeCompteur::DestinataireInvalide)
-        } else if verdicts.iter().any(Option::is_none) {
-            Some(CodeCompteur::VerdictInvalide)
+        let mut tx = ouvrir_transaction_courriel(&self.pool).await?;
+        if let (Some(jeton), [Some(spf), Some(dkim), Some(dmarc)]) = (&jeton, verdicts) {
+            tx.consigner(&NouvelleAttente {
+                recu_le,
+                expire_le: recu_le + self.reglages.vie,
+                jeton_hache: jeton.empreinte().octets(),
+                spf,
+                dkim,
+                dmarc,
+                empreinte,
+                corps,
+            })
+            .await?;
         } else {
-            None
-        };
-        if let Some(code) = refus {
+            let code = if jeton.is_none() {
+                CodeCompteur::DestinataireInvalide
+            } else {
+                CodeCompteur::VerdictInvalide
+            };
             tx.compter(code, recu_le).await?;
-            return tx.confirmer().await;
         }
-        let (Some(jeton), [Some(spf), Some(dkim), Some(dmarc)]) = (jeton, verdicts) else {
-            // Inatteignable : les contrôles précédents l'ont écarté. Rien n'est consigné.
-            return tx.confirmer().await;
-        };
-        tx.consigner(&NouvelleAttente {
-            recu_le,
-            expire_le: recu_le + self.reglages.vie,
-            jeton_hache: jeton.empreinte().octets(),
-            spf,
-            dkim,
-            dmarc,
-            empreinte,
-            corps,
-        })
-        .await?;
+        tx.compter(code_secret(secret), recu_le).await?;
         tx.confirmer().await
+    }
+}
+
+fn code_secret(secret: SecretUtilise) -> CodeCompteur {
+    match secret {
+        SecretUtilise::Courant => CodeCompteur::SecretCourant,
+        SecretUtilise::Precedent => CodeCompteur::SecretPrecedent,
     }
 }
 
@@ -412,12 +532,92 @@ mod tests {
         }
     }
 
+    const ATTENTE: Duration = Duration::from_secs(5);
+
     #[tokio::test]
     async fn le_corps_est_lu_exactement_a_la_longueur_annoncee() {
-        let lire = |donnees: &'static [u8], longueur| lire_borne(Body::from(donnees), longueur);
+        let lire = |donnees: &'static [u8], longueur| {
+            lire_borne(Body::from(donnees), longueur, ATTENTE, 1024)
+        };
         assert_eq!(lire(b"abcdef", 6).await.as_deref(), Some(&b"abcdef"[..]));
         assert_eq!(lire(b"abcdef", 5).await, None);
         assert_eq!(lire(b"abcdef", 7).await, None);
         assert_eq!(lire(b"", 1).await, None);
+    }
+
+    /// Corps qui livre un premier morceau d'un coup, puis `gouttes` octets, un toutes les `pause`.
+    struct Goutte {
+        initial: Option<Bytes>,
+        pause: Duration,
+        gouttes: usize,
+        dormir: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl Goutte {
+        fn nouveau(initial: &'static [u8], pause: Duration, gouttes: usize) -> Body {
+            Body::new(Self {
+                initial: Some(Bytes::from_static(initial)),
+                pause,
+                gouttes,
+                dormir: None,
+            })
+        }
+    }
+
+    impl hyper::body::Body for Goutte {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            use std::task::Poll;
+            if let Some(initial) = self.initial.take() {
+                return Poll::Ready(Some(Ok(hyper::body::Frame::data(initial))));
+            }
+            if self.gouttes == 0 {
+                return Poll::Ready(None);
+            }
+            let pause = self.pause;
+            let dormir = self
+                .dormir
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(pause)));
+            match dormir.as_mut().poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(()) => {
+                    self.dormir = None;
+                    self.gouttes -= 1;
+                    Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_static(b"x")))))
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_corps_qui_se_tait_est_abandonne() {
+        // Aucun octet pendant plus que l'attente : abandon, sans attendre le délai total.
+        let corps = Goutte::nouveau(b"a", Duration::from_secs(3600), 1);
+        assert_eq!(lire_borne(corps, 1000, ATTENTE, 1024).await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_corps_au_goutte_a_goutte_est_abandonne_un_corps_assez_rapide_passe() {
+        // Un octet par seconde, bien dans le silence admis, mais très en dessous du débit minimal :
+        // abandonné peu après l'attente (au lieu d'occuper la place jusqu'au délai total).
+        let debut = tokio::time::Instant::now();
+        let lent = Goutte::nouveau(b"a", Duration::from_secs(1), 100_000);
+        assert_eq!(lire_borne(lent, 10_000_000, ATTENTE, 1024).await, None);
+        assert!(
+            debut.elapsed() < Duration::from_secs(12),
+            "{:?}",
+            debut.elapsed()
+        );
+        // Même cadence, mais le corps annoncé est complet avant la fin de l'attente : accepté.
+        let court = Goutte::nouveau(b"a", Duration::from_secs(1), 3);
+        assert_eq!(
+            lire_borne(court, 4, ATTENTE, 1024).await,
+            Some(b"axxx".to_vec())
+        );
     }
 }

@@ -29,11 +29,12 @@ use api::reception_courriel::config::{ReglagesReception, ReglagesWebhook};
 use api::reception_courriel::signature::{EnTetesSignes, SecretRelais, SecretsRelais};
 use api::reception_courriel::webhook::{CHEMIN, Composants, Webhook};
 use api::reception_courriel::{Composants as ComposantsTraiteur, Traiteur};
+use api::serveur::reseaux::ListeReseaux;
 use authz::Autorisation;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ConnectInfo;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderName, Request, StatusCode};
 use base64ct::{Base64, Encoding};
 use commun::pieces::{StockageMemoire, pieces_memoire};
 use commun::serveur::{
@@ -189,6 +190,33 @@ async fn banc() -> Banc {
 }
 
 async fn banc_avec(webhook: ReglagesWebhook, precedent: Option<&[u8]>) -> Banc {
+    banc_variante(Variante {
+        webhook,
+        precedent: precedent.map(<[u8]>::to_vec),
+        ..Variante::default()
+    })
+    .await
+}
+
+/// Configuration d'un banc : réglages du webhook, secret précédent, listes de réseaux, en-tête.
+#[derive(Default)]
+struct Variante {
+    webhook: ReglagesWebhook,
+    precedent: Option<Vec<u8>>,
+    adresses_relais: ListeReseaux,
+    mandataires: ListeReseaux,
+    en_tete: Option<HeaderName>,
+}
+
+async fn banc_variante(v: Variante) -> Banc {
+    let Variante {
+        webhook,
+        precedent,
+        adresses_relais,
+        mandataires,
+        en_tete,
+    } = v;
+    let precedent = precedent.as_deref();
     let verrou = VERROU.lock().await;
     let mut reglages = ReglagesReception::pour(PIECE_TAILLE);
     reglages.lot = 100;
@@ -205,7 +233,9 @@ async fn banc_avec(webhook: ReglagesWebhook, precedent: Option<&[u8]>) -> Banc {
         webhook,
         secrets: secrets(&octets, precedent),
         domaine: DOMAINE.to_owned(),
-        en_tete_adresse_client: None,
+        en_tete_adresse_client: en_tete,
+        mandataires_confiance: mandataires,
+        adresses_relais,
     });
     let etat = application_base(&e, reglages_de_test());
     etat.brancher_webhook_courriel(webhook)
@@ -858,6 +888,19 @@ async fn la_file_pleine_rend_le_meme_202_et_compte() {
 
 // --- Débit par source -----------------------------------------------------------------------
 
+fn source(ip: &str) -> ConnectInfo<SocketAddr> {
+    ConnectInfo(format!("{ip}:4000").parse().unwrap())
+}
+
+impl Banc {
+    /// Poste un message signé depuis la source `ip`.
+    async fn poster_depuis(&self, ip: &str, envoi: &Envoi) -> commun::serveur::Reponse {
+        let mut requete = envoi.requete(&envoi.signature(&self.secrets));
+        requete.extensions_mut().insert(source(ip));
+        appeler(&self.routeur, requete).await
+    }
+}
+
 #[tokio::test]
 async fn le_debit_par_source_limite_les_requetes_puis_les_messages() {
     let reglages = ReglagesWebhook {
@@ -868,38 +911,353 @@ async fn le_debit_par_source_limite_les_requetes_puis_les_messages() {
     let b = banc_avec(reglages, None).await;
     let c = creer_cabinet(&b.admin, "Cabinet webhook débit").await;
     let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
-    let source = |ip: &str| ConnectInfo::<SocketAddr>(format!("{ip}:4000").parse().unwrap());
-    let poster = |ip: &'static str, envoi: Envoi| {
-        let mut requete = envoi.requete(&envoi.signature(&b.secrets));
-        requete.extensions_mut().insert(source(ip));
-        let routeur = b.routeur.clone();
-        async move { appeler(&routeur, requete).await }
-    };
-    let attendu = forme(&poster("192.0.2.1", b.envoi(&a, message("d0"))).await);
-    // Messages : deux consignés, au-delà 202 sans consigner (compteur `debit_source`).
-    let r = poster("192.0.2.1", b.envoi(&a, message("d1"))).await;
+    let attendu = forme(
+        &b.poster_depuis("192.0.2.1", &b.envoi(&a, message("d0")))
+            .await,
+    );
+    assert_eq!(attendu.0, StatusCode::ACCEPTED);
+    let r = b
+        .poster_depuis("192.0.2.1", &b.envoi(&a, message("d1")))
+        .await;
     assert_eq!(forme(&r), attendu);
+    assert_eq!(b.file().await, 2);
+    // Messages : au-delà de deux par minute, **429** après la signature (le relais garde le
+    // message et réessaie : aucune perte), rien de consigné, compteur anonyme `debit_source`.
     for i in 2..4 {
-        let r = poster("192.0.2.1", b.envoi(&a, message(&format!("d{i}")))).await;
-        assert_eq!(forme(&r), attendu, "{i}");
+        let r = b
+            .poster_depuis("192.0.2.1", &b.envoi(&a, message(&format!("d{i}"))))
+            .await;
+        assert_eq!(r.statut, StatusCode::TOO_MANY_REQUESTS, "{i}");
+        assert!(r.entetes.contains_key("retry-after"));
     }
     assert_eq!(b.file().await, 2);
     assert_eq!(b.compteur(CodeCompteur::DebitSource).await, 2);
+    // Ce 429 suit une signature valide : il ne dit rien de l'adresse. Une adresse inconnue, une
+    // révoquée et une vivante reçoivent le même 429 (forme comprise) au-delà du débit.
+    let inconnue = format!("{}@{DOMAINE}", JetonDepot::tirer().unwrap().partie_locale());
+    let sur_inconnue = Envoi::nouveau(&b.horloge, &inconnue, message("d-inc"));
+    let r1 = b.poster_depuis("192.0.2.1", &sur_inconnue).await;
+    let r2 = b
+        .poster_depuis("192.0.2.1", &b.envoi(&a, message("d-viv")))
+        .await;
+    assert_eq!(forme(&r1).0, StatusCode::TOO_MANY_REQUESTS);
+    let sans_delai = |r: &commun::serveur::Reponse| {
+        let mut f = forme(r);
+        f.1.retain(|(n, _)| n != "retry-after");
+        f
+    };
+    assert_eq!(sans_delai(&r1), sans_delai(&r2));
     // Une autre source a son propre débit.
-    let r = poster("192.0.2.2", b.envoi(&a, message("d-autre"))).await;
+    let r = b
+        .poster_depuis("192.0.2.2", &b.envoi(&a, message("d-autre")))
+        .await;
     assert_eq!(forme(&r), attendu);
     assert_eq!(b.file().await, 3);
-    // Requêtes : six par minute et par source ; la septième est refusée avant toute lecture
-    // (429, `Retry-After`).
-    for i in 4..6 {
-        let r = poster("192.0.2.1", b.envoi(&a, message(&format!("d{i}")))).await;
-        assert_eq!(r.statut, StatusCode::ACCEPTED, "{i}");
-    }
-    let r = poster("192.0.2.1", b.envoi(&a, message("d6"))).await;
+    // Requêtes : six par minute et par source (six déjà faites par 192.0.2.1) ; la septième est
+    // refusée avant toute lecture du corps, sans compter `debit_source`.
+    let avant = b.compteur(CodeCompteur::DebitSource).await;
+    let r = b
+        .poster_depuis("192.0.2.1", &b.envoi(&a, message("d6")))
+        .await;
     assert_eq!(r.statut, StatusCode::TOO_MANY_REQUESTS);
     assert!(r.entetes.contains_key("retry-after"));
+    assert_eq!(b.compteur(CodeCompteur::DebitSource).await, avant);
     // Une autre source n'est pas touchée.
-    let r = poster("192.0.2.3", b.envoi(&a, message("d7"))).await;
+    let r = b
+        .poster_depuis("192.0.2.3", &b.envoi(&a, message("d7")))
+        .await;
     assert_eq!(r.statut, StatusCode::ACCEPTED);
+    b.nettoyer().await;
+}
+
+// --- Disponibilité : lectures lentes, liste du relais ------------------------------------------
+
+/// Corps qui ne livre jamais rien (client qui garde sa connexion ouverte), et note qu'il a été lu.
+struct Muet(Arc<AtomicBool>);
+
+impl HttpBody for Muet {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        self.0.store(true, Ordering::SeqCst);
+        Poll::Pending
+    }
+}
+
+impl Banc {
+    /// Lance une requête de forme valide dont le corps ne vient jamais ; rend de quoi attendre
+    /// qu'elle tienne sa place de lecture, et sa tâche.
+    async fn lecture_muette(
+        &self,
+        ip: &str,
+        a: &Adresse,
+    ) -> tokio::task::JoinHandle<commun::serveur::Reponse> {
+        let envoi = self.envoi(a, message("muet"));
+        let lu = Arc::new(AtomicBool::new(false));
+        let mut requete = envoi
+            .constructeur(Some(&envoi.signature(&self.secrets)))
+            .header("content-length", 1000)
+            .body(Body::new(Muet(Arc::clone(&lu))))
+            .unwrap();
+        requete.extensions_mut().insert(source(ip));
+        let routeur = self.routeur.clone();
+        let tache = tokio::spawn(async move { appeler(&routeur, requete).await });
+        for _ in 0..250 {
+            if lu.load(Ordering::SeqCst) {
+                return tache;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("la lecture n'a pas commencé");
+    }
+}
+
+#[tokio::test]
+async fn les_places_de_lecture_sont_limitees_par_source_et_rendues() {
+    // Silence admis long : seules les places comptent dans ce test.
+    let reglages = ReglagesWebhook {
+        attente_trame: std::time::Duration::from_secs(25),
+        delai_corps: std::time::Duration::from_secs(30),
+        lectures_par_source: 2,
+        lectures_simultanees: 8,
+        ..ReglagesWebhook::default()
+    };
+    let b = banc_avec(reglages, None).await;
+    let c = creer_cabinet(&b.admin, "Cabinet webhook places").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    let t1 = b.lecture_muette("192.0.2.1", &a).await;
+    let t2 = b.lecture_muette("192.0.2.1", &a).await;
+    // Une troisième lecture de la même source est refusée (429), sans bloquer l'API...
+    let r = b
+        .poster_depuis("192.0.2.1", &b.envoi(&a, message("p3")))
+        .await;
+    assert_eq!(r.statut, StatusCode::TOO_MANY_REQUESTS);
+    // ... et une autre source (le relais légitime) passe : un attaquant n'occupe pas tout.
+    let r = b
+        .poster_depuis("192.0.2.9", &b.envoi(&a, message("p-relais")))
+        .await;
+    assert_eq!(r.statut, StatusCode::ACCEPTED);
+    // Les places sont rendues quand la lecture s'arrête (ici : requête abandonnée).
+    t1.abort();
+    t2.abort();
+    let _ = t1.await;
+    let _ = t2.await;
+    let r = b
+        .poster_depuis("192.0.2.1", &b.envoi(&a, message("p4")))
+        .await;
+    assert_eq!(r.statut, StatusCode::ACCEPTED);
+    b.nettoyer().await;
+}
+
+#[tokio::test]
+async fn les_places_globales_sont_bornees() {
+    let reglages = ReglagesWebhook {
+        attente_trame: std::time::Duration::from_secs(25),
+        delai_corps: std::time::Duration::from_secs(30),
+        lectures_par_source: 1,
+        lectures_simultanees: 2,
+        ..ReglagesWebhook::default()
+    };
+    let b = banc_avec(reglages, None).await;
+    let c = creer_cabinet(&b.admin, "Cabinet webhook places globales").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    let t1 = b.lecture_muette("192.0.2.1", &a).await;
+    let t2 = b.lecture_muette("192.0.2.2", &a).await;
+    let r = b
+        .poster_depuis("192.0.2.3", &b.envoi(&a, message("g")))
+        .await;
+    assert_eq!(r.statut, StatusCode::TOO_MANY_REQUESTS);
+    t1.abort();
+    t2.abort();
+    let _ = t1.await;
+    let _ = t2.await;
+    b.nettoyer().await;
+}
+
+#[tokio::test]
+async fn un_corps_qui_ne_vient_pas_est_abandonne_et_rend_sa_place() {
+    let reglages = ReglagesWebhook {
+        attente_trame: std::time::Duration::from_secs(1),
+        delai_corps: std::time::Duration::from_secs(5),
+        lectures_par_source: 1,
+        ..ReglagesWebhook::default()
+    };
+    let b = banc_avec(reglages, None).await;
+    let c = creer_cabinet(&b.admin, "Cabinet webhook corps muet").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    let debut = std::time::Instant::now();
+    let tache = b.lecture_muette("192.0.2.1", &a).await;
+    let r = tokio::time::timeout(std::time::Duration::from_secs(4), tache)
+        .await
+        .expect("la lecture muette doit être abandonnée")
+        .unwrap();
+    assert_eq!(r.statut, StatusCode::BAD_REQUEST);
+    assert!(debut.elapsed() < std::time::Duration::from_secs(4));
+    // La place est rendue : la source peut de nouveau déposer.
+    let r = b
+        .poster_depuis("192.0.2.1", &b.envoi(&a, message("apres")))
+        .await;
+    assert_eq!(r.statut, StatusCode::ACCEPTED);
+    b.nettoyer().await;
+}
+
+#[tokio::test]
+async fn la_liste_du_relais_refuse_toute_autre_source_comme_une_route_absente() {
+    let b = banc_variante(Variante {
+        adresses_relais: ListeReseaux::lire("192.0.2.0/24").unwrap(),
+        ..Variante::default()
+    })
+    .await;
+    let c = creer_cabinet(&b.admin, "Cabinet webhook liste").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    assert_eq!(
+        b.poster_depuis("192.0.2.77", &b.envoi(&a, message("l-ok")))
+            .await
+            .statut,
+        StatusCode::ACCEPTED
+    );
+    // Hors liste, même signature valide : 403 uniforme, rien de consigné, rien de compté, et
+    // même sans information de connexion.
+    let envoi = b.envoi(&a, message("l-hors"));
+    let hors = b.poster_depuis("198.51.100.4", &envoi).await;
+    let sans_pair = appeler(&b.routeur, envoi.requete(&envoi.signature(&b.secrets))).await;
+    assert_eq!(hors.statut, StatusCode::FORBIDDEN);
+    assert_eq!(forme(&hors), forme(&sans_pair));
+    assert_eq!(b.file().await, 1);
+    assert_eq!(b.compteur(CodeCompteur::SecretCourant).await, 1);
+    // Ce 403 est celui d'une instance **sans** route : une mutation sans en-têtes anti-CSRF.
+    let e = env().await;
+    let sans_route = routeur_de(&application_base(&e, reglages_de_test()));
+    let r = appeler(&sans_route, envoi.requete(&envoi.signature(&b.secrets))).await;
+    assert_eq!(forme(&r), forme(&hors));
+    // Le débit n'est pas entamé par les refus de la liste (étape 0, avant le limiteur).
+    for _ in 0..8 {
+        b.poster_depuis("198.51.100.4", &envoi).await;
+    }
+    b.nettoyer().await;
+}
+
+#[tokio::test]
+async fn l_en_tete_d_adresse_n_est_cru_que_d_un_mandataire_de_confiance() {
+    let b = banc_variante(Variante {
+        adresses_relais: ListeReseaux::lire("192.0.2.0/24").unwrap(),
+        mandataires: ListeReseaux::lire("10.0.0.0/8").unwrap(),
+        en_tete: Some(HeaderName::from_static("x-adresse-client")),
+        ..Variante::default()
+    })
+    .await;
+    let c = creer_cabinet(&b.admin, "Cabinet webhook mandataire").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    let avec = |pair: &str, adresse: &str, m: &str| {
+        let envoi = b.envoi(&a, message(m));
+        let mut requete = envoi.requete(&envoi.signature(&b.secrets));
+        requete
+            .headers_mut()
+            .insert("x-adresse-client", adresse.parse().unwrap());
+        requete.extensions_mut().insert(source(pair));
+        let routeur = b.routeur.clone();
+        async move { appeler(&routeur, requete).await.statut }
+    };
+    // Pair = mandataire : l'en-tête compte (relais dans la liste : accepté ; autre : refusé).
+    assert_eq!(
+        avec("10.1.1.1", "192.0.2.5", "m1").await,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        avec("10.1.1.1", "198.51.100.9", "m2").await,
+        StatusCode::FORBIDDEN
+    );
+    // Pair quelconque qui joint l'API directement : l'en-tête forgé est ignoré, c'est le pair
+    // (hors liste) qui compte : l'attaquant ne se fait pas passer pour le relais.
+    assert_eq!(
+        avec("198.51.100.4", "192.0.2.5", "m3").await,
+        StatusCode::FORBIDDEN
+    );
+    b.nettoyer().await;
+}
+
+// --- Concurrence, isolation entre cabinets ------------------------------------------------------
+
+#[tokio::test]
+async fn des_consignations_concurrentes_aboutissent_toutes() {
+    let b = banc().await;
+    let c = creer_cabinet(&b.admin, "Cabinet webhook concurrence").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    // Plusieurs gros corps en parallèle : les compteurs ne sont écrits qu'en fin de transaction,
+    // aucune consignation n'attend la précédente, aucune n'est perdue.
+    let mut gros = message("conc");
+    gros.extend(std::iter::repeat_n(b'x', 1024 * 1024));
+    let envois: Vec<Envoi> = (0..4)
+        .map(|i| {
+            let mut corps = gros.clone();
+            corps.extend_from_slice(format!("\r\n{i}\r\n").as_bytes());
+            b.envoi(&a, corps)
+        })
+        .collect();
+    let reponses = futures_poster(&b, &envois).await;
+    assert!(
+        reponses.iter().all(|s| *s == StatusCode::ACCEPTED),
+        "{reponses:?}"
+    );
+    assert_eq!(b.file().await, 4);
+    assert_eq!(b.compteur(CodeCompteur::SecretCourant).await, 4);
+    b.nettoyer().await;
+}
+
+/// Poste les envois en parallèle (tâches distinctes) et rend les statuts.
+async fn futures_poster(b: &Banc, envois: &[Envoi]) -> Vec<StatusCode> {
+    let mut taches = Vec::new();
+    for (i, envoi) in envois.iter().enumerate() {
+        let mut requete = envoi.requete(&envoi.signature(&b.secrets));
+        // Une source par requête : les places de lecture se comptent par source.
+        requete
+            .extensions_mut()
+            .insert(source(&format!("192.0.2.{}", i + 1)));
+        let routeur = b.routeur.clone();
+        taches.push(tokio::spawn(async move {
+            appeler(&routeur, requete).await.statut
+        }));
+    }
+    let mut statuts = Vec::new();
+    for t in taches {
+        statuts.push(t.await.unwrap());
+    }
+    statuts
+}
+
+#[tokio::test]
+async fn un_jeton_d_un_cabinet_ne_depose_jamais_dans_un_autre() {
+    let b = banc().await;
+    let ca = creer_cabinet(&b.admin, "Cabinet webhook A").await;
+    let cb = creer_cabinet(&b.admin, "Cabinet webhook B").await;
+    let aa = adresse(&b.admin, &ca, ca.dossier.uuid(), true).await;
+    let ab = adresse(&b.admin, &cb, cb.dossier.uuid(), true).await;
+    let corps = message("deux-cabinets");
+    let ra = b.poster(&b.envoi(&aa, corps.clone())).await;
+    // Réponses indiscernables d'un cabinet à l'autre (et d'une adresse inconnue : voir
+    // `toute_reponse_apres_une_signature_valide_est_indiscernable`).
+    assert_eq!(forme(&ra).0, StatusCode::ACCEPTED);
+    b.traiter().await;
+    assert_eq!(
+        b.recus(ca.dossier.uuid()).await,
+        vec![("depose".to_owned(), 1, 0, false)]
+    );
+    assert_eq!(b.recus(cb.dossier.uuid()).await.len(), 0);
+    let pieces_b: i64 = sqlx::query_scalar("SELECT count(*) FROM piece WHERE cabinet_id = $1")
+        .bind(cb.cabinet.uuid())
+        .fetch_one(&b.admin)
+        .await
+        .unwrap();
+    assert_eq!(pieces_b, 0);
+    // Le même message envoyé à B ne dépose que chez B, avec la même réponse.
+    let rb = b.poster(&b.envoi(&ab, corps)).await;
+    assert_eq!(forme(&ra), forme(&rb));
+    b.traiter().await;
+    assert_eq!(b.recus(cb.dossier.uuid()).await.len(), 1);
+    assert_eq!(b.recus(ca.dossier.uuid()).await.len(), 1);
     b.nettoyer().await;
 }

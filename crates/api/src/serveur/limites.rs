@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderName, Request};
 
+use super::reseaux::ListeReseaux;
+
 /// Réglage d'un limiteur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReglageDebit {
@@ -166,7 +168,7 @@ pub enum CleAdresse {
 }
 
 impl CleAdresse {
-    fn depuis(ip: IpAddr) -> Self {
+    pub(crate) fn depuis(ip: IpAddr) -> Self {
         let ip = match ip {
             IpAddr::V6(v6) => {
                 if let Some(v4) = v6.to_ipv4_mapped() {
@@ -186,21 +188,47 @@ impl CleAdresse {
 /// la connexion. De l'en-tête, seul compte **strictement le dernier élément** de sa dernière
 /// occurrence, celui qu'ajoute le mandataire ; s'il n'est pas une adresse valide, l'adresse de
 /// la connexion fait foi (jamais un élément antérieur, que le client peut forger).
+///
+/// Sans liste de mandataires de confiance, l'en-tête est cru **quel que soit le pair** : l'API ne
+/// doit alors écouter que derrière le mandataire (README, ADR 0044). Voir
+/// [`adresse_client_verifiee`].
 pub fn adresse_client<B>(
     requete: &Request<B>,
     en_tete_confiance: Option<&HeaderName>,
 ) -> CleAdresse {
-    if let Some(nom) = en_tete_confiance
-        && let Some(ip) = derniere_adresse(requete, nom)
-    {
-        return CleAdresse::depuis(ip);
-    }
-    requete
+    adresse_client_verifiee(requete, en_tete_confiance, &ListeReseaux::default())
+}
+
+/// Comme [`adresse_client`], mais si `mandataires` n'est pas vide l'en-tête n'est cru **que si
+/// le pair (la connexion) appartient à la liste** : un client qui joint l'API directement ne peut
+/// plus ni usurper la source du relais ni changer de quota par un en-tête forgé.
+pub fn adresse_client_verifiee<B>(
+    requete: &Request<B>,
+    en_tete_confiance: Option<&HeaderName>,
+    mandataires: &ListeReseaux,
+) -> CleAdresse {
+    ip_client(requete, en_tete_confiance, mandataires)
+        .map_or(CleAdresse::Inconnue, CleAdresse::depuis)
+}
+
+/// Adresse IP du client (voir [`adresse_client_verifiee`]), sans réduction du /64 : celle que
+/// comparent les listes de réseaux. `None` : aucune information de connexion.
+pub fn ip_client<B>(
+    requete: &Request<B>,
+    en_tete_confiance: Option<&HeaderName>,
+    mandataires: &ListeReseaux,
+) -> Option<IpAddr> {
+    let pair = requete
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map_or(CleAdresse::Inconnue, |ConnectInfo(pair)| {
-            CleAdresse::depuis(pair.ip())
-        })
+        .map(|ConnectInfo(pair)| pair.ip());
+    if let Some(nom) = en_tete_confiance
+        && let Some(ip) = derniere_adresse(requete, nom)
+        && (mandataires.est_vide() || pair.is_some_and(|p| mandataires.contient(p)))
+    {
+        return Some(ip);
+    }
+    pair
 }
 
 fn derniere_adresse(requete: &Request<impl Sized>, nom: &HeaderName) -> Option<IpAddr> {
@@ -303,6 +331,37 @@ mod tests {
         assert_eq!(
             adresse_client(&requete, Some(&nom)),
             CleAdresse::Ip("203.0.113.9".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn l_en_tete_n_est_cru_que_d_un_mandataire_de_confiance_quand_la_liste_existe() {
+        let nom = HeaderName::from_static("x-adresse");
+        let requete = |pair: &str| {
+            let mut r = Request::builder()
+                .header("x-adresse", "203.0.113.9")
+                .body(())
+                .unwrap();
+            r.extensions_mut()
+                .insert(ConnectInfo::<SocketAddr>(pair.parse().unwrap()));
+            r
+        };
+        let mandataires = ListeReseaux::lire("10.0.0.0/8").unwrap();
+        let ip = |r: &Request<()>, liste: &ListeReseaux| ip_client(r, Some(&nom), liste);
+        // Pair du mandataire : l'en-tête compte.
+        assert_eq!(
+            ip(&requete("10.1.2.3:443"), &mandataires),
+            Some("203.0.113.9".parse().unwrap())
+        );
+        // Pair quelconque qui joint l'API directement : l'en-tête forgé est ignoré.
+        assert_eq!(
+            ip(&requete("198.51.100.4:443"), &mandataires),
+            Some("198.51.100.4".parse().unwrap())
+        );
+        // Sans liste : comportement historique (l'API n'écoute que derrière le mandataire).
+        assert_eq!(
+            ip(&requete("198.51.100.4:443"), &ListeReseaux::default()),
+            Some("203.0.113.9".parse().unwrap())
         );
     }
 
