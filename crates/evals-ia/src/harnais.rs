@@ -39,8 +39,9 @@ use api::imputation::historique::reprise;
 use api::imputation::lignes::{LigneALire, lignes_a_imputer};
 use api::imputation::{Etage, TEXTE_BLOC_MAX};
 use compta_core::{
-    CodeJournal, Coordonnee, Ligne, NatureDocument, NaturePiece, Niveau, NumeroCompte,
-    ParametresMontant, QualiteImage, QualiteLecture, ResultatControle, Tolerance,
+    CodeJournal, Coordonnee, Ligne, MesureImage, NatureDocument, NaturePiece, Niveau, NumeroCompte,
+    ParametresMontant, QualiteLecture, ResultatControle, SeuilsQualiteImage, Tolerance,
+    evaluer_image,
 };
 use ia::schema::{Facture, Imputation};
 use ia::valeurs::{AvecDecimal, DepuisTexte, Taux};
@@ -176,30 +177,21 @@ pub enum Resultat {
 /// validé, coordonnées bancaires, qualité d'image. Sans contexte, le harnais se comporte comme en
 /// 15a (aucun historique, qualité « intermédiaire », aucune coordonnée).
 ///
-/// **La qualité d'image est ici une donnée du scénario, pas une mesure** : le bac à sable ne la
-/// mesure pas encore (`worker-documents/src/message.rs:31`, protocole version 3, ADR 0035 point
-/// 4) et la production la prend « intermédiaire » (`extraction/proposition.rs:1076`).
-#[derive(Debug, Clone)]
+/// **La mesure d'image est ici une donnée du scénario** (le harnais n'a pas de pixels : les
+/// dégradations d'image sont la PR 15b-2b-3), mais son **classement** est celui de la production :
+/// [`compta_core::evaluer_image`] avec les valeurs de départ des seuils d'instance (ADR 0039,
+/// amendement de la PR 4d-2). Sans mesure : « intermédiaire », donc jamais « élevé ».
+#[derive(Debug, Clone, Default)]
 pub struct ContexteTiers {
     /// Écritures validées du tiers, de la plus récente à la plus ancienne.
     pub historique: Vec<EcritureHistorique>,
-    /// Qualité d'image retenue.
-    pub qualite_image: QualiteImage,
+    /// Mesure d'image du document (au pire des pages), telle que le bac à sable la rapporterait ;
+    /// `None` : non mesurée.
+    pub mesure_image: Option<MesureImage>,
     /// Coordonnées bancaires lues sur le document.
     pub coordonnees_lues: Vec<Coordonnee>,
     /// Coordonnées bancaires enregistrées du tiers.
     pub coordonnees_tiers: Vec<Coordonnee>,
-}
-
-impl Default for ContexteTiers {
-    fn default() -> Self {
-        Self {
-            historique: Vec::new(),
-            qualite_image: QualiteImage::Intermediaire,
-            coordonnees_lues: Vec::new(),
-            coordonnees_tiers: Vec::new(),
-        }
-    }
 }
 
 /// Le harnais d'un dossier.
@@ -746,7 +738,7 @@ impl<'a> Harnais<'a> {
             champ_illisible: false,
             devise_absente: matches!(facture.devise, ia::valeurs::Champ::Absent),
             avoir_deduit_du_total: false,
-            qualite_image: contexte.qualite_image,
+            qualite_image: &evaluer_image(contexte.mesure_image, &SeuilsQualiteImage::DE_DEPART),
             choix,
             tiers: tiers.id,
             historique: &contexte.historique,

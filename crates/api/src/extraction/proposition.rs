@@ -29,9 +29,10 @@
 //! d'infrastructure rejoue la tâche (délai doublé) puis range la pièce à la dernière tentative.
 //!
 //! # Ce qui n'est pas fait ici (choix Sigma, signalé dans la PR)
-//! - **Qualité d'image** : aucune mesure n'existe avant le protocole 3 du bac à sable (ADR 0035
-//!   point 4 : reportée). Elle est donc prise « intermédiaire » : **jamais « élevé »** tant qu'elle
-//!   n'est pas mesurée (échec fermé).
+//! - **Qualité d'image** (PR 4d-2) : lue dans `analyse_piece` (écrite par le superviseur d'après la
+//!   **seule** mesure du worker confiné, jamais recalculée ni acceptée de l'API) et classée par les
+//!   seuils d'instance ; mesure absente, invalide ou d'une autre version du protocole : jamais
+//!   « suffisante », donc jamais « élevé » (défaut sûr).
 //! - **Étiquettes fiscales** : non posées par l'IA (`etiquette: None`) ; elles se posent à la
 //!   relecture du brouillon, la validation les contrôle.
 //! - **Devise étrangère** : aucune table de cours ; le contrôle de devise est bloquant à
@@ -43,8 +44,8 @@ use std::collections::BTreeMap;
 use authz::ActionIa;
 use compta_core::controles_piece::ResultatControle;
 use compta_core::{
-    Coordonnee, DeviseTenue, Journaux, NatureDocument, NaturePiece, NumeroCompte,
-    ParametresMontant, PlanComptes, QualiteImage, QualiteLecture, VersionParametres,
+    Coordonnee, DeviseTenue, EvaluationImage, Journaux, NatureDocument, NaturePiece, NumeroCompte,
+    ParametresMontant, PlanComptes, QualiteLecture, VersionParametres, evaluer_image,
 };
 use ia::schema::{Extraction, Facture};
 use ia::valeurs::{AvecDecimal, DepuisTexte, Taux};
@@ -70,7 +71,7 @@ use crate::base::imputation::{
     historique_du_tiers, reglages_imputation, regles_actives, tiers_actifs, tiers_par_identifiant,
 };
 use crate::base::referentiel::{charger_plan_et_journaux, nom_type_journal};
-use crate::base::traitement::EtatTraitement;
+use crate::base::traitement::{EtatTraitement, lire_mesure_qualite};
 use crate::base::{ErreurBase, TransactionTenant, ouvrir_transaction};
 use crate::doublon::{CANDIDATS_MAX, Doublons, cle_logique, proposer};
 use crate::engagement::{Engagement, imputer_avoir};
@@ -153,6 +154,8 @@ struct Preparation {
     controles: Vec<ResultatControle>,
     champ_illisible: bool,
     lecture: QualiteLecture,
+    /// Qualité d'image mesurée par le bac à sable et classée par les seuils d'instance.
+    qualite_image: EvaluationImage,
     reglages: ReglagesImputation,
     compte_ecart: Option<NumeroCompte>,
     version_parametres: Option<(String, VersionParametres)>,
@@ -541,6 +544,12 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
         let regles = regles_actives(tx, id).await?;
         // Avoir : lignes ouvertes de sa facture d'origine, **si** elle est déjà validée (sinon rien à
         // lettrer encore). La facture d'un achat est au crédit du tiers, celle d'une vente au débit.
+        // Qualité d'image : la mesure du worker, lue sous le contexte du dossier (aucun droit
+        // nouveau : `sigma_ia` lit déjà `analyse_piece`), classée par les seuils d'instance.
+        let qualite_image = evaluer_image(
+            lire_mesure_qualite(tx, tache.piece, t).await?,
+            &i.seuils_qualite,
+        );
         let engagements_origine = match lien.piece() {
             Some(facture) => {
                 let sens = match nature {
@@ -576,6 +585,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             coordonnees_tiers,
             controles,
             lecture,
+            qualite_image,
             reglages,
             compte_ecart,
             version_parametres,
@@ -1072,8 +1082,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             champ_illisible: prep.champ_illisible,
             devise_absente: matches!(prep.facture.devise, ia::valeurs::Champ::Absent),
             avoir_deduit_du_total: prep.avoir_deduit,
-            // Non mesurée avant le protocole 3 du bac à sable : jamais « élevé » (voir le module).
-            qualite_image: QualiteImage::Intermediaire,
+            qualite_image: &prep.qualite_image,
             choix,
             tiers: prep.tiers.id,
             historique: &prep.historique,
