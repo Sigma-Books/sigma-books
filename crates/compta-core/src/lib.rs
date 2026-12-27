@@ -24,6 +24,7 @@ pub mod montant;
 pub mod numerotation;
 pub mod plan;
 pub mod proposition;
+pub mod qualite_image;
 pub mod rapprochement;
 pub mod texte;
 pub mod validation;
@@ -87,6 +88,9 @@ pub use plan::{Compte, CompteReference, ErreurPlan, GenreCompte, PlanComptes, Se
 pub use proposition::{
     CompteTaxe, EntreeProposition, ErreurProposition, LigneImputee, NatureDocument, NaturePiece,
     PropositionEcriture, TotauxRecalcules, construire,
+};
+pub use qualite_image::{
+    DefautImage, ErreurSeuils, EvaluationImage, MesureImage, SeuilsQualiteImage, evaluer_image,
 };
 pub use texte::{ErreurTexte, TexteCourt};
 pub use validation::{Validation, contre_passer, valider};
