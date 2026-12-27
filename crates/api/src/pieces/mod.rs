@@ -31,7 +31,7 @@ use std::time::Duration;
 use time::OffsetDateTime;
 
 pub use derives::{CleDerive, StockageDerives};
-pub use stockage::{CleObjet, Depot, ErreurStockage, ObjetADeposer, Stockage};
+pub use stockage::{CleObjet, Depot, ErreurStockage, ObjetADeposer, ObjetRepris, Stockage};
 
 /// Taille maximale d'une pièce déposée, par défaut : 20 Mio (ADR 0015).
 pub const TAILLE_MAX_PAR_DEFAUT: usize = 20 * 1024 * 1024;

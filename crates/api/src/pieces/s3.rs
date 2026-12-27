@@ -31,7 +31,9 @@ use time::OffsetDateTime;
 use tokio::net::TcpStream;
 use url::Url;
 
-use super::stockage::{CleObjet, Depot, ErreurStockage, Futur, ObjetADeposer, Stockage};
+use super::stockage::{
+    CleObjet, Depot, ErreurStockage, Futur, ObjetADeposer, ObjetRepris, Stockage,
+};
 
 /// Durée de validité d'une signature : la requête part aussitôt.
 pub const VALIDITE_SIGNATURE: Duration = Duration::from_secs(60);
@@ -328,6 +330,50 @@ impl Stockage for StockageS3 {
             }
             verifier_retention(&tete.entetes, objet.retenir_jusqu_au)?;
             Ok(Depot { version })
+        })
+    }
+
+    fn reprendre<'a>(
+        &'a self,
+        cle: &'a CleObjet,
+        taille: usize,
+        retenue_min: OffsetDateTime,
+    ) -> Futur<'a, Result<Option<ObjetRepris>, ErreurStockage>> {
+        Box::pin(async move {
+            // `HEAD` de la version courante (pas de `versionId`) : l'écriture refuse d'écraser
+            // (`If-None-Match: *`), il n'y a donc qu'une version.
+            let action =
+                HeadObject::new(&self.compartiment, Some(&self.identifiants), cle.as_str());
+            let url = action.sign(VALIDITE_SIGNATURE);
+            let tete = echanger(Method::HEAD, &url, &[], Bytes::new(), taille).await?;
+            match tete.statut {
+                StatusCode::OK => {}
+                StatusCode::NOT_FOUND => return Ok(None),
+                statut => return Err(ErreurStockage::Refus(statut.as_u16())),
+            }
+            let longueur = tete
+                .entetes
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<usize>().ok());
+            if longueur != Some(taille) {
+                return Err(ErreurStockage::ReponseInattendue);
+            }
+            verifier_retention(&tete.entetes, retenue_min)?;
+            let version = tete
+                .entetes
+                .get("x-amz-version-id")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| !v.is_empty() && *v != "null" && v.len() <= 1024)
+                .ok_or(ErreurStockage::ReponseInattendue)?
+                .to_owned();
+            let retenue = tete
+                .entetes
+                .get("x-amz-object-lock-retain-until-date")
+                .and_then(|v| v.to_str().ok())
+                .and_then(lire_instant_s3)
+                .ok_or(ErreurStockage::RetentionNonPosee)?;
+            Ok(Some(ObjetRepris { version, retenue }))
         })
     }
 

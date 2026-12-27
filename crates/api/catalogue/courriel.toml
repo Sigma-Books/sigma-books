@@ -65,20 +65,21 @@ vivante. JAMAIS l'empreinte (`jeton_hache`) ni qui l'a émise : `SELECT *` est r
 
 [[droit_courriel]]
 nom = "dossier"
-select_colonnes = ["cabinet_id", "id", "pays"]
+select_colonnes = ["cabinet_id", "id", "pays", "fuseau"]
 justification = """
-Relire le dossier de l'adresse (cabinet et identifiant, pour la décision Cedar) et son pays (paquet \
-du pays, rétention des pièces, ADR 0030 point 5). Pas le nom du dossier, ni la devise, le fuseau ou \
-la langue : le dépôt n'en a pas besoin. Sous la RLS du cabinet et du dossier posés après la \
-recherche de l'adresse."""
+Relire le dossier de l'adresse (cabinet et identifiant, pour la décision Cedar), son pays (paquet \
+du pays, rétention des pièces, ADR 0030 point 5) et son fuseau (`0685` : la date du jour du dossier \
+choisit la version du paquet, ADR 0027). Pas le nom du dossier, ni la devise ou la langue : le \
+dépôt n'en a pas besoin. Sous la RLS du cabinet et du dossier posés après la recherche de \
+l'adresse."""
 
 [[droit_courriel]]
 nom = "parametres_fiscaux_dossier"
-select_colonnes = ["cabinet_id", "dossier_id", "numero", "pays", "version", "date_effet", "date_fin", "contenu"]
+select_colonnes = ["cabinet_id", "dossier_id", "numero", "pays", "version", "date_effet", "date_fin", "contenu", "empreinte"]
 justification = """
 Rétention des pièces d'une version propre au dossier (ADR 0030), nécessaire à l'écriture de l'objet \
-sous verrou ; lecture seule, colonnes strictement nécessaires : jamais `empreinte`, `cree_par`, \
-`cree_le` ni `motif`."""
+sous verrou ; lecture seule, colonnes strictement nécessaires : l'`empreinte` (`0685`) sert à relire \
+la version **contrôlée** (ADR 0030) ; jamais `id`, `cree_par`, `cree_le` ni `motif`."""
 
 [[droit_courriel]]
 nom = "courriel_recu"

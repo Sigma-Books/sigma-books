@@ -92,6 +92,7 @@ fn pieces_jointes_admises_et_corps_ignore() {
     assert_eq!(
         c.pieces[0],
         PieceJointe {
+            rang: 3,
             nom: "facture.pdf".into(),
             type_contenu: TypeContenu::Pdf,
             octets: PDF.to_vec(),
@@ -99,6 +100,7 @@ fn pieces_jointes_admises_et_corps_ignore() {
         }
     );
     assert_eq!(c.pieces[1].type_contenu, TypeContenu::Png);
+    assert_eq!(c.pieces[1].rang, 4);
     assert_eq!(c.empreinte, <[u8; 32]>::from(Sha256::digest(&m)));
 }
 

@@ -328,6 +328,46 @@ async fn le_depot_pose_une_retention_de_gouvernance_de_dix_ans() {
     );
 }
 
+/// Reprise d'un objet déjà écrit sous une clé déterministe (dépôt par courriel) : la version et la
+/// rétention **lues** sur le service ; taille, mode et fin de rétention contrôlés ; clé absente.
+#[tokio::test]
+#[ignore = "service S3 avec verrouillage d'objet exigé : -- --include-ignored (README)"]
+async fn la_reprise_rend_la_version_et_la_retention_lues_et_controle_taille_et_verrou() {
+    let nom = nouveau_compartiment(true).await;
+    let s = stockage(&nom, identifiants_application());
+    let (cle, version) = deposer_objet(&s, PDF).await;
+    let minimum = api::pieces::ajouter_annees(OffsetDateTime::now_utc(), 10);
+    let repris = s
+        .reprendre(&cle, PDF.len(), minimum)
+        .await
+        .unwrap()
+        .expect("objet présent");
+    assert_eq!(repris.version, version);
+    assert!(repris.retenue >= minimum, "{repris:?}");
+    // Taille différente : refusée.
+    assert_eq!(
+        s.reprendre(&cle, PDF.len() + 1, minimum).await,
+        Err(ErreurStockage::ReponseInattendue)
+    );
+    // Rétention posée plus courte que celle qu'on exige : refusée.
+    assert_eq!(
+        s.reprendre(&cle, PDF.len(), minimum + time::Duration::days(3653))
+            .await,
+        Err(ErreurStockage::RetentionNonPosee)
+    );
+    // Clé jamais écrite : absente (sans droit de listage, un service peut répondre 403 : la reprise
+    // n'est appelée qu'après un refus d'écraser, donc sur une clé qui existe).
+    let autre = CleObjet::nouvelle(
+        api::base::IdCabinet::nouveau(),
+        api::base::IdDossier::nouveau(),
+    );
+    let absent = s.reprendre(&autre, PDF.len(), minimum).await;
+    assert!(
+        matches!(absent, Ok(None) | Err(ErreurStockage::Refus(403))),
+        "{absent:?}"
+    );
+}
+
 /// Refus pour cause de verrou : 400 (`InvalidRequest`, « WORM protected », `MinIO`) ou 403
 /// (`AccessDenied`, AWS), jamais un succès.
 fn refuse_par_le_verrou(r: &Brute) {
