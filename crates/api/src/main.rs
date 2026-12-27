@@ -167,7 +167,7 @@ async fn demarrer_reception_courriel(
     config: &Configuration,
     autorisation: &Arc<Autorisation>,
     analyse_active: bool,
-) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
+) -> Result<(Vec<tokio::task::JoinHandle<()>>, sqlx::PgPool), String> {
     use api::reception_courriel::{Composants, Purgeur, Traiteur};
     let pool = api::base::reception_courriel::ouvrir_pool_courriel(
         reception.url.as_str(),
@@ -184,6 +184,7 @@ async fn demarrer_reception_courriel(
     )
     .await
     .map_err(|e| format!("courriel : {e}"))?;
+    let pool_webhook = pool.clone();
     let mut boucles = vec![tokio::spawn(async move { purgeur.superviser().await })];
     if analyse_active {
         let pieces = Pieces::new(Arc::clone(stockage), config.pieces.reglages);
@@ -206,7 +207,7 @@ async fn demarrer_reception_courriel(
             "réception du courriel : analyse des pièces inactive, aucun message n'est traité"
         );
     }
-    Ok(boucles)
+    Ok((boucles, pool_webhook))
 }
 
 /// Compartiment des dérivés de l'analyse (partagé par le superviseur et le pipeline d'extraction).
@@ -411,17 +412,47 @@ async fn demarrer() -> Result<(), String> {
     // (échec fermé). La purge démarre **toujours** avec la réception, indépendante du traitement
     // (qui, lui, n'a de sens qu'avec le pipeline d'analyse). Non configurée : réception inactive.
     let boucles_courriel = if let Some(reception) = config.reception_courriel.clone() {
-        Some(
-            demarrer_reception_courriel(
-                &reception,
-                &pool_courriel,
-                &stockage,
-                &config,
-                &autorisation,
-                boucle_analyse.is_some(),
-            )
-            .await?,
+        let (boucles, pool) = demarrer_reception_courriel(
+            &reception,
+            &pool_courriel,
+            &stockage,
+            &config,
+            &autorisation,
+            boucle_analyse.is_some(),
         )
+        .await?;
+        // La route du webhook n'existe que si TOUTE la configuration est présente : la réception
+        // (donc la purge, déjà démarrée), le domaine des adresses et le secret du relais.
+        if let (Some(secrets), Some(domaine)) =
+            (&reception.secrets, &config.reglages.depot_courriel.domaine)
+        {
+            let webhook = api::reception_courriel::webhook::Webhook::nouveau(
+                api::reception_courriel::webhook::Composants {
+                    pool,
+                    horloge: Arc::new(HorlogeSysteme),
+                    reglages: reception.reglages,
+                    webhook: reception.webhook,
+                    secrets: Arc::clone(secrets),
+                    domaine: domaine.clone(),
+                    en_tete_adresse_client: config.reglages.en_tete_adresse_client.clone(),
+                },
+            );
+            if application.brancher_webhook_courriel(webhook).is_err() {
+                return Err("webhook du courriel : déjà branché".to_owned());
+            }
+            if boucle_analyse.is_none() {
+                tracing::warn!(
+                    target: journal::CIBLE,
+                    "webhook du courriel actif sans analyse des pièces : les messages reçus seront abandonnés à l'échéance"
+                );
+            }
+        } else {
+            tracing::warn!(
+                target: journal::CIBLE,
+                "webhook du courriel désactivé (SIGMA_COURRIEL_FICHIER_SECRET absente) : route absente"
+            );
+        }
+        Some(boucles)
     } else {
         tracing::warn!(
             target: journal::CIBLE,

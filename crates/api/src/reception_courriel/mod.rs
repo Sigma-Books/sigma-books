@@ -3,8 +3,8 @@
 //! ADR 0022 ; menaces F10.1 à F10.5, F3.4, F3.5).
 //!
 //! Le webhook (PR 14b-2b-2) **consigne** le message brut dans `courriel_attente` et répond 202
-//! sans chercher l'adresse. Le traitement du message (analyse, dépôt des pièces, verdicts) est la
-//! PR suivante ; ce module livre ce qui doit exister **avant** toute route : la purge.
+//! sans chercher l'adresse ; le traitement du message (analyse, dépôt des pièces, verdicts) et la
+//! purge, qui doit exister **avant** toute route, sont livrés par les PR précédentes.
 //! - [`Traiteur`] : prend les messages un à un (bail, jeton de prise), cherche l'adresse par
 //!   l'empreinte du jeton, décide par Cedar (`DepotCourriel`), contrôle rejeu et plafonds,
 //!   analyse le message (`formats::courriel`), consigne le verdict de chaque partie et dépose
@@ -16,6 +16,9 @@
 //!   traitement tourne ou non, et même quand l'abandon ne peut pas être consigné : après
 //!   `tentatives_max` essais la ligne et son corps sont supprimés et seul le compteur anonyme
 //!   `abandon` reste. La file n'est active que si la purge l'est.
+//! - [`webhook`] et [`signature`] (PR 14b-2b-2) : la **route** publique du relais, sa signature
+//!   HMAC, les secrets en fichiers, la fenêtre d'horodatage, le 202 uniforme et le débit par
+//!   source. Elle ne cherche pas l'adresse : elle consigne le message brut dans la file.
 //!
 //! Règles tenues partout : le message est une **donnée non fiable**, jamais journalisé ni
 //! interprété comme instruction ; **aucune donnée personnelle** à l'audit ni aux journaux ; aucun
@@ -24,6 +27,8 @@
 //! rend l'erreur).
 
 pub mod config;
+pub mod signature;
+pub mod webhook;
 
 mod abandon;
 mod purge;

@@ -81,6 +81,8 @@ pub use session::{AuthentificationSession, Horloge, HorlogeSysteme};
 use crate::base::IdUtilisateur;
 use crate::base::session::DureesSession;
 use crate::pieces::Pieces;
+use crate::reception_courriel;
+use crate::reception_courriel::webhook::Webhook;
 use limites::{CleAdresse, LimiteurDebit, adresse_client};
 
 /// Réglages du serveur. [`Reglages::new`] donne les valeurs par défaut documentées.
@@ -194,6 +196,9 @@ pub struct Application {
     /// Voie portail (L4 PR 13a) : pool du rôle `sigma_portail`, distinct ([`Application::brancher_portail`]).
     /// Sans lui, les routes du portail répondent 404.
     pool_portail: OnceLock<PgPool>,
+    /// Webhook du dépôt par courriel (L4 PR 14b-2b-2) : branché **seulement** si toute la
+    /// configuration est présente. Sans lui, la route n'existe pas (404).
+    webhook_courriel: OnceLock<Arc<Webhook>>,
     /// Paramètres fiscaux par pays (ADR 0030) : le registre officiel, chargé et validé à la
     /// construction. Une erreur n'est pas avalée : elle est conservée
     /// ([`Application::erreur_registre_fiscal`]) et chaque requête qui en a besoin répond 500 ;
@@ -267,6 +272,7 @@ impl Application {
             reglages,
             pieces: OnceLock::new(),
             pool_portail: OnceLock::new(),
+            webhook_courriel: OnceLock::new(),
             fiscal_officiel: fiscal::Registre::officiel(),
             #[cfg(any(test, feature = "tests-postgres"))]
             fiscal_remplace: OnceLock::new(),
@@ -324,6 +330,16 @@ impl Application {
     /// Le pool rendu s'il était déjà branché.
     pub fn brancher_portail(&self, pool: PgPool) -> Result<(), PgPool> {
         self.pool_portail.set(pool)
+    }
+
+    /// Branche le webhook du dépôt par courriel (ADR 0044), une seule fois, avant de servir. Le
+    /// binaire ne l'appelle que si la réception est configurée **en entier** (secret du relais
+    /// compris) ; sinon la route du webhook n'existe pas.
+    ///
+    /// # Errors
+    /// Le webhook rendu s'il était déjà branché.
+    pub fn brancher_webhook_courriel(&self, webhook: Arc<Webhook>) -> Result<(), Arc<Webhook>> {
+        self.webhook_courriel.set(webhook)
     }
 
     /// Le pool du portail, s'il est branché.
@@ -401,7 +417,25 @@ pub fn routeur(etat: &Etat) -> Router {
         Some(repertoire) => routeur.fallback_service(statique::service(repertoire)),
         None => routeur.fallback(introuvable),
     };
-    envelopper(routeur, etat)
+    let principal = envelopper(routeur, etat);
+    match etat.webhook_courriel.get() {
+        // Le webhook a **ses** bornes : il n'est pas sous les intergiciels du reste de l'API
+        // (anti-CSRF des navigateurs, limite de corps de 64 Kio, débit par adresse).
+        Some(webhook) => principal.merge(envelopper_webhook(Arc::clone(webhook))),
+        None => principal,
+    }
+}
+
+/// Le webhook du dépôt par courriel et les seuls intergiciels qui lui conviennent : journal,
+/// en-têtes de sécurité, corps d'erreur uniformes, panique capturée. Aucune limite de corps ni
+/// délai de requête communs : la route lit son propre corps, borné, avec son propre délai.
+fn envelopper_webhook(webhook: Arc<Webhook>) -> Router {
+    reception_courriel::webhook::routeur(webhook)
+        .route_layer(middleware::from_fn(recopier_route))
+        .layer(CatchPanicLayer::custom(reponse_de_panique))
+        .layer(middleware::from_fn(uniformiser))
+        .layer(middleware::from_fn(entetes::securiser))
+        .layer(middleware::from_fn(journal::journaliser))
 }
 
 /// Pose les intergiciels, dans l'ordre documenté en tête du module.
