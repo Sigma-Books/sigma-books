@@ -3,8 +3,16 @@ use proptest::prelude::*;
 use super::*;
 use crate::entete::fabrique::png as png_entete;
 use crate::limites::tests::POUR_LES_TESTS;
+use crate::qualite::{NETTETE_MAX, ROGNAGE_MAX};
 
 const L: Limites = POUR_LES_TESTS;
+
+/// Indicateurs de test (aucune valeur de production).
+const INDICATEURS: IndicateursPage = IndicateursPage {
+    nettete: 1_234,
+    contraste: 200,
+    rognage: 7,
+};
 
 /// PNG complet au sens du superviseur : IHDR, un IDAT, IEND, rien après.
 fn png(largeur: u32, hauteur: u32) -> Vec<u8> {
@@ -24,6 +32,7 @@ fn image_png(largeur: u32, hauteur: u32) -> ImagePage {
         format: FormatImage::Png,
         largeur,
         hauteur,
+        indicateurs: Some(INDICATEURS),
         octets: png(largeur, hauteur),
     }
 }
@@ -371,8 +380,177 @@ fn format_d_image_inconnu_refuse() {
 #[test]
 fn longueur_d_image_mensongere_refusee() {
     let mut o = succes(1).encoder().unwrap();
-    o[29..33].copy_from_slice(&u32::MAX.to_be_bytes());
+    o[37..41].copy_from_slice(&u32::MAX.to_be_bytes());
     assert_eq!(decoder(&o), Err(ErreurMessage::Tronque));
+}
+
+/// Message d'une page dont on remplace les huit octets d'indicateurs (octets 29 à 36 : 20 octets
+/// de version, corrélation, étiquette, type, pages et nombre d'images, puis format et dimensions).
+fn avec_indicateurs(octets: [u8; LONGUEUR_INDICATEURS]) -> Vec<u8> {
+    let mut o = succes(1).encoder().unwrap();
+    o[29..29 + LONGUEUR_INDICATEURS].copy_from_slice(&octets);
+    o
+}
+
+fn indicateurs_octets(mesure: u8, nettete: u32, contraste: u8, rognage: u16) -> [u8; 8] {
+    let mut o = [0; 8];
+    o[0] = mesure;
+    o[1..5].copy_from_slice(&nettete.to_be_bytes());
+    o[5] = contraste;
+    o[6..8].copy_from_slice(&rognage.to_be_bytes());
+    o
+}
+
+#[test]
+fn indicateurs_aller_retour_avec_et_sans_mesure() {
+    let mesuree = decoder(&avec_indicateurs(indicateurs_octets(1, 1_234, 200, 7))).unwrap();
+    let Resultat::Succes(s) = mesuree.resultat else {
+        panic!("succès attendu");
+    };
+    assert_eq!(s.images[0].indicateurs, Some(INDICATEURS));
+    // Page non mesurée : une seule représentation (trois zéros).
+    let non_mesuree = decoder(&avec_indicateurs([0; 8])).unwrap();
+    let Resultat::Succes(s) = non_mesuree.resultat else {
+        panic!("succès attendu");
+    };
+    assert_eq!(s.images[0].indicateurs, None);
+}
+
+#[test]
+fn indicateurs_hors_bornes_ou_non_canoniques_refuses() {
+    let refus = Err(ErreurMessage::Image {
+        rang: 0,
+        code: CodeErreur::DocumentInvalide,
+    });
+    // Étiquette de mesure inconnue.
+    assert_eq!(
+        decoder(&avec_indicateurs(indicateurs_octets(2, 1, 1, 1))),
+        refus
+    );
+    // Page non mesurée portant des valeurs.
+    for non_canonique in [
+        indicateurs_octets(0, 1, 0, 0),
+        indicateurs_octets(0, 0, 1, 0),
+        indicateurs_octets(0, 0, 0, 1),
+    ] {
+        assert_eq!(decoder(&avec_indicateurs(non_canonique)), refus);
+    }
+    // Netteté ou rognage au-delà de leur borne structurelle.
+    assert_eq!(
+        decoder(&avec_indicateurs(indicateurs_octets(
+            1,
+            NETTETE_MAX + 1,
+            1,
+            1
+        ))),
+        refus
+    );
+    assert_eq!(
+        decoder(&avec_indicateurs(indicateurs_octets(1, u32::MAX, 1, 1))),
+        refus
+    );
+    assert_eq!(
+        decoder(&avec_indicateurs(indicateurs_octets(
+            1,
+            1,
+            1,
+            ROGNAGE_MAX + 1
+        ))),
+        refus
+    );
+    // Les bornes elles-mêmes sont admises.
+    assert!(
+        decoder(&avec_indicateurs(indicateurs_octets(
+            1,
+            NETTETE_MAX,
+            255,
+            ROGNAGE_MAX
+        )))
+        .is_ok()
+    );
+}
+
+fn succes_avec(indicateurs: &[Option<IndicateursPage>], dimensions: &[(u32, u32)]) -> Succes {
+    let images = indicateurs
+        .iter()
+        .zip(dimensions)
+        .map(|(i, (l, h))| ImagePage {
+            indicateurs: *i,
+            ..image_png(*l, *h)
+        })
+        .collect::<Vec<_>>();
+    Succes {
+        type_reel: TypeReel::Pdf,
+        pages: u32::try_from(images.len()).unwrap(),
+        images,
+    }
+}
+
+#[test]
+fn le_document_est_juge_sur_sa_pire_page() {
+    let bonne = IndicateursPage {
+        nettete: 900,
+        contraste: 180,
+        rognage: 0,
+    };
+    let floue = IndicateursPage {
+        nettete: 12,
+        contraste: 200,
+        rognage: 5,
+    };
+    let pale = IndicateursPage {
+        nettete: 800,
+        contraste: 30,
+        rognage: 0,
+    };
+    let coupee = IndicateursPage {
+        nettete: 700,
+        contraste: 150,
+        rognage: 90,
+    };
+    let s = succes_avec(
+        &[Some(bonne), Some(floue), Some(pale), Some(coupee)],
+        &[(1000, 1400), (900, 1300), (1100, 1500), (1200, 800)],
+    );
+    let i = s.indicateurs();
+    assert_eq!(i.pages, 4);
+    // Résolution : le plus petit côté court des pages (côtés déjà revérifiés par le décodage).
+    assert_eq!(i.cote_court, 800);
+    assert_eq!(
+        i.mesure,
+        Some(IndicateursPage {
+            nettete: 12,
+            contraste: 30,
+            rognage: 90
+        })
+    );
+}
+
+#[test]
+fn une_page_non_mesuree_ou_invalide_rend_le_document_non_mesure() {
+    let bonne = IndicateursPage {
+        nettete: 900,
+        contraste: 180,
+        rognage: 0,
+    };
+    let s = succes_avec(&[Some(bonne), None], &[(1000, 1400), (1000, 1400)]);
+    assert_eq!(s.indicateurs().mesure, None);
+    // Une valeur hors bornes (construite à la main, hors décodeur) est traitée comme absente :
+    // jamais « mesurée » par défaut.
+    let hors_bornes = IndicateursPage {
+        nettete: NETTETE_MAX + 1,
+        ..bonne
+    };
+    let s = succes_avec(&[Some(hors_bornes)], &[(1000, 1400)]);
+    assert_eq!(s.indicateurs().mesure, None);
+    // Aucune image : aucune mesure, résolution nulle.
+    let vide = Succes {
+        type_reel: TypeReel::Pdf,
+        pages: 0,
+        images: vec![],
+    };
+    assert_eq!(vide.indicateurs().mesure, None);
+    assert_eq!(vide.indicateurs().cote_court, 0);
 }
 
 #[test]
@@ -442,7 +620,7 @@ proptest! {
 
     /// Même chose sur un message valide dont on altère un octet : refus ou message conforme.
     #[test]
-    fn alteration_d_un_octet(rang in 0usize..60, valeur in any::<u8>()) {
+    fn alteration_d_un_octet(rang in 0usize..80, valeur in any::<u8>()) {
         let mut o = succes(1).encoder().unwrap();
         let i = rang % o.len();
         o[i] = valeur;

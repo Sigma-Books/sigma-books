@@ -3,7 +3,8 @@
 //! code, pas le bac à sable). Aucun plantage mémoire, aucune boucle, aucune réservation
 //! disproportionnée ; une panique d'une dépendance est interceptée comme en production (le
 //! fichier est alors « illisible ») ; un succès respecte toutes les bornes et se valide par le
-//! décodeur du superviseur, qui retrouve les mêmes pages.
+//! décodeur du superviseur, qui retrouve les mêmes pages ; la mesure de qualité d'image
+//! (`mesure`, PR 4d-1) tourne sur les pixels de chaque page rasterisée et ne panique jamais.
 //!
 //! Bornes petites, pour que les bombes du fuzzeur échouent vite : 4 pages, 256 × 256, 20 000
 //! pixels, 30 points par pouce.
@@ -39,6 +40,8 @@ fuzz_target!(|octets: &[u8]| {
                 hauteur: image.hauteur
             })
             .is_ok());
+            // Mesure de qualité sur les pixels rasterisés : dans ses bornes ou absente.
+            assert!(image.indicateurs.is_none_or(|i| i.dans_les_bornes()));
         }
         let encode = reponse.encoder().expect("réponse encodable");
         assert_eq!(Reponse::decoder(&encode, &LIMITES, 7).as_ref(), Ok(&reponse));

@@ -13,24 +13,35 @@
 //! Réponse  : version u16 | corrélation u64 | 0 | code u8                         (erreur)
 //!                                         | 1 | type u8 | pages u32 | images u32 (succès)
 //!                                           puis pour chaque image :
-//!                                           format u8 | largeur u32 | hauteur u32 | longueur u32 | octets
+//!                                           format u8 | largeur u32 | hauteur u32
+//!                                           | mesure u8 | nettete u32 | contraste u8 | rognage u16
+//!                                           | longueur u32 | octets
 //! ```
+//!
+//! `mesure` vaut 1 (indicateurs de qualité de la page, [`crate::qualite`]) ou 0 (page **non
+//! mesurée** : les trois champs suivants valent alors zéro, une seule représentation). Une valeur
+//! hors de ses bornes structurelles est refusée au décodage.
 //!
 //! La réponse est **toujours revalidée** par le superviseur ([`Reponse::decoder`]) : version
 //! connue, corrélation de la tâche, code dans la liste des codes que le worker peut émettre,
 //! nombre de pages et d'images dans les bornes, et pour chaque image la signature, les
-//! dimensions de l'**en-tête** (comparées à celles annoncées) et les bornes de dimensions.
-//! Aucun pixel n'est décodé.
+//! dimensions de l'**en-tête** (comparées à celles annoncées), les bornes de dimensions et les
+//! bornes des indicateurs de qualité. Aucun pixel n'est décodé.
 
 use crate::entete::{Dimensions, lire_dimensions};
 use crate::erreur::{CodeErreur, ErreurMessage};
 use crate::limites::Limites;
+use crate::qualite::IndicateursPage;
 use crate::type_reel::{TypeReel, detecter};
 
 /// Version du protocole. Version 2 (PR 3b) : la requête porte la résolution de rasterisation.
-/// Les indicateurs de qualité d'image (ADR 0035 point 4) seront une version 3 (PR 8 ou 9, avec
-/// les seuils de l'ADR 0039) ; rien n'est déployé avant la PR 4.
-pub const VERSION_PROTOCOLE: u16 = 2;
+/// Version 3 (PR 4d-1) : chaque image de la réponse porte les indicateurs de qualité mesurés par
+/// le worker (ADR 0035 point 4, amendement) ; la requête est inchangée. Le worker et le
+/// superviseur sont livrés ensemble : aucune version antérieure n'est acceptée.
+pub const VERSION_PROTOCOLE: u16 = 3;
+
+/// Octets des indicateurs de qualité d'une image : `mesure`, netteté, contraste, rognage.
+pub const LONGUEUR_INDICATEURS: usize = 1 + 4 + 1 + 2;
 
 /// Longueur de l'en-tête d'une requête : version, corrélation, limites, taille du fichier.
 pub const LONGUEUR_ENTETE_REQUETE: usize = 2 + 8 + Limites::LONGUEUR_ENCODEE + 8;
@@ -102,6 +113,9 @@ pub struct ImagePage {
     pub largeur: u32,
     /// Hauteur annoncée, en pixels (revérifiée dans l'en-tête).
     pub hauteur: u32,
+    /// Indicateurs de qualité mesurés par le worker ; `None` : page non mesurée (échec de la
+    /// mesure), donc qualité **non suffisante** pour le superviseur.
+    pub indicateurs: Option<IndicateursPage>,
     /// Octets de l'image.
     pub octets: Vec<u8>,
 }
@@ -275,7 +289,7 @@ const ETIQUETTE_SUCCES: u8 = 1;
 
 /// Longueur minimale encodée d'une image (format, largeur, hauteur, longueur) : sert à refuser
 /// un nombre d'images que le message ne peut pas contenir **avant** de réserver de la place.
-const LONGUEUR_MIN_IMAGE: usize = 1 + 4 + 4 + 4;
+const LONGUEUR_MIN_IMAGE: usize = 1 + 4 + 4 + LONGUEUR_INDICATEURS + 4;
 
 impl Reponse {
     /// Encode la réponse (le contenu d'un message, sans sa longueur : voir
@@ -303,6 +317,15 @@ impl Reponse {
                     o.push(image.format.code());
                     o.extend_from_slice(&image.largeur.to_be_bytes());
                     o.extend_from_slice(&image.hauteur.to_be_bytes());
+                    match image.indicateurs {
+                        Some(i) => {
+                            o.push(1);
+                            o.extend_from_slice(&i.nettete.to_be_bytes());
+                            o.push(i.contraste);
+                            o.extend_from_slice(&i.rognage.to_be_bytes());
+                        }
+                        None => o.extend_from_slice(&[0; LONGUEUR_INDICATEURS]),
+                    }
                     let longueur = u32::try_from(image.octets.len())
                         .map_err(|_| ErreurMessage::ChampInvalide("longueur d'image"))?;
                     o.extend_from_slice(&longueur.to_be_bytes());
@@ -359,6 +382,22 @@ impl Reponse {
         })
     }
 
+    /// Indicateurs d'une image : `mesure` 0 ou 1 ; page non mesurée = trois zéros ; valeurs dans
+    /// leurs bornes.
+    fn decoder_indicateurs(l: &mut Lecteur<'_>) -> Result<Option<IndicateursPage>, ErreurMessage> {
+        let mesure = l.u8()?;
+        let lues = IndicateursPage {
+            nettete: l.u32()?,
+            contraste: l.u8()?,
+            rognage: l.u16()?,
+        };
+        match mesure {
+            0 if lues.nettete == 0 && lues.contraste == 0 && lues.rognage == 0 => Ok(None),
+            1 if lues.dans_les_bornes() => Ok(Some(lues)),
+            _ => Err(ErreurMessage::ChampInvalide("indicateurs de qualité")),
+        }
+    }
+
     fn decoder_succes(l: &mut Lecteur<'_>, limites: &Limites) -> Result<Succes, ErreurMessage> {
         let type_reel =
             TypeReel::depuis_code(l.u8()?).ok_or(ErreurMessage::ChampInvalide("type réel"))?;
@@ -397,6 +436,10 @@ impl Reponse {
                 largeur: l.u32()?,
                 hauteur: l.u32()?,
             };
+            let indicateurs = Self::decoder_indicateurs(l).map_err(|e| match e {
+                ErreurMessage::Tronque => e,
+                _ => erreur_image(CodeErreur::DocumentInvalide),
+            })?;
             let longueur = usize::try_from(l.u32()?).unwrap_or(usize::MAX);
             let octets = l.prendre(longueur)?;
             if detecter(octets) != Some(format.type_reel()) {
@@ -417,6 +460,7 @@ impl Reponse {
                 format,
                 largeur: dimensions.largeur,
                 hauteur: dimensions.hauteur,
+                indicateurs,
                 octets: octets.to_vec(),
             });
         }

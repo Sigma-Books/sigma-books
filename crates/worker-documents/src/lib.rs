@@ -15,6 +15,8 @@
 //! - [`tube`] : lecture et écriture bornées sur un tube (taille contrôlée **avant** la lecture) ;
 //! - [`type_reel`] : type d'après la signature, jamais l'extension ni le type annoncé ;
 //! - [`entete`] : dimensions d'une image lues dans son en-tête, sans décoder un pixel ;
+//! - [`qualite`] et `mesure` : indicateurs de qualité d'image (types du protocole ; mesure dans le
+//!   worker seulement), seuils lus par `api` ;
 //! - [`rasterisation`] : pages PNG, métadonnées retirées par reconstruction ;
 //! - [`confinement`] : Landlock, limites du noyau, seccomp, appliqués avant la lecture du fichier ;
 //! - [`limites`] : bornes reçues de l'appelant (jamais codées ici, ADR 0035 point 7) ;
@@ -31,6 +33,9 @@ pub mod erreur;
 pub mod limites;
 pub mod message;
 #[cfg(feature = "moteur")]
+pub mod mesure;
+pub mod qualite;
+#[cfg(feature = "moteur")]
 pub mod rasterisation;
 pub mod tube;
 pub mod type_reel;
@@ -43,9 +48,10 @@ pub use entete::{Dimensions, lire_dimensions};
 pub use erreur::{CODE_SORTIE_CONFINEMENT_ECHOUE, CodeErreur, ErreurEntete, ErreurMessage};
 pub use limites::Limites;
 pub use message::{
-    EnteteRequete, FormatImage, ImagePage, LONGUEUR_ENTETE_REQUETE, Reponse, Requete, Resultat,
-    Succes, VERSION_PROTOCOLE,
+    EnteteRequete, FormatImage, ImagePage, LONGUEUR_ENTETE_REQUETE, LONGUEUR_INDICATEURS, Reponse,
+    Requete, Resultat, Succes, VERSION_PROTOCOLE,
 };
+pub use qualite::{Indicateurs, IndicateursPage, NETTETE_MAX, ROGNAGE_MAX};
 #[cfg(feature = "moteur")]
 pub use rasterisation::rasteriser;
 pub use tube::{
