@@ -506,6 +506,7 @@ async fn objectifs_et_verdict_sur_des_propositions_reelles() {
     let mut avec_alerte = (**t).clone();
     avec_alerte.ttc += rust_decimal::Decimal::ONE;
     avec_alerte.alertes.push("montant_anormal".to_owned());
+    avec_alerte.alertes_code.push("montant_anormal".to_owned());
     let mut abaisse = avec_alerte.clone();
     abaisse.niveau = Niveau::Moyen;
     let abaisse = Resultat::Propose(Box::new(abaisse));

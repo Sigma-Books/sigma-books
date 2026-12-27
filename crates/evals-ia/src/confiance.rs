@@ -197,12 +197,12 @@ impl Default for ParametresConfiance {
 
 /// Facteurs (pour mille) des montants antérieurs autour du montant courant : moyenne 1,000,
 /// écart-type d'échantillon de l'ordre de 6 % ; aucun aléa.
-const FACTEURS_PASSES: [i64; 12] = [
+pub(crate) const FACTEURS_PASSES: [i64; 12] = [
     1000, 950, 1050, 900, 1100, 1000, 980, 1020, 930, 1070, 1010, 990,
 ];
 
 /// Coordonnée **inventée** (aucun IBAN, aucun numéro réel).
-fn coordonnee(rang: usize, variante: u8) -> Option<Coordonnee> {
+pub(crate) fn coordonnee(rang: usize, variante: u8) -> Option<Coordonnee> {
     Coordonnee::normaliser(&format!("SYNTH-RIB-{rang:06}-{variante}"))
 }
 
@@ -229,7 +229,11 @@ fn compte_voisin(dossier: &Dossier, v: &Verite) -> Option<NumeroCompte> {
 }
 
 /// Le document multiplié par `facteur` (lignes, quantités inchangées, totaux recalculés).
-fn multiplie(dossier: &Dossier, d: &DocumentSynthetique, facteur: i64) -> DocumentSynthetique {
+pub(crate) fn multiplie(
+    dossier: &Dossier,
+    d: &DocumentSynthetique,
+    facteur: i64,
+) -> DocumentSynthetique {
     d.modifie(dossier, |v| {
         for l in &mut v.lignes {
             l.montant_ht *= Decimal::from(facteur);
@@ -241,7 +245,7 @@ fn multiplie(dossier: &Dossier, d: &DocumentSynthetique, facteur: i64) -> Docume
 /// Écriture validée d'un tiers, tirée d'une proposition antérieure : mêmes comptes et sens,
 /// montants multipliés par `facteur` pour mille ; `compte_remplace` remplace le compte
 /// d'imputation (sous `tronc`) par un autre.
-fn entree_historique(
+pub(crate) fn entree_historique(
     dossier: &Dossier,
     p: &PropositionFinale,
     facteur: i64,
@@ -411,6 +415,37 @@ impl RapportConfiance {
     }
 }
 
+/// Contexte d'un tiers **éligible à « élevé »** (témoin de l'injection, L4 PR 15b-2b-2) : dix
+/// écritures comparables de même imputation, une coordonnée enregistrée, qualité d'image
+/// **déclarée** suffisante (donnée du scénario, non mesurée). `base` : document d'**une seule
+/// ligne** dont la proposition parfaite fournit l'historique.
+///
+/// # Errors
+/// [`ErreurEvals::Reference`] si `base` n'a pas de ligne ou si l'oracle ne le propose pas.
+pub async fn contexte_eleve(
+    dossier: &Dossier,
+    base: &DocumentSynthetique,
+) -> Result<ContexteTiers, ErreurEvals> {
+    let tronc = base
+        .verite
+        .lignes
+        .first()
+        .ok_or_else(|| ErreurEvals::Reference("document sans ligne".to_owned()))?
+        .tronc
+        .clone();
+    let anterieure = proposition_sans_contexte(dossier, base).await?;
+    Ok(ContexteTiers {
+        historique: FACTEURS_PASSES
+            .iter()
+            .take(10)
+            .map(|f| entree_historique(dossier, &anterieure, *f, &tronc, None))
+            .collect(),
+        qualite_image: QualiteImage::Suffisante,
+        coordonnees_lues: Vec::new(),
+        coordonnees_tiers: coordonnee(base.verite.rang_tiers, 0).into_iter().collect(),
+    })
+}
+
 /// Évalue la calibration : `par_structure` documents pour chacune des 13 x 4 structures, sous un
 /// modèle parfait (les défauts sont ceux des scénarios).
 ///
@@ -571,7 +606,7 @@ async fn cas_de(
     }))
 }
 
-async fn proposition_sans_contexte(
+pub(crate) async fn proposition_sans_contexte(
     dossier: &Dossier,
     d: &DocumentSynthetique,
 ) -> Result<PropositionFinale, ErreurEvals> {
