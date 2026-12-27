@@ -377,6 +377,13 @@ mod tests {
         v.push(("SIGMA_QUALITE_IMAGE_NETTETE_SUFFISANTE", "800"));
         let c = lire(&v, Some(&ia(30))).unwrap().unwrap();
         assert_eq!(c.seuils_qualite.nettete(), (100, 800));
+        assert!(!c.seuils_qualite.plus_permissifs_que_de_depart());
+        // Plus permissif que la valeur de départ, mais au-dessus du plancher : accepté, signalé.
+        let mut v = bornes();
+        v.push(("SIGMA_QUALITE_IMAGE_NETTETE_SUFFISANTE", "300"));
+        let c = lire(&v, Some(&ia(30))).unwrap().unwrap();
+        assert_eq!(c.seuils_qualite.nettete(), (100, 300));
+        assert!(c.seuils_qualite.plus_permissifs_que_de_depart());
     }
 
     #[test]
@@ -391,6 +398,11 @@ mod tests {
             ("SIGMA_QUALITE_IMAGE_NETTETE_BASSE", "501"),
             ("SIGMA_QUALITE_IMAGE_CONTRASTE_SUFFISANT", "0"),
             ("SIGMA_QUALITE_IMAGE_ROGNAGE_SUFFISANT_MAX", "151"),
+            // Neutralisants : sous un plancher ou au-dessus d'un plafond (ADR 0039, PR 4d-2).
+            ("SIGMA_QUALITE_IMAGE_NETTETE_SUFFISANTE", "1"),
+            ("SIGMA_QUALITE_IMAGE_CONTRASTE_SUFFISANT", "1"),
+            ("SIGMA_QUALITE_IMAGE_RESOLUTION_SUFFISANTE", "1"),
+            ("SIGMA_QUALITE_IMAGE_ROGNAGE_BAS_MIN", "1000"),
         ] {
             let mut v = bornes();
             v.push((nom, valeur));

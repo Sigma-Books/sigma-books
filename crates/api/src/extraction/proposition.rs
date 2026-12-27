@@ -542,14 +542,14 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             .and_then(|n| NumeroCompte::parse(&n).ok());
         let version_parametres = self.version_des_parametres(&l, date);
         let regles = regles_actives(tx, id).await?;
-        // Avoir : lignes ouvertes de sa facture d'origine, **si** elle est déjà validée (sinon rien à
-        // lettrer encore). La facture d'un achat est au crédit du tiers, celle d'une vente au débit.
-        // Qualité d'image : la mesure du worker, lue sous le contexte du dossier (aucun droit
-        // nouveau : `sigma_ia` lit déjà `analyse_piece`), classée par les seuils d'instance.
+        // Qualité d'image : la mesure du worker, lue sous le contexte du dossier (`sigma_ia` lit
+        // `analyse_piece` en lecture seule), classée par les seuils d'instance.
         let qualite_image = evaluer_image(
             lire_mesure_qualite(tx, tache.piece, t).await?,
             &i.seuils_qualite,
         );
+        // Avoir : lignes ouvertes de sa facture d'origine, **si** elle est déjà validée (sinon rien à
+        // lettrer encore). La facture d'un achat est au crédit du tiers, celle d'une vente au débit.
         let engagements_origine = match lien.piece() {
             Some(facture) => {
                 let sens = match nature {

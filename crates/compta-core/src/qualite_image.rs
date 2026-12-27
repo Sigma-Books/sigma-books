@@ -30,6 +30,29 @@ pub const ROGNAGE_MAX: u16 = 1_000;
 /// Plus grande résolution acceptée (côté court, en pixels) : borne structurelle des seuils.
 pub const RESOLUTION_MAX: u32 = 100_000;
 
+/// Planchers et plafonds des seuils : **choix Sigma** (ADR 0039, amendement de la PR 4d-2), la
+/// moitié (planchers) ou le double (plafond du rognage) de [`SeuilsQualiteImage::DE_DEPART`].
+/// Au-delà, un seuil neutraliserait la condition (netteté 1, contraste 1, rognage 1 000 ‰ :
+/// toute page passerait) : la configuration est refusée.
+pub mod limites {
+    /// Résolution « suffisante » : au moins (côté court, pixels).
+    pub const RESOLUTION_SUFFISANTE_MIN: u32 = 500;
+    /// Résolution « basse » : au moins.
+    pub const RESOLUTION_BASSE_MIN: u32 = 250;
+    /// Netteté « suffisante » : au moins.
+    pub const NETTETE_SUFFISANTE_MIN: u32 = 250;
+    /// Netteté « basse » : au moins.
+    pub const NETTETE_BASSE_MIN: u32 = 50;
+    /// Contraste « suffisant » : au moins.
+    pub const CONTRASTE_SUFFISANT_MIN: u8 = 50;
+    /// Contraste « bas » : au moins.
+    pub const CONTRASTE_BAS_MIN: u8 = 20;
+    /// Rognage « suffisant » : au plus (pour-mille).
+    pub const ROGNAGE_SUFFISANT_MAX_PLAFOND: u16 = 40;
+    /// Rognage « bas » : au plus (pour-mille).
+    pub const ROGNAGE_BAS_MIN_PLAFOND: u16 = 300;
+}
+
 /// Mesure d'un **document** (au pire de ses pages), telle que le bac à sable la rapporte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MesureImage {
@@ -132,6 +155,21 @@ impl SeuilsQualiteImage {
         rognage_basse_min: 150,
     };
 
+    /// Vrai si un seuil est **plus permissif** que [`Self::DE_DEPART`] (valeur de départ plus
+    /// stricte relâchée) : à signaler au démarrage, jamais silencieux.
+    #[must_use]
+    pub const fn plus_permissifs_que_de_depart(&self) -> bool {
+        let d = Self::DE_DEPART;
+        self.resolution_basse < d.resolution_basse
+            || self.resolution_suffisante < d.resolution_suffisante
+            || self.nettete_basse < d.nettete_basse
+            || self.nettete_suffisante < d.nettete_suffisante
+            || self.contraste_basse < d.contraste_basse
+            || self.contraste_suffisant < d.contraste_suffisant
+            || self.rognage_suffisant_max > d.rognage_suffisant_max
+            || self.rognage_basse_min > d.rognage_basse_min
+    }
+
     /// Seuils de résolution (basse, suffisante), en pixels du côté court.
     #[must_use]
     pub const fn resolution(&self) -> (u32, u32) {
@@ -156,8 +194,9 @@ impl SeuilsQualiteImage {
         (self.rognage_suffisant_max, self.rognage_basse_min)
     }
 
-    /// Seuils validés : chaque paire est ordonnée, aucun seuil « suffisant » n'est satisfait par
-    /// une page vide (netteté et contraste nuls) et aucun n'excède sa borne structurelle.
+    /// Seuils validés : chaque paire est ordonnée, chaque seuil respecte son **plancher** (ou son
+    /// **plafond** pour le rognage : [`limites`]), de sorte qu'aucune condition n'est neutralisée,
+    /// et aucun n'excède sa borne structurelle.
     ///
     /// # Errors
     /// [`ErreurSeuils`] portant le nom du premier réglage incohérent.
@@ -172,22 +211,30 @@ impl SeuilsQualiteImage {
         rognage_suffisant_max: u16,
         rognage_basse_min: u16,
     ) -> Result<Self, ErreurSeuils> {
-        if resolution_suffisante == 0
+        if resolution_suffisante < limites::RESOLUTION_SUFFISANTE_MIN
             || resolution_suffisante > RESOLUTION_MAX
+            || resolution_basse < limites::RESOLUTION_BASSE_MIN
             || resolution_basse > resolution_suffisante
         {
             return Err(ErreurSeuils("resolution"));
         }
-        if nettete_suffisante == 0
+        if nettete_suffisante < limites::NETTETE_SUFFISANTE_MIN
             || nettete_suffisante > NETTETE_MAX
+            || nettete_basse < limites::NETTETE_BASSE_MIN
             || nettete_basse > nettete_suffisante
         {
             return Err(ErreurSeuils("nettete"));
         }
-        if contraste_suffisant == 0 || contraste_basse > contraste_suffisant {
+        if contraste_suffisant < limites::CONTRASTE_SUFFISANT_MIN
+            || contraste_basse < limites::CONTRASTE_BAS_MIN
+            || contraste_basse > contraste_suffisant
+        {
             return Err(ErreurSeuils("contraste"));
         }
-        if rognage_basse_min > ROGNAGE_MAX || rognage_suffisant_max > rognage_basse_min {
+        if rognage_basse_min > limites::ROGNAGE_BAS_MIN_PLAFOND
+            || rognage_suffisant_max > limites::ROGNAGE_SUFFISANT_MAX_PLAFOND
+            || rognage_suffisant_max > rognage_basse_min
+        {
             return Err(ErreurSeuils("rognage"));
         }
         Ok(Self {
@@ -344,6 +391,69 @@ mod tests {
             let e = evaluer_image(m, &S);
             assert_eq!(e.classe, QualiteImage::Basse, "{d:?}");
             assert_eq!(e.defauts, vec![d]);
+        }
+    }
+
+    #[test]
+    fn les_seuils_neutralisants_sont_refuses_et_les_planchers_acceptes() {
+        let n = SeuilsQualiteImage::nouveaux;
+        // Chaque réglage neutralisant (une page quelconque passerait) est refusé.
+        assert_eq!(
+            n(1, 1, 100, 500, 40, 100, 20, 150),
+            Err(ErreurSeuils("resolution"))
+        );
+        assert_eq!(
+            n(500, 1_000, 1, 1, 40, 100, 20, 150),
+            Err(ErreurSeuils("nettete"))
+        );
+        assert_eq!(
+            n(500, 1_000, 100, 500, 1, 1, 20, 150),
+            Err(ErreurSeuils("contraste"))
+        );
+        assert_eq!(
+            n(500, 1_000, 100, 500, 40, 100, ROGNAGE_MAX, ROGNAGE_MAX),
+            Err(ErreurSeuils("rognage"))
+        );
+        // Un cran sous chaque plancher (ou au-dessus du plafond) est refusé, le plancher passe.
+        assert_eq!(
+            n(249, 1_000, 100, 500, 40, 100, 20, 150),
+            Err(ErreurSeuils("resolution"))
+        );
+        assert_eq!(
+            n(250, 499, 100, 500, 40, 100, 20, 150),
+            Err(ErreurSeuils("resolution"))
+        );
+        assert_eq!(
+            n(500, 1_000, 100, 249, 40, 100, 20, 150),
+            Err(ErreurSeuils("nettete"))
+        );
+        assert_eq!(
+            n(500, 1_000, 100, 500, 40, 49, 20, 150),
+            Err(ErreurSeuils("contraste"))
+        );
+        assert_eq!(
+            n(500, 1_000, 100, 500, 40, 100, 41, 150),
+            Err(ErreurSeuils("rognage"))
+        );
+        let plancher = n(250, 500, 50, 250, 20, 50, 40, 300).unwrap();
+        assert!(plancher.plus_permissifs_que_de_depart());
+    }
+
+    #[test]
+    fn seules_des_valeurs_plus_permissives_que_de_depart_sont_signalees() {
+        assert!(!SeuilsQualiteImage::DE_DEPART.plus_permissifs_que_de_depart());
+        // Plus strict : aucun signal.
+        let strict = SeuilsQualiteImage::nouveaux(600, 1_200, 200, 800, 60, 120, 10, 100).unwrap();
+        assert!(!strict.plus_permissifs_que_de_depart());
+        // Un seul seuil relâché suffit.
+        for permissifs in [
+            SeuilsQualiteImage::nouveaux(500, 900, 100, 500, 40, 100, 20, 150),
+            SeuilsQualiteImage::nouveaux(500, 1_000, 100, 400, 40, 100, 20, 150),
+            SeuilsQualiteImage::nouveaux(500, 1_000, 100, 500, 40, 90, 20, 150),
+            SeuilsQualiteImage::nouveaux(500, 1_000, 100, 500, 40, 100, 30, 150),
+            SeuilsQualiteImage::nouveaux(500, 1_000, 100, 500, 40, 100, 20, 200),
+        ] {
+            assert!(permissifs.unwrap().plus_permissifs_que_de_depart());
         }
     }
 

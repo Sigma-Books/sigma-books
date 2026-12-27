@@ -236,6 +236,16 @@ async fn preparer_extraction(
         );
         return None;
     };
+    // Seuils de qualité d'image plus permissifs que les valeurs de départ (ADR 0039, amendement de
+    // la PR 4d-2) : acceptés (au-dessus des planchers), jamais silencieux. Code constant, aucune
+    // valeur journalisée.
+    if extraction.seuils_qualite.plus_permissifs_que_de_depart() {
+        tracing::warn!(
+            target: journal::CIBLE,
+            code = "seuils_qualite_image_permissifs",
+            "qualité d'image : au moins un seuil SIGMA_QUALITE_IMAGE_* est plus permissif que la valeur de départ, « élevé » devient plus facile"
+        );
+    }
     let refus = |code: &'static str| {
         tracing::error!(
             target: journal::CIBLE,

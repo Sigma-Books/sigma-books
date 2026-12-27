@@ -525,7 +525,7 @@ pub async fn inserer_analyse(
         IssueBacASable::Refuse(code) => ("refuse", Some(*code), None, None, None, None, None),
         IssueBacASable::Echec(code) => ("echec", Some(*code), None, None, None, None, None),
     };
-    // Les cinq colonnes de la mesure : toutes renseignées ou toutes nulles (CHECK de `0686`).
+    // Les cinq colonnes de la mesure : toutes renseignées ou toutes nulles (CHECK de `0697`).
     let (cote_court, nettete, contraste, rognage, protocole) = match &analyse.issue {
         IssueBacASable::Admis {
             qualite: Some(m), ..
@@ -620,7 +620,7 @@ pub async fn lire_analyse(
 /// seul, d'après le worker confiné ; l'API ne la recalcule ni ne l'accepte d'ailleurs).
 ///
 /// `None` dans tous les cas de **défaut sûr** : analyse absente, mesure absente (non mesurée,
-/// analyse d'avant la migration `0686`), mesure d'une autre version du protocole, valeur hors des
+/// analyse d'avant la migration `0697`), mesure d'une autre version du protocole, valeur hors des
 /// bornes. Jamais une valeur « par défaut » favorable.
 ///
 /// # Errors

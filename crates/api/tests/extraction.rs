@@ -7167,7 +7167,7 @@ async fn un_recu_et_sa_facture_traites_simultanement_ne_donnent_qu_une_propositi
 /// Ce que l'analyse de la pièce a rapporté de la qualité d'image.
 #[derive(Clone, Copy)]
 enum Mesure {
-    /// Aucune ligne `analyse_piece` (pièce analysée avant la migration `0686`, ou jamais).
+    /// Aucune ligne `analyse_piece` (pièce analysée avant la migration `0697`, ou jamais).
     SansAnalyse,
     /// Analyse admise, page non mesurée (échec de mesure : colonnes nulles).
     NonMesuree,
@@ -7461,5 +7461,55 @@ async fn le_role_applicatif_et_sigma_ia_ne_peuvent_pas_corriger_une_mesure() {
             .await
             .unwrap_err();
         assert_eq!(commun::code_sql(&e).as_deref(), Some("42501"), "{role}");
+    }
+}
+
+/// Règle absolue 6 : ni le modèle (`sigma_ia`, `0698`), ni le portail, ni la réception du
+/// courriel n'ont de chemin d'écriture vers les indicateurs de qualité d'image ; seul le superviseur
+/// les écrit, sous le rôle applicatif.
+#[tokio::test]
+async fn seul_le_role_applicatif_peut_ecrire_une_analyse() {
+    let b = banc("SN", &["SN"], true, programmes_sans_imputation()).await;
+    for (role, autorise) in [
+        ("sigma_ia", false),
+        ("sigma_portail", false),
+        ("sigma_courriel", false),
+        ("sigma_application", true),
+    ] {
+        let mut tx = b.env.admin.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role}")))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true)",
+        )
+        .bind(b.cabinet.cabinet.uuid().to_string())
+        .bind(b.cabinet.dossier.uuid().to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let r = sqlx::query(
+            "INSERT INTO analyse_piece (cabinet_id, dossier_id, piece_id, tentative, analysee_le, \
+                 bac_issue, duree_ms, type_reel, pages, largeur_max, hauteur_max, antivirus, \
+                 cote_court, nettete, contraste, rognage, mesure_protocole) \
+             VALUES ($1, $2, $3, 1, now(), 'admis', 1, 'image/png', 1, 10, 10, 'sain', \
+                 1240, 2000, 200, 0, 3)",
+        )
+        .bind(b.cabinet.cabinet.uuid())
+        .bind(b.cabinet.dossier.uuid())
+        .bind(b.piece)
+        .execute(&mut *tx)
+        .await;
+        if autorise {
+            // La ligne peut être refusée pour une autre raison (clé, RLS) : jamais pour un droit.
+            if let Err(e) = r {
+                assert_ne!(commun::code_sql(&e).as_deref(), Some("42501"), "{role}");
+            }
+        } else {
+            let e = r.unwrap_err();
+            assert_eq!(commun::code_sql(&e).as_deref(), Some("42501"), "{role}");
+        }
+        tx.rollback().await.unwrap();
     }
 }
