@@ -464,11 +464,14 @@ async fn deux_dossiers_d_un_meme_cabinet_restent_cloisonnes() {
     // Même corps, deux jetons : deux lignes (le cloisonnement l'exige, F3.5).
     assert_eq!(b.file().await, 2);
     b.traiter().await;
-    for dossier in [c.dossier.uuid(), c.autre_dossier.uuid()] {
+    for (rang, dossier) in [c.dossier.uuid(), c.autre_dossier.uuid()]
+        .into_iter()
+        .enumerate()
+    {
         assert_eq!(
             b.recus(dossier).await,
             vec![("depose".to_owned(), 1, 0, false)],
-            "{dossier}"
+            "dossier de rang {rang}"
         );
     }
     b.nettoyer().await;
@@ -1107,7 +1110,14 @@ async fn un_corps_qui_ne_vient_pas_est_abandonne_et_rend_sa_place() {
 
 #[tokio::test]
 async fn la_liste_du_relais_refuse_toute_autre_source_comme_une_route_absente() {
+    // Débit des requêtes réduit à 3 par minute : les refus de la liste, plus nombreux, ne doivent
+    // jamais devenir des 429 (l'étape 0 précède le limiteur et ne le consomme pas).
     let b = banc_variante(Variante {
+        webhook: ReglagesWebhook {
+            debit_requetes_minute: 3,
+            debit_depot_minute: 2,
+            ..ReglagesWebhook::default()
+        },
         adresses_relais: ListeReseaux::lire("192.0.2.0/24").unwrap(),
         ..Variante::default()
     })
@@ -1135,9 +1145,20 @@ async fn la_liste_du_relais_refuse_toute_autre_source_comme_une_route_absente() 
     let r = appeler(&sans_route, envoi.requete(&envoi.signature(&b.secrets))).await;
     assert_eq!(forme(&r), forme(&hors));
     // Le débit n'est pas entamé par les refus de la liste (étape 0, avant le limiteur).
-    for _ in 0..8 {
-        b.poster_depuis("198.51.100.4", &envoi).await;
+    for i in 0..8 {
+        let r = b.poster_depuis("198.51.100.4", &envoi).await;
+        assert_eq!(r.statut, StatusCode::FORBIDDEN, "refus n°{i}");
+        assert!(!r.entetes.contains_key("retry-after"));
     }
+    // Rien n'a été consigné ni compté par ces refus, et le relais légitime n'est pas gêné.
+    assert_eq!(b.file().await, 1);
+    assert_eq!(b.compteur(CodeCompteur::SecretCourant).await, 1);
+    assert_eq!(
+        b.poster_depuis("192.0.2.77", &b.envoi(&a, message("l-ok2")))
+            .await
+            .statut,
+        StatusCode::ACCEPTED
+    );
     b.nettoyer().await;
 }
 

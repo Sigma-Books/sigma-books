@@ -4,7 +4,7 @@
 //! la signature HMAC de la requête (module [`super::signature`]), jamais par un compte.
 //!
 //! Ordre des contrôles (chacun avant le suivant, aucun ne dépend de l'adresse) :
-//! 0. **liste des adresses du relais** (facultative, conseillée) : une source hors liste reçoit un
+//! 0. **liste des adresses du relais** (obligatoire pour monter la route, sauf abandon explicite) : une source hors liste reçoit un
 //!    403 uniforme, avant même le débit ; ce 403 est celui que l'API rend à toute mutation sans
 //!    en-têtes anti-CSRF, donc à un `POST` sur ce chemin quand la route est absente ;
 //! 1. débit **par source** (adresse du relais, `limites`) avant toute lecture : 429 ;
@@ -329,7 +329,8 @@ fn jeton_du_destinataire(destinataire: &str, domaine: &str) -> Option<JetonDepot
 
 impl Webhook {
     async fn traiter(&self, requete: Request) -> Result<Response, Refus> {
-        // 0. Liste facultative des adresses du relais : une autre source est refusée avant tout.
+        // 0. Liste des adresses du relais (vide seulement par abandon explicite) : une autre source
+        // est refusée avant tout.
         let en_tete = self.en_tete_adresse_client.as_ref();
         if !self.adresses_relais.est_vide()
             && !ip_client(&requete, en_tete, &self.mandataires_confiance)
@@ -619,5 +620,65 @@ mod tests {
             lire_borne(court, 4, ATTENTE, 1024).await,
             Some(b"axxx".to_vec())
         );
+    }
+
+    /// Le délai total borne tout le traitement : une base qui ne répond pas ne garde pas la
+    /// requête (ni sa place) indéfiniment. Temps simulé : le pool (lazy, vers un port fermé)
+    /// réessaie sa connexion sans fin (`acquire_timeout` d'un jour), seul le délai total y met fin.
+    #[tokio::test(start_paused = true)]
+    async fn un_traitement_qui_ne_finit_pas_est_borne_par_le_delai_total() {
+        use super::super::signature::SecretRelais;
+        use crate::serveur::session::HorlogeSysteme;
+        use std::fmt::Write as _;
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_hours(24))
+            .connect_lazy("postgres://sigma_courriel@127.0.0.1:1/absente")
+            .unwrap();
+        let secrets = Arc::new(
+            SecretsRelais::new(SecretRelais::depuis_octets(vec![9; 32]).unwrap(), None).unwrap(),
+        );
+        let debits = ReglagesWebhook::default();
+        let webhook = Webhook::nouveau(Composants {
+            pool,
+            horloge: Arc::new(HorlogeSysteme),
+            reglages: ReglagesReception::pour(20 * 1024 * 1024),
+            webhook: debits,
+            secrets: Arc::clone(&secrets),
+            domaine: "depot.exemple.invalid".to_owned(),
+            en_tete_adresse_client: None,
+            mandataires_confiance: ListeReseaux::default(),
+            adresses_relais: ListeReseaux::default(),
+        });
+        let corps = b"From: a@exemple.invalid\r\n\r\nbonjour\r\n";
+        let horodatage = HorlogeSysteme.maintenant().unix_timestamp().to_string();
+        let signe = EnTetesSignes {
+            horodatage: &horodatage,
+            destinataire: "x@depot.exemple.invalid",
+            spf: "pass",
+            dkim: "pass",
+            dmarc: "pass",
+        };
+        let mut signature = String::from("v1=");
+        for o in secrets.signer(&signe, corps) {
+            let _ = write!(signature, "{o:02x}");
+        }
+        let requete = Request::post(CHEMIN)
+            .header("x-sigma-horodatage", &horodatage)
+            .header("x-sigma-destinataire", "x@depot.exemple.invalid")
+            .header("x-sigma-spf", "pass")
+            .header("x-sigma-dkim", "pass")
+            .header("x-sigma-dmarc", "pass")
+            .header("x-sigma-signature", signature)
+            .header("content-length", corps.len())
+            .body(Body::from(corps.to_vec()))
+            .unwrap();
+        let debut = tokio::time::Instant::now();
+        let reponse = recevoir(State(webhook), requete).await;
+        assert_eq!(
+            reponse.status(),
+            ErreurApi::DelaiDepasse.into_response().status()
+        );
+        assert_eq!(debut.elapsed(), debits.delai_corps + MARGE_TRAITEMENT);
     }
 }

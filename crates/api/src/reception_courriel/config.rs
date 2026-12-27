@@ -25,17 +25,18 @@
 //! | `SIGMA_COURRIEL_LOT` | 20 | messages pris par passage (de 1 à 1 000) |
 //! | `SIGMA_COURRIEL_PERIODE_TRAITEMENT_SECONDES` | 5 | délai entre deux passages du travailleur |
 //! | `SIGMA_COURRIEL_PERIODE_PURGE_SECONDES` | 60 | délai entre deux passages de la purge |
-//! | `SIGMA_COURRIEL_FICHIER_SECRET` | absente : **route du webhook absente (404)** | fichier du secret HMAC du relais (base64, 32 à 1024 octets, droits 0600), hors dépôt ; un fichier illisible, trop ouvert ou trop court refuse le démarrage |
+//! | `SIGMA_COURRIEL_FICHIER_SECRET` | absente : **route du webhook absente (404)** | fichier du secret HMAC du relais, hors dépôt, droits 0600 : **une seule ligne de base64**, la clé HMAC étant les octets **décodés** (32 à 1024), jamais la chaîne ; un fichier illisible, trop ouvert ou trop court refuse le démarrage |
 //! | `SIGMA_COURRIEL_FICHIER_SECRET_PRECEDENT` | absente | secret précédent, **pendant une rotation** seulement (les deux sont acceptés) ; exige le secret courant et en diffère |
 //! | `SIGMA_COURRIEL_FENETRE_HORODATAGE_SECONDES` | 300 | écart admis entre l'horodatage signé et l'horloge du serveur, **passé et futur** (de 1 à 3 600) |
 //! | `SIGMA_COURRIEL_DEBIT_REQUETES_MINUTE` | 600 | requêtes du webhook par source (adresse du relais) et par minute, **avant** la lecture du corps ; au-delà : 429 |
-//! | `SIGMA_COURRIEL_DEBIT_DEPOT_MINUTE` | 120 | messages signés pris en compte par source et par minute (au plus le débit des requêtes) ; au-delà : 202 **sans consigner** et compteur `debit_source` |
+//! | `SIGMA_COURRIEL_DEBIT_DEPOT_MINUTE` | 120 | messages signés pris en compte par source et par minute (au plus le débit des requêtes) ; au-delà : **429** après une signature valide (le relais garde le message et réessaie), rien de consigné, compteur `debit_source` |
 //! | `SIGMA_COURRIEL_LECTURES_SIMULTANEES` | 8 | corps lus en même temps (borne la mémoire : au plus ce nombre × la taille maximale) ; au-delà : 429 |
 //! | `SIGMA_COURRIEL_LECTURES_PAR_SOURCE` | 2 | corps lus en même temps **par source** (au plus le réglage précédent) ; au-delà : 429 |
 //! | `SIGMA_COURRIEL_DELAI_CORPS_SECONDES` | 60 | durée maximale de réception du corps |
 //! | `SIGMA_COURRIEL_ATTENTE_TRAME_SECONDES` | 5 | silence maximal entre deux morceaux du corps, et délai avant que le débit minimal soit exigé |
 //! | `SIGMA_COURRIEL_DEBIT_CORPS_MIN_OCTETS_SECONDE` | 65536 | débit minimal de réception du corps ; un client plus lent est abandonné |
-//! | `SIGMA_COURRIEL_ADRESSES_RELAIS` | absente | plages CIDR du relais, **conseillée en production** : toute autre source reçoit un refus uniforme dès l'étape 0 |
+//! | `SIGMA_COURRIEL_ADRESSES_RELAIS` | absente : **route du webhook absente (404)**, sauf abandon ci-dessous | plages CIDR du relais, **obligatoire pour activer la route** : toute autre source reçoit un 403 uniforme dès l'étape 0 |
+//! | `SIGMA_COURRIEL_RELAIS_SANS_LISTE` | absente | `oui` (seule valeur admise, sinon refus de démarrer) : active la route **sans** liste du relais ; **développement et essais seulement** (la lecture lente d'un corps peut alors occuper toutes les places), avertissement à chaque démarrage |
 //!
 //! Les bornes de l'analyseur qui ne sont pas listées ci-dessus (taille et nombre des en-têtes,
 //! profondeur, images en ligne) sont des constantes de [`ReglagesReception::default`] (choix
@@ -108,7 +109,7 @@ pub struct ReglagesWebhook {
     pub fenetre_horodatage: time::Duration,
     /// Requêtes par source et par minute, avant la lecture du corps.
     pub debit_requetes_minute: u32,
-    /// Messages signés pris en compte par source et par minute (au-delà : 202 sans consigner).
+    /// Messages signés pris en compte par source et par minute (au-delà : 429 après une signature valide).
     pub debit_depot_minute: u32,
     /// Corps lus simultanément, toutes sources confondues.
     pub lectures_simultanees: usize,
@@ -333,10 +334,25 @@ pub struct ConfigurationReception {
     /// webhook n'existe pas** (404) ; la purge et le traitement tournent quand même (ils vident
     /// la file). `Debug` ne montre rien.
     pub secrets: Option<std::sync::Arc<SecretsRelais>>,
-    /// Adresses du relais (plages CIDR, `SIGMA_COURRIEL_ADRESSES_RELAIS`), **facultative et
-    /// conseillée en production** : si elle est renseignée, toute requête d'une autre source reçoit
-    /// un refus uniforme avant même le débit et la lecture du corps. Vide : non configurée.
+    /// Adresses du relais (plages CIDR, `SIGMA_COURRIEL_ADRESSES_RELAIS`), **obligatoire
+    /// pour activer la route** (voir [`ConfigurationReception::route_active`]) : toute requête
+    /// d'une autre source reçoit un refus uniforme avant même le débit et la lecture du corps.
+    /// Vide : non configurée.
     pub adresses_relais: ListeReseaux,
+    /// Abandon explicite de la liste du relais (`SIGMA_COURRIEL_RELAIS_SANS_LISTE=oui`) :
+    /// développement et essais seulement.
+    pub relais_sans_liste: bool,
+}
+
+impl ConfigurationReception {
+    /// La route du webhook est-elle montée ? Il faut le secret du relais **et** la liste de ses
+    /// adresses (échec fermé : sans liste, une lecture lente de corps par quelques sources
+    /// occuperait toutes les places), sauf abandon explicite. Le domaine des adresses est vérifié
+    /// à la lecture de la configuration (réception active).
+    #[must_use]
+    pub fn route_active(&self) -> bool {
+        self.secrets.is_some() && (!self.adresses_relais.est_vide() || self.relais_sans_liste)
+    }
 }
 
 fn entier(
@@ -440,6 +456,15 @@ pub fn configurer(
             .map_err(|_| ErreurConfiguration::Invalide("SIGMA_COURRIEL_ADRESSES_RELAIS"))?,
         None => ListeReseaux::default(),
     };
+    let relais_sans_liste = match env.facultative("SIGMA_COURRIEL_RELAIS_SANS_LISTE") {
+        None => false,
+        Some(v) if v.trim() == "oui" => true,
+        Some(_) => {
+            return Err(ErreurConfiguration::Invalide(
+                "SIGMA_COURRIEL_RELAIS_SANS_LISTE",
+            ));
+        }
+    };
     let secrets = secrets_du_relais(env)?;
     let Some(url) = env.facultative("SIGMA_URL_BASE_COURRIEL") else {
         // Un secret sans réception : le secret serait lu puis ignoré, la route absente sans
@@ -461,6 +486,7 @@ pub fn configurer(
         webhook,
         secrets,
         adresses_relais,
+        relais_sans_liste,
     }))
 }
 
@@ -748,7 +774,53 @@ mod tests {
         }
 
         #[test]
-        fn les_adresses_du_relais_sont_facultatives_et_validees() {
+        fn la_route_exige_la_liste_du_relais_sauf_abandon_explicite() {
+            let f = Fichiers::nouveau();
+            let secret = f.ecrire("s", &[7; 32], 0o600);
+            let base = || {
+                vec![
+                    (URL.0, URL.1.to_owned()),
+                    ("SIGMA_COURRIEL_FICHIER_SECRET", secret.clone()),
+                ]
+            };
+            let avec = |nom: &'static str, v: &str| {
+                let mut p = base();
+                p.push((nom, v.to_owned()));
+                lire_avec(p).unwrap().unwrap()
+            };
+            // Secret seul : la route est absente (échec fermé).
+            let sans = lire_avec(base()).unwrap().unwrap();
+            assert!(sans.secrets.is_some());
+            assert!(!sans.route_active());
+            // Avec la liste : active.
+            assert!(avec("SIGMA_COURRIEL_ADRESSES_RELAIS", "192.0.2.0/24").route_active());
+            // Abandon explicite, valeur stricte : active sans liste.
+            let abandon = avec("SIGMA_COURRIEL_RELAIS_SANS_LISTE", "oui");
+            assert!(abandon.relais_sans_liste && abandon.route_active());
+            // Toute autre valeur refuse le démarrage (pas de « 1 », « true », « OUI », « non »).
+            for v in ["1", "true", "OUI", "non", "oui oui"] {
+                let mut p = base();
+                p.push(("SIGMA_COURRIEL_RELAIS_SANS_LISTE", v.to_owned()));
+                assert_eq!(
+                    lire_avec(p).map(|_| ()),
+                    Err(ErreurConfiguration::Invalide(
+                        "SIGMA_COURRIEL_RELAIS_SANS_LISTE"
+                    )),
+                    "{v:?}"
+                );
+            }
+            // Sans secret, l'abandon n'active rien.
+            let c = lire_avec(vec![
+                (URL.0, URL.1.to_owned()),
+                ("SIGMA_COURRIEL_RELAIS_SANS_LISTE", "oui".to_owned()),
+            ])
+            .unwrap()
+            .unwrap();
+            assert!(!c.route_active());
+        }
+
+        #[test]
+        fn les_adresses_du_relais_sont_validees() {
             let c = lire_avec(vec![(URL.0, URL.1.to_owned())]).unwrap().unwrap();
             assert!(c.adresses_relais.est_vide());
             let c = lire_avec(vec![

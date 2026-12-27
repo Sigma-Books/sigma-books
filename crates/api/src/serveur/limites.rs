@@ -185,13 +185,16 @@ impl CleAdresse {
 }
 
 /// Adresse du client d'une requête : en-tête de confiance s'il est configuré, sinon adresse de
-/// la connexion. De l'en-tête, seul compte **strictement le dernier élément** de sa dernière
-/// occurrence, celui qu'ajoute le mandataire ; s'il n'est pas une adresse valide, l'adresse de
-/// la connexion fait foi (jamais un élément antérieur, que le client peut forger).
+/// la connexion. De l'en-tête, sans liste de mandataires, seul compte **strictement le dernier
+/// élément** de sa dernière occurrence, celui qu'ajoute le mandataire ; s'il n'est pas une adresse
+/// valide, l'adresse de la connexion fait foi (jamais un élément antérieur, que le client peut
+/// forger).
 ///
-/// Sans liste de mandataires de confiance, l'en-tête est cru **quel que soit le pair** : l'API ne
-/// doit alors écouter que derrière le mandataire (README, ADR 0044). Voir
-/// [`adresse_client_verifiee`].
+/// **Limite** : sans liste de mandataires de confiance, l'en-tête est cru **quel que soit le
+/// pair** et seul le dernier élément compte : correct avec un seul mandataire, faux derrière une
+/// chaîne (CDN puis répartiteur : le dernier élément est le répartiteur, tout le trafic partage
+/// une source). Avec une liste, voir [`adresse_client_verifiee`]. L'API ne doit écouter que
+/// derrière le mandataire (README, ADR 0044).
 pub fn adresse_client<B>(
     requete: &Request<B>,
     en_tete_confiance: Option<&HeaderName>,
@@ -201,7 +204,9 @@ pub fn adresse_client<B>(
 
 /// Comme [`adresse_client`], mais si `mandataires` n'est pas vide l'en-tête n'est cru **que si
 /// le pair (la connexion) appartient à la liste** : un client qui joint l'API directement ne peut
-/// plus ni usurper la source du relais ni changer de quota par un en-tête forgé.
+/// plus ni usurper la source du relais ni changer de quota par un en-tête forgé ; et l'adresse
+/// retenue est l'**entrée la plus à droite qui n'est pas un mandataire de confiance** (chaîne de
+/// mandataires).
 pub fn adresse_client_verifiee<B>(
     requete: &Request<B>,
     en_tete_confiance: Option<&HeaderName>,
@@ -223,18 +228,37 @@ pub fn ip_client<B>(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(pair)| pair.ip());
     if let Some(nom) = en_tete_confiance
-        && let Some(ip) = derniere_adresse(requete, nom)
         && (mandataires.est_vide() || pair.is_some_and(|p| mandataires.contient(p)))
+        && let Some(ip) = adresse_de_l_en_tete(requete, nom, mandataires)
     {
         return Some(ip);
     }
     pair
 }
 
-fn derniere_adresse(requete: &Request<impl Sized>, nom: &HeaderName) -> Option<IpAddr> {
-    let valeur = requete.headers().get_all(nom).iter().next_back()?;
-    let dernier = valeur.to_str().ok()?.rsplit(',').next()?;
-    dernier.trim().parse().ok()
+/// Adresse du client dans l'en-tête de confiance, en partant de la **droite** (là où chaque
+/// mandataire ajoute la sienne). Sans liste de mandataires : le dernier élément, strictement.
+/// Avec une liste : l'entrée **la plus à droite qui n'est pas un mandataire de confiance**
+/// (chaîne CDN puis répartiteur) ; les entrées plus à gauche, que le client peut forger, ne
+/// comptent que si tout ce qui est à leur droite est de confiance. Un élément qui n'est pas une
+/// adresse arrête la lecture (aucune adresse : la connexion fait foi).
+fn adresse_de_l_en_tete(
+    requete: &Request<impl Sized>,
+    nom: &HeaderName,
+    mandataires: &ListeReseaux,
+) -> Option<IpAddr> {
+    let mut elements = Vec::new();
+    for valeur in requete.headers().get_all(nom) {
+        // Une valeur illisible : aucune adresse retenue (la connexion fait foi).
+        elements.extend(valeur.to_str().ok()?.split(','));
+    }
+    for element in elements.into_iter().rev() {
+        let ip: IpAddr = element.trim().parse().ok()?;
+        if mandataires.est_vide() || !mandataires.contient(ip) {
+            return Some(ip);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -362,6 +386,56 @@ mod tests {
         assert_eq!(
             ip(&requete("198.51.100.4:443"), &ListeReseaux::default()),
             Some("203.0.113.9".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn avec_une_liste_l_adresse_est_l_entree_la_plus_a_droite_qui_n_est_pas_de_confiance() {
+        let nom = HeaderName::from_static("x-forwarded-for");
+        let mandataires = ListeReseaux::lire("10.0.0.0/8, 100.64.0.0/10").unwrap();
+        let ip = |pair: &str, valeurs: &[&str]| {
+            let mut requete = Request::builder();
+            for v in valeurs {
+                requete = requete.header("x-forwarded-for", *v);
+            }
+            let mut requete = requete.body(()).unwrap();
+            requete
+                .extensions_mut()
+                .insert(ConnectInfo::<SocketAddr>(pair.parse().unwrap()));
+            ip_client(&requete, Some(&nom), &mandataires)
+        };
+        let attendu = |t: &str| Some(t.parse::<IpAddr>().unwrap());
+        // Un mandataire : le client est le dernier élément.
+        assert_eq!(ip("10.0.0.1:1", &["203.0.113.5"]), attendu("203.0.113.5"));
+        // Chaîne CDN (100.64.x) puis répartiteur (10.x, pair) : on saute les mandataires.
+        assert_eq!(
+            ip("10.0.0.1:1", &["203.0.113.5, 100.64.1.1"]),
+            attendu("203.0.113.5")
+        );
+        // Élément forgé à gauche par le client : jamais retenu tant qu'une entrée non fiable
+        // existe à sa droite.
+        assert_eq!(
+            ip("10.0.0.1:1", &["198.51.100.1, 203.0.113.5, 100.64.1.1"]),
+            attendu("203.0.113.5")
+        );
+        // Plusieurs occurrences de l'en-tête : lues dans l'ordre, de droite à gauche.
+        assert_eq!(
+            ip("10.0.0.1:1", &["198.51.100.1", "203.0.113.5, 10.2.2.2"]),
+            attendu("203.0.113.5")
+        );
+        // Tout est de confiance, ou un élément illisible : la connexion fait foi.
+        assert_eq!(
+            ip("10.0.0.1:1", &["10.1.1.1, 100.64.1.1"]),
+            attendu("10.0.0.1")
+        );
+        assert_eq!(
+            ip("10.0.0.1:1", &["203.0.113.5, n'importe quoi"]),
+            attendu("10.0.0.1")
+        );
+        // Pair hors de la liste : l'en-tête est ignoré.
+        assert_eq!(
+            ip("198.51.100.4:1", &["203.0.113.5"]),
+            attendu("198.51.100.4")
         );
     }
 

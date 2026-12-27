@@ -244,8 +244,8 @@ pub enum CodeCompteur {
     /// `AdresseInconnue`, un message identique déjà abandonné `Rejeu` : le code ne se mélange pas
     /// (la colonne `code` est contrainte par `0682`, aucun code de plus sans migration).
     Abandon,
-    /// Débit par source dépassé : le webhook a répondu 202 **sans consigner** le message
-    /// (`0686` ; limitation de débit du relais, ADR 0044 amendement du 2026-12-27).
+    /// Débit par source dépassé : le webhook a répondu **429** (le relais réessaie), sans consigner
+    /// le message (`0686` ; limitation de débit du relais, ADR 0044 amendement du 2026-12-27).
     DebitSource,
 }
 

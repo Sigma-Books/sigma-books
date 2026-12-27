@@ -422,10 +422,13 @@ async fn demarrer() -> Result<(), String> {
         )
         .await?;
         // La route du webhook n'existe que si TOUTE la configuration est présente : la réception
-        // (donc la purge, déjà démarrée), le domaine des adresses et le secret du relais.
-        if let (Some(secrets), Some(domaine)) =
-            (&reception.secrets, &config.reglages.depot_courriel.domaine)
-        {
+        // (donc la purge, déjà démarrée), le domaine des adresses, le secret du relais **et la
+        // liste de ses adresses** (ou son abandon explicite : développement et essais). Sinon : 404.
+        if let (true, Some(secrets), Some(domaine)) = (
+            reception.route_active(),
+            &reception.secrets,
+            &config.reglages.depot_courriel.domaine,
+        ) {
             let webhook = api::reception_courriel::webhook::Webhook::nouveau(
                 api::reception_courriel::webhook::Composants {
                     pool,
@@ -451,7 +454,7 @@ async fn demarrer() -> Result<(), String> {
             if reception.adresses_relais.est_vide() {
                 tracing::warn!(
                     target: journal::CIBLE,
-                    "webhook du courriel : SIGMA_COURRIEL_ADRESSES_RELAIS absente (liste du relais conseillée en production)"
+                    "webhook du courriel actif SANS liste des adresses du relais (SIGMA_COURRIEL_RELAIS_SANS_LISTE=oui) : développement et essais seulement, une lecture lente de corps peut occuper toutes les places"
                 );
             }
             if config.reglages.en_tete_adresse_client.is_some()
@@ -468,6 +471,12 @@ async fn demarrer() -> Result<(), String> {
                     "webhook du courriel actif sans analyse des pièces : les messages reçus seront abandonnés à l'échéance"
                 );
             }
+        } else if reception.secrets.is_some() {
+            // Secret présent, liste du relais absente : échec fermé, et l'exploitant le sait.
+            tracing::warn!(
+                target: journal::CIBLE,
+                "webhook du courriel désactivé : SIGMA_COURRIEL_ADRESSES_RELAIS absente (liste des adresses du relais obligatoire ; abandon explicite : SIGMA_COURRIEL_RELAIS_SANS_LISTE=oui, développement et essais seulement) : route absente"
+            );
         } else {
             tracing::warn!(
                 target: journal::CIBLE,

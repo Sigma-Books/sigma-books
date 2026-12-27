@@ -327,6 +327,47 @@ mod tests {
         })
     }
 
+    /// **Vecteur de test du contrat** (ADR 0044) : secret d'exemple évident et non réaliste (les
+    /// 32 octets 0x00 à 0x1f), calculé indépendamment (Python, `hmac` de la bibliothèque
+    /// standard). Un relais doit retrouver exactement cette signature.
+    #[cfg(unix)]
+    #[test]
+    fn le_vecteur_de_test_du_contrat_est_reproduit() {
+        use std::os::unix::fs::PermissionsExt;
+        const FICHIER: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        const ATTENDU: &str = "c0df958dc58582bfc2cbed65ee58dc88e91d7367085e9668366367e3dce0bf90";
+        let e = EnTetesSignes {
+            horodatage: "1700000000",
+            destinataire: "destinataire@depot.exemple.invalid",
+            spf: "pass",
+            dkim: "pass",
+            dmarc: "pass",
+        };
+        let corps = b"From: a@exemple.invalid\r\n\r\nbonjour\r\n";
+        // La clé HMAC est le contenu **décodé** du fichier (32 octets), pas la chaîne.
+        let cle: Vec<u8> = (0..32).collect();
+        let direct = SecretsRelais::new(SecretRelais::depuis_octets(cle).unwrap(), None).unwrap();
+        assert_eq!(hex(&direct.signer(&e, corps)), ATTENDU);
+        // Lu dans un fichier, le même contenu donne le même secret.
+        let dossier = std::env::temp_dir().join(format!("sigma-vecteur-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dossier).unwrap();
+        let chemin = dossier.join("secret");
+        std::fs::write(&chemin, format!("{FICHIER}\n")).unwrap();
+        std::fs::set_permissions(&chemin, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let lu = SecretRelais::lire_fichier(&chemin).unwrap();
+        let _ = std::fs::remove_dir_all(&dossier);
+        let depuis_fichier = SecretsRelais::new(lu, None).unwrap();
+        assert_eq!(hex(&depuis_fichier.signer(&e, corps)), ATTENDU);
+        // Un relais qui prendrait la **chaîne** du fichier comme clé signerait autrement : refusé.
+        let chaine = SecretRelais::depuis_octets(FICHIER.as_bytes().to_vec()).unwrap();
+        let chaine = SecretsRelais::new(chaine, None).unwrap();
+        assert_ne!(hex(&chaine.signer(&e, corps)), ATTENDU);
+        assert_eq!(
+            depuis_fichier.verifier(&e, corps, &chaine.signer(&e, corps)),
+            None
+        );
+    }
+
     #[test]
     fn la_signature_est_reconnue_sous_chaque_secret_actif() {
         let s = SecretsRelais::new(secret(1), Some(secret(2))).unwrap();
