@@ -1,0 +1,125 @@
+//! Cas d'isolation des routes du module `demandes_client` (L4, PR 13b-1 ; ADR 0042 point 3).
+//!
+//! Une seule action Cedar, `CreerDemandeClient` (administrateur, valideur, collaborateur ; pas
+//! l'auditeur). Le membre des deux cabinets est administrateur de A et collaborateur de B. Chaque
+//! dossier du monde a un client affecté et une demande réelle (`{demande_client}`) : celle d'un autre
+//! dossier, placée sous un dossier de A, est absente (404 identique à un identifiant inexistant) ;
+//! la liste d'un dossier ne contient jamais la demande d'un autre dossier ni d'un autre cabinet.
+//! La création du harnais est un corps **invalide** (aucune ligne) : 400 pour qui a le droit, rien
+//! n'est écrit ; les créations réelles sont dans `tests/demandes_client.rs`. L'annulation est la
+//! dernière route : la première aboutit (200), les suivantes sur la même demande rendent 409.
+
+use api::serveur::routes::demandes_client::Cas;
+use api::serveur::routes::{CasUsage, Route};
+use axum::http::StatusCode;
+use uuid::Uuid;
+
+use super::{Attendu, CasModule, Monde, Resultat, SOUS_RESSOURCES, attendu, attendu_croise};
+
+pub(super) const CAS: CasModule = CasModule {
+    attentes,
+    hors_cabinet: CasModule::AUCUN.hors_cabinet,
+};
+
+/// Demande réelle du dossier.
+fn demande_de(dossier: api::base::IdDossier) -> Uuid {
+    *SOUS_RESSOURCES
+        .lock()
+        .unwrap()
+        .get(&(dossier.uuid(), "demande_client"))
+        .expect("demande au client du dossier de test")
+}
+
+fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
+    use Resultat::{ListeContient, Ressource, Statut};
+    let (a, b) = (&m.a, &m.b);
+    let interdit = || Statut(StatusCode::FORBIDDEN);
+    let absent = || Statut(StatusCode::NOT_FOUND);
+    let invalide = || Statut(StatusCode::BAD_REQUEST);
+    let ok = || Statut(StatusCode::OK);
+    let deja = || Statut(StatusCode::CONFLICT);
+    let croise =
+        |r: Resultat| attendu_croise(a.administrateur, a.cabinet, a.dossier, a.autre_dossier, r);
+    let CasUsage::DemandesClient(cas) = route.cas_usage else {
+        return None;
+    };
+    let liste = |d| ListeContient {
+        cle: "demandes",
+        present: demande_de(d),
+        absents: [a.dossier, a.autre_dossier, b.dossier, b.autre_dossier]
+            .into_iter()
+            .filter(|x| *x != d)
+            .map(demande_de)
+            .collect(),
+    };
+    Some(match cas {
+        Cas::Lister => vec![
+            attendu(a.administrateur, a.cabinet, a.dossier, liste(a.dossier)),
+            attendu(
+                a.administrateur,
+                a.cabinet,
+                a.autre_dossier,
+                liste(a.autre_dossier),
+            ),
+            attendu(m.valideur, a.cabinet, a.dossier, liste(a.dossier)),
+            attendu(a.collaborateur, a.cabinet, a.dossier, liste(a.dossier)),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(m.multi, b.cabinet, b.dossier, liste(b.dossier)),
+            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+        ],
+        Cas::Lire => vec![
+            attendu(
+                a.administrateur,
+                a.cabinet,
+                a.dossier,
+                Ressource(demande_de(a.dossier)),
+            ),
+            attendu(
+                m.valideur,
+                a.cabinet,
+                a.dossier,
+                Ressource(demande_de(a.dossier)),
+            ),
+            attendu(
+                a.collaborateur,
+                a.cabinet,
+                a.dossier,
+                Ressource(demande_de(a.dossier)),
+            ),
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(
+                m.multi,
+                b.cabinet,
+                b.dossier,
+                Ressource(demande_de(b.dossier)),
+            ),
+            // Demande du second dossier de A, sous le premier : absente (aucune fuite).
+            croise(absent()),
+        ],
+        Cas::Creer => vec![
+            attendu(a.administrateur, a.cabinet, a.dossier, invalide()),
+            attendu(m.valideur, a.cabinet, a.dossier, invalide()),
+            attendu(a.collaborateur, a.cabinet, a.dossier, invalide()),
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(m.multi, a.cabinet, a.autre_dossier, invalide()),
+            attendu(m.multi, b.cabinet, b.dossier, invalide()),
+            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+        ],
+        Cas::Annuler => vec![
+            attendu(a.administrateur, a.cabinet, a.dossier, ok()),
+            // Déjà annulée.
+            attendu(m.valideur, a.cabinet, a.dossier, deja()),
+            attendu(a.collaborateur, a.cabinet, a.dossier, deja()),
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(m.multi, a.cabinet, a.autre_dossier, ok()),
+            attendu(m.multi, b.cabinet, b.dossier, ok()),
+            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+            // Demande du second dossier de A, sous le premier : absente.
+            croise(absent()),
+        ],
+    })
+}

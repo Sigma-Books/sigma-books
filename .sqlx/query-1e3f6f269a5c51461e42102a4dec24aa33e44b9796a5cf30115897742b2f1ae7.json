@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM demande_client d\n            WHERE d.cabinet_id = $1 AND d.dossier_id = $2\n              AND NOT EXISTS (SELECT 1 FROM demande_client_cloture c\n                               WHERE c.cabinet_id = d.cabinet_id AND c.dossier_id = d.dossier_id\n                                 AND c.demande_id = d.id)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1e3f6f269a5c51461e42102a4dec24aa33e44b9796a5cf30115897742b2f1ae7"
+}

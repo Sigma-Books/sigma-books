@@ -48,6 +48,7 @@ mod referentiel;
 mod session;
 
 // Lot L3 (squelettes de la PR 6, L3-14) : un fichier par module, déjà branché.
+mod demandes_client;
 mod echeancier;
 mod editions_tiers;
 mod lettrage;
@@ -203,6 +204,21 @@ async fn monde(admin: &PgPool) -> Monde {
             )
             .await;
             inscrire_sous_ressource(dossier, "regle_imputation", regle_imputation);
+            // Un client affecté et une demande réelle (L4, PR 13b-1), sous-ressource
+            // `{demande_client}`, sur la ligne de relevé de 150 000 de la caisse.
+            let client =
+                commun::demandes_client::client(admin, c.cabinet, dossier, c.administrateur).await;
+            let ligne = commun::rapprochement::ligne_de_montant(admin, caisse, "150000").await;
+            let demande = commun::demandes_client::doter(
+                admin,
+                c.cabinet,
+                dossier,
+                c.administrateur,
+                client,
+                ligne,
+            )
+            .await;
+            inscrire_sous_ressource(dossier, "demande_client", demande);
             fixtures.insert(dossier, f);
         }
     }
@@ -382,6 +398,7 @@ fn cas_du_module(nom: &str) -> Option<&'static CasModule> {
         "rapprochement" => &rapprochement::CAS,
         "prelevements" => &prelevements::CAS,
         "regles_imputation" => &regles_imputation::CAS,
+        "demandes_client" => &demandes_client::CAS,
         "depot_courriel" => &depot_courriel::CAS,
         _ => return None,
     })

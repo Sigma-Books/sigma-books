@@ -39,6 +39,7 @@ use super::pieces::{maintenant, nom_origine, parametres, stocker_objet, valeur};
 use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, Route};
 use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
+use crate::base::demandes_client::demandes_ouvertes_du_client;
 use crate::base::organisation::lire_dossier;
 use crate::base::portail::{
     Depot, NouveauDepot, PieceSuivie, compter_depots, depot_par_cle, depots_de_meme_empreinte,
@@ -59,6 +60,8 @@ pub enum Cas {
     Deposer,
     /// Ses pièces et leur suivi, paginées.
     Lister,
+    /// Les demandes ouvertes du cabinet qui lui sont adressées (PR 13b-1).
+    Demandes,
 }
 
 /// Tranche du module (aucun champ de journal propre).
@@ -85,6 +88,15 @@ pub const ROUTES: &[Route] = &[
         portee: Portee::Portail,
         cas_usage: CasUsage::Portail(Cas::Lister),
     },
+    // Demandes du cabinet adressées au client (PR 13b-1) : lire est le préalable de « répondre aux
+    // demandes » (spec §20), donc `RepondreDemande` ; la réponse elle-même est la PR 13b-2.
+    Route {
+        methode: Methode::Get,
+        chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/portail/demandes",
+        action: ActionRoute::Cabinet(Action::RepondreDemande),
+        portee: Portee::Portail,
+        cas_usage: CasUsage::Portail(Cas::Demandes),
+    },
 ];
 
 // --- Réglages d'instance -----------------------------------------------------------------------
@@ -103,6 +115,10 @@ pub struct ReglagesPortail {
     pub depots_client_jour_max: i64,
     /// Dépôts par dossier et par jour (tous clients du dossier).
     pub depots_dossier_jour_max: i64,
+    /// Lignes « à justifier » d'une demande au client (PR 13b-1).
+    pub demande_lignes_max: usize,
+    /// Demandes non closes au client, par dossier (PR 13b-1, menace F3.4).
+    pub demandes_ouvertes_max: i64,
 }
 
 impl Default for ReglagesPortail {
@@ -115,6 +131,8 @@ impl Default for ReglagesPortail {
             depots_heure_max: 60,
             depots_client_jour_max: 200,
             depots_dossier_jour_max: 500,
+            demande_lignes_max: 200,
+            demandes_ouvertes_max: 100,
         }
     }
 }
@@ -142,7 +160,8 @@ impl std::fmt::Debug for UrlBasePortail {
 /// `SIGMA_PORTAIL_TAILLE_MAX_OCTETS` (1 à 104 857 600), `SIGMA_PORTAIL_CLE_VIE_JOURS` (1 à 90),
 /// `SIGMA_PORTAIL_DEPOTS_HEURE_MAX` (1 à 10 000), `SIGMA_PORTAIL_DEPOTS_CLIENT_JOUR_MAX`,
 /// `SIGMA_PORTAIL_DEPOTS_DOSSIER_JOUR_MAX`
-/// (1 à 100 000). Les durées de session sont lues avec celles du cabinet
+/// (1 à 100 000), `SIGMA_PORTAIL_DEMANDE_LIGNES_MAX` (1 à 1 000) et
+/// `SIGMA_PORTAIL_DEMANDES_OUVERTES_MAX` (1 à 10 000 ; demandes au client, PR 13b-1). Les durées de session sont lues avec celles du cabinet
 /// ([`crate::serveur::session::configurer`]).
 ///
 /// # Errors
@@ -182,6 +201,12 @@ pub fn configurer(
     if let Some(n) = entier(env, "SIGMA_PORTAIL_DEPOTS_DOSSIER_JOUR_MAX", 1..=100_000)? {
         r.depots_dossier_jour_max = n;
     }
+    if let Some(n) = entier(env, "SIGMA_PORTAIL_DEMANDE_LIGNES_MAX", 1..=1_000)? {
+        r.demande_lignes_max = usize::try_from(n).unwrap_or(200);
+    }
+    if let Some(n) = entier(env, "SIGMA_PORTAIL_DEMANDES_OUVERTES_MAX", 1..=10_000)? {
+        r.demandes_ouvertes_max = n;
+    }
     Ok(env
         .facultative("SIGMA_URL_BASE_PORTAIL")
         .map(|u| UrlBasePortail(u.trim().to_owned())))
@@ -217,6 +242,7 @@ pub(crate) async fn executer(
     match cas {
         Cas::Deposer => deposer(tx, &dossier, requete).await,
         Cas::Lister => lister(tx, requete).await,
+        Cas::Demandes => demandes(tx, requete).await,
     }
 }
 
@@ -564,7 +590,8 @@ async fn limiter_debits(
 
 /// Ses pièces et leur suivi, plus récentes d'abord. Paramètres : `apres` (dernière pièce vue),
 /// `limite` (1 à 100).
-async fn lister(tx: &mut TransactionTenant, requete: &Requete<'_>) -> Result<Resultat, ErreurApi> {
+/// Paramètres de pagination `apres` (identifiant) et `limite` (1 à 100) d'une liste.
+pub(super) fn lire_page(requete: &Requete<'_>) -> Result<(Option<Uuid>, i64), ErreurApi> {
     let lus = parametres(requete.parametres, &["apres", "limite"])?;
     let apres = valeur(&lus, "apres")
         .map(|v| Uuid::try_parse(v).map_err(|_| ErreurApi::RequeteInvalide))
@@ -578,12 +605,85 @@ async fn lister(tx: &mut TransactionTenant, requete: &Requete<'_>) -> Result<Res
             .ok_or(ErreurApi::RequeteInvalide)?,
         Some(_) => return Err(ErreurApi::RequeteInvalide),
     };
+    Ok((apres, limite))
+}
+
+async fn lister(tx: &mut TransactionTenant, requete: &Requete<'_>) -> Result<Resultat, ErreurApi> {
+    let (apres, limite) = lire_page(requete)?;
     let page = lister_depots(tx, apres, limite).await?;
     let suivant = (i64::try_from(page.len()).is_ok_and(|n| n == limite))
         .then(|| page.last().map(|p| p.depot.piece.to_string()))
         .flatten();
     let vue = VuePage {
         pieces: page.iter().map(VueDepot::suivie).collect(),
+        suivant,
+    };
+    Ok(Resultat::lecture(Json(vue).into_response()))
+}
+
+// --- Demandes du cabinet --------------------------------------------------------------------------
+
+/// Une ligne « à justifier » : l'instantané que le client lit (date, montant signé, devise,
+/// libellé). Ni solde, ni référence bancaire, ni tiers, ni compte de trésorerie.
+#[derive(Debug, Serialize)]
+struct VueLigneDemande {
+    rang: i16,
+    date: String,
+    montant: String,
+    devise: Option<String>,
+    libelle: String,
+}
+
+/// Une demande ouverte adressée au client. Ni l'auteur au cabinet, ni l'identifiant d'une ligne
+/// de relevé, ni le destinataire (c'est lui).
+#[derive(Debug, Serialize)]
+struct VueDemande {
+    id: String,
+    nature: String,
+    message: Option<String>,
+    creee_le: String,
+    lignes: Vec<VueLigneDemande>,
+}
+
+#[derive(Debug, Serialize)]
+struct VuePageDemandes {
+    demandes: Vec<VueDemande>,
+    suivant: Option<String>,
+}
+
+/// Les demandes **ouvertes** adressées au client du contexte, plus récentes d'abord. Une demande
+/// annulée disparaît ; celles des autres clients du dossier ne sont jamais lues (requête et RLS).
+async fn demandes(
+    tx: &mut TransactionTenant,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    let (apres, limite) = lire_page(requete)?;
+    let client = tx.contexte().id_utilisateur().uuid();
+    let lues = demandes_ouvertes_du_client(tx, client, apres, limite).await?;
+    let suivant = (i64::try_from(lues.len()).is_ok_and(|n| n == limite))
+        .then(|| lues.last().map(|d| d.id.to_string()))
+        .flatten();
+    let vue = VuePageDemandes {
+        demandes: lues
+            .into_iter()
+            .map(|d| VueDemande {
+                id: d.id.to_string(),
+                nature: d.nature,
+                message: d.message,
+                creee_le: interne::instant(d.cree_le),
+                lignes: d
+                    .lignes
+                    .into_iter()
+                    .map(|l| VueLigneDemande {
+                        rang: l.rang,
+                        date: interne::date(l.date),
+                        montant: l.montant,
+                        devise: l.devise,
+                        libelle: l.libelle,
+                    })
+                    .collect(),
+            })
+            .collect(),
         suivant,
     };
     Ok(Resultat::lecture(Json(vue).into_response()))
@@ -601,6 +701,8 @@ mod tests {
         assert_eq!(r.depots_heure_max, 60);
         assert_eq!(r.depots_client_jour_max, 200);
         assert_eq!(r.depots_dossier_jour_max, 500);
+        assert_eq!(r.demande_lignes_max, 200);
+        assert_eq!(r.demandes_ouvertes_max, 100);
     }
 
     #[test]

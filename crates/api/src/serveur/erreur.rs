@@ -354,11 +354,20 @@ pub enum MotifConflit {
     DoublonFusionSansEffet,
     /// La pièce à conserver a déjà été absorbée par une autre fusion (non transitive).
     PieceDejaAbsorbee,
+    /// Nombre maximal de demandes ouvertes au client dans le dossier atteint (L4, PR 13b-1 ;
+    /// réglage d'instance `SIGMA_PORTAIL_DEMANDES_OUVERTES_MAX`, menace F3.4).
+    DemandeClientMax,
+    /// Une ligne de relevé citée est déjà dans une demande non close du dossier.
+    LigneDejaDemandee,
+    /// La demande au client est déjà close (annulée ou répondue).
+    DemandeClientCloturee,
+    /// Clé d'idempotence d'une demande au client déjà prise pour un autre contenu.
+    CleDemandeAutreContenu,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 92] = [
+    pub const TOUS: [Self; 96] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -451,6 +460,10 @@ impl MotifConflit {
         Self::DoublonDejaDecide,
         Self::DoublonFusionSansEffet,
         Self::PieceDejaAbsorbee,
+        Self::DemandeClientMax,
+        Self::LigneDejaDemandee,
+        Self::DemandeClientCloturee,
+        Self::CleDemandeAutreContenu,
     ];
 
     /// Code du corps de la réponse.
@@ -549,6 +562,10 @@ impl MotifConflit {
             Self::DoublonDejaDecide => "doublon_deja_decide",
             Self::DoublonFusionSansEffet => "doublon_fusion_sans_effet",
             Self::PieceDejaAbsorbee => "piece_deja_absorbee",
+            Self::DemandeClientMax => "demande_client_max",
+            Self::LigneDejaDemandee => "ligne_deja_demandee",
+            Self::DemandeClientCloturee => "demande_client_cloturee",
+            Self::CleDemandeAutreContenu => "cle_demande_autre_contenu",
         }
     }
 }

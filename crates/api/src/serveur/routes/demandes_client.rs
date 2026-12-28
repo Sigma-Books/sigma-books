@@ -1,0 +1,471 @@
+//! Demandes du cabinet au client (L4, PR 13b-1 ; spec §9.6, §19 et §20 ; ADR 0042 point 3) : le
+//! cabinet groupe des lignes de relevé « à justifier » (ou pose une question libre) dans une
+//! demande adressée à **un** client affecté au dossier, la lit et l'annule. Le client la lit par
+//! `routes::portail` (`GET .../portail/demandes`) ; sa réponse est la PR 13b-2.
+//!
+//! Moteurs de référence (ouverts le 2026-12-28) : aucun n'a de demande de justification au client
+//! (voir `migrations/0671_demande_client.sql`) ; **choix Sigma**, borné par la spec §9.6.
+//!
+//! # Ce que la demande divulgue au client
+//! Le **minimum** pour reconnaître un mouvement : date, montant signé, devise, libellé (nettoyé et
+//! borné, [`libelle_pour_client`]), copiés à la création : le client ne lit jamais `ligne_releve`
+//! (ni solde, ni référence, ni tiers, ni compte de trésorerie). Le libellé vient d'un fichier de
+//! relevé, donnée non fiable : il n'est jamais interprété, jamais rendu en HTML.
+//!
+//! # Contrôles de création
+//! Client **affecté** au dossier (affectation vivante) ; lignes **du dossier** et « **à justifier** »
+//! au sens de L3 (`docs/lots/L3.md:56`, spec §9.6 : la dernière proposition de la ligne a pour
+//! contrepartie le **compte d'attente** désigné par le dossier, statut `a_justifier` de
+//! `routes/releves/import.rs`) ; le pointage bancaire de la ligne n'y change rien. Le montant
+//! copié pour le client est celui de la **ligne entière** : c'est tout le montant qui est sur le
+//! compte d'attente (la proposition d'attente reprend le montant complet), même si la ligne est
+//! pointée en tout ou partie. Une ligne n'est dans qu'**une** demande non close à la fois ;
+//! plafonds d'instance (lignes par demande, demandes non closes par dossier, menace F3.4).
+//! Création **idempotente** : la clé `cle` (UUID tiré par l'appelant) rejoue la demande déjà créée
+//! (même motif que le dépôt du portail, `0662`). Le choix des lignes est celui du comptable ; le
+//! tableau des mouvements à justifier par période de la spec §9.6 est la PR 13b-4 (`L4.md`).
+//!
+//! # Audit
+//! Création et annulation sont inscrites à l'audit du dossier : identifiant, nature, destinataire
+//! (identifiant), nombre de lignes ; **jamais** le message ni un libellé.
+//!
+//! # Droits
+//! Une seule action Cedar, `CreerDemandeClient` (administrateur, valideur, collaborateur : spec §20
+//! amendée, C14), pour créer, lire et annuler : « gérer les demandes au client » (choix Sigma ; la
+//! spec ne distingue pas la lecture). L'auditeur n'a aucune de ces routes.
+
+use std::collections::BTreeSet;
+
+use authz::{Action, Role};
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::pieces::{parametres, valeur};
+use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, Route};
+use crate::base::TransactionTenant;
+use crate::base::audit::PorteeAudit;
+use crate::base::demandes_client::{
+    DemandeLue, NouvelleDemande, NouvelleLigne, client_affecte, cloturer_demande, demande_existe,
+    demande_par_cle, devise_pour_client, empreinte_demande, inserer_demande, libelle_pour_client,
+    lignes_candidates, lignes_deja_demandees, lire_demande, lister_demandes,
+    nombre_demandes_ouvertes,
+};
+use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
+use crate::pieces::interne;
+use crate::serveur::audit::Trace;
+use crate::serveur::erreur::{CategorieErreur, ErreurApi, MotifConflit};
+use crate::serveur::pipeline::{DossierAutorise, Garde, id_chemin};
+
+/// Taille d'une page de la liste, par défaut et au plus.
+const PAGE_PAR_DEFAUT: i64 = 50;
+const PAGE_MAX: u64 = 100;
+/// Longueur maximale du message du cabinet, en octets (celle de la table).
+const MESSAGE_MAX: usize = 2000;
+
+/// Cas d'usage du module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cas {
+    /// Liste des demandes du dossier.
+    Lister,
+    /// Une demande.
+    Lire,
+    /// Création d'une demande.
+    Creer,
+    /// Annulation d'une demande non close.
+    Annuler,
+}
+
+/// Tranche du module (aucun champ de journal propre).
+pub const MODULE: Module = Module {
+    nom: "demandes_client",
+    routes: ROUTES,
+    champs_journal: &[],
+};
+
+const fn route(methode: Methode, chemin: &'static str, cas: Cas) -> Route {
+    Route {
+        methode,
+        chemin,
+        action: ActionRoute::Cabinet(Action::CreerDemandeClient),
+        portee: Portee::Dossier,
+        cas_usage: CasUsage::DemandesClient(cas),
+    }
+}
+
+/// Routes du module, toutes sous `CreerDemandeClient`.
+pub const ROUTES: &[Route] = &[
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client",
+        Cas::Lister,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client",
+        Cas::Creer,
+    ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}",
+        Cas::Lire,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}/annulation",
+        Cas::Annuler,
+    ),
+];
+
+// --- Corps et vues -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpsDemande {
+    /// Client destinataire (affecté au dossier).
+    client: Uuid,
+    /// `mouvements` (lignes « à justifier ») ou `question` (texte libre).
+    nature: String,
+    /// Lignes de relevé à justifier (nature `mouvements` : une à `demande_lignes_max`).
+    #[serde(default)]
+    lignes: Vec<Uuid>,
+    /// Texte destiné au client : obligatoire pour une question, facultatif sinon.
+    #[serde(default)]
+    message: Option<String>,
+    /// Clé d'idempotence (UUID tiré par l'appelant, valable pour lui et ce dossier) : rejouer la
+    /// même demande avec la même clé rend la demande déjà créée (200), pas un doublon.
+    cle: Uuid,
+}
+
+#[derive(Debug, Serialize)]
+struct VueLigne {
+    rang: i16,
+    date: String,
+    montant: String,
+    devise: Option<String>,
+    libelle: String,
+}
+
+#[derive(Debug, Serialize)]
+struct VueDemande {
+    id: String,
+    client: String,
+    nature: String,
+    message: Option<String>,
+    /// `ouverte`, `annulee` ou `repondue`.
+    etat: String,
+    creee_le: String,
+    creee_par: String,
+    lignes: Vec<VueLigne>,
+}
+
+fn vue(d: &DemandeLue) -> VueDemande {
+    VueDemande {
+        id: d.id.to_string(),
+        client: d.client.to_string(),
+        nature: d.nature.clone(),
+        message: d.message.clone(),
+        etat: d.cloture.clone().unwrap_or_else(|| "ouverte".to_owned()),
+        creee_le: interne::instant(d.cree_le),
+        creee_par: d.cree_par.to_string(),
+        lignes: d
+            .lignes
+            .iter()
+            .map(|l| VueLigne {
+                rang: l.rang,
+                date: interne::date(l.date),
+                montant: l.montant.clone(),
+                devise: l.devise.clone(),
+                libelle: l.libelle.clone(),
+            })
+            .collect(),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct VuePage {
+    demandes: Vec<VueDemande>,
+    suivant: Option<String>,
+}
+
+// --- Exécution ---------------------------------------------------------------------------------
+
+/// Exécute un cas d'usage du module dans la transaction du pipeline.
+pub(crate) async fn executer(
+    cas: Cas,
+    tx: &mut TransactionTenant,
+    garde: &Garde,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    let dossier_id = tx.contexte().id_dossier().ok_or(ErreurApi::Introuvable)?;
+    // Le dossier doit être visible de l'appelant (affectation) : 404 sinon.
+    let dossier = lire_dossier_visible(tx, dossier_id)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    let dossier = garde.dossier_du_chemin(dossier)?;
+    // Défense en profondeur : le rôle lu en base, en plus de la décision de Cedar.
+    exiger_role(tx).await?;
+    match cas {
+        Cas::Lister => lister(tx, requete).await,
+        Cas::Lire => lire(tx, requete).await,
+        Cas::Creer => creer(tx, &dossier, requete).await,
+        Cas::Annuler => annuler(tx, &dossier, requete).await,
+    }
+}
+
+async fn exiger_role(tx: &mut TransactionTenant) -> Result<(), ErreurApi> {
+    let appartenance = lire_appartenance(tx)
+        .await?
+        .filter(|a| a.actif)
+        .ok_or(ErreurApi::Introuvable)?;
+    if [Role::Administrateur, Role::Valideur, Role::Collaborateur]
+        .iter()
+        .any(|r| r.nom() == appartenance.role)
+    {
+        Ok(())
+    } else {
+        Err(ErreurApi::Interdit)
+    }
+}
+
+fn donnee() -> ErreurApi {
+    ErreurApi::Interne(CategorieErreur::Donnee)
+}
+
+fn conflit(motif: MotifConflit, nombre: Option<u32>) -> ErreurApi {
+    ErreurApi::Conflit { motif, nombre }
+}
+
+fn instant(requete: &Requete<'_>) -> time::OffsetDateTime {
+    requete.horloge.maintenant()
+}
+
+async fn lister(tx: &mut TransactionTenant, requete: &Requete<'_>) -> Result<Resultat, ErreurApi> {
+    let lus = parametres(requete.parametres, &["apres", "limite", "client"])?;
+    let apres = valeur(&lus, "apres")
+        .map(|v| Uuid::try_parse(v).map_err(|_| ErreurApi::RequeteInvalide))
+        .transpose()?;
+    let client = valeur(&lus, "client")
+        .map(|v| Uuid::try_parse(v).map_err(|_| ErreurApi::RequeteInvalide))
+        .transpose()?;
+    let limite = match valeur(&lus, "limite") {
+        None => PAGE_PAR_DEFAUT,
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (1..=PAGE_MAX).contains(n))
+            .and_then(|n| i64::try_from(n).ok())
+            .ok_or(ErreurApi::RequeteInvalide)?,
+    };
+    let demandes = lister_demandes(tx, client, false, apres, limite).await?;
+    let suivant = (i64::try_from(demandes.len()).is_ok_and(|n| n == limite))
+        .then(|| demandes.last().map(|d| d.id.to_string()))
+        .flatten();
+    Ok(Resultat::lecture(
+        Json(VuePage {
+            demandes: demandes.iter().map(vue).collect(),
+            suivant,
+        })
+        .into_response(),
+    ))
+}
+
+async fn lire(tx: &mut TransactionTenant, requete: &Requete<'_>) -> Result<Resultat, ErreurApi> {
+    parametres(requete.parametres, &[])?;
+    let id = id_chemin(requete.chemin, "demande_client")?;
+    let demande = lire_demande(tx, id).await?.ok_or(ErreurApi::Introuvable)?;
+    Ok(Resultat::lecture(Json(vue(&demande)).into_response()))
+}
+
+/// Message du cabinet : borné, non blanc, sans caractère de contrôle, de format ni bidirectionnel.
+fn message_valide(message: Option<String>) -> Result<Option<String>, ErreurApi> {
+    match message {
+        None => Ok(None),
+        Some(m) => {
+            if m.trim().is_empty() || m.len() > MESSAGE_MAX || !crate::pieces::texte_sur(&m) {
+                return Err(ErreurApi::RequeteInvalide);
+            }
+            Ok(Some(m))
+        }
+    }
+}
+
+/// Rejeu d'une création : même clé et même contenu, la demande déjà créée (200) ; même clé et autre
+/// contenu, 409. `None` : clé inconnue de cet auteur dans ce dossier.
+async fn rejouer(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    auteur: Uuid,
+    cle: Uuid,
+    empreinte: &[u8; 32],
+) -> Result<Option<Resultat>, ErreurApi> {
+    let Some((existante, connue)) = demande_par_cle(tx, auteur, cle).await? else {
+        return Ok(None);
+    };
+    if connue != empreinte.as_slice() {
+        return Err(conflit(MotifConflit::CleDemandeAutreContenu, None));
+    }
+    let lue = lire_demande(tx, existante).await?.ok_or_else(donnee)?;
+    let mut trace = Trace::new(
+        PorteeAudit::Dossier(dossier.id()),
+        "demande_client",
+        existante,
+    );
+    trace.donnees.push(("issue", "rejeu".to_owned()));
+    Ok(Some(Resultat {
+        reponse: (StatusCode::OK, Json(vue(&lue))).into_response(),
+        traces: vec![trace],
+    }))
+}
+
+async fn creer(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    parametres(requete.parametres, &[])?;
+    let Json(c) =
+        Json::<CorpsDemande>::from_bytes(requete.corps).map_err(|_| ErreurApi::RequeteInvalide)?;
+    let reglages = requete.portail;
+    let message = message_valide(c.message)?;
+    // Nature et lignes : `mouvements` = 1 à N lignes sans doublon ; `question` = texte seul.
+    let nature = match c.nature.as_str() {
+        "mouvements" => {
+            let distinctes: BTreeSet<Uuid> = c.lignes.iter().copied().collect();
+            if c.lignes.is_empty()
+                || c.lignes.len() > reglages.demande_lignes_max
+                || distinctes.len() != c.lignes.len()
+            {
+                return Err(ErreurApi::RequeteInvalide);
+            }
+            "mouvements"
+        }
+        "question" => {
+            if !c.lignes.is_empty() || message.is_none() {
+                return Err(ErreurApi::RequeteInvalide);
+            }
+            "question"
+        }
+        _ => return Err(ErreurApi::RequeteInvalide),
+    };
+    // Sous le verrou du dossier (les créations d'un même dossier se suivent) : rejeu de la clé,
+    // puis plafond de demandes non closes et lignes déjà demandées, relus.
+    if !crate::pieces::base::verrouiller_dossier(tx).await? {
+        return Err(ErreurApi::Introuvable);
+    }
+    let auteur = tx.contexte().id_utilisateur().uuid();
+    let empreinte = empreinte_demande(c.client, nature, message.as_deref(), &c.lignes);
+    if let Some(r) = rejouer(tx, dossier, auteur, c.cle, &empreinte).await? {
+        return Ok(r);
+    }
+    // Le destinataire est un client affecté à ce dossier : sinon, comme une ressource absente.
+    if !client_affecte(tx, c.client).await? {
+        return Err(ErreurApi::Introuvable);
+    }
+    // Les lignes sont du dossier et « à justifier » (statut de L3) ; une ligne inconnue ou déjà
+    // justifiée ou comptabilisée refuse la demande.
+    let candidates = lignes_candidates(tx, &c.lignes).await?;
+    if candidates.len() != c.lignes.len() || candidates.iter().any(|l| !l.a_justifier) {
+        return Err(ErreurApi::RequeteInvalide);
+    }
+    if nombre_demandes_ouvertes(tx).await? >= reglages.demandes_ouvertes_max {
+        return Err(conflit(
+            MotifConflit::DemandeClientMax,
+            u32::try_from(reglages.demandes_ouvertes_max).ok(),
+        ));
+    }
+    if !lignes_deja_demandees(tx, &c.lignes).await?.is_empty() {
+        return Err(conflit(MotifConflit::LigneDejaDemandee, None));
+    }
+    // Instantané dans l'ordre demandé par le cabinet.
+    let mut lignes = Vec::with_capacity(c.lignes.len());
+    for id in &c.lignes {
+        let l = candidates.iter().find(|l| l.id == *id).ok_or_else(donnee)?;
+        lignes.push(NouvelleLigne {
+            ligne_releve: l.id,
+            date: l.date,
+            montant: l.montant.clone(),
+            devise: devise_pour_client(l.devise.as_deref()),
+            libelle: libelle_pour_client(&l.libelle),
+        });
+    }
+    let id = Uuid::new_v4();
+    inserer_demande(
+        tx,
+        &NouvelleDemande {
+            id,
+            client: c.client,
+            nature,
+            message: message.as_deref(),
+            auteur,
+            instant: instant(requete),
+            cle: c.cle,
+            empreinte,
+        },
+        &lignes,
+    )
+    .await?;
+    let lue = lire_demande(tx, id).await?.ok_or_else(donnee)?;
+    let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "demande_client", id);
+    trace.donnees.push(("client", c.client.to_string()));
+    trace.champs.push(("nature", None, Some(nature.to_owned())));
+    trace
+        .champs
+        .push(("lignes", None, Some(lignes.len().to_string())));
+    Ok(Resultat {
+        reponse: (StatusCode::CREATED, Json(vue(&lue))).into_response(),
+        traces: vec![trace],
+    })
+}
+
+async fn annuler(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    parametres(requete.parametres, &[])?;
+    let id = id_chemin(requete.chemin, "demande_client")?;
+    if !demande_existe(tx, id).await? {
+        return Err(ErreurApi::Introuvable);
+    }
+    let par = tx.contexte().id_utilisateur().uuid();
+    if !cloturer_demande(tx, id, "annulee", par, instant(requete)).await? {
+        return Err(conflit(MotifConflit::DemandeClientCloturee, None));
+    }
+    let lue = lire_demande(tx, id).await?.ok_or_else(donnee)?;
+    let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "demande_client", id);
+    trace.champs.push((
+        "etat",
+        Some("ouverte".to_owned()),
+        Some("annulee".to_owned()),
+    ));
+    Ok(Resultat {
+        reponse: (StatusCode::OK, Json(vue(&lue))).into_response(),
+        traces: vec![trace],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn le_message_est_borne_et_assaini() {
+        assert!(message_valide(None).unwrap().is_none());
+        assert!(
+            message_valide(Some("Merci de justifier".to_owned()))
+                .unwrap()
+                .is_some()
+        );
+        for mauvais in [
+            "   ".to_owned(),
+            "a\u{0000}b".to_owned(),
+            "a\u{202E}b".to_owned(),
+            "x".repeat(MESSAGE_MAX + 1),
+        ] {
+            assert!(message_valide(Some(mauvais)).is_err());
+        }
+    }
+}

@@ -36,6 +36,9 @@ const LECTURES_PORTAIL: &[&str] = &[
     "depot\\_portail",
     "depot\\_portail\\_decompte",
     "suivi\\_piece\\_portail",
+    "demande\\_client",
+    "demande\\_client\\_ligne",
+    "demande\\_client\\_cloture",
     "traitement\\_piece",
     "audit\\_tete\\_dossier",
 ];
