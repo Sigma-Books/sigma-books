@@ -73,6 +73,13 @@ impl<'a> Environnement<'a> {
             .ok_or(ErreurConfiguration::Manquante(nom))
     }
 
+    /// Valeur **brute** d'une variable : telle quelle, sans retirer les espaces, vide comprise
+    /// (`None` seulement si elle est absente). Pour les réglages à valeur stricte.
+    #[must_use]
+    pub fn brute(&self, nom: &'static str) -> Option<String> {
+        (self.lire)(nom)
+    }
+
     /// Variable facultative : `None` si elle est absente ou vide.
     #[must_use]
     pub fn facultative(&self, nom: &'static str) -> Option<String> {

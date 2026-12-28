@@ -68,7 +68,7 @@ use crate::base::reception_courriel::{
 use crate::serveur::erreur::{CategorieErreur, ErreurApi, pour_statut};
 use crate::serveur::journal;
 use crate::serveur::limites::{
-    CleAdresse, LimiteurDebit, ReglageDebit, adresse_client_verifiee, ip_client,
+    CleAdresse, LimiteurDebit, ReglageDebit, adresse_client_stricte, ip_client_stricte,
 };
 use crate::serveur::reseaux::ListeReseaux;
 use crate::serveur::session::Horloge;
@@ -333,13 +333,13 @@ impl Webhook {
         // est refusée avant tout.
         let en_tete = self.en_tete_adresse_client.as_ref();
         if !self.adresses_relais.est_vide()
-            && !ip_client(&requete, en_tete, &self.mandataires_confiance)
+            && !ip_client_stricte(&requete, en_tete, &self.mandataires_confiance)
                 .is_some_and(|ip| self.adresses_relais.contient(ip))
         {
             return Err(refus(ErreurApi::Interdit));
         }
         // 1. Débit par source, avant toute autre étape.
-        let source = adresse_client_verifiee(&requete, en_tete, &self.mandataires_confiance);
+        let source = adresse_client_stricte(&requete, en_tete, &self.mandataires_confiance);
         self.limiteur_requetes
             .verifier(source, Instant::now())
             .map_err(|reessayer_dans| refus(ErreurApi::TropDeRequetes { reessayer_dans }))?;

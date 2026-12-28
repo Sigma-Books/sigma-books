@@ -421,6 +421,10 @@ async fn demarrer() -> Result<(), String> {
             boucle_analyse.is_some(),
         )
         .await?;
+        // Un mandataire de confiance ne doit pas pouvoir se faire passer pour le relais.
+        reception
+            .verifier_mandataires(&config.reglages.mandataires_confiance)
+            .map_err(|e| format!("configuration du courriel : {e}"))?;
         // La route du webhook n'existe que si TOUTE la configuration est présente : la réception
         // (donc la purge, déjà démarrée), le domaine des adresses, le secret du relais **et la
         // liste de ses adresses** (ou son abandon explicite : développement et essais). Sinon : 404.

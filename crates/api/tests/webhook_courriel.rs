@@ -1201,6 +1201,65 @@ async fn l_en_tete_d_adresse_n_est_cru_que_d_un_mandataire_de_confiance() {
     b.nettoyer().await;
 }
 
+#[tokio::test]
+async fn un_en_tete_illisible_ne_fait_pas_passer_la_source_pour_le_mandataire() {
+    // Configuration volontairement **fautive** (refusée au démarrage par `verifier_mandataires`) :
+    // la liste du relais recouvre le mandataire. Même ainsi, un en-tête présent mais
+    // inexploitable ne donne pas la source du mandataire : 403, sans consommer le quota.
+    let b = banc_variante(Variante {
+        webhook: ReglagesWebhook {
+            debit_requetes_minute: 3,
+            debit_depot_minute: 2,
+            ..ReglagesWebhook::default()
+        },
+        adresses_relais: ListeReseaux::lire("10.0.0.0/8").unwrap(),
+        mandataires: ListeReseaux::lire("10.0.0.0/8").unwrap(),
+        en_tete: Some(HeaderName::from_static("x-forwarded-for")),
+        ..Variante::default()
+    })
+    .await;
+    let c = creer_cabinet(&b.admin, "Cabinet webhook en-tête illisible").await;
+    let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
+    let avec = |valeurs: Vec<&[u8]>, m: &str| {
+        let envoi = b.envoi(&a, message(m));
+        let mut requete = envoi.requete(&envoi.signature(&b.secrets));
+        for v in valeurs {
+            requete.headers_mut().append(
+                "x-forwarded-for",
+                axum::http::HeaderValue::from_bytes(v).unwrap(),
+            );
+        }
+        requete.extensions_mut().insert(source("10.1.1.1"));
+        let routeur = b.routeur.clone();
+        async move { appeler(&routeur, requete).await.statut }
+    };
+    let cas: Vec<(&str, Vec<&[u8]>)> = vec![
+        ("octet non ASCII à droite", vec![b"10.9.9.9, \x80"]),
+        ("octet non ASCII à gauche", vec![b"\x80", b"10.9.9.9"]),
+        ("valeur vide", vec![b""]),
+        ("unknown", vec![b"unknown"]),
+        ("que des mandataires", vec![b"10.9.9.9, 10.8.8.8"]),
+    ];
+    // Bien plus de refus que le débit des requêtes (3) : jamais un 429, jamais de quota entamé.
+    for (nom, valeurs) in &cas {
+        for _ in 0..2 {
+            assert_eq!(
+                avec(valeurs.clone(), "illisible").await,
+                StatusCode::FORBIDDEN,
+                "{nom}"
+            );
+        }
+    }
+    assert_eq!(b.file().await, 0);
+    assert_eq!(b.compteur(CodeCompteur::SecretCourant).await, 0);
+    // Un en-tête exploitable donnant un client hors liste est refusé aussi.
+    assert_eq!(
+        avec(vec![b"198.51.100.9"], "hors").await,
+        StatusCode::FORBIDDEN
+    );
+    b.nettoyer().await;
+}
+
 // --- Concurrence, isolation entre cabinets ------------------------------------------------------
 
 #[tokio::test]

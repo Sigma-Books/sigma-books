@@ -68,6 +68,14 @@ impl Reseau {
         })
     }
 
+    /// Les deux plages ont-elles une adresse en commun ? (Deux plages CIDR sont emboîtées ou
+    /// disjointes : il suffit de tester la base de chacune dans l'autre.)
+    #[must_use]
+    pub fn recoupe(&self, autre: &Self) -> bool {
+        self.v6 == autre.v6
+            && (autre.base & self.masque == self.base || self.base & autre.masque == autre.base)
+    }
+
     /// `ip` est-elle dans la plage ? (une IPv4 mappée en IPv6 compte comme l'IPv4.)
     #[must_use]
     pub fn contient(&self, ip: IpAddr) -> bool {
@@ -102,6 +110,12 @@ impl ListeReseaux {
         self.0.is_empty()
     }
 
+    /// Une plage de cette liste en recoupe-t-elle une de `autre` ?
+    #[must_use]
+    pub fn recoupe(&self, autre: &Self) -> bool {
+        self.0.iter().any(|a| autre.0.iter().any(|b| a.recoupe(b)))
+    }
+
     /// `ip` appartient-elle à l'une des plages ?
     #[must_use]
     pub fn contient(&self, ip: IpAddr) -> bool {
@@ -130,6 +144,22 @@ mod tests {
         assert!(l.contient(ip("::ffff:192.0.2.9")));
         // Pas de confusion entre familles : `::c000:200` n'est pas 192.0.2.0.
         assert!(!l.contient(ip("::c000:201")));
+    }
+
+    #[test]
+    fn deux_listes_se_recoupent_quand_une_plage_en_contient_une_autre_ou_l_egale() {
+        let l = |t: &str| ListeReseaux::lire(t).unwrap();
+        assert!(l("10.0.0.0/8").recoupe(&l("10.1.2.0/24")));
+        assert!(l("10.1.2.0/24").recoupe(&l("10.0.0.0/8")));
+        assert!(l("192.0.2.7").recoupe(&l("192.0.2.7/32")));
+        assert!(l("192.0.2.0/24, 10.0.0.0/8").recoupe(&l("198.51.100.0/24, 10.9.0.0/16")));
+        assert!(!l("10.0.0.0/8").recoupe(&l("192.0.2.0/24")));
+        assert!(!l("192.0.2.0/25").recoupe(&l("192.0.2.128/25")));
+        assert!(l("2001:db8::/32").recoupe(&l("2001:db8:1::/48")));
+        assert!(!l("2001:db8::/32").recoupe(&l("2001:db9::/32")));
+        // Familles distinctes : jamais.
+        assert!(!l("0.0.0.0/0").recoupe(&l("::/0")));
+        assert!(!l("10.0.0.0/8").recoupe(&ListeReseaux::default()));
     }
 
     #[test]

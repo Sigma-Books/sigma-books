@@ -36,7 +36,7 @@
 //! | `SIGMA_COURRIEL_ATTENTE_TRAME_SECONDES` | 5 | silence maximal entre deux morceaux du corps, et délai avant que le débit minimal soit exigé |
 //! | `SIGMA_COURRIEL_DEBIT_CORPS_MIN_OCTETS_SECONDE` | 65536 | débit minimal de réception du corps ; un client plus lent est abandonné |
 //! | `SIGMA_COURRIEL_ADRESSES_RELAIS` | absente : **route du webhook absente (404)**, sauf abandon ci-dessous | plages CIDR du relais, **obligatoire pour activer la route** : toute autre source reçoit un 403 uniforme dès l'étape 0 |
-//! | `SIGMA_COURRIEL_RELAIS_SANS_LISTE` | absente | `oui` (seule valeur admise, sinon refus de démarrer) : active la route **sans** liste du relais ; **développement et essais seulement** (la lecture lente d'un corps peut alors occuper toutes les places), avertissement à chaque démarrage |
+//! | `SIGMA_COURRIEL_RELAIS_SANS_LISTE` | absente | exactement `oui` (toute autre valeur, espaces ou valeur vide compris, refuse le démarrage) : active la route **sans** liste du relais ; **développement et essais seulement** (la lecture lente d'un corps peut alors occuper toutes les places), avertissement à chaque démarrage |
 //!
 //! Les bornes de l'analyseur qui ne sont pas listées ci-dessus (taille et nombre des en-têtes,
 //! profondeur, images en ligne) sont des constantes de [`ReglagesReception::default`] (choix
@@ -345,6 +345,24 @@ pub struct ConfigurationReception {
 }
 
 impl ConfigurationReception {
+    /// Refuse une liste du relais qui **recoupe** celle des mandataires de confiance : un en-tête
+    /// d'adresse que la source du relais aurait pu emprunter au mandataire passerait alors la
+    /// liste. Sans effet quand l'une des deux est vide.
+    ///
+    /// # Errors
+    /// [`ErreurConfiguration::Invalide`] (`SIGMA_COURRIEL_ADRESSES_RELAIS`).
+    pub fn verifier_mandataires(
+        &self,
+        mandataires: &ListeReseaux,
+    ) -> Result<(), ErreurConfiguration> {
+        if self.adresses_relais.recoupe(mandataires) {
+            return Err(ErreurConfiguration::Invalide(
+                "SIGMA_COURRIEL_ADRESSES_RELAIS (recoupe SIGMA_MANDATAIRES_CONFIANCE)",
+            ));
+        }
+        Ok(())
+    }
+
     /// La route du webhook est-elle montée ? Il faut le secret du relais **et** la liste de ses
     /// adresses (échec fermé : sans liste, une lecture lente de corps par quelques sources
     /// occuperait toutes les places), sauf abandon explicite. Le domaine des adresses est vérifié
@@ -456,9 +474,10 @@ pub fn configurer(
             .map_err(|_| ErreurConfiguration::Invalide("SIGMA_COURRIEL_ADRESSES_RELAIS"))?,
         None => ListeReseaux::default(),
     };
-    let relais_sans_liste = match env.facultative("SIGMA_COURRIEL_RELAIS_SANS_LISTE") {
+    // Valeur **stricte** : exactement `oui` (ni espaces, ni majuscules, ni valeur vide).
+    let relais_sans_liste = match env.brute("SIGMA_COURRIEL_RELAIS_SANS_LISTE") {
         None => false,
-        Some(v) if v.trim() == "oui" => true,
+        Some(v) if v == "oui" => true,
         Some(_) => {
             return Err(ErreurConfiguration::Invalide(
                 "SIGMA_COURRIEL_RELAIS_SANS_LISTE",
@@ -798,7 +817,7 @@ mod tests {
             let abandon = avec("SIGMA_COURRIEL_RELAIS_SANS_LISTE", "oui");
             assert!(abandon.relais_sans_liste && abandon.route_active());
             // Toute autre valeur refuse le démarrage (pas de « 1 », « true », « OUI », « non »).
-            for v in ["1", "true", "OUI", "non", "oui oui"] {
+            for v in ["1", "true", "OUI", "non", "oui oui", " oui ", "oui\n", ""] {
                 let mut p = base();
                 p.push(("SIGMA_COURRIEL_RELAIS_SANS_LISTE", v.to_owned()));
                 assert_eq!(
@@ -809,6 +828,12 @@ mod tests {
                     "{v:?}"
                 );
             }
+            // Mandataires de confiance recoupant la liste du relais : refus.
+            let c = avec("SIGMA_COURRIEL_ADRESSES_RELAIS", "10.0.0.0/8");
+            let mandataires = |t: &str| ListeReseaux::lire(t).unwrap();
+            assert!(c.verifier_mandataires(&ListeReseaux::default()).is_ok());
+            assert!(c.verifier_mandataires(&mandataires("192.0.2.0/24")).is_ok());
+            assert!(c.verifier_mandataires(&mandataires("10.1.0.0/16")).is_err());
             // Sans secret, l'abandon n'active rien.
             let c = lire_avec(vec![
                 (URL.0, URL.1.to_owned()),

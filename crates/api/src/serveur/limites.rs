@@ -218,10 +218,47 @@ pub fn adresse_client_verifiee<B>(
 
 /// Adresse IP du client (voir [`adresse_client_verifiee`]), sans réduction du /64 : celle que
 /// comparent les listes de réseaux. `None` : aucune information de connexion.
+///
+/// **Mode tolérant** (routes de l'API, comportement historique) : un en-tête illisible ou sans
+/// adresse exploitable laisse la **connexion** faire foi. Voir [`ip_client_stricte`].
 pub fn ip_client<B>(
     requete: &Request<B>,
     en_tete_confiance: Option<&HeaderName>,
     mandataires: &ListeReseaux,
+) -> Option<IpAddr> {
+    ip_client_selon(requete, en_tete_confiance, mandataires, false)
+}
+
+/// Comme [`ip_client`], en **mode strict** (webhook du courriel) : quand l'en-tête de confiance
+/// est configuré, que le pair est un mandataire de confiance (ou qu'aucune liste n'est
+/// configurée) et que l'en-tête est **présent**, il doit donner une adresse exploitable (au plus
+/// 16 éléments de 45 caractères, une entrée la plus à droite qui n'est pas de confiance) ; sinon
+/// la source est **inconnue** (`None`), jamais la connexion. Sinon un en-tête vide, « unknown »,
+/// à octets non ASCII ou ne contenant que des mandataires ferait passer la source pour le
+/// mandataire lui-même, que la liste du relais peut recouvrir.
+pub fn ip_client_stricte<B>(
+    requete: &Request<B>,
+    en_tete_confiance: Option<&HeaderName>,
+    mandataires: &ListeReseaux,
+) -> Option<IpAddr> {
+    ip_client_selon(requete, en_tete_confiance, mandataires, true)
+}
+
+/// [`adresse_client_verifiee`] en mode strict (clé des limiteurs du webhook).
+pub fn adresse_client_stricte<B>(
+    requete: &Request<B>,
+    en_tete_confiance: Option<&HeaderName>,
+    mandataires: &ListeReseaux,
+) -> CleAdresse {
+    ip_client_stricte(requete, en_tete_confiance, mandataires)
+        .map_or(CleAdresse::Inconnue, CleAdresse::depuis)
+}
+
+fn ip_client_selon<B>(
+    requete: &Request<B>,
+    en_tete_confiance: Option<&HeaderName>,
+    mandataires: &ListeReseaux,
+    stricte: bool,
 ) -> Option<IpAddr> {
     let pair = requete
         .extensions()
@@ -229,31 +266,49 @@ pub fn ip_client<B>(
         .map(|ConnectInfo(pair)| pair.ip());
     if let Some(nom) = en_tete_confiance
         && (mandataires.est_vide() || pair.is_some_and(|p| mandataires.contient(p)))
-        && let Some(ip) = adresse_de_l_en_tete(requete, nom, mandataires)
     {
-        return Some(ip);
+        if let Some(ip) = adresse_de_l_en_tete(requete, nom, mandataires, stricte) {
+            return Some(ip);
+        }
+        if stricte && requete.headers().contains_key(nom) {
+            return None;
+        }
     }
     pair
 }
+
+/// Éléments au plus lus dans l'en-tête de confiance, et longueur d'un élément (mode strict ;
+/// une adresse IPv6 fait au plus 45 caractères).
+const ELEMENTS_MAX: usize = 16;
+const ELEMENT_LONGUEUR_MAX: usize = 45;
 
 /// Adresse du client dans l'en-tête de confiance, en partant de la **droite** (là où chaque
 /// mandataire ajoute la sienne). Sans liste de mandataires : le dernier élément, strictement.
 /// Avec une liste : l'entrée **la plus à droite qui n'est pas un mandataire de confiance**
 /// (chaîne CDN puis répartiteur) ; les entrées plus à gauche, que le client peut forger, ne
 /// comptent que si tout ce qui est à leur droite est de confiance. Un élément qui n'est pas une
-/// adresse arrête la lecture (aucune adresse : la connexion fait foi).
+/// adresse arrête la lecture (`None`). En mode strict, trop d'éléments ou un élément trop long
+/// donnent aussi `None`.
 fn adresse_de_l_en_tete(
     requete: &Request<impl Sized>,
     nom: &HeaderName,
     mandataires: &ListeReseaux,
+    stricte: bool,
 ) -> Option<IpAddr> {
     let mut elements = Vec::new();
     for valeur in requete.headers().get_all(nom) {
-        // Une valeur illisible : aucune adresse retenue (la connexion fait foi).
+        // Une valeur illisible : aucune adresse retenue.
         elements.extend(valeur.to_str().ok()?.split(','));
+        if stricte && elements.len() > ELEMENTS_MAX {
+            return None;
+        }
     }
     for element in elements.into_iter().rev() {
-        let ip: IpAddr = element.trim().parse().ok()?;
+        let element = element.trim();
+        if stricte && element.len() > ELEMENT_LONGUEUR_MAX {
+            return None;
+        }
+        let ip: IpAddr = element.parse().ok()?;
         if mandataires.est_vide() || !mandataires.contient(ip) {
             return Some(ip);
         }
@@ -436,6 +491,67 @@ mod tests {
         assert_eq!(
             ip("198.51.100.4:1", &["203.0.113.5"]),
             attendu("198.51.100.4")
+        );
+    }
+
+    #[test]
+    fn en_mode_strict_un_en_tete_present_mais_inexploitable_rend_la_source_inconnue() {
+        use axum::http::HeaderValue;
+        let nom = HeaderName::from_static("x-forwarded-for");
+        let mandataires = ListeReseaux::lire("10.0.0.0/8").unwrap();
+        let requete = |pair: &str, valeurs: &[&[u8]]| {
+            let mut r = Request::builder().body(()).unwrap();
+            for v in valeurs {
+                r.headers_mut()
+                    .append("x-forwarded-for", HeaderValue::from_bytes(v).unwrap());
+            }
+            r.extensions_mut()
+                .insert(ConnectInfo::<SocketAddr>(pair.parse().unwrap()));
+            r
+        };
+        let stricte = |r: &Request<()>| ip_client_stricte(r, Some(&nom), &mandataires);
+        let tolerante = |r: &Request<()>| ip_client(r, Some(&nom), &mandataires);
+        let pair: Option<IpAddr> = Some("10.0.0.1".parse().unwrap());
+        let client: Option<IpAddr> = Some("203.0.113.5".parse().unwrap());
+        // Valide : même résultat dans les deux modes.
+        let bon = requete("10.0.0.1:1", &[b"203.0.113.5"]);
+        assert_eq!((stricte(&bon), tolerante(&bon)), (client, client));
+        // Inexploitable : strict = inconnue ; tolérant = la connexion (comportement historique, sauf
+        // le nombre d'éléments, non borné dans ce mode).
+        let trop_long = "1".repeat(46);
+        let beaucoup = vec!["203.0.113.5"; 17].join(",");
+        let cas: Vec<(&str, Vec<&[u8]>)> = vec![
+            ("octet non ASCII à droite", vec![b"203.0.113.5, \x80"]),
+            (
+                "octet non ASCII dans une occurrence de gauche",
+                vec![b"\x80", b"203.0.113.5"],
+            ),
+            ("valeur vide", vec![b""]),
+            ("unknown", vec![b"unknown"]),
+            ("élément trop long", vec![trop_long.as_bytes()]),
+            ("trop d'éléments", vec![beaucoup.as_bytes()]),
+            ("que des mandataires", vec![b"10.1.1.1, 10.2.2.2"]),
+        ];
+        for (nom_cas, valeurs) in cas {
+            let r = requete("10.0.0.1:1", &valeurs);
+            assert_eq!(stricte(&r), None, "{nom_cas}");
+            // Le mode tolérant ne borne pas le nombre d'éléments : il lit le dernier.
+            let attendu = if nom_cas == "trop d'éléments" {
+                client
+            } else {
+                pair
+            };
+            assert_eq!(tolerante(&r), attendu, "{nom_cas}");
+        }
+        // En-tête absent : la connexion fait foi dans les deux modes ; pair hors liste : en-tête
+        // ignoré (même forgé et illisible).
+        let absent = requete("10.0.0.1:1", &[]);
+        assert_eq!((stricte(&absent), tolerante(&absent)), (pair, pair));
+        let direct = requete("198.51.100.4:1", &[b"\x80"]);
+        let direct_ip: Option<IpAddr> = Some("198.51.100.4".parse().unwrap());
+        assert_eq!(
+            (stricte(&direct), tolerante(&direct)),
+            (direct_ip, direct_ip)
         );
     }
 
