@@ -1,0 +1,80 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT l.id, l.date, l.libelle, l.montant::text AS \"montant!\", l.devise,\n                  (l.montant - COALESCE((\n                      SELECT sum(k.montant) FROM pointage_releve k\n                       WHERE k.cabinet_id = l.cabinet_id AND k.dossier_id = l.dossier_id\n                         AND k.ligne_releve_id = l.id\n                         AND NOT EXISTS (SELECT 1 FROM pointage_rupture r\n                                          WHERE r.cabinet_id = k.cabinet_id\n                                            AND r.dossier_id = k.dossier_id\n                                            AND r.pointage_id = k.pointage_id)), 0)) <> 0\n                      AS \"ouverte!\"\n             FROM ligne_releve l\n            WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.id = ANY($3::uuid[])\n            ORDER BY l.date, l.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "date",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "date"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "libelle",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "libelle"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "montant!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "devise",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ligne_releve",
+            "name": "devise"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "ouverte!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      true,
+      null
+    ]
+  },
+  "hash": "d2bb25a319644ae8a6c57c977cbc00d3c0dcb13dc9c0244f2278b7199b87a100"
+}

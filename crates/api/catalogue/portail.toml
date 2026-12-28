@@ -33,6 +33,24 @@ Le client ne lit que ses propres dépôts (spec §20 : « SES pièces envoyées 
 sigma.utilisateur` pour `sigma_portail`, `0670`. Le cabinet n'a que quatre colonnes d'identifiants \
 (sous-requête des politiques de `suivi_piece_portail` et `traitement_piece`)."""
 
+[[propre_au_client]]
+nom = "demande_client"
+justification = """
+Le client ne lit que les demandes qui lui sont **adressées** (spec §19 : « les demandes qui le \
+concernent ») : `utilisateur_id = sigma.utilisateur` pour `sigma_portail`, `0671`. Un autre client \
+du même dossier n'en voit aucune."""
+
+[[propre_au_client]]
+nom = "demande_client_ligne"
+justification = """
+Instantané des lignes « à justifier » d'une demande : même borne que la demande (l'identifiant du \
+client est répété sur la ligne), `0671`, sans sous-requête."""
+
+[[propre_au_client]]
+nom = "demande_client_cloture"
+justification = """
+Fin de vie d'une demande : même borne que la demande, `0671`."""
+
 [[propre_au_depot]]
 nom = "suivi_piece_portail"
 justification = """
@@ -54,6 +72,25 @@ l'alerte « droits modifiés » (tâche du cabinet, sans dossier cible) s'écriv
 transaction : même forme que `acces_dossier` (`0001`). Une requête du client, elle, a toujours son \
 dossier en contexte (politique `dossier_id = sigma.dossier`) ; l'affectation est relue par la requête \
 et par Cedar."""
+
+[[ajout_seul]]
+nom = "demande_client"
+justification = """
+Demande du cabinet à UN client (nature, texte, auteur, date) : INSERT et SELECT seuls pour le rôle \
+applicatif, SELECT pour le rôle du portail. Une demande n'est jamais modifiée ni supprimée ; sa fin \
+de vie est une ligne de `demande_client_cloture`."""
+
+[[ajout_seul]]
+nom = "demande_client_ligne"
+justification = """
+Instantané (date, montant, devise, libellé nettoyé) des lignes de relevé d'une demande : copié à la \
+création, jamais modifié, pour que le client ne lise jamais `ligne_releve`."""
+
+[[ajout_seul]]
+nom = "demande_client_cloture"
+justification = """
+Fin de vie d'une demande (`annulee` par le cabinet ; `repondue` : PR 13b-2), une seule ligne par \
+demande : l'annulation est un fait de plus, pas une modification."""
 
 [[ajout_seul]]
 nom = "depot_portail"
@@ -137,6 +174,26 @@ select = true
 justification = """
 Sort de ses pièces (`0670` : celles de ses propres dépôts seulement) : le client lit « en cours, acceptée, refusée » et le motif qui lui est destiné, \
 jamais le lien vers une écriture ni le motif interne de l'écart."""
+
+[[droit_portail]]
+nom = "demande_client"
+select = true
+justification = """
+Demandes du cabinet adressées au client (`0671`) : lecture seule, bornée à ses propres demandes par \
+la politique de ligne ; la réponse est la PR 13b-2."""
+
+[[droit_portail]]
+nom = "demande_client_ligne"
+select = true
+justification = """
+Instantané des lignes « à justifier » de ses demandes (date, montant, devise, libellé nettoyé) : le \
+client ne lit jamais `ligne_releve`, ni solde, ni référence, ni tiers."""
+
+[[droit_portail]]
+nom = "demande_client_cloture"
+select = true
+justification = """
+Fin de vie de ses demandes (une demande annulée n'est plus servie) ; lecture seule."""
 
 [[droit_portail]]
 nom = "piece"

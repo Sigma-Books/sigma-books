@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM acces_client\n            WHERE cabinet_id = $1 AND dossier_id = $2 AND utilisateur_id = $3\n              AND retire_le IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8ab72150891aac0418dc23284f4dd2cfd88327270fe0b42fabc9ff0aadbbf66c"
+}
