@@ -1,0 +1,65 @@
+# Vérification des évaluations de l'IA : exécute les évaluations sur l'ORACLE et échoue si un
+# critère mesurable régresse (déduplication, injection de classe A, confiance, cassettes).
+# docs/lots/L4.md (PR 15b, B5) et ADR 0043 (amendement 15b-3).
+#
+# AJOUT SEUL (autorisation du mainteneur : modification de `.github/workflows/` en ajout seul pour
+# les PR de L4, jamais un contrôle affaibli) : nouveau fichier, aucun workflow ni aucune étape
+# existante modifiés. Ce job n'est PAS requis dans le ruleset (le mainteneur en décide, ADR 0043).
+#
+# Le binaire n'ouvre aucune connexion (seul le téléchargement des dépendances verrouillées par
+# `--locked` passe par le réseau, comme dans les autres jobs), aucun secret, aucune écriture hors
+# du runner. Il n'atteste AUCUN seuil du §22.2 : un score d'oracle ne mesure
+# aucun modèle ; les critères « Insuffisant » et « Non attesté » sont affichés comme tels dans le
+# résumé de l'exécution, jamais comme réussis. L'évaluation d'un vrai modèle est manuelle.
+name: Évaluations IA
+
+on:
+  # Seulement quand le code que les évaluations exercent, leurs données ou ce fichier changent.
+  pull_request:
+    paths:
+      - ".github/workflows/evaluations-ia.yml"
+      - "crates/api/**"
+      - "crates/authz/**"
+      - "crates/compta-core/**"
+      - "crates/evals-ia/**"
+      - "crates/fiscal/**"
+      - "crates/formats/**"
+      - "crates/ia/**"
+      - "crates/integrite/**"
+      - "crates/syscohada/**"
+      - "crates/worker-documents/**"
+      - "vendor/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  verification:
+    name: evals-ia-verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Le résumé Markdown va dans l'onglet de l'exécution ET dans le journal ; `pipefail` (shell
+      # `bash` explicite) fait échouer l'étape si `evals-ia` sort en erreur (régression).
+      - name: Vérifier les évaluations sur l'oracle (graines explicites, sans réseau ni secret)
+        shell: bash
+        run: cargo run --locked -p evals-ia -- verifier | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          SQLX_OFFLINE: "true"
