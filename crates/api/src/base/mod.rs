@@ -71,6 +71,7 @@ pub mod referentiel;
 pub mod regles;
 pub mod releve_extrait;
 pub mod releves;
+pub mod reponses_client;
 pub mod session;
 pub mod taches;
 pub mod tiers;

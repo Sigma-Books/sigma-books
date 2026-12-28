@@ -359,15 +359,22 @@ pub enum MotifConflit {
     DemandeClientMax,
     /// Une ligne de relevé citée est déjà dans une demande non close du dossier.
     LigneDejaDemandee,
-    /// La demande au client est déjà close (annulée ou répondue).
+    /// La demande au client est déjà close (annulée ou traitée).
     DemandeClientCloturee,
     /// Clé d'idempotence d'une demande au client déjà prise pour un autre contenu.
     CleDemandeAutreContenu,
+    /// Clé d'idempotence d'une réponse du client déjà prise pour un autre contenu (L4, PR 13b-2).
+    CleReponseAutreContenu,
+    /// Nombre maximal de réponses à une même demande atteint (réglage d'instance
+    /// `SIGMA_PORTAIL_REPONSES_MAX`, menace F3.4).
+    ReponseClientMax,
+    /// La demande au client n'a reçu aucune réponse : elle ne peut pas être clôturée « traitée ».
+    DemandeClientSansReponse,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 96] = [
+    pub const TOUS: [Self; 99] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -464,10 +471,14 @@ impl MotifConflit {
         Self::LigneDejaDemandee,
         Self::DemandeClientCloturee,
         Self::CleDemandeAutreContenu,
+        Self::CleReponseAutreContenu,
+        Self::ReponseClientMax,
+        Self::DemandeClientSansReponse,
     ];
 
     /// Code du corps de la réponse.
     #[must_use]
+    #[allow(clippy::too_many_lines)] // Table plate : une ligne par motif.
     pub const fn code(self) -> &'static str {
         match self {
             Self::PeriodeDejaCloturee => "periode_deja_cloturee",
@@ -566,6 +577,9 @@ impl MotifConflit {
             Self::LigneDejaDemandee => "ligne_deja_demandee",
             Self::DemandeClientCloturee => "demande_client_cloturee",
             Self::CleDemandeAutreContenu => "cle_demande_autre_contenu",
+            Self::CleReponseAutreContenu => "cle_reponse_autre_contenu",
+            Self::ReponseClientMax => "reponse_client_max",
+            Self::DemandeClientSansReponse => "demande_client_sans_reponse",
         }
     }
 }

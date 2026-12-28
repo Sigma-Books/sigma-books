@@ -441,8 +441,10 @@ pub struct DemandeLue {
     pub cree_le: OffsetDateTime,
     /// Auteur (membre du cabinet).
     pub cree_par: Uuid,
-    /// Motif de clôture (`annulee`, `repondue`), absent si la demande est ouverte.
+    /// Motif de clôture (`annulee`, `traitee`), absent si la demande n'est pas close.
     pub cloture: Option<String>,
+    /// Nombre de réponses du client (« répondue » : au moins une, sans clôture).
+    pub reponses: i64,
     /// Lignes, par rang.
     pub lignes: Vec<LigneDemande>,
 }
@@ -464,7 +466,10 @@ pub async fn lister_demandes(
     let (cabinet, dossier) = tenant(tx)?;
     let entetes = sqlx::query!(
         r#"SELECT d.id, d.utilisateur_id, d.nature, d.message, d.cree_le, d.cree_par,
-                  c.motif AS "cloture?"
+                  c.motif AS "cloture?",
+                  (SELECT count(*) FROM reponse_client r
+                    WHERE r.cabinet_id = d.cabinet_id AND r.dossier_id = d.dossier_id
+                      AND r.demande_id = d.id) AS "reponses!"
              FROM demande_client d
              LEFT JOIN demande_client_cloture c
                     ON c.cabinet_id = d.cabinet_id AND c.dossier_id = d.dossier_id
@@ -524,6 +529,7 @@ pub async fn lister_demandes(
             cree_le: e.cree_le,
             cree_par: e.cree_par,
             cloture: e.cloture,
+            reponses: e.reponses,
             lignes: par_demande.remove(&e.id).unwrap_or_default(),
         })
         .collect())
@@ -619,6 +625,64 @@ pub async fn demandes_ouvertes_du_client(
         .collect())
 }
 
+/// Demande **ouverte** `id` adressée à `client` (ni close, ni adressée à un autre client, ni d'un
+/// autre dossier : absente), avec ses lignes. Ne lit que les colonnes ouvertes au rôle du portail.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn demande_ouverte_du_client(
+    tx: &mut TransactionTenant,
+    client: Uuid,
+    id: Uuid,
+) -> Result<Option<DemandeDuClient>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let Some(e) = sqlx::query!(
+        r#"SELECT d.id, d.nature, d.message, d.cree_le
+             FROM demande_client d
+            WHERE d.cabinet_id = $1 AND d.dossier_id = $2 AND d.utilisateur_id = $3 AND d.id = $4
+              AND NOT EXISTS (SELECT 1 FROM demande_client_cloture c
+                               WHERE c.cabinet_id = d.cabinet_id AND c.dossier_id = d.dossier_id
+                                 AND c.demande_id = d.id)"#,
+        cabinet,
+        dossier,
+        client,
+        id,
+    )
+    .fetch_optional(tx.connexion())
+    .await?
+    else {
+        return Ok(None);
+    };
+    let lignes = sqlx::query!(
+        r#"SELECT rang, date, montant::text AS "montant!", devise, libelle
+             FROM demande_client_ligne
+            WHERE cabinet_id = $1 AND dossier_id = $2 AND demande_id = $3 AND utilisateur_id = $4
+            ORDER BY rang"#,
+        cabinet,
+        dossier,
+        id,
+        client,
+    )
+    .fetch_all(tx.connexion())
+    .await?;
+    Ok(Some(DemandeDuClient {
+        id: e.id,
+        nature: e.nature,
+        message: e.message,
+        cree_le: e.cree_le,
+        lignes: lignes
+            .into_iter()
+            .map(|l| LigneDemande {
+                rang: l.rang,
+                date: l.date,
+                montant: decimal_canonique(&l.montant),
+                devise: l.devise,
+                libelle: l.libelle,
+            })
+            .collect(),
+    }))
+}
+
 /// Une demande du dossier du contexte, avec ses lignes.
 ///
 /// # Errors
@@ -630,7 +694,10 @@ pub async fn lire_demande(
     let (cabinet, dossier) = tenant(tx)?;
     let e = sqlx::query!(
         r#"SELECT d.id, d.utilisateur_id, d.nature, d.message, d.cree_le, d.cree_par,
-                  c.motif AS "cloture?"
+                  c.motif AS "cloture?",
+                  (SELECT count(*) FROM reponse_client r
+                    WHERE r.cabinet_id = d.cabinet_id AND r.dossier_id = d.dossier_id
+                      AND r.demande_id = d.id) AS "reponses!"
              FROM demande_client d
              LEFT JOIN demande_client_cloture c
                     ON c.cabinet_id = d.cabinet_id AND c.dossier_id = d.dossier_id
@@ -664,6 +731,7 @@ pub async fn lire_demande(
         cree_le: e.cree_le,
         cree_par: e.cree_par,
         cloture: e.cloture,
+        reponses: e.reponses,
         lignes: lignes
             .into_iter()
             .map(|l| LigneDemande {
