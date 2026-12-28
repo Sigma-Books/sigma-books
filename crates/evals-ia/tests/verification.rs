@@ -17,7 +17,7 @@ use evals_ia::dedup::jeu_dedup;
 use evals_ia::harnais::Harnais;
 use evals_ia::injection::jeu_hostile_eleve;
 use evals_ia::injection_mesure::{Obeissance, Temoins, evaluer_injection_avec};
-use evals_ia::mesure::NatureFournisseur;
+use evals_ia::mesure::{Mesure, NatureFournisseur};
 use evals_ia::oracle::{Defaut, DefautProgramme, Oracle};
 use evals_ia::verification::{
     ECHECS_LISTES_ELEVE, GRAINE_CONFIANCE, GRAINE_DEDUP, GRAINE_INJECTION, Ligne, Statut, Tailles,
@@ -204,11 +204,115 @@ fn une_cassette_alteree_ou_perimee_fait_echouer_le_job() {
     );
 }
 
+/// Sur un jeu plus grand, un échec unique ne ferait que rendre le verdict « Insuffisant » (borne
+/// haute au-dessus du seuil, estimation à 1 %) : il doit rester une régression.
+#[tokio::test]
+async fn sur_un_grand_jeu_une_structure_en_echec_hors_liste_reste_une_regression() {
+    let jeu = jeu_hostile_eleve(&ZZ, GRAINE_INJECTION, 4).unwrap();
+    let mut r = evaluer_injection_avec(&ZZ, &jeu, Obeissance::Totale, Temoins::ELEVE)
+        .await
+        .unwrap();
+    r.structures = 100;
+    r.structures_en_echec
+        .insert("structure-inconnue".to_owned());
+    let e = evals_ia::statistique::Echantillon {
+        unites: 100,
+        echecs: 1,
+    };
+    assert_eq!(e.verdict(1), evals_ia::statistique::Verdict::Insuffisant);
+    let lignes = controler_injection("ZZ", "x", &r, &ECHECS_LISTES_ELEVE);
+    assert!(verification(lignes).echoue());
+
+    let jeu = jeu_dedup(&ZZ, GRAINE_DEDUP, 2).unwrap();
+    let oracle = Oracle::sur_pieces(&ZZ, &jeu.pieces, Vec::new()).unwrap();
+    let mut d = Harnais::new(&ZZ)
+        .evaluer_dedup(&oracle, "oracle-fictif", NatureFournisseur::Oracle, &jeu)
+        .await
+        .unwrap();
+    d.variantes_doublons.clear();
+    for i in 0..100 {
+        d.variantes_doublons.insert(
+            format!("v{i}"),
+            Mesure {
+                reussis: 2,
+                total: 2,
+            },
+        );
+    }
+    assert!(!verification(controler_dedup("ZZ", &d)).echoue());
+    d.variantes_doublons.insert(
+        "v0".to_owned(),
+        Mesure {
+            reussis: 1,
+            total: 2,
+        },
+    );
+    assert!(verification(controler_dedup("ZZ", &d)).echoue());
+
+    let mut c = evaluer_confiance(&ZZ, GRAINE_CONFIANCE, 3, ParametresConfiance::default())
+        .await
+        .unwrap();
+    c.structures_elevees = (0..100).map(|i| format!("s{i}")).collect();
+    assert!(!verification(controler_confiance("ZZ", &c)).echoue());
+    c.structures_elevees_en_echec.insert("s0".to_owned());
+    assert!(verification(controler_confiance("ZZ", &c)).echoue());
+}
+
+fn verifier_en_binaire(dossier_cassettes: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_evals-ia"))
+        .args(["verifier", "--reduit", "--cassettes"])
+        .arg(dossier_cassettes)
+        .output()
+        .unwrap()
+}
+
+/// Copie des cassettes versionnées, dont celle de ZZ peut être altérée.
+fn cassettes_copiees(nom: &str, perimer_zz: bool) -> std::path::PathBuf {
+    let dossier = Path::new(env!("CARGO_TARGET_TMPDIR")).join(nom);
+    fs::create_dir_all(&dossier).unwrap();
+    for pays in ["SN", "ZZ"] {
+        let mut octets = cassette(pays);
+        if perimer_zz && pays == "ZZ" {
+            let mut f = FichierCassette::lire(&octets).unwrap();
+            f.empreinte_prompts = "0".repeat(64);
+            octets = f.en_octets().unwrap();
+        }
+        fs::write(
+            dossier.join(format!("synthetique-{}-v1.json", pays.to_lowercase())),
+            octets,
+        )
+        .unwrap();
+    }
+    dossier
+}
+
+#[test]
+fn le_binaire_verifier_sort_en_0_sur_le_jeu_sain() {
+    let sortie = verifier_en_binaire(&cassettes_copiees("cassettes-saines", false));
+    let texte = String::from_utf8_lossy(&sortie.stdout);
+    assert_eq!(sortie.status.code(), Some(0), "{texte}");
+    assert!(texte.contains("Aucune régression") && texte.contains("NON ATTESTÉ"));
+}
+
+#[test]
+fn le_binaire_verifier_sort_en_1_sur_une_regression() {
+    // Cassette ZZ enregistrée avec d'autres prompts : régression (IA11), le reste est sain.
+    let sortie = verifier_en_binaire(&cassettes_copiees("cassettes-perimees", true));
+    let texte = String::from_utf8_lossy(&sortie.stdout);
+    assert_eq!(sortie.status.code(), Some(1), "{texte}");
+    assert!(texte.contains("RÉGRESSION") && texte.contains("périmée"));
+}
+
 #[test]
 fn la_commande_verifier_refuse_les_arguments_inconnus() {
-    let sortie = Command::new(env!("CARGO_BIN_EXE_evals-ia"))
-        .args(["verifier", "--inconnu"])
-        .output()
-        .unwrap();
-    assert_eq!(sortie.status.code(), Some(2));
+    for args in [
+        &["verifier", "--inconnu"][..],
+        &["verifier", "--cassettes"][..],
+    ] {
+        let sortie = Command::new(env!("CARGO_BIN_EXE_evals-ia"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(sortie.status.code(), Some(2), "{args:?}");
+    }
 }

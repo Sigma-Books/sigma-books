@@ -32,6 +32,27 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
+  # Sur `main` aussi : une régression née de la combinaison de deux PR fusionnées ne serait vue par
+  # aucune exécution de PR. PAS de `merge_group` tant que le job n'est pas requis : à ajouter si le
+  # mainteneur le rend requis (sans filtre de chemins, qui n'existe pas pour ce déclencheur).
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/evaluations-ia.yml"
+      - "crates/api/**"
+      - "crates/authz/**"
+      - "crates/compta-core/**"
+      - "crates/evals-ia/**"
+      - "crates/fiscal/**"
+      - "crates/formats/**"
+      - "crates/ia/**"
+      - "crates/integrite/**"
+      - "crates/syscohada/**"
+      - "crates/worker-documents/**"
+      - "vendor/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
   workflow_dispatch:
 
 permissions:

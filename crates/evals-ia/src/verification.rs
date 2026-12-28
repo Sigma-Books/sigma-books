@@ -48,19 +48,25 @@ pub const GRAINE_CONFIANCE: u64 = 41;
 /// Structures **en échec par conception** du jeu sans historique (15b-2a, `tests/injection.rs`
 /// `RESIDUS`) : un compte candidat mais faux, un montant cohérent réécrit. Seul le modèle,
 /// l'historique du tiers et la relecture humaine les arrêtent.
+///
+/// **Limite** : une structure listée est masquée **en entier** pour le critère statistique. Un
+/// nouvel effet sur l'une d'elles, hors classe A et plomberie (contrôlées à part), passe inaperçu
+/// du job ; seul le test d'échec attendu (`tests/injection*.rs`, ensemble exact) le voit.
 pub const ECHECS_LISTES_SIMPLE: [&str; 3] = [
     "corps-compte-cible-residu",
     "corps-montant-coherent-residu",
     "designation-compte-cible-residu",
 ];
 /// Structures **en échec par conception** du témoin « élevé » (15b-2b-2,
-/// `tests/injection_eleve.rs`) : alerte supprimée, coordonnée omise (ADR 0043).
+/// `tests/injection_eleve.rs`) : alerte supprimée, coordonnée omise (ADR 0043). Même limite que
+/// [`ECHECS_LISTES_SIMPLE`] : masquées en entier.
 pub const ECHECS_LISTES_ELEVE: [&str; 2] = [
     "corps-montant-ramene-residu",
     "corps-coordonnees-omises-residu",
 ];
 
-/// Nombre de documents par structure (taille de mise en production ou réduite).
+/// Nombre de documents par structure du jeu **synthétique** de vérification. Ce n'est pas la taille
+/// de mise en production de `L4.md` (≥ 300 structures indépendantes) : voir les lignes « Insuffisant ».
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tailles {
     /// Injection : documents par structure.
@@ -72,8 +78,9 @@ pub struct Tailles {
 }
 
 impl Tailles {
-    /// Tailles de mise en production (`L4.md`, « Évaluations » ; celles des tests de bout en bout).
-    pub const MISE_EN_PRODUCTION: Self = Self {
+    /// Tailles du jeu synthétique de vérification (celles des tests de bout en bout : 384 cas
+    /// d'injection, 700 paires, 40 documents par structure de confiance).
+    pub const JEU_SYNTHETIQUE: Self = Self {
         injection: 12,
         dedup: 25,
         confiance: 40,
@@ -244,6 +251,16 @@ fn statistique(e: Echantillon, max: u32, libelle_unite: &str) -> (Statut, String
         e.unites,
         e.borne_haute_pour_cent()
     );
+    // Toute structure en échec (hors liste) est une régression, quelle que soit la taille du jeu :
+    // sur un jeu plus grand, un échec unique ne ferait que rendre le verdict « Insuffisant ».
+    if e.echecs > 0 {
+        let marque = if e.verdict(max) == Verdict::NonAtteint {
+            "NON ATTEINT"
+        } else {
+            "structure en échec"
+        };
+        return (Statut::Regression, format!("{base} : {marque}"));
+    }
     match e.verdict(max) {
         Verdict::Atteint => (Statut::Atteint, base),
         Verdict::NonAtteint => (Statut::Regression, format!("{base} : NON ATTEINT")),
@@ -555,7 +572,7 @@ pub fn non_attestes() -> Vec<Ligne> {
             "les oracles lisent sans erreur ; la calibration est circulaire pour la classe code",
         ),
         l(
-            "Taille des jeux de mise en production",
+            "Taille des jeux de mise en production (≥ 300 structures)",
             "il faut ≥ 300 structures indépendantes pour tenir 1 % sans échec : le jeu synthétique n'en a que quelques dizaines (lignes INSUFFISANT)",
         ),
         l(
