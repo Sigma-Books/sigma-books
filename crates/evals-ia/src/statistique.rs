@@ -241,6 +241,12 @@ impl Echantillon {
         borne_haute(self.echecs, self.unites, ALPHA_UNILATERAL)
     }
 
+    /// Borne haute en pourcent, à une décimale (affichage ; la comparaison reste celle du verdict).
+    #[must_use]
+    pub fn borne_haute_pour_cent(&self) -> String {
+        format!("{:.1}", self.borne_haute() * 100.0)
+    }
+
     /// Verdict de B'13 pour un taux d'échec maximal en pourcent. L'estimation se compare en
     /// **entiers** (`echecs / unites <= seuil / 100`).
     #[must_use]
