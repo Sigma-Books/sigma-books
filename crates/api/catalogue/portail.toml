@@ -102,9 +102,10 @@ modification."""
 [[ajout_seul]]
 nom = "reponse_client"
 justification = """
-Réponse du client à une demande (pièce interne `reponse-client-v1`, texte canonique et empreinte) : \
-INSERT et SELECT seuls pour le rôle applicatif et pour le rôle du portail ; aucun UPDATE ni DELETE, \
-même pour le propriétaire (déclencheur de `0672`). Une correction est une nouvelle réponse."""
+Réponse du client à une demande (archive `reponse-client-v1` : texte canonique et empreinte SHA-256) : \
+INSERT par le seul rôle du portail (colonnes explicites ; le cabinet ne répond pas à la place du \
+client), SELECT pour le cabinet et pour le portail ; aucun UPDATE ni DELETE, même pour le \
+propriétaire (déclencheur de `0672`). Une correction est une nouvelle réponse."""
 
 [[ajout_seul]]
 nom = "depot_portail"
@@ -208,7 +209,7 @@ de relevé (colonne `ligne_releve_id` exclue)."""
 [[droit_portail]]
 nom = "reponse_client"
 select = true
-insert = true
+insert_colonnes = ["cabinet_id", "dossier_id", "id", "demande_id", "utilisateur_id", "cree_le", "cle", "empreinte_entree", "contenu", "empreinte"]
 justification = """
 Réponse du client à ses demandes (`0672`) : `INSERT` de la réponse (le déclencheur de base vérifie que \
 le contenu archivé décrit la ligne, que la demande lui est adressée et n'est pas close) et `SELECT` de \

@@ -11,14 +11,19 @@ ALTER TABLE demande_client_cloture
     ADD CONSTRAINT demande_client_cloture_motif_check CHECK (motif IN ('annulee', 'traitee'));
 
 -- Transition contrôlée en base : une demande n'est « traitée » qu'après une réponse. Même verrou
--- que `reponse_client_garde` (`0672`) : une réponse et une clôture concurrentes se suivent.
+-- que `reponse_client_garde` (`0672`, clé par cabinet et demande) : une réponse et une clôture
+-- concurrentes se suivent. Ce verrou est **bloquant** : c'est la dernière barrière, atteinte
+-- seulement si deux transactions franchissent ensemble le verrou **non bloquant** des routes
+-- (`pg_try_advisory_xact_lock`, même clé, qui répond 429 sans attendre) ; l'attente est alors bornée
+-- par la fin de l'autre transaction (délai de requête).
 CREATE FUNCTION demande_client_cloture_garde() RETURNS trigger
     LANGUAGE plpgsql
     SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
     PERFORM pg_catalog.pg_advisory_xact_lock(
-        pg_catalog.hashtextextended('reponse_client:' || NEW.demande_id::text, 0));
+        pg_catalog.hashtextextended(
+            'reponse_client:' || NEW.cabinet_id::text || ':' || NEW.demande_id::text, 0));
     IF NEW.motif = 'traitee' AND NOT EXISTS (
         SELECT 1 FROM public.reponse_client r
          WHERE r.cabinet_id = NEW.cabinet_id AND r.dossier_id = NEW.dossier_id

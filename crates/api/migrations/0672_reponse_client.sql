@@ -7,12 +7,12 @@
 -- que du HTML (`mail/models/mail_thread.py:1649`) ; la liste de tickets du portail de Dolibarr est
 -- en lecture seule (`htdocs/webportal/controllers/ticketlist.controller.class.php`) ; OCA et Tryton
 -- n'ont aucune réponse d'un client. **Choix Sigma**, borné par la spec §9.6 (« réponse par pièce ou
--- par texte libre ») et A'8 (archivée comme pièce interne) : texte brut seul, ajout seul (écart
+-- par texte libre ») et A'8 (archivée ; la pièce interne WORM est la PR 13b-2b) : texte brut seul, ajout seul (écart
 -- assumé avec Odoo : une correction est une nouvelle réponse).
 --
 -- Une table, **ajout seul** (ni UPDATE ni DELETE, même pour le propriétaire : déclencheur ; aucun
--- droit pour `sigma_ia`) : `reponse_client`, une ligne par réponse. `contenu` est la pièce interne
--- `reponse-client-v1` (`docs/integrite/reponse-client-v1.md`) **telle que hachée** ; `empreinte`
+-- droit pour `sigma_ia`) : `reponse_client`, une ligne par réponse. `contenu` est le texte
+-- canonique `reponse-client-v1` (`docs/integrite/reponse-client-v1.md`) **telle que hachée** ; `empreinte`
 -- est sa SHA-256, recalculée et vérifiée par le déclencheur ci-dessous avec les lignes d'identité
 -- du texte (cabinet, dossier, demande, réponse, client, instant, nature, date de la demande) : la
 -- base refuse une archive qui ne dit pas ce que sa ligne dit. `empreinte_entree` est l'empreinte de
@@ -47,8 +47,14 @@ CREATE INDEX reponse_client_demande
 
 -- Transitions de la demande contrôlées en base : une réponse ne s'ajoute qu'à une demande **non
 -- close** (annulée ou traitée), adressée à ce client ; l'archive dit ce que sa ligne dit. Le verrou
--- consultatif (par demande, levé à la fin de la transaction) sérialise la réponse et la clôture :
--- sans lui, une réponse concurrente d'une clôture pourrait lui échapper. Fonction ordinaire (droits
+-- consultatif (par cabinet et demande, levé à la fin de la transaction) sérialise la réponse et la
+-- clôture : sans lui, une réponse concurrente d'une clôture pourrait lui échapper. Il est bloquant
+-- ici (dernière barrière) ; les routes prennent d'abord le même verrou sans attente et répondent
+-- 429 si elles ne l'obtiennent pas. **Seul le rôle du portail écrit une réponse** : la valeur
+-- probante de l'archive (spec §26) tient à ce que le cabinet ne puisse pas parler au nom du client.
+-- Le droit `INSERT` n'est donc donné qu'à `sigma_portail`, et le déclencheur le redit
+-- (`current_user`, comme `0663` : le pool applicatif ne change pas de rôle en cours de requête).
+-- Fonction ordinaire (droits
 -- et RLS de l'appelant), `EXECUTE` retiré à `PUBLIC`, chemin de recherche fixé, aucun
 -- `SECURITY DEFINER`.
 CREATE FUNCTION reponse_client_garde() RETURNS trigger
@@ -60,8 +66,13 @@ DECLARE
     l text[];
     instant_utc constant text := 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"';
 BEGIN
+    IF current_user <> 'sigma_portail' THEN
+        RAISE EXCEPTION 'réponse au client : seul le client écrit sa réponse'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
     PERFORM pg_catalog.pg_advisory_xact_lock(
-        pg_catalog.hashtextextended('reponse_client:' || NEW.demande_id::text, 0));
+        pg_catalog.hashtextextended(
+            'reponse_client:' || NEW.cabinet_id::text || ':' || NEW.demande_id::text, 0));
     SELECT x.nature, x.cree_le INTO d FROM public.demande_client x
      WHERE x.cabinet_id = NEW.cabinet_id AND x.dossier_id = NEW.dossier_id
        AND x.id = NEW.demande_id AND x.utilisateur_id = NEW.utilisateur_id;
@@ -133,7 +144,11 @@ CREATE POLICY reponse_client_tenant ON reponse_client
              OR utilisateur_id = NULLIF(current_setting('sigma.utilisateur', true), '')::uuid)
     );
 
--- Le cabinet lit les réponses de ses dossiers ; le client écrit et relit les siennes. Aucun
+-- Le cabinet **lit** les réponses de ses dossiers (`SELECT` seul : il ne répond jamais à la place du
+-- client) ; le client relit les siennes (rejeu) et n'écrit que par colonnes explicites. Aucun
 -- `UPDATE`, `DELETE` ni `TRUNCATE` ; rien pour `sigma_ia` ni `sigma_courriel`.
-GRANT SELECT, INSERT ON reponse_client TO sigma_application;
-GRANT SELECT, INSERT ON reponse_client TO sigma_portail;
+GRANT SELECT ON reponse_client TO sigma_application;
+GRANT SELECT ON reponse_client TO sigma_portail;
+GRANT INSERT (cabinet_id, dossier_id, id, demande_id, utilisateur_id, cree_le, cle,
+              empreinte_entree, contenu, empreinte)
+    ON reponse_client TO sigma_portail;
