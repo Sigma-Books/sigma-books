@@ -240,7 +240,8 @@ pub struct NouvelleDemande<'a> {
     pub empreinte: [u8; 32],
 }
 
-/// Empreinte du contenu d'une demande (client, nature, message, lignes dans l'ordre demandé) :
+/// Empreinte du contenu d'une demande (client, nature, message, lignes dans l'ordre demandé : **l'ordre
+/// est significatif**, le rang fait partie de l'instantané lu par le client) :
 /// sert à distinguer le rejeu d'une même demande de la réutilisation d'une clé pour une autre.
 /// Chaque champ est précédé de sa longueur (aucune ambiguïté de découpage).
 #[must_use]
@@ -523,6 +524,96 @@ pub async fn lister_demandes(
             cree_le: e.cree_le,
             cree_par: e.cree_par,
             cloture: e.cloture,
+            lignes: par_demande.remove(&e.id).unwrap_or_default(),
+        })
+        .collect())
+}
+
+/// Demande telle que le **client** la lit : ni l'auteur au cabinet, ni la clé d'idempotence, ni
+/// l'empreinte, ni le motif de clôture (colonnes que `sigma_portail` n'a pas le droit de lire,
+/// `0671`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DemandeDuClient {
+    /// Identifiant.
+    pub id: Uuid,
+    /// `mouvements` ou `question`.
+    pub nature: String,
+    /// Texte du cabinet.
+    pub message: Option<String>,
+    /// Instant de création.
+    pub cree_le: OffsetDateTime,
+    /// Lignes, par rang.
+    pub lignes: Vec<LigneDemande>,
+}
+
+/// Demandes **ouvertes** adressées à `client` dans le dossier du contexte, plus récentes d'abord,
+/// avec leurs lignes ; curseur : la dernière demande vue ; `limite` demandes au plus. Ne lit que
+/// les colonnes ouvertes au rôle du portail.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn demandes_ouvertes_du_client(
+    tx: &mut TransactionTenant,
+    client: Uuid,
+    apres: Option<Uuid>,
+    limite: i64,
+) -> Result<Vec<DemandeDuClient>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let entetes = sqlx::query!(
+        r#"SELECT d.id, d.nature, d.message, d.cree_le
+             FROM demande_client d
+            WHERE d.cabinet_id = $1 AND d.dossier_id = $2 AND d.utilisateur_id = $3
+              AND NOT EXISTS (SELECT 1 FROM demande_client_cloture c
+                               WHERE c.cabinet_id = d.cabinet_id AND c.dossier_id = d.dossier_id
+                                 AND c.demande_id = d.id)
+              AND ($4::uuid IS NULL OR (d.cree_le, d.id) < (
+                    SELECT p.cree_le, p.id FROM demande_client p
+                     WHERE p.cabinet_id = $1 AND p.dossier_id = $2 AND p.id = $4
+                       AND p.utilisateur_id = $3))
+            ORDER BY d.cree_le DESC, d.id DESC
+            LIMIT $5"#,
+        cabinet,
+        dossier,
+        client,
+        apres,
+        limite,
+    )
+    .fetch_all(tx.connexion())
+    .await?;
+    let ids: Vec<Uuid> = entetes.iter().map(|e| e.id).collect();
+    let lignes = sqlx::query!(
+        r#"SELECT demande_id, rang, date, montant::text AS "montant!", devise, libelle
+             FROM demande_client_ligne
+            WHERE cabinet_id = $1 AND dossier_id = $2 AND demande_id = ANY($3::uuid[])
+              AND utilisateur_id = $4
+            ORDER BY demande_id, rang"#,
+        cabinet,
+        dossier,
+        &ids,
+        client,
+    )
+    .fetch_all(tx.connexion())
+    .await?;
+    let mut par_demande: BTreeMap<Uuid, Vec<LigneDemande>> = BTreeMap::new();
+    for l in lignes {
+        par_demande
+            .entry(l.demande_id)
+            .or_default()
+            .push(LigneDemande {
+                rang: l.rang,
+                date: l.date,
+                montant: decimal_canonique(&l.montant),
+                devise: l.devise,
+                libelle: l.libelle,
+            });
+    }
+    Ok(entetes
+        .into_iter()
+        .map(|e| DemandeDuClient {
+            id: e.id,
+            nature: e.nature,
+            message: e.message,
+            cree_le: e.cree_le,
             lignes: par_demande.remove(&e.id).unwrap_or_default(),
         })
         .collect())

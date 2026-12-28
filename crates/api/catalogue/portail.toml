@@ -177,23 +177,26 @@ jamais le lien vers une écriture ni le motif interne de l'écart."""
 
 [[droit_portail]]
 nom = "demande_client"
-select = true
+select_colonnes = ["cabinet_id", "dossier_id", "id", "utilisateur_id", "nature", "message", "cree_le"]
 justification = """
 Demandes du cabinet adressées au client (`0671`) : lecture seule, bornée à ses propres demandes par \
-la politique de ligne ; la réponse est la PR 13b-2."""
+la politique de ligne, **sept colonnes** : jamais l'auteur au cabinet, la clé d'idempotence ni \
+l'empreinte ; la réponse est la PR 13b-2."""
 
 [[droit_portail]]
 nom = "demande_client_ligne"
-select = true
+select_colonnes = ["cabinet_id", "dossier_id", "demande_id", "utilisateur_id", "rang", "date", "montant", "devise", "libelle"]
 justification = """
 Instantané des lignes « à justifier » de ses demandes (date, montant, devise, libellé nettoyé) : le \
-client ne lit jamais `ligne_releve`, ni solde, ni référence, ni tiers."""
+client ne lit jamais `ligne_releve`, ni solde, ni référence, ni tiers, ni l'identifiant de la ligne \
+de relevé (colonne `ligne_releve_id` exclue)."""
 
 [[droit_portail]]
 nom = "demande_client_cloture"
-select = true
+select_colonnes = ["cabinet_id", "dossier_id", "demande_id", "utilisateur_id"]
 justification = """
-Fin de vie de ses demandes (une demande annulée n'est plus servie) ; lecture seule."""
+Fin de vie de ses demandes (une demande annulée n'est plus servie : seule l'existence de la ligne \
+compte) ; lecture seule, ni motif, ni auteur, ni date."""
 
 [[droit_portail]]
 nom = "piece"

@@ -182,8 +182,16 @@ CREATE POLICY demande_client_cloture_tenant ON demande_client_cloture
              OR utilisateur_id = NULLIF(current_setting('sigma.utilisateur', true), '')::uuid)
     );
 
--- Le cabinet crée et annule (ajout seul) ; le client lit ce qui lui est adressé (SELECT seul : la
--- réponse est la PR 13b-2). Aucun droit pour `sigma_ia` ni `sigma_courriel`.
+-- Le cabinet crée et annule (ajout seul) ; le client lit ce qui lui est adressé (la réponse est la
+-- PR 13b-2), **colonne par colonne**, comme `0670` : jamais l'auteur au cabinet, la clé
+-- d'idempotence, l'empreinte ni, sur les lignes, l'identifiant de la ligne de relevé ; sur la
+-- clôture, seule l'existence compte. Aucun droit pour `sigma_ia` ni `sigma_courriel`.
 GRANT SELECT, INSERT ON demande_client, demande_client_ligne, demande_client_cloture
     TO sigma_application;
-GRANT SELECT ON demande_client, demande_client_ligne, demande_client_cloture TO sigma_portail;
+GRANT SELECT (cabinet_id, dossier_id, id, utilisateur_id, nature, message, cree_le)
+    ON demande_client TO sigma_portail;
+GRANT SELECT (cabinet_id, dossier_id, demande_id, utilisateur_id, rang, date, montant, devise,
+              libelle)
+    ON demande_client_ligne TO sigma_portail;
+GRANT SELECT (cabinet_id, dossier_id, demande_id, utilisateur_id)
+    ON demande_client_cloture TO sigma_portail;

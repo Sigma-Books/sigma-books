@@ -39,7 +39,7 @@ use super::pieces::{maintenant, nom_origine, parametres, stocker_objet, valeur};
 use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, Route};
 use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
-use crate::base::demandes_client::lister_demandes;
+use crate::base::demandes_client::demandes_ouvertes_du_client;
 use crate::base::organisation::lire_dossier;
 use crate::base::portail::{
     Depot, NouveauDepot, PieceSuivie, compter_depots, depot_par_cle, depots_de_meme_empreinte,
@@ -659,7 +659,7 @@ async fn demandes(
 ) -> Result<Resultat, ErreurApi> {
     let (apres, limite) = lire_page(requete)?;
     let client = tx.contexte().id_utilisateur().uuid();
-    let lues = lister_demandes(tx, Some(client), true, apres, limite).await?;
+    let lues = demandes_ouvertes_du_client(tx, client, apres, limite).await?;
     let suivant = (i64::try_from(lues.len()).is_ok_and(|n| n == limite))
         .then(|| lues.last().map(|d| d.id.to_string()))
         .flatten();

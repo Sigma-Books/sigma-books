@@ -671,6 +671,39 @@ async fn le_role_du_portail_ne_lit_que_ses_demandes_et_n_ecrit_rien() {
             .await,
         "ligne_releve",
     );
+    // Lecture colonne par colonne : ni l'auteur au cabinet, ni la clé, ni l'empreinte, ni la ligne
+    // de relevé, ni le motif de clôture ; `SELECT *` est refusé aussi.
+    for (table, colonne) in [
+        ("demande_client", "cree_par"),
+        ("demande_client", "cle"),
+        ("demande_client", "empreinte"),
+        ("demande_client", "role"),
+        ("demande_client", "*"),
+        ("demande_client_ligne", "ligne_releve_id"),
+        ("demande_client_ligne", "*"),
+        ("demande_client_cloture", "motif"),
+        ("demande_client_cloture", "cree_par"),
+        ("demande_client_cloture", "cree_le"),
+    ] {
+        refus(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {colonne} FROM {table} LIMIT 1"
+            )))
+            .execute(&pool)
+            .await,
+            &format!("{table}.{colonne}"),
+        );
+    }
+    for requete in [
+        "SELECT id, utilisateur_id, nature, message, cree_le FROM demande_client LIMIT 1",
+        "SELECT demande_id, rang, date, montant, devise, libelle FROM demande_client_ligne LIMIT 1",
+        "SELECT demande_id FROM demande_client_cloture LIMIT 1",
+    ] {
+        sqlx::query(requete)
+            .execute(&pool)
+            .await
+            .expect("colonne ouverte au portail");
+    }
     for table in [
         "demande_client",
         "demande_client_ligne",
@@ -765,6 +798,29 @@ async fn seules_les_lignes_a_justifier_au_sens_de_l3_sont_demandables() {
             .await;
         assert_eq!(r.statut, StatusCode::BAD_REQUEST, "{quoi} : {}", r.texte());
     }
+    // Attente puis la ligne est re-proposée par une règle : plus « à justifier » (la dernière
+    // proposition fait foi), donc plus demandable. Une attente **validée** ne peut pas être
+    // re-proposée (`0576`, `proposition_releve_ligne_unique`) : le brouillon d'attente est ici
+    // abandonné avant la proposition de la règle.
+    let reclassee = b.ligne_au_libelle(modele, "Reclassée").await;
+    for p in [Proposition::AttenteAbandonnee, Proposition::Regle(b.regle)] {
+        proposer(
+            &b.env.admin,
+            b.a.cabinet,
+            b.a.dossier,
+            b.a.administrateur,
+            reclassee,
+            &p,
+        )
+        .await;
+    }
+    let r = b
+        .demander(
+            &admin,
+            &json!({"client": c, "nature": "mouvements", "lignes": [reclassee]}),
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::BAD_REQUEST, "{}", r.texte());
     // Une seule ligne refusée refuse toute la demande, aucune ligne n'est écrite.
     let r = b
         .demander(
@@ -970,6 +1026,18 @@ async fn rejouer_la_meme_cle_rend_la_demande_deja_creee() {
     assert_eq!(q2.statut, StatusCode::OK);
     assert_eq!(q1.json()["id"], q2.json()["id"]);
     assert_eq!(b.compter("demande_client").await, 2);
+    // L'ordre des lignes est significatif (le rang fait partie de l'instantané) : les mêmes lignes
+    // dans un autre ordre, avec la même clé, sont un autre contenu.
+    let cle2 = Uuid::new_v4();
+    let ordre = json!({"client": c, "nature": "mouvements", "lignes": [b.lignes[1], b.lignes[2]],
+                       "cle": cle2});
+    assert_eq!(b.demander(&admin, &ordre).await.statut, StatusCode::CREATED);
+    let inverse = json!({"client": c, "nature": "mouvements", "lignes": [b.lignes[2], b.lignes[1]],
+                         "cle": cle2});
+    let r = b.demander(&admin, &inverse).await;
+    assert_eq!(r.statut, StatusCode::CONFLICT);
+    assert_eq!(r.json()["erreur"], "cle_demande_autre_contenu");
+    assert_eq!(b.demander(&admin, &ordre).await.statut, StatusCode::OK);
     // La clé est obligatoire, et propre à l'auteur : un autre auteur avec la même clé crée la sienne.
     let sans_cle = json!({"client": c, "nature": "question", "message": "?"}).to_string();
     let r = b
