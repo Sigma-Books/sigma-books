@@ -17,7 +17,10 @@ use api::base::acteur_ia::{FonctionTechnique, utilisateur_technique};
 use api::base::appel_ia::{ParametreIaDossier, ecrire_parametre};
 use api::base::extraction::{lire_classification, lire_extraction};
 use api::base::taches::{NatureEtape, planifier_etape};
-use api::base::traitement::{EtatTraitement, NouveauDerive, ajouter_etat, inserer_derive};
+use api::base::traitement::{
+    EtatTraitement, IssueBacASable, NouveauDerive, NouvelleAnalyse, VerdictAntivirus, ajouter_etat,
+    inserer_analyse, inserer_derive,
+};
 use api::base::{ContexteTenant, IdDossier, ouvrir_transaction};
 use api::extraction::{Composants, Pipeline, Reglages, tolerance_du_pack};
 use api::ia::config::{ConfigurationIa, FournisseurConfigure};
@@ -28,6 +31,7 @@ use api::pieces::{CleDerive, ErreurStockage, StockageDerives};
 use api::serveur::session::{Horloge, HorlogeSysteme};
 use authz::Autorisation;
 use commun::{ROLE_IA, creer_cabinet, env, pool_sous_role};
+use compta_core::{MesureImage, SeuilsQualiteImage};
 use fiscal::RegistreProtection;
 use ia::{
     ErreurFournisseur, FournisseurFictif, FournisseurModele, LimitesSortie, NomLogique, Plafonds,
@@ -301,6 +305,7 @@ async fn assembler(
         tolerance: tolerance_du_pack(&referentiel.parametres_ia().unwrap()),
         limites: limites(),
         horloge,
+        seuils_qualite: SeuilsQualiteImage::DE_DEPART,
         reglages: Reglages {
             periode: Duration::from_secs(1),
             lot: 5,
@@ -1771,7 +1776,7 @@ async fn la_facture_d_un_tiers_connu_devient_un_brouillon_ia(
     .await
     .unwrap();
     assert_eq!(origine, "ia");
-    // La qualité d'image n'est pas mesurée : « élevé » est inatteignable (échec fermé).
+    // Aucune mesure d'image dans ce scénario : « élevé » est inatteignable (défaut sûr).
     assert!(
         matches!(confiance.as_deref(), Some("faible" | "moyen")),
         "{confiance:?}"
@@ -1912,6 +1917,11 @@ impl Banc {
     /// Écriture **validée** d'achat du tiers (chargée par le super-utilisateur : lecture seule de
     /// l'historique), dans le premier journal d'achats du dossier.
     async fn achat_valide_du_tiers(&self, tiers: Uuid, charge: &str) {
+        self.achat_valide_numero(tiers, charge, 1).await;
+    }
+
+    /// Comme [`Banc::achat_valide_du_tiers`], `n`-ième écriture du tiers (séquence et rang `n`).
+    async fn achat_valide_numero(&self, tiers: Uuid, charge: &str, n: i32) {
         let (journal, code): (Uuid, String) = sqlx::query_as(
             "SELECT id, code FROM journal WHERE dossier_id = $1 AND type = 'achats' \
              ORDER BY code LIMIT 1",
@@ -1933,7 +1943,7 @@ impl Banc {
             "INSERT INTO ecriture_validee (cabinet_id, dossier_id, id, journal_id, exercice_id, \
              sequence, numero, date_comptable, libelle, format, contenu_canonique, empreinte, \
              empreinte_precedente, rang, valide_par, date_validation, valide_le) \
-             VALUES ($1, $2, $3, $4, $5, 1, $6, $7, 'Achat précédent', 1, 'fictif', $8, $9, 1, \
+             VALUES ($1, $2, $3, $4, $5, $11, $6, $7, 'Achat précédent', 1, 'fictif', $8, $9, $11, \
                      $10, $7, now())",
         )
         .bind(self.cabinet.cabinet.uuid())
@@ -1941,11 +1951,12 @@ impl Banc {
         .bind(id)
         .bind(journal)
         .bind(exercice)
-        .bind(format!("{code}-{annee}-000001"))
+        .bind(format!("{code}-{annee}-{n:06}"))
         .bind(jour)
         .bind(vec![1u8; 32])
         .bind(vec![0u8; 32])
         .bind(self.cabinet.administrateur.uuid())
+        .bind(n)
         .execute(&self.env.admin)
         .await
         .unwrap();
@@ -7149,4 +7160,356 @@ async fn un_recu_et_sa_facture_traites_simultanement_ne_donnent_qu_une_propositi
     let seconde = seconde.await.unwrap().unwrap();
     assert!(premiere && !seconde, "une seule des deux écrit");
     assert_eq!(b.propositions_couche_4().await.len(), 1);
+}
+
+// --- Qualité d'image mesurée par le bac à sable (L4, PR 4d-2) -----------------------------------
+
+/// Ce que l'analyse de la pièce a rapporté de la qualité d'image.
+#[derive(Clone, Copy)]
+enum Mesure {
+    /// Aucune ligne `analyse_piece` (pièce analysée avant la migration `0697`, ou jamais).
+    SansAnalyse,
+    /// Analyse admise, page non mesurée (échec de mesure : colonnes nulles).
+    NonMesuree,
+    /// Mesure du document : côté court, netteté, contraste, rognage.
+    De(u32, u32, u8, u16),
+    /// Mesure valide d'une **autre version** du protocole (écrite à la main).
+    AutreProtocole,
+}
+
+/// Mesure d'une image nette, contrastée et entière.
+const NETTE: Mesure = Mesure::De(1_240, 2_000, 200, 0);
+
+impl Banc {
+    /// Dossier prêt pour « élevé » hors qualité d'image : tiers connu, **règle validée** appliquée,
+    /// deux écritures comparables (seuil du dossier abaissé à 2), aucune alerte ni coordonnée.
+    async fn eligible_eleve(&self) -> Uuid {
+        let tiers = self.avec_fournisseur().await;
+        let charge = Self::compte_de_charge();
+        self.achat_valide_numero(tiers, &charge, 1).await;
+        self.achat_valide_numero(tiers, &charge, 2).await;
+        sqlx::query(
+            "UPDATE parametre_ia_dossier SET montant_comparables_min = 2, \
+                 montant_ecarts_types = 2, montant_fenetre_max = 30 \
+             WHERE cabinet_id = $1 AND dossier_id = $2",
+        )
+        .bind(self.cabinet.cabinet.uuid())
+        .bind(self.cabinet.dossier.uuid())
+        .execute(&self.env.admin)
+        .await
+        .unwrap();
+        self.regle(
+            1,
+            &CritereRegle {
+                tiers: Some(tiers),
+                mot_cle: None,
+            },
+            &charge,
+        )
+        .await;
+        tiers
+    }
+
+    /// Écrit l'analyse de la pièce (tentative 1) comme le superviseur : par `inserer_analyse`.
+    async fn analyse(&self, mesure: Mesure) {
+        let qualite = match mesure {
+            Mesure::De(c, n, k, r) => Some(MesureImage::nouvelle(c, n, k, r).unwrap()),
+            _ => None,
+        };
+        if matches!(mesure, Mesure::SansAnalyse) {
+            return;
+        }
+        let mut tx = ouvrir_transaction(&self.env.application, self.contexte)
+            .await
+            .unwrap();
+        inserer_analyse(
+            &mut tx,
+            &NouvelleAnalyse {
+                piece: self.piece,
+                tentative: 1,
+                analysee_le: time::OffsetDateTime::now_utc(),
+                issue: IssueBacASable::Admis {
+                    type_reel: "image/png",
+                    pages: 1,
+                    largeur_max: 10,
+                    hauteur_max: 10,
+                    antivirus: VerdictAntivirus::Sain,
+                    qualite,
+                },
+                duree_ms: 1,
+            },
+        )
+        .await
+        .unwrap();
+        tx.confirmer().await.unwrap();
+        if matches!(mesure, Mesure::AutreProtocole) {
+            // Mesure valide mais d'un autre protocole : les définitions ne sont pas celles-ci.
+            sqlx::query(
+                "UPDATE analyse_piece SET cote_court = 1240, nettete = 2000, contraste = 200, \
+                     rognage = 0, mesure_protocole = 2 WHERE piece_id = $1",
+            )
+            .bind(self.piece)
+            .execute(&self.env.admin)
+            .await
+            .unwrap();
+        }
+    }
+}
+
+/// Niveau et raisons de la proposition d'une facture éligible, pour la mesure donnée. Le **vrai**
+/// pipeline : analyse écrite par `inserer_analyse`, étapes, lecture sous `sigma_ia`, score.
+async fn proposition_avec(pays: &str, mesure: Mesure) -> (String, Vec<String>) {
+    let b = banc(pays, &[pays], true, programmes_sans_imputation()).await;
+    b.eligible_eleve().await;
+    b.analyse(mesure).await;
+    b.analysee(&Banc::png(), false).await;
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("proposee", None),
+        "{:?}",
+        b.etats().await
+    );
+    assert_eq!(
+        b.fictif.nombre_appels(),
+        2,
+        "règle : aucun appel d'imputation"
+    );
+    sqlx::query_as("SELECT niveau, raisons FROM proposition_ia WHERE cabinet_id = $1")
+        .bind(b.cabinet.cabinet.uuid())
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn une_image_nette_et_les_quatre_autres_conditions_rendent_eleve_atteignable_sn_et_zz() {
+    for pays in ["SN", "ZZ"] {
+        let (niveau, raisons) = proposition_avec(pays, NETTE).await;
+        assert_eq!(
+            (niveau.as_str(), raisons),
+            ("eleve", vec!["regle_validee".to_owned()]),
+            "{pays}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn chaque_degradation_fait_passer_de_eleve_a_moyen_ou_faible_et_se_dit() {
+    // (mesure, niveau attendu, raison de classe, indicateur nommé)
+    let cas = [
+        // Intermédiaire : sous « suffisant », au-dessus de « bas » → « moyen ».
+        (
+            Mesure::De(1_240, 300, 200, 0),
+            "moyen",
+            "qualite_image_intermediaire",
+            "qualite_image_nettete",
+        ),
+        (
+            Mesure::De(1_240, 2_000, 70, 0),
+            "moyen",
+            "qualite_image_intermediaire",
+            "qualite_image_contraste",
+        ),
+        (
+            Mesure::De(1_240, 2_000, 200, 60),
+            "moyen",
+            "qualite_image_intermediaire",
+            "qualite_image_rognage",
+        ),
+        (
+            Mesure::De(800, 2_000, 200, 0),
+            "moyen",
+            "qualite_image_intermediaire",
+            "qualite_image_resolution",
+        ),
+        // Basse : sous le seuil bas → « faible ».
+        (
+            Mesure::De(1_240, 20, 200, 0),
+            "faible",
+            "qualite_image_basse",
+            "qualite_image_nettete",
+        ),
+        (
+            Mesure::De(1_240, 2_000, 10, 0),
+            "faible",
+            "qualite_image_basse",
+            "qualite_image_contraste",
+        ),
+        (
+            Mesure::De(1_240, 2_000, 200, 400),
+            "faible",
+            "qualite_image_basse",
+            "qualite_image_rognage",
+        ),
+    ];
+    for (mesure, niveau_attendu, classe, indicateur) in cas {
+        let (niveau, raisons) = proposition_avec("SN", mesure).await;
+        assert_eq!(niveau, niveau_attendu, "{indicateur}");
+        assert!(
+            raisons.iter().any(|r| r == classe),
+            "{indicateur} {raisons:?}"
+        );
+        assert!(
+            raisons.iter().any(|r| r == indicateur),
+            "{indicateur} {raisons:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn une_mesure_absente_invalide_ou_d_un_autre_protocole_n_est_jamais_eleve() {
+    for mesure in [
+        Mesure::SansAnalyse,
+        Mesure::NonMesuree,
+        Mesure::AutreProtocole,
+    ] {
+        let (niveau, raisons) = proposition_avec("ZZ", mesure).await;
+        assert_eq!(niveau, "moyen");
+        assert!(
+            raisons.iter().any(|r| r == "qualite_image_non_mesuree"),
+            "{raisons:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn la_base_refuse_une_mesure_hors_bornes_partielle_ou_d_un_refus() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet qualite image").await;
+    let piece = commun::pieces::doter(&env.admin, c.cabinet, c.dossier, c.administrateur).await;
+    let essayer = |colonnes: &'static str, valeurs: &'static str, issue: &'static str| {
+        let admin = env.admin.clone();
+        let (cab, dos) = (c.cabinet.uuid(), c.dossier.uuid());
+        async move {
+            let (extra, valeurs_extra) = if issue == "admis" {
+                (
+                    "type_reel, pages, largeur_max, hauteur_max, antivirus",
+                    "'image/png', 1, 10, 10, 'sain'",
+                )
+            } else {
+                ("code_erreur", "'delai_depasse'")
+            };
+            let sql = format!(
+                "INSERT INTO analyse_piece (cabinet_id, dossier_id, piece_id, tentative, analysee_le, \
+                     bac_issue, duree_ms, {extra}, {colonnes}) \
+                 VALUES ($1, $2, $3, 1, now(), '{issue}', 1, {valeurs_extra}, {valeurs})"
+            );
+            let r = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(cab)
+                .bind(dos)
+                .bind(piece)
+                .execute(&admin)
+                .await;
+            sqlx::query("DELETE FROM analyse_piece WHERE piece_id = $1")
+                .bind(piece)
+                .execute(&admin)
+                .await
+                .unwrap();
+            r
+        }
+    };
+    let toutes = "cote_court, nettete, contraste, rognage, mesure_protocole";
+    assert!(
+        essayer(toutes, "1240, 2000, 200, 0, 3", "admis")
+            .await
+            .is_ok()
+    );
+    // Hors bornes.
+    for valeurs in [
+        "0, 2000, 200, 0, 3",
+        "1240, 1040401, 200, 0, 3",
+        "1240, 2000, 256, 0, 3",
+        "1240, 2000, 200, 1001, 3",
+        "1240, -1, 200, 0, 3",
+    ] {
+        assert!(
+            essayer(toutes, valeurs, "admis").await.is_err(),
+            "{valeurs}"
+        );
+    }
+    // Partielle : une seule colonne renseignée.
+    assert!(essayer("nettete", "100", "admis").await.is_err());
+    // Un refus du bac à sable ne porte aucune mesure.
+    assert!(
+        essayer(toutes, "1240, 2000, 200, 0, 3", "refuse")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn le_role_applicatif_et_sigma_ia_ne_peuvent_pas_corriger_une_mesure() {
+    let b = banc("SN", &["SN"], true, programmes_sans_imputation()).await;
+    b.analyse(NETTE).await;
+    for role in ["sigma_application", "sigma_ia"] {
+        let mut tx = b.env.admin.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role}")))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true)",
+        )
+        .bind(b.cabinet.cabinet.uuid().to_string())
+        .bind(b.cabinet.dossier.uuid().to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let e = sqlx::query("UPDATE analyse_piece SET nettete = 1040400")
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        assert_eq!(commun::code_sql(&e).as_deref(), Some("42501"), "{role}");
+    }
+}
+
+/// Règle absolue 6 : ni le modèle (`sigma_ia`, `0698`), ni le portail, ni la réception du
+/// courriel n'ont de chemin d'écriture vers les indicateurs de qualité d'image ; seul le superviseur
+/// les écrit, sous le rôle applicatif.
+#[tokio::test]
+async fn seul_le_role_applicatif_peut_ecrire_une_analyse() {
+    let b = banc("SN", &["SN"], true, programmes_sans_imputation()).await;
+    for (role, autorise) in [
+        ("sigma_ia", false),
+        ("sigma_portail", false),
+        ("sigma_courriel", false),
+        ("sigma_application", true),
+    ] {
+        let mut tx = b.env.admin.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role}")))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true)",
+        )
+        .bind(b.cabinet.cabinet.uuid().to_string())
+        .bind(b.cabinet.dossier.uuid().to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let r = sqlx::query(
+            "INSERT INTO analyse_piece (cabinet_id, dossier_id, piece_id, tentative, analysee_le, \
+                 bac_issue, duree_ms, type_reel, pages, largeur_max, hauteur_max, antivirus, \
+                 cote_court, nettete, contraste, rognage, mesure_protocole) \
+             VALUES ($1, $2, $3, 1, now(), 'admis', 1, 'image/png', 1, 10, 10, 'sain', \
+                 1240, 2000, 200, 0, 3)",
+        )
+        .bind(b.cabinet.cabinet.uuid())
+        .bind(b.cabinet.dossier.uuid())
+        .bind(b.piece)
+        .execute(&mut *tx)
+        .await;
+        if autorise {
+            // La ligne peut être refusée pour une autre raison (clé, RLS) : jamais pour un droit.
+            if let Err(e) = r {
+                assert_ne!(commun::code_sql(&e).as_deref(), Some("42501"), "{role}");
+            }
+        } else {
+            let e = r.unwrap_err();
+            assert_eq!(commun::code_sql(&e).as_deref(), Some("42501"), "{role}");
+        }
+        tx.rollback().await.unwrap();
+    }
 }

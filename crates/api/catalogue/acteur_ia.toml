@@ -184,9 +184,8 @@ justification = """
 [[droit_ia]]
 nom = "analyse_piece"
 select = true
-insert = true
 justification = """
-Verdicts d'analyse d'une pièce (ADR 0035) : INSERT seul, SELECT pour la reprise ; aucun contenu, aucun nom de fichier."""
+Verdicts d'analyse d'une pièce (ADR 0035) et indicateurs de qualité d'image (PR 4d-2) : lecture seule, l'étape `proposition` relit la mesure ; l'écriture est celle du superviseur, sous le rôle applicatif (`0698` retire l'INSERT accordé par `0691`) ; aucun contenu, aucun nom de fichier."""
 
 [[droit_ia]]
 nom = "audit_dossier"

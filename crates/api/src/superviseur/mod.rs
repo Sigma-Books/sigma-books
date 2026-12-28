@@ -53,6 +53,7 @@ pub mod config;
 use std::sync::Arc;
 use std::time::Duration;
 
+use compta_core::MesureImage;
 use integrite::Empreinte;
 use integrite::audit::{Acteur, Evenement, Ressource, Symbole, Texte, Uuid as UuidAudit};
 use sqlx::PgPool;
@@ -219,6 +220,17 @@ impl std::fmt::Debug for Superviseur {
             .field("reglages", &self.reglages)
             .finish_non_exhaustive()
     }
+}
+
+/// Mesure de qualité du **document** d'après les indicateurs du worker, déjà revérifiés par le
+/// décodeur du message (bornes structurelles) et agrégés **au pire des pages** : netteté et
+/// contraste les plus bas, rognage le plus haut. `None` dès qu'une page n'est pas mesurée ou
+/// qu'une valeur sort de ses bornes : la qualité n'est alors jamais « suffisante » (ADR 0035
+/// section M, ADR 0039 amendement de la PR 4d-2). La seule source est le worker confiné.
+#[must_use]
+pub fn mesure_du_document(indicateurs: &worker_documents::Indicateurs) -> Option<MesureImage> {
+    let m = indicateurs.mesure?;
+    MesureImage::nouvelle(indicateurs.cote_court, m.nettete, m.contraste, m.rognage)
 }
 
 /// Ce qu'une analyse décide pour la pièce.
@@ -677,6 +689,7 @@ impl Superviseur {
             largeur_max,
             hauteur_max,
             antivirus: verdict,
+            qualite: mesure_du_document(&pages.indicateurs()),
         });
         if verdict != Verdict::Sain {
             return Ok(Sortie::Quarantaine(admis, verdict));
@@ -973,5 +986,88 @@ struct AbandonAuDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbandonAuDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use compta_core::{DefautImage, QualiteImage, SeuilsQualiteImage, evaluer_image};
+    use worker_documents::{FormatImage, ImagePage, IndicateursPage, Succes};
+
+    use super::*;
+
+    fn page(l: u32, h: u32, i: Option<(u32, u8, u16)>) -> ImagePage {
+        ImagePage {
+            format: FormatImage::Png,
+            largeur: l,
+            hauteur: h,
+            indicateurs: i.map(|(nettete, contraste, rognage)| IndicateursPage {
+                nettete,
+                contraste,
+                rognage,
+            }),
+            octets: Vec::new(),
+        }
+    }
+
+    fn document(pages: Vec<ImagePage>) -> Succes {
+        Succes {
+            type_reel: TypeReel::Pdf,
+            pages: u32::try_from(pages.len()).unwrap(),
+            images: pages,
+        }
+    }
+
+    #[test]
+    fn le_document_est_juge_sur_sa_pire_page_jamais_sur_la_moyenne() {
+        // Une page nette et une page floue : la moyenne des nettetés (1 025) passerait le seuil
+        // « suffisant » (500), le pire des pages (50) non.
+        let d = document(vec![
+            page(1_240, 1_754, Some((2_000, 200, 0))),
+            page(1_240, 1_754, Some((50, 200, 0))),
+        ]);
+        let m = mesure_du_document(&d.indicateurs()).unwrap();
+        assert_eq!(m.nettete(), 50);
+        let e = evaluer_image(Some(m), &SeuilsQualiteImage::DE_DEPART);
+        assert_eq!(e.classe, QualiteImage::Basse);
+        assert_eq!(e.defauts, vec![DefautImage::Nettete]);
+        // Deux pages nettes : suffisante.
+        let d = document(vec![
+            page(1_240, 1_754, Some((2_000, 200, 0))),
+            page(1_240, 1_754, Some((900, 150, 10))),
+        ]);
+        let m = mesure_du_document(&d.indicateurs()).unwrap();
+        assert_eq!((m.nettete(), m.contraste(), m.rognage()), (900, 150, 10));
+        assert_eq!(
+            evaluer_image(Some(m), &SeuilsQualiteImage::DE_DEPART).classe,
+            QualiteImage::Suffisante
+        );
+    }
+
+    #[test]
+    fn une_page_non_mesuree_ou_hors_bornes_rend_le_document_non_mesure() {
+        let d = document(vec![
+            page(1_240, 1_754, Some((2_000, 200, 0))),
+            page(1_240, 1_754, None),
+        ]);
+        assert_eq!(mesure_du_document(&d.indicateurs()), None);
+        let d = document(vec![page(1_240, 1_754, Some((u32::MAX, 200, 0)))]);
+        assert_eq!(mesure_du_document(&d.indicateurs()), None);
+        assert_eq!(
+            mesure_du_document(&document(Vec::new()).indicateurs()),
+            None
+        );
+    }
+
+    #[test]
+    fn les_bornes_de_compta_core_sont_celles_du_protocole() {
+        assert_eq!(
+            compta_core::qualite_image::NETTETE_MAX,
+            worker_documents::NETTETE_MAX
+        );
+        assert_eq!(
+            compta_core::qualite_image::ROGNAGE_MAX,
+            worker_documents::ROGNAGE_MAX
+        );
     }
 }

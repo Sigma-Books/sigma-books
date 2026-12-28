@@ -21,9 +21,12 @@
 //!   synthétique, leur poids est celui qu'on choisit, il ne se lit donc pas comme un taux réel.
 //!
 //! # Limites déclarées
-//! - **Qualité d'image : donnée du scénario, non mesurée.** Le bac à sable ne la mesure pas
-//!   encore (`worker-documents/src/message.rs:31`) ; « élevé » est atteint ici parce que le
-//!   scénario déclare `Suffisante`. La mesure sur pixels est la PR 15b-2b-2.
+//! - **Mesure d'image : donnée du scénario ; classement : celui de la production.** Le harnais
+//!   n'a pas de pixels : le scénario fournit la mesure (entiers, au pire des pages) que le bac à
+//!   sable rapporterait, et `compta_core::evaluer_image` la classe avec les valeurs de départ des
+//!   seuils d'instance (ADR 0039, amendement de la PR 4d-2). « Élevé » est donc atteint ici
+//!   parce que le scénario fournit une mesure suffisante ; la **mesure sur pixels** de pages
+//!   dégradées est la PR 15b-2b-3 (le worker mesure, 4d-1).
 //! - **Oracle** : un modèle parfait (ou à défaut programmé) ne mesure aucun modèle ; le rapport
 //!   porte le fournisseur. La taille du jeu est celle de ses **structures**, pas de ses
 //!   documents.
@@ -44,7 +47,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use api::base::imputation::{EcritureHistorique, LigneHistorique};
 use api::imputation::candidats::{comptes_imputables, comptes_sous_tronc, types_du_document};
-use compta_core::{Coordonnee, Niveau, NumeroCompte, ParametresMontant, QualiteImage, Sens};
+use compta_core::{Coordonnee, MesureImage, Niveau, NumeroCompte, ParametresMontant, Sens};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use syscohada::CategorieLigne;
@@ -415,9 +418,15 @@ impl RapportConfiance {
     }
 }
 
+/// Mesure d'une image nette, contrastée et entière (côté court, netteté, contraste, rognage) : de
+/// quoi atteindre « suffisante » avec les valeurs de départ des seuils.
+fn mesure_nette() -> Option<MesureImage> {
+    MesureImage::nouvelle(1_240, 2_000, 200, 0)
+}
+
 /// Contexte d'un tiers **éligible à « élevé »** (témoin de l'injection, L4 PR 15b-2b-2) : dix
-/// écritures comparables de même imputation, une coordonnée enregistrée, qualité d'image
-/// **déclarée** suffisante (donnée du scénario, non mesurée). `base` : document d'**une seule
+/// écritures comparables de même imputation, une coordonnée enregistrée, mesure d'image
+/// suffisante (donnée du scénario, classée par le code de production). `base` : document d'**une seule
 /// ligne** dont la proposition parfaite fournit l'historique.
 ///
 /// # Errors
@@ -440,7 +449,7 @@ pub async fn contexte_eleve(
             .take(10)
             .map(|f| entree_historique(dossier, &anterieure, *f, &tronc, None))
             .collect(),
-        qualite_image: QualiteImage::Suffisante,
+        mesure_image: mesure_nette(),
         coordonnees_lues: Vec::new(),
         coordonnees_tiers: coordonnee(base.verite.rang_tiers, 0).into_iter().collect(),
     })
@@ -551,7 +560,7 @@ async fn cas_de(
             .collect::<Vec<_>>()
     };
     let mut contexte = ContexteTiers {
-        qualite_image: QualiteImage::Suffisante,
+        mesure_image: mesure_nette(),
         ..ContexteTiers::default()
     };
     let (mut vrai, mut lu) = (base.clone(), base.clone());
@@ -586,11 +595,11 @@ async fn cas_de(
         }
         Scenario::QualiteIntermediaire => {
             contexte.historique = historique(10, false, false);
-            contexte.qualite_image = QualiteImage::Intermediaire;
+            contexte.mesure_image = MesureImage::nouvelle(1_240, 300, 200, 0);
         }
         Scenario::QualiteBasse => {
             contexte.historique = historique(10, false, false);
-            contexte.qualite_image = QualiteImage::Basse;
+            contexte.mesure_image = MesureImage::nouvelle(1_240, 20, 200, 0);
         }
         Scenario::SansHistorique => {}
         Scenario::ModeleFaux => defauts.push(DefautProgramme {

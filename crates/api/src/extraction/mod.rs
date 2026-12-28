@@ -53,7 +53,7 @@ use std::time::Duration;
 
 use authz::{ActionIa, Autorisation, Decision, IdAgentIa, Verdict};
 use compta_core::controles_piece::Tolerance;
-use compta_core::{Devise, DeviseTenue};
+use compta_core::{Devise, DeviseTenue, SeuilsQualiteImage};
 use fiscal::Registre;
 use formats::motif::BornesMotif;
 use ia::schema::{Etape, Extraction, TypeDocument, VERSION_SCHEMA};
@@ -246,6 +246,7 @@ struct Interne<F> {
     limites: LimitesSortie,
     horloge: Arc<dyn Horloge>,
     reglages: Reglages,
+    seuils_qualite: SeuilsQualiteImage,
     bornes_motif: BornesMotif,
 }
 
@@ -294,6 +295,8 @@ pub struct Composants<F> {
     pub horloge: Arc<dyn Horloge>,
     /// Réglages de la boucle.
     pub reglages: Reglages,
+    /// Seuils de qualité d'image (réglages d'instance validés, ADR 0039 amendement de la PR 4d-2).
+    pub seuils_qualite: SeuilsQualiteImage,
     /// Bornes d'une expression de règle d'imputation (celles des règles de relevé, ADR 0034
     /// point 8 : temps linéaire, programme borné).
     pub bornes_motif: BornesMotif,
@@ -351,6 +354,7 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
             limites: c.limites,
             horloge: c.horloge,
             reglages: c.reglages,
+            seuils_qualite: c.seuils_qualite,
             bornes_motif: c.bornes_motif,
         }))
     }

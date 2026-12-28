@@ -10,10 +10,10 @@ use compta_core::confiance::DERNIERES_ECRITURES;
 use compta_core::controles_piece::controler_ttc_recalcule;
 use compta_core::{
     AlerteModele, CodeJournal, ComparaisonCoordonnees, CompteTaxe, ControleMontant, Coordonnee,
-    Cours, Devise, DeviseTenue, EntreeProposition, EntreesConfiance, ErreurProposition, IdTiers,
-    Issue, Journaux, LigneImputee, NatureDocument, NaturePiece, Niveau, NumeroCompte,
-    OrigineImputation, ParametresMontant, PlanComptes, PropositionEcriture, QualiteImage,
-    QualiteLecture, RapportControles, ResultatControle, Sens, TexteCourt, Tolerance,
+    Cours, Devise, DeviseTenue, EntreeProposition, EntreesConfiance, ErreurProposition,
+    EvaluationImage, IdTiers, Issue, Journaux, LigneImputee, NatureDocument, NaturePiece, Niveau,
+    NumeroCompte, OrigineImputation, ParametresMontant, PlanComptes, PropositionEcriture,
+    QualiteLecture, Raison, RapportControles, ResultatControle, Sens, TexteCourt, Tolerance,
     VersionParametres, alerte_immobilisation, calculer_confiance, comparer_coordonnees, construire,
     controler_montant, imputation_identique,
 };
@@ -375,8 +375,10 @@ pub struct EntreeScore<'a> {
     pub devise_absente: bool,
     /// Pièce déclarée facture lue comme un avoir d'après un total négatif : jamais « élevé ».
     pub avoir_deduit_du_total: bool,
-    /// Qualité d'image mesurée par le code.
-    pub qualite_image: QualiteImage,
+    /// Qualité d'image mesurée par le code du bac à sable, classée par les seuils d'instance
+    /// ([`compta_core::evaluer_image`]) : la classe alimente le score, les indicateurs fautifs
+    /// s'ajoutent aux raisons retournées.
+    pub qualite_image: &'a EvaluationImage,
     /// Étage de l'imputation.
     pub choix: &'a Choix,
     /// Tiers reconnu.
@@ -418,6 +420,22 @@ pub const fn code_alerte_modele(a: AlerteModele) -> &'static str {
         AlerteModele::Devise => "devise",
         AlerteModele::RetenueALaSource => "retenue_a_la_source",
     }
+}
+
+/// Codes des raisons ; les indicateurs d'image fautifs suivent la raison de classe qui les motive
+/// (jamais seuls : la classe fait foi).
+fn raisons_avec_indicateurs(raisons: &[Raison], image: &EvaluationImage) -> Vec<&'static str> {
+    let mut codes = Vec::new();
+    for r in raisons {
+        codes.push(r.code());
+        if matches!(
+            r,
+            Raison::QualiteImageBasse | Raison::QualiteImageIntermediaire
+        ) {
+            codes.extend(image.defauts.iter().map(|d| d.code()));
+        }
+    }
+    codes
 }
 
 /// Calcule le niveau de confiance (spec §8.7).
@@ -462,7 +480,7 @@ pub fn evaluer(e: &EntreeScore<'_>) -> Evaluation {
         proposition,
         lecture: e.lecture,
         champ_illisible: e.champ_illisible,
-        qualite_image: e.qualite_image,
+        qualite_image: e.qualite_image.classe,
         // `construire` n'accepte que des comptes de mouvement actifs du plan.
         comptes_au_plan: true,
         imputation,
@@ -515,7 +533,7 @@ pub fn evaluer(e: &EntreeScore<'_>) -> Evaluation {
     alertes.dedup();
     Evaluation {
         niveau: confiance.niveau(),
-        raisons: confiance.raisons().iter().map(|r| r.code()).collect(),
+        raisons: raisons_avec_indicateurs(confiance.raisons(), e.qualite_image),
         alertes,
     }
 }
@@ -992,7 +1010,7 @@ mod tests {
                 champ_illisible: false,
                 devise_absente: absente,
                 avoir_deduit_du_total: false,
-                qualite_image: QualiteImage::Suffisante,
+                qualite_image: &image_suffisante(),
                 choix: &c,
                 tiers: fournisseur.id,
                 historique: &[],
@@ -1037,7 +1055,7 @@ mod tests {
             champ_illisible: false,
             devise_absente: false,
             avoir_deduit_du_total: false,
-            qualite_image: QualiteImage::Suffisante,
+            qualite_image: &image_suffisante(),
             choix: &c,
             tiers: t.id,
             historique,
@@ -1047,6 +1065,13 @@ mod tests {
             coordonnees_lues: &[],
             coordonnees_tiers: &[],
         })
+    }
+
+    fn image_suffisante() -> EvaluationImage {
+        EvaluationImage {
+            classe: compta_core::QualiteImage::Suffisante,
+            defauts: Vec::new(),
+        }
     }
 
     fn controles_reussis() -> RapportControles {
