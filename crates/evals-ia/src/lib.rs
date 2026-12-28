@@ -31,5 +31,6 @@ pub mod oracle;
 pub mod pieces;
 pub mod rendu;
 pub mod statistique;
+pub mod verification;
 
 pub use erreur::ErreurEvals;
