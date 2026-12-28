@@ -520,3 +520,95 @@ async fn la_file_d_un_dossier_ne_montre_rien_d_un_autre_dossier_ni_d_un_autre_ca
     assert!(!page.to_string().contains(&autre_dossier.to_string()));
     assert!(!page.to_string().contains(&autre_cabinet.to_string()));
 }
+
+/// Paire de pièces proposée en doublon (couche 2), dans l'ordre canonique.
+async fn proposer_doublon(b: &Banc, x: Uuid, y: Uuid, proposition: &str) {
+    let (a, z) = if x < y { (x, y) } else { (y, x) };
+    sqlx::query(
+        "INSERT INTO doublon_piece (cabinet_id, dossier_id, piece_a, piece_b, couche, motif, \
+         proposition, cree_le) VALUES ($1, $2, $3, $4, 2, 'logique_probable', $5, now())",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(a)
+    .bind(z)
+    .bind(proposition)
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+}
+
+/// Décision humaine sur la paire, rendue du point de vue de la pièce `piece`.
+async fn decider(b: &Banc, piece: Uuid, autre: Uuid, decision: &str, conservee: Option<Uuid>) {
+    let conservee = conservee.map_or(String::new(), |c| format!(r#","conservee":"{c}""#));
+    let r = envoyer(
+        &b.routeur,
+        &format!(
+            "/api/cabinets/{}/dossiers/{}/pieces/{piece}/doublons/decision",
+            b.c.cabinet, b.c.dossier
+        ),
+        Some(b.c.administrateur),
+        &format!(
+            r#"{{"autre":"{autre}","couche":2,"decision":"{decision}","motif":"Décision du test"{conservee}}}"#
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+}
+
+#[tokio::test]
+async fn un_doublon_decide_ne_bloque_plus_mais_une_fusion_exclut_la_piece_absorbee() {
+    let b = banc().await;
+    let (garde, piece_garde) = proposer(&b, &Proposition::default()).await;
+    let (absorbe, piece_absorbee) = proposer(&b, &Proposition::default()).await;
+    let (d1, piece_d1) = proposer(&b, &Proposition::default()).await;
+    let (d2, piece_d2) = proposer(&b, &Proposition::default()).await;
+    let (lien_a, piece_lien_a) = proposer(&b, &Proposition::default()).await;
+    let (lien_b, piece_lien_b) = proposer(&b, &Proposition::default()).await;
+    proposer_doublon(&b, piece_garde, piece_absorbee, "fusion").await;
+    proposer_doublon(&b, piece_d1, piece_d2, "fusion").await;
+    proposer_doublon(&b, piece_lien_a, piece_lien_b, "lien").await;
+
+    // Avant toute décision : les six sont inéligibles (doublon sans décision).
+    let page = file(&b, "").await;
+    for id in [garde, absorbe, d1, d2, lien_a, lien_b] {
+        assert_eq!(motifs(ligne(&page, id)), ["doublon_en_attente"], "{id}");
+    }
+
+    // Fusion : A garde, B est absorbée dans le brouillon de A.
+    decider(&b, piece_garde, piece_absorbee, "fusion", Some(piece_garde)).await;
+    // « Distinct » et « lien » : les deux documents restent deux documents.
+    decider(&b, piece_d1, piece_d2, "distinct", None).await;
+    decider(&b, piece_lien_a, piece_lien_b, "lien", None).await;
+
+    let page = file(&b, "").await;
+    // Le brouillon propre à la pièce absorbée n'est plus éligible : l'humain vient de déclarer
+    // son document en double d'un autre.
+    assert_eq!(motifs(ligne(&page, absorbe)), ["piece_absorbee"]);
+    assert_eq!(ligne(&page, absorbe)["doublons_en_attente"], 0);
+    // La pièce conservée : la fusion a joint l'autre pièce à son brouillon (version 2, retouché par
+    // l'humain qui a décidé) : inéligible pour cette seule raison, pas comme « absorbé ».
+    assert_eq!(motifs(ligne(&page, garde)), ["retouche_humaine"]);
+    assert_eq!(ligne(&page, garde)["version"], 2);
+    // `distinct` et `lien` : décidés, donc éligibles, aucune retouche.
+    for id in [d1, d2, lien_a, lien_b] {
+        let p = ligne(&page, id);
+        assert_eq!(p["eligible_lot"], true, "{id} : {p}");
+        assert_eq!(p["doublons_en_attente"], 0);
+    }
+}
+
+#[tokio::test]
+async fn un_tiers_inactif_meme_sans_archivage_rend_inelligible() {
+    let b = banc().await;
+    let (id, _) = proposer(&b, &Proposition::default()).await;
+    assert_eq!(ligne(&file(&b, "").await, id)["eligible_lot"], true);
+    sqlx::query("UPDATE tiers SET actif = false WHERE id = $1")
+        .bind(b.f.tiers)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    let page = file(&b, "").await;
+    assert_eq!(motifs(ligne(&page, id)), ["tiers_inutilisable"]);
+}

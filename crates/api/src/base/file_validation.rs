@@ -14,6 +14,12 @@
 //! la validation par lot (PR 16a-2) : l'interface n'affiche jamais une éligibilité que l'API ne
 //! reconnaît pas.
 //!
+//! **Limites** : une règle d'imputation `suspendue` après la proposition n'est pas relue
+//! (`proposition_ia` ne porte pas l'identifiant de la règle appliquée) ; la qualité d'image et le
+//! tiers connu sont ceux du calcul initial. `lire_faits` ne pose **aucun verrou** et omet sans erreur
+//! un identifiant qui n'est pas d'origine `ia` : la validation par lot devra verrouiller brouillons
+//! et pièces, puis traiter tout identifiant absent comme inéligible.
+//!
 //! Le résultat est une liste de **codes stables** (jamais un texte) : vide, la proposition est
 //! éligible. « Élevé » ne rend l'écriture qu'**éligible** (règle absolue 6, B'3) : la validation reste
 //! un acte humain explicite.
@@ -72,10 +78,15 @@ pub struct FaitsProposition {
     pub origine_imputation: Option<String>,
     /// Tiers reconnu.
     pub tiers: Option<Uuid>,
-    /// Le tiers est archivé.
+    /// Le tiers est archivé ou inactif (défaut sûr : `actif` faux sans archivage est possible).
     pub tiers_archive: bool,
     /// Propositions de doublon **sans décision** sur une pièce liée.
     pub doublons_en_attente: i64,
+    /// La pièce **principale** a été **absorbée** par une fusion décidée (elle était l'autre pièce
+    /// d'une fusion qui en garde une autre) : son document est déjà celui d'un autre brouillon (même
+    /// test que `decision_doublon::deja_absorbee`). Une pièce absorbée jointe en complémentaire au
+    /// brouillon conservé n'est pas visée : ce brouillon est celui de la fusion.
+    pub piece_absorbee: bool,
 }
 
 /// Motifs pour lesquels une proposition n'est **pas** éligible à la validation par lot (codes
@@ -112,6 +123,9 @@ pub fn motifs_ineligibilite(faits: &FaitsProposition) -> Vec<&'static str> {
     }
     if faits.doublons_en_attente > 0 {
         motifs.push("doublon_en_attente");
+    }
+    if faits.piece_absorbee {
+        motifs.push("piece_absorbee");
     }
     motifs
 }
@@ -150,18 +164,29 @@ pub async fn lire_faits(
                  ORDER BY t.rang DESC LIMIT 1) AS "piece_etat?",
                pi.niveau AS "proposition_niveau?", pi.alertes AS "proposition_alertes?",
                pi.origine_imputation AS "origine_imputation?", pi.tiers_id AS "tiers?",
-               (ti.archive_le IS NOT NULL) AS "tiers_archive?",
-               (SELECT count(*) FROM doublon_piece d
-                 WHERE d.cabinet_id = b.cabinet_id AND d.dossier_id = b.dossier_id
-                   AND EXISTS (SELECT 1 FROM brouillon_piece l
-                                WHERE l.cabinet_id = b.cabinet_id AND l.dossier_id = b.dossier_id
-                                  AND l.brouillon_id = b.id
-                                  AND l.piece_id IN (d.piece_a, d.piece_b))
+               (ti.archive_le IS NOT NULL OR NOT ti.actif) AS "tiers_archive?",
+               (SELECT count(DISTINCT (d.piece_a, d.piece_b, d.couche))
+                  FROM brouillon_piece l
+                  JOIN doublon_piece d ON d.cabinet_id = l.cabinet_id
+                                      AND d.dossier_id = l.dossier_id
+                                      AND (d.piece_a = l.piece_id OR d.piece_b = l.piece_id)
+                 WHERE l.cabinet_id = b.cabinet_id AND l.dossier_id = b.dossier_id
+                   AND l.brouillon_id = b.id
                    AND NOT EXISTS (SELECT 1 FROM decision_doublon x
                                     WHERE x.cabinet_id = d.cabinet_id
                                       AND x.dossier_id = d.dossier_id
                                       AND x.piece_a = d.piece_a AND x.piece_b = d.piece_b
-                                      AND x.couche = d.couche)) AS "doublons_en_attente!"
+                                      AND x.couche = d.couche)) AS "doublons_en_attente!",
+               EXISTS (SELECT 1 FROM brouillon_piece l
+                         JOIN decision_doublon x ON x.cabinet_id = l.cabinet_id
+                                                AND x.dossier_id = l.dossier_id
+                                                AND x.decision = 'fusion'
+                                                AND x.piece_conservee <> l.piece_id
+                                                AND (x.piece_a = l.piece_id
+                                                     OR x.piece_b = l.piece_id)
+                        WHERE l.cabinet_id = b.cabinet_id AND l.dossier_id = b.dossier_id
+                          AND l.brouillon_id = b.id
+                          AND l.role = 'principale') AS "piece_absorbee!"
         FROM brouillon b
         JOIN journal j ON j.cabinet_id = b.cabinet_id AND j.dossier_id = b.dossier_id
                       AND j.id = b.journal_id
@@ -212,6 +237,7 @@ pub async fn lire_faits(
             tiers: l.tiers,
             tiers_archive: l.tiers_archive.unwrap_or(false),
             doublons_en_attente: l.doublons_en_attente,
+            piece_absorbee: l.piece_absorbee,
         })
         .collect())
 }
@@ -242,6 +268,7 @@ mod tests {
             tiers: Some(Uuid::nil()),
             tiers_archive: false,
             doublons_en_attente: 0,
+            piece_absorbee: false,
         }
     }
 
@@ -253,7 +280,7 @@ mod tests {
     #[test]
     fn chaque_condition_defaillante_donne_son_motif() {
         type Alteration = fn(&mut FaitsProposition);
-        let cas: [(Alteration, &str); 11] = [
+        let cas: [(Alteration, &str); 12] = [
             (|f| f.niveau = Some("moyen".to_owned()), "niveau_non_eleve"),
             (|f| f.niveau = None, "niveau_non_eleve"),
             (|f| f.alertes.push("x".to_owned()), "alertes_presentes"),
@@ -271,6 +298,7 @@ mod tests {
             (|f| f.tiers_archive = true, "tiers_inutilisable"),
             (|f| f.piece_ecartee = true, "piece_ecartee"),
             (|f| f.doublons_en_attente = 1, "doublon_en_attente"),
+            (|f| f.piece_absorbee = true, "piece_absorbee"),
         ];
         for (alterer, motif) in cas {
             let mut f = eligible();
