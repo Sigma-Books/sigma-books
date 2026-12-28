@@ -315,7 +315,7 @@ impl ReponseClient {
         s
     }
 
-    /// SHA-256 de la forme canonique : l'empreinte de la pièce interne.
+    /// SHA-256 de la forme canonique : l'empreinte de l'archive.
     #[must_use]
     pub fn empreinte(&self) -> Empreinte {
         Empreinte::calculer(self.serialiser().as_bytes())

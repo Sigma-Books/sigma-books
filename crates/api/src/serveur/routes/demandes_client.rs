@@ -55,7 +55,7 @@ use crate::base::demandes_client::{
     nombre_demandes_ouvertes,
 };
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
-use crate::base::reponses_client::{lister_reponses, nombre_reponses};
+use crate::base::reponses_client::{essayer_verrou_reponses, lister_reponses, nombre_reponses};
 use crate::pieces::interne;
 use crate::pieces::reponse_client::{Contenu, ReponseClient};
 use crate::serveur::audit::Trace;
@@ -460,6 +460,11 @@ async fn annuler(
     if !demande_existe(tx, id).await? {
         return Err(ErreurApi::Introuvable);
     }
+    // Sans attente : une réponse du client en cours fait répondre 429 (le déclencheur de `0673`
+    // attendrait le même verrou).
+    if !essayer_verrou_reponses(tx, id).await? {
+        return Err(ErreurApi::TropDeRequetes { reessayer_dans: 1 });
+    }
     let par = tx.contexte().id_utilisateur().uuid();
     if !cloturer_demande(tx, id, "annulee", par, instant(requete)).await? {
         return Err(conflit(MotifConflit::DemandeClientCloturee, None));
@@ -500,7 +505,7 @@ struct VueReponseCabinet {
     id: String,
     client: String,
     recue_le: String,
-    /// SHA-256 de la pièce interne `reponse-client-v1` (recalculée à la lecture).
+    /// SHA-256 de l'archive `reponse-client-v1` (recalculée à la lecture).
     empreinte: String,
     nature: &'static str,
     /// Message du cabinet, tel que le client l'a lu.
@@ -585,6 +590,11 @@ async fn clore(
     let demande = lire_demande(tx, id).await?.ok_or(ErreurApi::Introuvable)?;
     if demande.cloture.is_some() {
         return Err(conflit(MotifConflit::DemandeClientCloturee, None));
+    }
+    // Même verrou que la réponse du client, sans attente : une réponse en cours fait répondre 429
+    // (le cabinet réessaie) au lieu de bloquer une connexion du pool.
+    if !essayer_verrou_reponses(tx, id).await? {
+        return Err(ErreurApi::TropDeRequetes { reessayer_dans: 1 });
     }
     if nombre_reponses(tx, id).await? == 0 {
         return Err(conflit(MotifConflit::DemandeClientSansReponse, None));

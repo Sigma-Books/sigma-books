@@ -1276,7 +1276,7 @@ async fn le_client_repond_et_le_cabinet_lit_sans_que_rien_ne_soit_comptabilise()
         rep["mouvements"][1]["justification"],
         "Remboursement de frais avancés"
     );
-    // La pièce interne est exactement celle qui est hachée : l'empreinte indépendante de la base.
+    // L'archive est exactement le texte qui est haché : l'empreinte indépendante de la base.
     let (contenu, hache): (String, String) = sqlx::query_as(
         "SELECT contenu, encode(sha256(convert_to(contenu, 'UTF8')), 'hex') FROM reponse_client \
           WHERE cabinet_id = $1 AND dossier_id = $2",
@@ -1796,28 +1796,49 @@ async fn la_base_garde_l_archive_en_ajout_seul_et_borne_le_role_du_portail() {
     .fetch_one(&b.env.admin)
     .await
     .unwrap();
-    let inserer = |contenu: String, empreinte_sql: &'static str, client: Uuid| {
-        let pool = b.env.admin.clone();
-        let (cab, dos) = (b.a.cabinet.uuid(), b.a.dossier.uuid());
-        async move {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "INSERT INTO reponse_client (cabinet_id, dossier_id, id, demande_id, \
+    // `role` : le rôle sous lequel la ligne est insérée (`None` : super-utilisateur).
+    let inserer =
+        |contenu: String, empreinte_sql: &'static str, client: Uuid, role: Option<&'static str>| {
+            let pool = b.env.admin.clone();
+            let (cab, dos) = (b.a.cabinet.uuid(), b.a.dossier.uuid());
+            async move {
+                let mut tx = pool.begin().await.unwrap();
+                if let Some(role) = role {
+                    sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role}")))
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                }
+                sqlx::query(
+                    "SELECT set_config('sigma.cabinet', $1, true), \
+                        set_config('sigma.dossier', $2, true), \
+                        set_config('sigma.utilisateur', $3, true)",
+                )
+                .bind(cab.to_string())
+                .bind(dos.to_string())
+                .bind(client.to_string())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO reponse_client (cabinet_id, dossier_id, id, demande_id, \
                      utilisateur_id, cree_le, cle, empreinte_entree, contenu, empreinte) \
                  SELECT cabinet_id, dossier_id, gen_random_uuid(), demande_id, $3, cree_le, \
                         gen_random_uuid(), empreinte_entree, $4, {empreinte_sql} \
                    FROM reponse_client WHERE id = $5"
-            )))
-            .bind(cab)
-            .bind(dos)
-            .bind(client)
-            .bind(contenu)
-            .bind(id_lu)
-            .execute(&pool)
-            .await
-        }
-    };
+                )))
+                .bind(cab)
+                .bind(dos)
+                .bind(client)
+                .bind(contenu)
+                .bind(id_lu)
+                .execute(&mut *tx)
+                .await
+            }
+        };
+    let portail = Some("sigma_portail");
     let sha = "sha256(convert_to($4, 'UTF8'))";
-    let e = inserer(contenu.clone(), "empreinte", client.uuid())
+    let e = inserer(contenu.clone(), "empreinte", client.uuid(), portail)
         .await
         .expect_err("même empreinte, autre id");
     assert_eq!(code_sql(&e).as_deref(), Some("23514"), "{e}");
@@ -1825,14 +1846,96 @@ async fn la_base_garde_l_archive_en_ajout_seul_et_borne_le_role_du_portail() {
         contenu.replace("Remboursement", "Autre"),
         "empreinte",
         client.uuid(),
+        portail,
     )
     .await
     .expect_err("empreinte de l'ancien texte");
     assert_eq!(code_sql(&e).as_deref(), Some("23514"), "{e}");
     // Bonne empreinte mais identifiant de réponse différent de la ligne : refusé.
-    let e = inserer(contenu.clone(), sha, client.uuid())
+    let e = inserer(contenu.clone(), sha, client.uuid(), portail)
         .await
         .expect_err("réponse= autre");
     assert_eq!(code_sql(&e).as_deref(), Some("23514"), "{e}");
+    // Le cabinet ne répond pas à la place du client : le rôle applicatif n'a pas le droit
+    // d'insérer (42501), et le déclencheur le redit au super-utilisateur et à tout autre rôle.
+    for role in [Some("sigma_application"), Some("sigma_ia"), None] {
+        let e = inserer(contenu.clone(), sha, client.uuid(), role)
+            .await
+            .expect_err("écriture hors du rôle du portail");
+        assert_eq!(code_sql(&e).as_deref(), Some("42501"), "{role:?} : {e}");
+    }
+    // Le rôle du portail ne peut pas écrire pour un autre client (politique de ligne).
+    let r = inserer(contenu.clone(), sha, autre.uuid(), portail).await;
+    assert!(
+        r.is_err() || r.is_ok_and(|x| x.rows_affected() == 0),
+        "au nom d'un autre client"
+    );
     let _ = (demande_id, autre);
+}
+
+#[tokio::test]
+async fn le_corps_d_une_reponse_suit_le_plafond_de_lignes_et_le_debit_du_client_est_borne() {
+    let mut r = reglages();
+    r.portail.demande_lignes_max = 3;
+    r.portail.reponses_client_jour_max = 3;
+    // Corps maximal : 3 lignes = 3 x (2 x 1 000 + 64) + 1 024 = 7 216 octets, mais jamais moins
+    // que celui d'une question (2 x 4 000 + 1 024 = 9 024) ; les autres routes gardent 64 Kio.
+    assert_eq!(
+        api::serveur::routes::portail::corps_reponse_max(&r.portail),
+        9024
+    );
+    let b = banc_avec(r).await;
+    let client = b.client(&b.a, b.a.dossier).await;
+    let sc = b.session(client).await;
+    let demande = b.demande_de_mouvements(client, &[0, 1, 2]).await;
+    let j = |rang: u16, texte: &str| json!({"rang": rang, "texte": texte});
+    // Trois justifications pleines (1 000 octets) : acceptée.
+    let pleines = "x".repeat(1000);
+    let r = b
+        .repondre(
+            &sc,
+            &demande,
+            &json!({"justifications": [j(1, &pleines), j(2, &pleines), j(3, &pleines)]}),
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    // Pleines et très échappées (guillemets : doublés par JSON) : encore dans la limite.
+    let guillemets = "\"".repeat(1000);
+    let r = b
+        .repondre(
+            &sc,
+            &demande,
+            &json!({"justifications": [j(1, &guillemets), j(2, &guillemets), j(3, &guillemets)]}),
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    // Au-delà du maximum : 413, rien d'écrit.
+    let trop = "x".repeat(3400);
+    let r = b
+        .repondre(
+            &sc,
+            &demande,
+            &json!({"justifications": [j(1, &trop), j(2, &trop), j(3, &trop)]}),
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.texte());
+    assert_eq!(b.compter("reponse_client").await, 2);
+    // Débit par client, par jour et par dossier : la troisième réponse passe, la quatrième non.
+    let r = b
+        .repondre(
+            &sc,
+            &demande,
+            &json!({"justifications": [j(1, "a"), j(2, "b"), j(3, "c")]}),
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let r = b
+        .repondre(
+            &sc,
+            &demande,
+            &json!({"justifications": [j(1, "d"), j(2, "e"), j(3, "f")]}),
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::TOO_MANY_REQUESTS, "{}", r.texte());
+    assert_eq!(b.compter("reponse_client").await, 3);
 }

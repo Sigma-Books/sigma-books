@@ -1,5 +1,5 @@
 //! Réponses du client aux demandes du cabinet (L4, PR 13b-2 ; migrations `0672` et `0673` ; spec
-//! §9.6 et §19 ; ADR 0042 point 3) : archive en ajout seul de la pièce interne `reponse-client-v1`
+//! §9.6 et §19 ; ADR 0042 point 3) : archive en ajout seul du texte canonique `reponse-client-v1`
 //! (`docs/integrite/reponse-client-v1.md`), clôture « traitée » par le cabinet.
 //!
 //! Deux populations d'appelants, comme [`super::demandes_client`] :
@@ -135,10 +135,33 @@ pub async fn nombre_reponses(tx: &mut TransactionTenant, demande: Uuid) -> Resul
     .await?)
 }
 
+/// Réponses que `client` a écrites dans le dossier du contexte depuis `depuis` (débit par client,
+/// menace F3.4).
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn reponses_du_client_depuis(
+    tx: &mut TransactionTenant,
+    client: Uuid,
+    depuis: OffsetDateTime,
+) -> Result<i64, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM reponse_client
+            WHERE cabinet_id = $1 AND dossier_id = $2 AND utilisateur_id = $3 AND cree_le >= $4"#,
+        cabinet,
+        dossier,
+        client,
+        depuis,
+    )
+    .fetch_one(tx.connexion())
+    .await?)
+}
+
 /// Prend, sans attente, le verrou des réponses de la demande `demande` (levé à la fin de la
 /// transaction) : deux réponses concurrentes d'une même demande se suivent, un rejeu simultané ne
-/// rencontre pas la contrainte d'unicité. Même clé que les déclencheurs de `0672` et `0673`
-/// (réentrant dans la transaction). Faux : une autre réponse est en cours, l'appelant réessaie.
+/// rencontre pas la contrainte d'unicité. Même clé (cabinet et demande) que les
+/// déclencheurs de `0672` et `0673`, qui attendent le verrou (réentrant dans la transaction). Faux : une autre réponse est en cours, l'appelant réessaie.
 ///
 /// # Errors
 /// Erreur de PostgreSQL.
@@ -146,8 +169,11 @@ pub async fn essayer_verrou_reponses(
     tx: &mut TransactionTenant,
     demande: Uuid,
 ) -> Result<bool, ErreurBase> {
+    let (cabinet, _) = tenant(tx)?;
     Ok(sqlx::query_scalar!(
-        r#"SELECT pg_try_advisory_xact_lock(hashtextextended('reponse_client:' || $1::text, 0)) AS "pris!""#,
+        r#"SELECT pg_try_advisory_xact_lock(
+                      hashtextextended('reponse_client:' || $1::text || ':' || $2::text, 0)) AS "pris!""#,
+        cabinet.to_string(),
         demande.to_string(),
     )
     .fetch_one(tx.connexion())

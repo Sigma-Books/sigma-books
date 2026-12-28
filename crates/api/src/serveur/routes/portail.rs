@@ -50,7 +50,7 @@ use crate::base::portail::{
 };
 use crate::base::reponses_client::{
     NouvelleReponse, ReponseArchivee, empreinte_entree, essayer_verrou_reponses, inserer_reponse,
-    nombre_reponses, reponse_par_cle,
+    nombre_reponses, reponse_par_cle, reponses_du_client_depuis,
 };
 use crate::pieces::base::{NouvellePiece, inserer_piece};
 use crate::pieces::interne;
@@ -109,7 +109,7 @@ pub const ROUTES: &[Route] = &[
         portee: Portee::Portail,
         cas_usage: CasUsage::Portail(Cas::Demandes),
     },
-    // Réponse du client à une demande (PR 13b-2) : pièce interne `reponse-client-v1`, ajout seul.
+    // Réponse du client à une demande (PR 13b-2) : archive `reponse-client-v1`, ajout seul.
     Route {
         methode: Methode::Post,
         chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/portail/demandes/{demande_client}/reponses",
@@ -141,6 +141,9 @@ pub struct ReglagesPortail {
     pub demandes_ouvertes_max: i64,
     /// Réponses du client à une même demande (PR 13b-2, menace F3.4).
     pub reponses_max: i64,
+    /// Réponses d'un client par jour et par dossier (PR 13b-2, menace F3.4), toutes demandes
+    /// confondues.
+    pub reponses_client_jour_max: i64,
 }
 
 impl Default for ReglagesPortail {
@@ -156,6 +159,7 @@ impl Default for ReglagesPortail {
             demande_lignes_max: 200,
             demandes_ouvertes_max: 100,
             reponses_max: 20,
+            reponses_client_jour_max: 200,
         }
     }
 }
@@ -185,7 +189,9 @@ impl std::fmt::Debug for UrlBasePortail {
 /// `SIGMA_PORTAIL_DEPOTS_DOSSIER_JOUR_MAX`
 /// (1 à 100 000), `SIGMA_PORTAIL_DEMANDE_LIGNES_MAX` (1 à 1 000) et
 /// `SIGMA_PORTAIL_DEMANDES_OUVERTES_MAX` (1 à 10 000 ; demandes au client, PR 13b-1) et
-/// `SIGMA_PORTAIL_REPONSES_MAX` (1 à 1 000 ; réponses à une même demande, PR 13b-2). Les durées de session sont lues avec celles du cabinet
+/// `SIGMA_PORTAIL_REPONSES_MAX` (1 à 1 000 ; réponses à une même demande, PR 13b-2) et
+/// `SIGMA_PORTAIL_REPONSES_CLIENT_JOUR_MAX` (1 à 100 000 ; réponses d'un client par jour et par
+/// dossier). Les durées de session sont lues avec celles du cabinet
 /// ([`crate::serveur::session::configurer`]).
 ///
 /// # Errors
@@ -234,9 +240,30 @@ pub fn configurer(
     if let Some(n) = entier(env, "SIGMA_PORTAIL_REPONSES_MAX", 1..=1_000)? {
         r.reponses_max = n;
     }
+    if let Some(n) = entier(env, "SIGMA_PORTAIL_REPONSES_CLIENT_JOUR_MAX", 1..=100_000)? {
+        r.reponses_client_jour_max = n;
+    }
     Ok(env
         .facultative("SIGMA_URL_BASE_PORTAIL")
         .map(|u| UrlBasePortail(u.trim().to_owned())))
+}
+
+/// Taille maximale du corps d'une réponse, calculée sur le plafond de lignes d'une demande
+/// (`SIGMA_PORTAIL_DEMANDE_LIGNES_MAX`) : une réponse complète porte une justification par ligne.
+/// Par ligne : `JUSTIFICATION_MAX` octets de texte, **doublés** (échappements JSON des guillemets,
+/// des sauts de ligne et des caractères non ASCII écrits en `\uXXXX`), plus 64 octets de
+/// structure (`{"rang":65535,"texte":""},`) ; plus 1 Kio pour la clé et le reste. À 200 lignes :
+/// 200 x (2 000 + 64) + 1 024 = 413 824 octets (environ 404 Kio). Un texte plus dense en
+/// échappements est refusé (413) : le client le raccourcit. Jamais moins que le corps d'une
+/// question (2 x `TEXTE_QUESTION_MAX` + 1 Kio). La limite des autres routes reste celle
+/// du serveur (64 Kio).
+#[must_use]
+pub fn corps_reponse_max(reglages: &ReglagesPortail) -> usize {
+    reglages
+        .demande_lignes_max
+        .saturating_mul(2 * JUSTIFICATION_MAX + 64)
+        .saturating_add(1024)
+        .max(TEXTE_QUESTION_MAX * 2 + 1024)
 }
 
 /// Limites propres d'une route : le dépôt reçoit une pièce entière, bornée pendant la réception
@@ -246,8 +273,10 @@ pub(crate) fn limites(
     cas: Cas,
     pieces: Option<&Pieces>,
     reglages: &ReglagesPortail,
+    delai: Duration,
 ) -> Option<(usize, Duration)> {
     match (cas, pieces) {
+        (Cas::Repondre, _) => Some((corps_reponse_max(reglages), delai)),
         (Cas::Deposer, Some(p)) => Some((
             reglages.taille_max.min(p.reglages().taille_max),
             p.reglages().delai_depot,
@@ -825,7 +854,33 @@ fn trace_reponse(dossier: &DossierAutorise, id: Uuid, demande: Uuid) -> Trace {
     trace
 }
 
-/// Contenu de la pièce interne : la demande (instantané lu par le client) et ce qu'il répond. Une
+/// Plafonds de réponses (menace F3.4) : par demande (409, avec le nombre) puis par client, par jour
+/// et par dossier, toutes demandes confondues (429 avec le délai conseillé).
+async fn plafonner_reponses(
+    tx: &mut TransactionTenant,
+    requete: &Requete<'_>,
+    demande_id: Uuid,
+    client: Uuid,
+) -> Result<(), ErreurApi> {
+    if nombre_reponses(tx, demande_id).await? >= requete.portail.reponses_max {
+        return Err(ErreurApi::Conflit {
+            motif: MotifConflit::ReponseClientMax,
+            nombre: u32::try_from(requete.portail.reponses_max).ok(),
+        });
+    }
+    // Débit par client, par jour et par dossier (toutes demandes confondues, F3.4).
+    let depuis = maintenant() - time::Duration::days(1);
+    if reponses_du_client_depuis(tx, client, depuis).await?
+        >= requete.portail.reponses_client_jour_max
+    {
+        return Err(ErreurApi::TropDeRequetes {
+            reessayer_dans: 3600,
+        });
+    }
+    Ok(())
+}
+
+/// Contenu de l'archive : la demande (instantané lu par le client) et ce qu'il répond. Une
 /// justification par mouvement, ni plus ni moins : les rangs sont ceux de la demande.
 fn contenu_de_reponse(
     demande: &DemandeDuClient,
@@ -861,8 +916,8 @@ fn contenu_de_reponse(
     })
 }
 
-/// Réponse du client à une demande **ouverte** qui lui est adressée, en texte : la pièce interne
-/// `reponse-client-v1` (`docs/integrite/reponse-client-v1.md`) est archivée en ajout seul. Elle ne
+/// Réponse du client à une demande **ouverte** qui lui est adressée, en texte : le texte
+/// canonique `reponse-client-v1` (`docs/integrite/reponse-client-v1.md`) est archivé en ajout seul. Elle ne
 /// change le statut d'aucune ligne, n'écrit aucun brouillon ni aucune écriture : le comptable lit la
 /// réponse et décide (règle absolue 6). Une demande close, inconnue, d'un autre client, d'un autre
 /// dossier ou d'un autre cabinet : 404 uniforme.
@@ -890,9 +945,19 @@ async fn repondre(
     let empreinte_in = empreinte_entree(demande_id, entree.nature, &textes);
     let n_textes = textes.len();
 
-    // Rejeu d'abord, sans verrou, puis sous verrou (un rejeu concurrent a pu s'inscrire).
+    // Rejeu d'abord (sans verrou). Puis la demande : ouverte et adressée à ce client, sinon comme
+    // une ressource absente (404) : **avant** le verrou, pour qu'une demande d'autrui ou inconnue
+    // ne se distingue jamais par un 429. Le verrou est sans attente (429 si une autre réponse à la
+    // même demande est en cours) ; sous le verrou, le rejeu et l'état de la demande sont relus (une
+    // réponse ou une clôture concurrente a pu les changer).
     if let Some(r) = rejouer_reponse(tx, dossier, client, corps.cle, &empreinte_in).await? {
         return Ok(r);
+    }
+    if demande_ouverte_du_client(tx, client, demande_id)
+        .await?
+        .is_none()
+    {
+        return Err(ErreurApi::Introuvable);
     }
     if !essayer_verrou_reponses(tx, demande_id).await? {
         return Err(ErreurApi::TropDeRequetes { reessayer_dans: 1 });
@@ -900,19 +965,13 @@ async fn repondre(
     if let Some(r) = rejouer_reponse(tx, dossier, client, corps.cle, &empreinte_in).await? {
         return Ok(r);
     }
-    // La demande : ouverte et adressée à ce client, sinon comme une ressource absente.
     let demande = demande_ouverte_du_client(tx, client, demande_id)
         .await?
         .ok_or(ErreurApi::Introuvable)?;
     if demande.nature != entree.nature {
         return Err(ErreurApi::RequeteInvalide);
     }
-    if nombre_reponses(tx, demande_id).await? >= requete.portail.reponses_max {
-        return Err(ErreurApi::Conflit {
-            motif: MotifConflit::ReponseClientMax,
-            nombre: u32::try_from(requete.portail.reponses_max).ok(),
-        });
-    }
+    plafonner_reponses(tx, requete, demande_id, client).await?;
     let donnee = || ErreurApi::Interne(CategorieErreur::Donnee);
     let contexte = *tx.contexte();
     let contenu = contenu_de_reponse(&demande, entree.textes)?;
@@ -1014,6 +1073,9 @@ mod tests {
         assert_eq!(r.demande_lignes_max, 200);
         assert_eq!(r.demandes_ouvertes_max, 100);
         assert_eq!(r.reponses_max, 20);
+        assert_eq!(r.reponses_client_jour_max, 200);
+        // 200 lignes : 200 x (2 x 1 000 + 64) + 1 024, au-dessus des 64 Kio du serveur.
+        assert_eq!(corps_reponse_max(&r), 413_824);
     }
 
     #[test]

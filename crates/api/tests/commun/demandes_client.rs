@@ -184,7 +184,8 @@ pub async fn proposer(
 
 /// Inscrit, par le super-utilisateur, une réponse du client à la demande `demande` : la pièce
 /// interne `reponse-client-v1` construite d'après la demande lue en base (le test n'exerce pas la
-/// route). `texte` répond à chaque mouvement (ou à la question). Rend l'identifiant de la réponse.
+/// route) **sous le rôle du portail** (seul à pouvoir écrire une réponse). `texte` répond à chaque mouvement (ou à la question). Rend l'identifiant de la réponse.
+#[allow(clippy::too_many_lines)] // Un jeu d'essai linéaire : lecture de la demande, texte canonique, insertion.
 pub async fn repondre(
     admin: &PgPool,
     cabinet: IdCabinet,
@@ -257,6 +258,21 @@ pub async fn repondre(
     )
     .expect("réponse de test");
     let texte = reponse.serialiser();
+    let mut tx = admin.begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE sigma_portail")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true), \
+                set_config('sigma.utilisateur', $3, true)",
+    )
+    .bind(cabinet.uuid().to_string())
+    .bind(dossier.uuid().to_string())
+    .bind(client.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO reponse_client (cabinet_id, dossier_id, id, demande_id, utilisateur_id, \
                                      cree_le, cle, empreinte_entree, contenu, empreinte) \
@@ -271,8 +287,9 @@ pub async fn repondre(
     .bind(id.as_bytes().as_slice())
     .bind(&texte)
     .bind(reponse.empreinte().octets().as_slice())
-    .execute(admin)
+    .execute(&mut *tx)
     .await
     .expect("réponse de test");
+    tx.commit().await.unwrap();
     id
 }
