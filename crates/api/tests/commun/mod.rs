@@ -24,6 +24,7 @@ pub mod referentiel;
 pub mod serveur;
 
 // Lot L3 (squelettes de la PR 6, L3-14) : aides de test d'un module de routes chacun.
+pub mod demandes_client;
 pub mod echeancier;
 pub mod editions_tiers;
 pub mod lettrage;

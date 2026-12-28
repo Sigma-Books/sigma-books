@@ -21,7 +21,8 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
     let (a, b) = (&m.a, &m.b);
     let absent = || Resultat::Statut(StatusCode::NOT_FOUND);
     match route.chemin {
-        "/api/cabinets/{cabinet}/dossiers/{dossier}/portail/pieces" => Some(vec![
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/portail/pieces"
+        | "/api/cabinets/{cabinet}/dossiers/{dossier}/portail/demandes" => Some(vec![
             attendu(a.administrateur, a.cabinet, a.dossier, absent()),
             attendu(a.administrateur, a.cabinet, a.autre_dossier, absent()),
             attendu(a.collaborateur, a.cabinet, a.dossier, absent()),

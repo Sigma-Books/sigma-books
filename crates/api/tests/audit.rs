@@ -873,6 +873,11 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
     // L4, PR 11a : `{regle_imputation}` est celle que crée la route de création (avant sa
     // désactivation).
     let mut regle_imputation = uuid::Uuid::nil();
+    // L4, PR 13b-1 : `{demande_client}` est celle que crée la route de création (avant son
+    // annulation), adressée à un client affecté au dossier.
+    let mut demande_client = uuid::Uuid::nil();
+    let client_demande =
+        commun::demandes_client::client(&env.admin, c.cabinet, c.dossier, c.administrateur).await;
     let mut import = uuid::Uuid::nil();
     // L4, PR 12a-2 : `{extrait}` est un relevé PDF lu et relu, fixe (correction, puis import).
     let extrait =
@@ -917,6 +922,7 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 "depot" => depot,
                 "regle" => regle,
                 "regle_imputation" => regle_imputation,
+                "demande_client" => demande_client,
                 "import" => import,
                 "extrait" => extrait,
                 "condition" => condition,
@@ -1287,6 +1293,30 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             )
             .await
         } else if route.cas_usage
+            == CasUsage::DemandesClient(api::serveur::routes::demandes_client::Cas::Creer)
+        {
+            // Une ligne de relevé ouverte du dossier (importée par les routes précédentes).
+            let ligne: uuid::Uuid = sqlx::query_scalar(
+                "SELECT id FROM ligne_releve WHERE cabinet_id = $1 AND dossier_id = $2 \
+                 ORDER BY import_id, ligne LIMIT 1",
+            )
+            .bind(c.cabinet.uuid())
+            .bind(c.dossier.uuid())
+            .fetch_one(&env.admin)
+            .await
+            .unwrap();
+            commun::serveur::envoyer(
+                &routeur,
+                &chemin,
+                Some(c.administrateur),
+                &format!(
+                    r#"{{"client":"{}","nature":"mouvements","lignes":["{ligne}"],"message":"Merci de justifier"}}"#,
+                    client_demande.uuid()
+                ),
+                None,
+            )
+            .await
+        } else if route.cas_usage
             == CasUsage::ReglesImputation(api::serveur::routes::regles_imputation::Cas::Activer)
         {
             // Activation (PR 11b) : la règle saisie par la route précédente est active ; le système
@@ -1449,6 +1479,10 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             == CasUsage::Releves(api::serveur::routes::releves::Cas::CreerRegle)
         {
             regle = reponse.json()["id"].as_str().unwrap().parse().unwrap();
+        } else if route.cas_usage
+            == CasUsage::DemandesClient(api::serveur::routes::demandes_client::Cas::Creer)
+        {
+            demande_client = reponse.json()["id"].as_str().unwrap().parse().unwrap();
         } else if route.cas_usage
             == CasUsage::ReglesImputation(api::serveur::routes::regles_imputation::Cas::Creer)
         {
