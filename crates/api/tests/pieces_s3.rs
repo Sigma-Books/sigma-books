@@ -335,8 +335,12 @@ async fn le_depot_pose_une_retention_de_gouvernance_de_dix_ans() {
 async fn la_reprise_rend_la_version_et_la_retention_lues_et_controle_taille_et_verrou() {
     let nom = nouveau_compartiment(true).await;
     let s = stockage(&nom, identifiants_application());
+    // Minimum pris **avant** le dépôt et à la seconde : le service garde la fin de rétention à la
+    // seconde, une valeur prise après le dépôt (ou avec des fractions) la dépasserait parfois.
+    let minimum = api::pieces::ajouter_annees(OffsetDateTime::now_utc(), 10)
+        .replace_nanosecond(0)
+        .unwrap();
     let (cle, version) = deposer_objet(&s, PDF).await;
-    let minimum = api::pieces::ajouter_annees(OffsetDateTime::now_utc(), 10);
     let repris = s
         .reprendre(&cle, PDF.len(), minimum)
         .await

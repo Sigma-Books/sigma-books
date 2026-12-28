@@ -167,7 +167,7 @@ async fn demarrer_reception_courriel(
     config: &Configuration,
     autorisation: &Arc<Autorisation>,
     analyse_active: bool,
-) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
+) -> Result<(Vec<tokio::task::JoinHandle<()>>, sqlx::PgPool), String> {
     use api::reception_courriel::{Composants, Purgeur, Traiteur};
     let pool = api::base::reception_courriel::ouvrir_pool_courriel(
         reception.url.as_str(),
@@ -184,6 +184,7 @@ async fn demarrer_reception_courriel(
     )
     .await
     .map_err(|e| format!("courriel : {e}"))?;
+    let pool_webhook = pool.clone();
     let mut boucles = vec![tokio::spawn(async move { purgeur.superviser().await })];
     if analyse_active {
         let pieces = Pieces::new(Arc::clone(stockage), config.pieces.reglages);
@@ -206,7 +207,7 @@ async fn demarrer_reception_courriel(
             "réception du courriel : analyse des pièces inactive, aucun message n'est traité"
         );
     }
-    Ok(boucles)
+    Ok((boucles, pool_webhook))
 }
 
 /// Compartiment des dérivés de l'analyse (partagé par le superviseur et le pipeline d'extraction).
@@ -422,17 +423,82 @@ async fn demarrer() -> Result<(), String> {
     // (échec fermé). La purge démarre **toujours** avec la réception, indépendante du traitement
     // (qui, lui, n'a de sens qu'avec le pipeline d'analyse). Non configurée : réception inactive.
     let boucles_courriel = if let Some(reception) = config.reception_courriel.clone() {
-        Some(
-            demarrer_reception_courriel(
-                &reception,
-                &pool_courriel,
-                &stockage,
-                &config,
-                &autorisation,
-                boucle_analyse.is_some(),
-            )
-            .await?,
+        let (boucles, pool) = demarrer_reception_courriel(
+            &reception,
+            &pool_courriel,
+            &stockage,
+            &config,
+            &autorisation,
+            boucle_analyse.is_some(),
         )
+        .await?;
+        // Un mandataire de confiance ne doit pas pouvoir se faire passer pour le relais.
+        reception
+            .verifier_mandataires(&config.reglages.mandataires_confiance)
+            .map_err(|e| format!("configuration du courriel : {e}"))?;
+        // La route du webhook n'existe que si TOUTE la configuration est présente : la réception
+        // (donc la purge, déjà démarrée), le domaine des adresses, le secret du relais **et la
+        // liste de ses adresses** (ou son abandon explicite : développement et essais). Sinon : 404.
+        if let (true, Some(secrets), Some(domaine)) = (
+            reception.route_active(),
+            &reception.secrets,
+            &config.reglages.depot_courriel.domaine,
+        ) {
+            let webhook = api::reception_courriel::webhook::Webhook::nouveau(
+                api::reception_courriel::webhook::Composants {
+                    pool,
+                    horloge: Arc::new(HorlogeSysteme),
+                    reglages: reception.reglages,
+                    webhook: reception.webhook,
+                    secrets: Arc::clone(secrets),
+                    domaine: domaine.clone(),
+                    en_tete_adresse_client: config.reglages.en_tete_adresse_client.clone(),
+                    mandataires_confiance: config.reglages.mandataires_confiance.clone(),
+                    adresses_relais: reception.adresses_relais.clone(),
+                },
+            );
+            if application.brancher_webhook_courriel(webhook).is_err() {
+                return Err("webhook du courriel : déjà branché".to_owned());
+            }
+            tracing::info!(
+                target: journal::CIBLE,
+                rotation = reception.secrets.as_ref().is_some_and(|s| s.a_un_precedent()),
+                liste_du_relais = !reception.adresses_relais.est_vide(),
+                "webhook du courriel actif"
+            );
+            if reception.adresses_relais.est_vide() {
+                tracing::warn!(
+                    target: journal::CIBLE,
+                    "webhook du courriel actif SANS liste des adresses du relais (SIGMA_COURRIEL_RELAIS_SANS_LISTE=oui) : développement et essais seulement, une lecture lente de corps peut occuper toutes les places"
+                );
+            }
+            if config.reglages.en_tete_adresse_client.is_some()
+                && config.reglages.mandataires_confiance.est_vide()
+            {
+                tracing::warn!(
+                    target: journal::CIBLE,
+                    "en-tête d'adresse du client cru de tout pair : SIGMA_MANDATAIRES_CONFIANCE absente (l'API ne doit écouter que derrière le mandataire)"
+                );
+            }
+            if boucle_analyse.is_none() {
+                tracing::warn!(
+                    target: journal::CIBLE,
+                    "webhook du courriel actif sans analyse des pièces : les messages reçus seront abandonnés à l'échéance"
+                );
+            }
+        } else if reception.secrets.is_some() {
+            // Secret présent, liste du relais absente : échec fermé, et l'exploitant le sait.
+            tracing::warn!(
+                target: journal::CIBLE,
+                "webhook du courriel désactivé : SIGMA_COURRIEL_ADRESSES_RELAIS absente (liste des adresses du relais obligatoire ; abandon explicite : SIGMA_COURRIEL_RELAIS_SANS_LISTE=oui, développement et essais seulement) : route absente"
+            );
+        } else {
+            tracing::warn!(
+                target: journal::CIBLE,
+                "webhook du courriel désactivé (SIGMA_COURRIEL_FICHIER_SECRET absente) : route absente"
+            );
+        }
+        Some(boucles)
     } else {
         tracing::warn!(
             target: journal::CIBLE,

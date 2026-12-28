@@ -25,6 +25,18 @@
 //! | `SIGMA_COURRIEL_LOT` | 20 | messages pris par passage (de 1 à 1 000) |
 //! | `SIGMA_COURRIEL_PERIODE_TRAITEMENT_SECONDES` | 5 | délai entre deux passages du travailleur |
 //! | `SIGMA_COURRIEL_PERIODE_PURGE_SECONDES` | 60 | délai entre deux passages de la purge |
+//! | `SIGMA_COURRIEL_FICHIER_SECRET` | absente : **route du webhook absente (404)** | fichier du secret HMAC du relais, hors dépôt, droits 0600 : **une seule ligne de base64**, la clé HMAC étant les octets **décodés** (32 à 1024), jamais la chaîne ; un fichier illisible, trop ouvert ou trop court refuse le démarrage |
+//! | `SIGMA_COURRIEL_FICHIER_SECRET_PRECEDENT` | absente | secret précédent, **pendant une rotation** seulement (les deux sont acceptés) ; exige le secret courant et en diffère |
+//! | `SIGMA_COURRIEL_FENETRE_HORODATAGE_SECONDES` | 300 | écart admis entre l'horodatage signé et l'horloge du serveur, **passé et futur** (de 1 à 3 600) |
+//! | `SIGMA_COURRIEL_DEBIT_REQUETES_MINUTE` | 600 | requêtes du webhook par source (adresse du relais) et par minute, **avant** la lecture du corps ; au-delà : 429 |
+//! | `SIGMA_COURRIEL_DEBIT_DEPOT_MINUTE` | 120 | messages signés pris en compte par source et par minute (au plus le débit des requêtes) ; au-delà : **429** après une signature valide (le relais garde le message et réessaie), rien de consigné, compteur `debit_source` |
+//! | `SIGMA_COURRIEL_LECTURES_SIMULTANEES` | 8 | corps lus en même temps (borne la mémoire : au plus ce nombre × la taille maximale) ; au-delà : 429 |
+//! | `SIGMA_COURRIEL_LECTURES_PAR_SOURCE` | 2 | corps lus en même temps **par source** (au plus le réglage précédent) ; au-delà : 429 |
+//! | `SIGMA_COURRIEL_DELAI_CORPS_SECONDES` | 60 | durée maximale de réception du corps |
+//! | `SIGMA_COURRIEL_ATTENTE_TRAME_SECONDES` | 5 | silence maximal entre deux morceaux du corps, et délai avant que le débit minimal soit exigé |
+//! | `SIGMA_COURRIEL_DEBIT_CORPS_MIN_OCTETS_SECONDE` | 65536 | débit minimal de réception du corps ; un client plus lent est abandonné |
+//! | `SIGMA_COURRIEL_ADRESSES_RELAIS` | absente : **route du webhook absente (404)**, sauf abandon ci-dessous | plages CIDR du relais, **obligatoire pour activer la route** : toute autre source reçoit un 403 uniforme dès l'étape 0 |
+//! | `SIGMA_COURRIEL_RELAIS_SANS_LISTE` | absente | exactement `oui` (toute autre valeur, espaces ou valeur vide compris, refuse le démarrage) : active la route **sans** liste du relais ; **développement et essais seulement** (la lecture lente d'un corps peut alors occuper toutes les places), avertissement à chaque démarrage |
 //!
 //! Les bornes de l'analyseur qui ne sont pas listées ci-dessus (taille et nombre des en-têtes,
 //! profondeur, images en ligne) sont des constantes de [`ReglagesReception::default`] (choix
@@ -35,7 +47,9 @@ use std::time::Duration;
 
 use formats::courriel::Limites;
 
+use super::signature::{SecretRelais, SecretsRelais};
 use crate::serveur::config::{Environnement, ErreurConfiguration};
+use crate::serveur::reseaux::ListeReseaux;
 
 /// Taille maximale du corps d'une ligne de la file (contrainte de colonne de `0682`).
 pub const BORNE_BASE_TAILLE_MESSAGE: usize = 67_108_864;
@@ -84,6 +98,97 @@ pub struct ReglagesReception {
     pub lot: i64,
     /// Attente avant de relancer une boucle arrêtée (panique).
     pub relance: Duration,
+}
+
+/// Réglages **propres au webhook** (route publique, PR 14b-2b-2) : fenêtre d'horodatage, débits par
+/// source, lectures simultanées. Séparés de [`ReglagesReception`], que partagent la purge et le
+/// traitement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReglagesWebhook {
+    /// Écart admis entre l'horodatage signé et l'horloge du serveur (passé **et** futur).
+    pub fenetre_horodatage: time::Duration,
+    /// Requêtes par source et par minute, avant la lecture du corps.
+    pub debit_requetes_minute: u32,
+    /// Messages signés pris en compte par source et par minute (au-delà : 429 après une signature valide).
+    pub debit_depot_minute: u32,
+    /// Corps lus simultanément, toutes sources confondues.
+    pub lectures_simultanees: usize,
+    /// Corps lus simultanément **par source** (au plus [`Self::lectures_simultanees`]) : une
+    /// source qui lit lentement ne peut pas occuper toutes les places.
+    pub lectures_par_source: usize,
+    /// Durée maximale de réception d'un corps.
+    pub delai_corps: Duration,
+    /// Silence maximal entre deux morceaux du corps ; au-delà, la connexion est abandonnée.
+    pub attente_trame: Duration,
+    /// Débit minimal de réception du corps, en octets par seconde, exigé une fois
+    /// [`Self::attente_trame`] écoulée : un client plus lent est abandonné (corps « au
+    /// goutte-à-goutte »).
+    pub debit_corps_min: u64,
+}
+
+impl Default for ReglagesWebhook {
+    /// Valeurs de départ (choix Sigma).
+    fn default() -> Self {
+        Self {
+            fenetre_horodatage: time::Duration::seconds(300),
+            debit_requetes_minute: 600,
+            debit_depot_minute: 120,
+            lectures_simultanees: 8,
+            lectures_par_source: 2,
+            delai_corps: Duration::from_secs(60),
+            attente_trame: Duration::from_secs(5),
+            debit_corps_min: 64 * 1024,
+        }
+    }
+}
+
+impl ReglagesWebhook {
+    /// Contrôle les réglages et leur cohérence mutuelle.
+    ///
+    /// # Errors
+    /// [`ErreurConfiguration::Invalide`] avec le nom du réglage fautif.
+    pub fn valider(&self) -> Result<(), ErreurConfiguration> {
+        let ok = |condition: bool, nom: &'static str| {
+            condition
+                .then_some(())
+                .ok_or(ErreurConfiguration::Invalide(nom))
+        };
+        ok(
+            self.fenetre_horodatage >= time::Duration::SECOND
+                && self.fenetre_horodatage <= time::Duration::HOUR,
+            "SIGMA_COURRIEL_FENETRE_HORODATAGE_SECONDES",
+        )?;
+        ok(
+            self.debit_requetes_minute >= 1,
+            "SIGMA_COURRIEL_DEBIT_REQUETES_MINUTE",
+        )?;
+        // Le débit des messages ne dépasse pas celui des requêtes : sinon il ne limiterait rien.
+        ok(
+            self.debit_depot_minute >= 1 && self.debit_depot_minute <= self.debit_requetes_minute,
+            "SIGMA_COURRIEL_DEBIT_DEPOT_MINUTE",
+        )?;
+        ok(
+            (1..=64).contains(&self.lectures_simultanees),
+            "SIGMA_COURRIEL_LECTURES_SIMULTANEES",
+        )?;
+        ok(
+            self.lectures_par_source >= 1 && self.lectures_par_source <= self.lectures_simultanees,
+            "SIGMA_COURRIEL_LECTURES_PAR_SOURCE",
+        )?;
+        ok(
+            self.delai_corps >= Duration::from_secs(1),
+            "SIGMA_COURRIEL_DELAI_CORPS_SECONDES",
+        )?;
+        ok(
+            self.attente_trame >= Duration::from_secs(1) && self.attente_trame <= self.delai_corps,
+            "SIGMA_COURRIEL_ATTENTE_TRAME_SECONDES",
+        )?;
+        ok(
+            self.debit_corps_min >= 1,
+            "SIGMA_COURRIEL_DEBIT_CORPS_MIN_OCTETS_SECONDE",
+        )?;
+        Ok(())
+    }
 }
 
 impl ReglagesReception {
@@ -223,6 +328,49 @@ pub struct ConfigurationReception {
     pub url: UrlBaseCourriel,
     /// Réglages.
     pub reglages: ReglagesReception,
+    /// Réglages du webhook (fenêtre d'horodatage, débits par source).
+    pub webhook: ReglagesWebhook,
+    /// Secrets HMAC du relais, lus dans des fichiers hors du dépôt. `None` : **la route du
+    /// webhook n'existe pas** (404) ; la purge et le traitement tournent quand même (ils vident
+    /// la file). `Debug` ne montre rien.
+    pub secrets: Option<std::sync::Arc<SecretsRelais>>,
+    /// Adresses du relais (plages CIDR, `SIGMA_COURRIEL_ADRESSES_RELAIS`), **obligatoire
+    /// pour activer la route** (voir [`ConfigurationReception::route_active`]) : toute requête
+    /// d'une autre source reçoit un refus uniforme avant même le débit et la lecture du corps.
+    /// Vide : non configurée.
+    pub adresses_relais: ListeReseaux,
+    /// Abandon explicite de la liste du relais (`SIGMA_COURRIEL_RELAIS_SANS_LISTE=oui`) :
+    /// développement et essais seulement.
+    pub relais_sans_liste: bool,
+}
+
+impl ConfigurationReception {
+    /// Refuse une liste du relais qui **recoupe** celle des mandataires de confiance : un en-tête
+    /// d'adresse que la source du relais aurait pu emprunter au mandataire passerait alors la
+    /// liste. Sans effet quand l'une des deux est vide.
+    ///
+    /// # Errors
+    /// [`ErreurConfiguration::Invalide`] (`SIGMA_COURRIEL_ADRESSES_RELAIS`).
+    pub fn verifier_mandataires(
+        &self,
+        mandataires: &ListeReseaux,
+    ) -> Result<(), ErreurConfiguration> {
+        if self.adresses_relais.recoupe(mandataires) {
+            return Err(ErreurConfiguration::Invalide(
+                "SIGMA_COURRIEL_ADRESSES_RELAIS (recoupe SIGMA_MANDATAIRES_CONFIANCE)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// La route du webhook est-elle montée ? Il faut le secret du relais **et** la liste de ses
+    /// adresses (échec fermé : sans liste, une lecture lente de corps par quelques sources
+    /// occuperait toutes les places), sauf abandon explicite. Le domaine des adresses est vérifié
+    /// à la lecture de la configuration (réception active).
+    #[must_use]
+    pub fn route_active(&self) -> bool {
+        self.secrets.is_some() && (!self.adresses_relais.est_vide() || self.relais_sans_liste)
+    }
 }
 
 fn entier(
@@ -320,7 +468,29 @@ pub fn configurer(
         r.lot = n;
     }
     r.valider()?;
+    let webhook = reglages_webhook(env)?;
+    let adresses_relais = match env.facultative("SIGMA_COURRIEL_ADRESSES_RELAIS") {
+        Some(liste) => ListeReseaux::lire(&liste)
+            .map_err(|_| ErreurConfiguration::Invalide("SIGMA_COURRIEL_ADRESSES_RELAIS"))?,
+        None => ListeReseaux::default(),
+    };
+    // Valeur **stricte** : exactement `oui` (ni espaces, ni majuscules, ni valeur vide).
+    let relais_sans_liste = match env.brute("SIGMA_COURRIEL_RELAIS_SANS_LISTE") {
+        None => false,
+        Some(v) if v == "oui" => true,
+        Some(_) => {
+            return Err(ErreurConfiguration::Invalide(
+                "SIGMA_COURRIEL_RELAIS_SANS_LISTE",
+            ));
+        }
+    };
+    let secrets = secrets_du_relais(env)?;
     let Some(url) = env.facultative("SIGMA_URL_BASE_COURRIEL") else {
+        // Un secret sans réception : le secret serait lu puis ignoré, la route absente sans
+        // que l'exploitant le sache. Échec fermé, comme pour le secret précédent seul.
+        if secrets.is_some() {
+            return Err(ErreurConfiguration::Manquante("SIGMA_URL_BASE_COURRIEL"));
+        }
         return Ok(None);
     };
     if depot_domaine.is_none() {
@@ -332,7 +502,78 @@ pub fn configurer(
     Ok(Some(ConfigurationReception {
         url: UrlBaseCourriel(url.trim().to_owned()),
         reglages: r,
+        webhook,
+        secrets,
+        adresses_relais,
+        relais_sans_liste,
     }))
+}
+
+/// Lit les réglages du webhook (valeurs de départ, bornes, cohérence).
+fn reglages_webhook(env: &Environnement<'_>) -> Result<ReglagesWebhook, ErreurConfiguration> {
+    let secondes = |n: i64| Duration::from_secs(u64::try_from(n).unwrap_or(1));
+    let mut webhook = ReglagesWebhook::default();
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_FENETRE_HORODATAGE_SECONDES", 1..=3_600)? {
+        webhook.fenetre_horodatage = time::Duration::seconds(n);
+    }
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_DEBIT_REQUETES_MINUTE", 1..=1_000_000)? {
+        webhook.debit_requetes_minute = u32::try_from(n)
+            .map_err(|_| ErreurConfiguration::Invalide("SIGMA_COURRIEL_DEBIT_REQUETES_MINUTE"))?;
+    }
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_DEBIT_DEPOT_MINUTE", 1..=1_000_000)? {
+        webhook.debit_depot_minute = u32::try_from(n)
+            .map_err(|_| ErreurConfiguration::Invalide("SIGMA_COURRIEL_DEBIT_DEPOT_MINUTE"))?;
+    }
+    if let Some(n) = taille(env, "SIGMA_COURRIEL_LECTURES_SIMULTANEES", 1..=64)? {
+        webhook.lectures_simultanees = n;
+    }
+    if let Some(n) = taille(env, "SIGMA_COURRIEL_LECTURES_PAR_SOURCE", 1..=64)? {
+        webhook.lectures_par_source = n;
+    }
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_DELAI_CORPS_SECONDES", 1..=600)? {
+        webhook.delai_corps = secondes(n);
+    }
+    if let Some(n) = entier(env, "SIGMA_COURRIEL_ATTENTE_TRAME_SECONDES", 1..=600)? {
+        webhook.attente_trame = secondes(n);
+    }
+    if let Some(n) = entier(
+        env,
+        "SIGMA_COURRIEL_DEBIT_CORPS_MIN_OCTETS_SECONDE",
+        1..=1_000_000_000,
+    )? {
+        webhook.debit_corps_min = u64::try_from(n).map_err(|_| {
+            ErreurConfiguration::Invalide("SIGMA_COURRIEL_DEBIT_CORPS_MIN_OCTETS_SECONDE")
+        })?;
+    }
+    webhook.valider()?;
+    Ok(webhook)
+}
+
+/// Lit les fichiers des secrets du relais. Aucun : `None` (route absente). Le secret précédent
+/// sans le courant, un fichier refusé ou deux secrets identiques : refus de démarrer (échec
+/// fermé : jamais une route ouverte avec un secret douteux).
+fn secrets_du_relais(
+    env: &Environnement<'_>,
+) -> Result<Option<std::sync::Arc<SecretsRelais>>, ErreurConfiguration> {
+    const COURANT: &str = "SIGMA_COURRIEL_FICHIER_SECRET";
+    const PRECEDENT: &str = "SIGMA_COURRIEL_FICHIER_SECRET_PRECEDENT";
+    let lire = |nom: &'static str| {
+        env.facultative(nom)
+            .map(|chemin| {
+                SecretRelais::lire_fichier(std::path::Path::new(chemin.trim()))
+                    .map_err(|_| ErreurConfiguration::Invalide(nom))
+            })
+            .transpose()
+    };
+    let courant = lire(COURANT)?;
+    let precedent = lire(PRECEDENT)?;
+    match (courant, precedent) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(ErreurConfiguration::Manquante(COURANT)),
+        (Some(c), p) => SecretsRelais::new(c, p)
+            .map(|s| Some(std::sync::Arc::new(s)))
+            .map_err(|_| ErreurConfiguration::Invalide(PRECEDENT)),
+    }
 }
 
 #[cfg(test)]
@@ -462,6 +703,294 @@ mod tests {
         ];
         for (nom, regle) in cas {
             let mut r = ReglagesReception::pour(PIECE);
+            regle(&mut r);
+            assert_eq!(
+                r.valider(),
+                Err(ErreurConfiguration::Invalide(nom)),
+                "{nom}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    mod secrets {
+        use super::*;
+        use base64ct::{Base64, Encoding};
+        use std::os::unix::fs::PermissionsExt;
+
+        /// Fichiers de secret tirés au vol, dans un répertoire temporaire supprimé à la fin.
+        struct Fichiers(std::path::PathBuf);
+
+        impl Fichiers {
+            fn nouveau() -> Self {
+                let d = std::env::temp_dir().join(format!("sigma-cfg-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&d).unwrap();
+                Self(d)
+            }
+
+            fn ecrire(&self, nom: &str, octets: &[u8], mode: u32) -> String {
+                let c = self.0.join(nom);
+                std::fs::write(&c, Base64::encode_string(octets)).unwrap();
+                std::fs::set_permissions(&c, std::fs::Permissions::from_mode(mode)).unwrap();
+                c.to_str().unwrap().to_owned()
+            }
+        }
+
+        impl Drop for Fichiers {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn lire_avec(
+            variables: Vec<(&'static str, String)>,
+        ) -> Result<Option<ConfigurationReception>, ErreurConfiguration> {
+            let f = move |nom: &str| {
+                variables
+                    .iter()
+                    .find(|(n, _)| *n == nom)
+                    .map(|(_, v)| v.clone())
+            };
+            configurer(&Environnement::new(&f), PIECE, Some("d.exemple.invalid"))
+        }
+
+        const URL: (&str, &str) = ("SIGMA_URL_BASE_COURRIEL", "postgres://x");
+
+        #[test]
+        fn sans_fichier_de_secret_la_route_est_absente() {
+            let c = lire_avec(vec![(URL.0, URL.1.to_owned())]).unwrap().unwrap();
+            assert!(c.secrets.is_none());
+        }
+
+        #[test]
+        fn le_secret_courant_et_le_precedent_sont_lus_sans_fuite() {
+            let f = Fichiers::nouveau();
+            let courant = f.ecrire("c", &[0x41; 32], 0o600);
+            let ancien = f.ecrire("p", &[0x42; 32], 0o400);
+            let c = lire_avec(vec![
+                (URL.0, URL.1.to_owned()),
+                ("SIGMA_COURRIEL_FICHIER_SECRET", courant),
+                ("SIGMA_COURRIEL_FICHIER_SECRET_PRECEDENT", ancien),
+            ])
+            .unwrap()
+            .unwrap();
+            assert!(c.secrets.is_some());
+            let t = format!("{c:?} {c:#?}");
+            assert!(!t.contains("QUFB") && !t.contains("[65"), "{t}");
+        }
+
+        #[test]
+        fn un_secret_sans_reception_refuse_le_demarrage() {
+            let f = Fichiers::nouveau();
+            let bon = f.ecrire("bon", &[1; 32], 0o600);
+            // Le secret serait lu puis ignoré (route absente à l'insu de l'exploitant).
+            assert_eq!(
+                lire_avec(vec![("SIGMA_COURRIEL_FICHIER_SECRET", bon)]),
+                Err(ErreurConfiguration::Manquante("SIGMA_URL_BASE_COURRIEL"))
+            );
+            // Ni secret ni réception : inactive, sans erreur.
+            assert_eq!(lire_avec(vec![]).unwrap().map(|_| ()), None);
+        }
+
+        #[test]
+        fn la_route_exige_la_liste_du_relais_sauf_abandon_explicite() {
+            let f = Fichiers::nouveau();
+            let secret = f.ecrire("s", &[7; 32], 0o600);
+            let base = || {
+                vec![
+                    (URL.0, URL.1.to_owned()),
+                    ("SIGMA_COURRIEL_FICHIER_SECRET", secret.clone()),
+                ]
+            };
+            let avec = |nom: &'static str, v: &str| {
+                let mut p = base();
+                p.push((nom, v.to_owned()));
+                lire_avec(p).unwrap().unwrap()
+            };
+            // Secret seul : la route est absente (échec fermé).
+            let sans = lire_avec(base()).unwrap().unwrap();
+            assert!(sans.secrets.is_some());
+            assert!(!sans.route_active());
+            // Avec la liste : active.
+            assert!(avec("SIGMA_COURRIEL_ADRESSES_RELAIS", "192.0.2.0/24").route_active());
+            // Abandon explicite, valeur stricte : active sans liste.
+            let abandon = avec("SIGMA_COURRIEL_RELAIS_SANS_LISTE", "oui");
+            assert!(abandon.relais_sans_liste && abandon.route_active());
+            // Toute autre valeur refuse le démarrage (pas de « 1 », « true », « OUI », « non »).
+            for v in ["1", "true", "OUI", "non", "oui oui", " oui ", "oui\n", ""] {
+                let mut p = base();
+                p.push(("SIGMA_COURRIEL_RELAIS_SANS_LISTE", v.to_owned()));
+                assert_eq!(
+                    lire_avec(p).map(|_| ()),
+                    Err(ErreurConfiguration::Invalide(
+                        "SIGMA_COURRIEL_RELAIS_SANS_LISTE"
+                    )),
+                    "{v:?}"
+                );
+            }
+            // Mandataires de confiance recoupant la liste du relais : refus.
+            let c = avec("SIGMA_COURRIEL_ADRESSES_RELAIS", "10.0.0.0/8");
+            let mandataires = |t: &str| ListeReseaux::lire(t).unwrap();
+            assert!(c.verifier_mandataires(&ListeReseaux::default()).is_ok());
+            assert!(c.verifier_mandataires(&mandataires("192.0.2.0/24")).is_ok());
+            assert!(c.verifier_mandataires(&mandataires("10.1.0.0/16")).is_err());
+            // Sans secret, l'abandon n'active rien.
+            let c = lire_avec(vec![
+                (URL.0, URL.1.to_owned()),
+                ("SIGMA_COURRIEL_RELAIS_SANS_LISTE", "oui".to_owned()),
+            ])
+            .unwrap()
+            .unwrap();
+            assert!(!c.route_active());
+        }
+
+        #[test]
+        fn les_adresses_du_relais_sont_validees() {
+            let c = lire_avec(vec![(URL.0, URL.1.to_owned())]).unwrap().unwrap();
+            assert!(c.adresses_relais.est_vide());
+            let c = lire_avec(vec![
+                (URL.0, URL.1.to_owned()),
+                (
+                    "SIGMA_COURRIEL_ADRESSES_RELAIS",
+                    "192.0.2.0/24, 2001:db8::/32".to_owned(),
+                ),
+            ])
+            .unwrap()
+            .unwrap();
+            assert!(c.adresses_relais.contient("192.0.2.5".parse().unwrap()));
+            assert_eq!(
+                lire_avec(vec![
+                    (URL.0, URL.1.to_owned()),
+                    ("SIGMA_COURRIEL_ADRESSES_RELAIS", "pas-une-plage".to_owned()),
+                ])
+                .map(|_| ()),
+                Err(ErreurConfiguration::Invalide(
+                    "SIGMA_COURRIEL_ADRESSES_RELAIS"
+                ))
+            );
+        }
+
+        #[test]
+        fn un_secret_sur_plusieurs_lignes_ou_trop_long_est_refuse() {
+            let f = Fichiers::nouveau();
+            let var = |chemin: String| {
+                vec![
+                    (URL.0, URL.1.to_owned()),
+                    ("SIGMA_COURRIEL_FICHIER_SECRET", chemin),
+                ]
+            };
+            let attendu = Err(ErreurConfiguration::Invalide(
+                "SIGMA_COURRIEL_FICHIER_SECRET",
+            ));
+            // Base64 coupé en lignes (`openssl rand -base64 96`) : refusé, jamais tronqué.
+            let coupe = f.0.join("coupe");
+            std::fs::write(
+                &coupe,
+                format!("{}\n{}\n", "QUJD".repeat(16), "QUJD".repeat(16)),
+            )
+            .unwrap();
+            std::fs::set_permissions(&coupe, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                lire_avec(var(coupe.to_str().unwrap().to_owned())).map(|_| ()),
+                attendu
+            );
+            // Fichier démesuré : lu au plus 2 049 octets, refusé.
+            let long = f.0.join("long");
+            std::fs::write(&long, "A".repeat(10_000_000)).unwrap();
+            std::fs::set_permissions(&long, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                lire_avec(var(long.to_str().unwrap().to_owned())).map(|_| ()),
+                attendu
+            );
+            // Une seule ligne, avec retour à la ligne final : accepté.
+            let une = f.0.join("une");
+            std::fs::write(&une, format!("{}\n", "QUJD".repeat(16))).unwrap();
+            std::fs::set_permissions(&une, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(lire_avec(var(une.to_str().unwrap().to_owned())).is_ok());
+        }
+
+        #[test]
+        fn un_secret_douteux_refuse_le_demarrage_sans_citer_sa_valeur() {
+            let f = Fichiers::nouveau();
+            let bon = f.ecrire("bon", &[1; 32], 0o600);
+            let ouvert = f.ecrire("ouvert", &[2; 32], 0o644);
+            let court = f.ecrire("court", &[3; 16], 0o600);
+            let var = |nom: &'static str, v: String| vec![(URL.0, URL.1.to_owned()), (nom, v)];
+            assert_eq!(
+                lire_avec(var("SIGMA_COURRIEL_FICHIER_SECRET", ouvert)),
+                Err(ErreurConfiguration::Invalide(
+                    "SIGMA_COURRIEL_FICHIER_SECRET"
+                ))
+            );
+            assert_eq!(
+                lire_avec(var("SIGMA_COURRIEL_FICHIER_SECRET", court)),
+                Err(ErreurConfiguration::Invalide(
+                    "SIGMA_COURRIEL_FICHIER_SECRET"
+                ))
+            );
+            assert_eq!(
+                lire_avec(var(
+                    "SIGMA_COURRIEL_FICHIER_SECRET",
+                    "/inexistant/x".to_owned()
+                )),
+                Err(ErreurConfiguration::Invalide(
+                    "SIGMA_COURRIEL_FICHIER_SECRET"
+                ))
+            );
+            // Le secret précédent seul : incohérent (rien à faire tourner), refusé.
+            assert_eq!(
+                lire_avec(var("SIGMA_COURRIEL_FICHIER_SECRET_PRECEDENT", bon.clone())),
+                Err(ErreurConfiguration::Manquante(
+                    "SIGMA_COURRIEL_FICHIER_SECRET"
+                ))
+            );
+            // Deux secrets identiques : la rotation ne se vérifierait plus.
+            assert_eq!(
+                lire_avec(vec![
+                    (URL.0, URL.1.to_owned()),
+                    ("SIGMA_COURRIEL_FICHIER_SECRET", bon.clone()),
+                    ("SIGMA_COURRIEL_FICHIER_SECRET_PRECEDENT", bon),
+                ]),
+                Err(ErreurConfiguration::Invalide(
+                    "SIGMA_COURRIEL_FICHIER_SECRET_PRECEDENT"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn les_reglages_du_webhook_ont_chacun_leur_nom_d_erreur() {
+        type Regle = fn(&mut ReglagesWebhook);
+        let cas: [(&str, Regle); 8] = [
+            ("SIGMA_COURRIEL_FENETRE_HORODATAGE_SECONDES", |r| {
+                r.fenetre_horodatage = time::Duration::ZERO;
+            }),
+            ("SIGMA_COURRIEL_DEBIT_REQUETES_MINUTE", |r| {
+                r.debit_requetes_minute = 0;
+            }),
+            // Un débit de messages au-dessus de celui des requêtes ne limiterait rien.
+            ("SIGMA_COURRIEL_DEBIT_DEPOT_MINUTE", |r| {
+                r.debit_depot_minute = r.debit_requetes_minute + 1;
+            }),
+            ("SIGMA_COURRIEL_LECTURES_SIMULTANEES", |r| {
+                r.lectures_simultanees = 0;
+            }),
+            ("SIGMA_COURRIEL_DELAI_CORPS_SECONDES", |r| {
+                r.delai_corps = Duration::ZERO;
+            }),
+            // Par source : au moins une, au plus le total.
+            ("SIGMA_COURRIEL_LECTURES_PAR_SOURCE", |r| {
+                r.lectures_par_source = r.lectures_simultanees + 1;
+            }),
+            ("SIGMA_COURRIEL_ATTENTE_TRAME_SECONDES", |r| {
+                r.attente_trame = r.delai_corps + Duration::from_secs(1);
+            }),
+            ("SIGMA_COURRIEL_DEBIT_CORPS_MIN_OCTETS_SECONDE", |r| {
+                r.debit_corps_min = 0;
+            }),
+        ];
+        for (nom, regle) in cas {
+            let mut r = ReglagesWebhook::default();
             regle(&mut r);
             assert_eq!(
                 r.valider(),

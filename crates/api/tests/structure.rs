@@ -71,37 +71,49 @@ fn occurrences<'a>(sources: &'a [(PathBuf, String)], motif: &str) -> Vec<(&'a Pa
 #[test]
 fn le_routeur_ne_se_construit_que_depuis_la_table() {
     let sources = sources();
-    let routeur_rs = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/serveur/mod.rs");
-    let seul_dans_le_routeur = |motif: &str, debuts: &[&str]| {
+    let racine = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let routeur_rs = racine.join("serveur/mod.rs");
+    // **Seule exception** à « toute route passe par `routes::ROUTES` » : le webhook du dépôt par
+    // courriel (L4 PR 14b-2b-2, ADR 0044), route publique **sans session ni cabinet** que la table
+    // du pipeline (authentification, Cedar d'utilisateur, anti-CSRF) ne sait pas décrire. Une
+    // seule route, dans un seul fichier, montée par `routeur` seulement si le secret du relais
+    // est configuré ; ce test fige son chemin et ses intergiciels.
+    let webhook_rs = racine.join("reception_courriel/webhook.rs");
+    let seul_dans_le_routeur = |motif: &str, autorises: &[(&Path, &str)]| {
         let trouvees = occurrences(&sources, motif);
         assert_eq!(
             trouvees.len(),
-            debuts.len(),
+            autorises.len(),
             "`{motif}` : {trouvees:?} ; toute route passe par `routes::ROUTES`"
         );
         for (chemin, suite) in &trouvees {
-            assert_eq!(*chemin, routeur_rs.as_path(), "`{motif}` hors du routeur");
             assert!(
-                debuts.iter().any(|d| suite.starts_with(d)),
-                "`{motif}{suite}` : route hors de la table"
+                autorises
+                    .iter()
+                    .any(|(c, d)| *chemin == *c && suite.starts_with(d)),
+                "`{motif}{suite}` dans {chemin:?} : route hors de la table"
             );
         }
     };
-    seul_dans_le_routeur("Router::new(", &[")"]);
+    let r = routeur_rs.as_path();
+    let w = webhook_rs.as_path();
+    seul_dans_le_routeur("Router::new(", &[(r, ")"), (w, ")")]);
     seul_dans_le_routeur(
         ".route(",
         &[
-            "route.chemin,",
-            "entetes::PREFIXE_API, any(introuvable)",
-            "\"/api/{*reste}\", any(introuvable)",
+            (r, "route.chemin,"),
+            (r, "entetes::PREFIXE_API, any(introuvable)"),
+            (r, "\"/api/{*reste}\", any(introuvable)"),
+            (w, "CHEMIN, post(recevoir))"),
         ],
     );
-    seul_dans_le_routeur(".fallback(", &["introuvable)"]);
-    seul_dans_le_routeur(".fallback_service(", &["statique::service("]);
+    seul_dans_le_routeur(".fallback(", &[(r, "introuvable)")]);
+    seul_dans_le_routeur(".fallback_service(", &[(r, "statique::service(")]);
+    // Le seul assemblage de routeurs : le webhook, avec ses propres intergiciels.
+    seul_dans_le_routeur(".merge(", &[(r, "envelopper_webhook(")]);
     for interdit in [
         ".nest(",
         ".nest_service(",
-        ".merge(",
         ".route_service(",
         "Router::from",
     ] {
@@ -110,6 +122,8 @@ fn le_routeur_ne_se_construit_que_depuis_la_table() {
     // La boucle monte la table, et elle seule.
     let texte = &sources.iter().find(|(c, _)| *c == routeur_rs).unwrap().1;
     assert!(texte.contains("for route in routes::ROUTES {"));
+    // Le webhook n'est monté que s'il est branché (secret du relais configuré), jamais sans.
+    assert!(texte.contains("match etat.webhook_courriel.get() {"));
 }
 
 #[test]
