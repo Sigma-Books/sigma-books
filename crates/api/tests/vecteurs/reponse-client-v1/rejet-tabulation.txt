@@ -1,0 +1,16 @@
+sigma-books reponse-client v1
+cabinet=0193e0c2-7d1a-4c4e-9f00-1a2b3c4d5e6f
+dossier=0193e0c3-1111-4a2b-8c3d-000000000001
+demande=0193e0c5-2222-4c3d-9e4f-000000000001
+reponse=0193e0c6-3333-4d4e-8f50-000000000001
+client=0193e0c7-4444-4e5f-9a61-000000000001
+instant=2026-12-28T10:00:00.000007Z
+nature=mouvements
+demande_le=2026-12-20T08:30:00.000001Z
+message=Merci de justifier ces deux mouvements
+mouvement=1;2026-12-05;-12345.5;XTS;VIR RECU; client Alpha (synthetique)
+mouvement=2;2026-12-06;80000;;Versement especes
+justification=1;Facture	F-12 payee par virement ; voir l'echange du 4 decembre
+justification=2;
+piece=2;0193e0c8-5555-4f60-8b72-000000000001;4ee1afaa4b63fb9e6080f6539e5e5ac4ddfb59d936400de403abea68947f6ff8
+fin
