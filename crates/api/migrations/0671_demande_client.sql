@@ -14,7 +14,7 @@
 -- Trois tables, **ajout seul** (ni UPDATE ni DELETE, aucune pour le rôle IA) :
 --   `demande_client`         une demande, adressée à UN client affecté au dossier (« les demandes qui
 --                            le concernent », spec §19) : un autre client du même dossier ne la lit pas ;
---   `demande_client_ligne`   ses lignes « à justifier » : **instantané** (date, montant, devise,
+--   `demande_client_ligne`   ses lignes « à justifier » (statut `a_justifier` de L3, `docs/lots/L3.md:56` : dernière proposition sur le compte d'attente ; Odoo juge sur le résiduel du compte d'attente, `account_bank_statement_line.py:291-308` : écart assumé, ADR 0042) : **instantané** (date, montant, devise,
 --                            libellé nettoyé et borné) copié de `ligne_releve` à la création. Le rôle du
 --                            portail ne lit donc **jamais** `ligne_releve` (ni solde, ni référence, ni
 --                            tiers, ni compte de trésorerie, ni identifiant de transaction) ; la clé
@@ -42,8 +42,15 @@ CREATE TABLE demande_client (
     ),
     cree_le timestamptz NOT NULL,
     cree_par uuid NOT NULL REFERENCES utilisateur (id),
+    -- Idempotence de la création (même motif que `depot_portail`, `0662`) : clé tirée par l'appelant,
+    -- valable pour **un** auteur et un dossier ; `empreinte` = SHA-256 du contenu demandé (client,
+    -- nature, message, lignes dans l'ordre). Rejouer la même clé avec le même contenu rend la
+    -- demande déjà créée ; avec un autre contenu, 409.
+    cle uuid NOT NULL,
+    empreinte bytea NOT NULL CHECK (octet_length(empreinte) = 32),
     PRIMARY KEY (cabinet_id, dossier_id, id),
     UNIQUE (cabinet_id, dossier_id, id, utilisateur_id),
+    UNIQUE (cabinet_id, dossier_id, cree_par, cle),
     FOREIGN KEY (cabinet_id, dossier_id) REFERENCES dossier (cabinet_id, id),
     -- Le destinataire est un client du cabinet (le rôle est figé, `0660`) ; son affectation au
     -- dossier est vérifiée par la requête qui crée la demande et relue à chaque lecture du client.
@@ -80,6 +87,34 @@ CREATE TABLE demande_client_ligne (
 -- « Cette ligne est-elle déjà demandée ? » (une ligne n'est demandée qu'une fois à la fois).
 CREATE INDEX demande_client_ligne_releve
     ON demande_client_ligne (cabinet_id, dossier_id, ligne_releve_id);
+
+-- Demande figée : les lignes d'une demande ne s'ajoutent qu'**à sa création**, dans la même
+-- transaction que la demande (comme les liens de dépôt figés, `0667`) ; une fois la demande hors de
+-- cet état, aucune ligne n'est ajoutée, modifiée ni supprimée, même par un rôle qui aurait le droit
+-- d'écrire la table. Une demande close n'accepte jamais de ligne.
+CREATE FUNCTION demande_client_ligne_figee() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        RAISE EXCEPTION 'demande au client : les lignes sont figées'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.demande_client d
+                    WHERE d.cabinet_id = NEW.cabinet_id AND d.dossier_id = NEW.dossier_id
+                      AND d.id = NEW.demande_id
+                      AND d.xmin = pg_catalog.pg_current_xact_id()::pg_catalog.xid) THEN
+        RAISE EXCEPTION 'demande au client : lignes ajoutées hors de la création de la demande'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+REVOKE EXECUTE ON FUNCTION demande_client_ligne_figee() FROM PUBLIC;
+CREATE TRIGGER demande_client_ligne_figee
+    BEFORE INSERT OR UPDATE OR DELETE ON demande_client_ligne
+    FOR EACH ROW EXECUTE FUNCTION demande_client_ligne_figee();
 
 CREATE TABLE demande_client_cloture (
     cabinet_id uuid NOT NULL,

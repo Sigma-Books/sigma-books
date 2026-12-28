@@ -1305,13 +1305,42 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             .fetch_one(&env.admin)
             .await
             .unwrap();
+            // Les routes précédentes ont proposé cette ligne par une règle : une copie, « à
+            // justifier » au sens de L3 (proposée sur le compte d'attente).
+            let copie = uuid::Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO ligne_releve (cabinet_id, dossier_id, id, import_id, \
+                     compte_tresorerie_id, ligne, date, libelle, montant, brut, empreinte, rang, \
+                     confirmee) \
+                 SELECT cabinet_id, dossier_id, $2, import_id, compte_tresorerie_id, \
+                        (SELECT max(ligne) + 1 FROM ligne_releve WHERE import_id = l.import_id), \
+                        date, libelle, montant, brut, \
+                        decode(md5(random()::text) || md5(random()::text), 'hex'), 1, false \
+                   FROM ligne_releve l WHERE id = $1",
+            )
+            .bind(ligne)
+            .bind(copie)
+            .execute(&env.admin)
+            .await
+            .unwrap();
+            let ligne = copie;
+            commun::demandes_client::proposer(
+                &env.admin,
+                c.cabinet,
+                c.dossier,
+                c.administrateur,
+                ligne,
+                &commun::demandes_client::Proposition::AttenteBrouillon,
+            )
+            .await;
             commun::serveur::envoyer(
                 &routeur,
                 &chemin,
                 Some(c.administrateur),
                 &format!(
-                    r#"{{"client":"{}","nature":"mouvements","lignes":["{ligne}"],"message":"Merci de justifier"}}"#,
-                    client_demande.uuid()
+                    r#"{{"client":"{}","nature":"mouvements","lignes":["{ligne}"],"message":"Merci de justifier","cle":"{}"}}"#,
+                    client_demande.uuid(),
+                    uuid::Uuid::new_v4()
                 ),
                 None,
             )

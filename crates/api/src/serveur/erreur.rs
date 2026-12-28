@@ -361,11 +361,13 @@ pub enum MotifConflit {
     LigneDejaDemandee,
     /// La demande au client est déjà close (annulée ou répondue).
     DemandeClientCloturee,
+    /// Clé d'idempotence d'une demande au client déjà prise pour un autre contenu.
+    CleDemandeAutreContenu,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 95] = [
+    pub const TOUS: [Self; 96] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -461,6 +463,7 @@ impl MotifConflit {
         Self::DemandeClientMax,
         Self::LigneDejaDemandee,
         Self::DemandeClientCloturee,
+        Self::CleDemandeAutreContenu,
     ];
 
     /// Code du corps de la réponse.
@@ -562,6 +565,7 @@ impl MotifConflit {
             Self::DemandeClientMax => "demande_client_max",
             Self::LigneDejaDemandee => "ligne_deja_demandee",
             Self::DemandeClientCloturee => "demande_client_cloturee",
+            Self::CleDemandeAutreContenu => "cle_demande_autre_contenu",
         }
     }
 }

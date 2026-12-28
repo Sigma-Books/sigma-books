@@ -13,11 +13,17 @@
 //! relevé, donnée non fiable : il n'est jamais interprété, jamais rendu en HTML.
 //!
 //! # Contrôles de création
-//! Client **affecté** au dossier (affectation vivante) ; lignes **du dossier** et **ouvertes**
-//! (résiduel non nul : une ligne entièrement pointée n'est plus à justifier) ; une ligne n'est dans
-//! qu'**une** demande non close à la fois ; plafonds d'instance (lignes par demande, demandes non
-//! closes par dossier, menace F3.4). Le choix des lignes est celui du comptable : le tableau des
-//! lignes « à justifier » est celui des suggestions de pointage (`niveau = a_justifier`).
+//! Client **affecté** au dossier (affectation vivante) ; lignes **du dossier** et « **à justifier** »
+//! au sens de L3 (`docs/lots/L3.md:56`, spec §9.6 : la dernière proposition de la ligne a pour
+//! contrepartie le **compte d'attente** désigné par le dossier, statut `a_justifier` de
+//! `routes/releves/import.rs`) ; le pointage bancaire de la ligne n'y change rien. Le montant
+//! copié pour le client est celui de la **ligne entière** : c'est tout le montant qui est sur le
+//! compte d'attente (la proposition d'attente reprend le montant complet), même si la ligne est
+//! pointée en tout ou partie. Une ligne n'est dans qu'**une** demande non close à la fois ;
+//! plafonds d'instance (lignes par demande, demandes non closes par dossier, menace F3.4).
+//! Création **idempotente** : la clé `cle` (UUID tiré par l'appelant) rejoue la demande déjà créée
+//! (même motif que le dépôt du portail, `0662`). Le choix des lignes est celui du comptable ; le
+//! tableau des mouvements à justifier par période de la spec §9.6 est la PR 13b-4 (`L4.md`).
 //!
 //! # Audit
 //! Création et annulation sont inscrites à l'audit du dossier : identifiant, nature, destinataire
@@ -43,8 +49,9 @@ use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
 use crate::base::demandes_client::{
     DemandeLue, NouvelleDemande, NouvelleLigne, client_affecte, cloturer_demande, demande_existe,
-    devise_pour_client, inserer_demande, libelle_pour_client, lignes_candidates,
-    lignes_deja_demandees, lire_demande, lister_demandes, nombre_demandes_ouvertes,
+    demande_par_cle, devise_pour_client, empreinte_demande, inserer_demande, libelle_pour_client,
+    lignes_candidates, lignes_deja_demandees, lire_demande, lister_demandes,
+    nombre_demandes_ouvertes,
 };
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
 use crate::pieces::interne;
@@ -127,6 +134,9 @@ struct CorpsDemande {
     /// Texte destiné au client : obligatoire pour une question, facultatif sinon.
     #[serde(default)]
     message: Option<String>,
+    /// Clé d'idempotence (UUID tiré par l'appelant, valable pour lui et ce dossier) : rejouer la
+    /// même demande avec la même clé rend la demande déjà créée (200), pas un doublon.
+    cle: Uuid,
 }
 
 #[derive(Debug, Serialize)]
@@ -282,6 +292,34 @@ fn message_valide(message: Option<String>) -> Result<Option<String>, ErreurApi> 
     }
 }
 
+/// Rejeu d'une création : même clé et même contenu, la demande déjà créée (200) ; même clé et autre
+/// contenu, 409. `None` : clé inconnue de cet auteur dans ce dossier.
+async fn rejouer(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    auteur: Uuid,
+    cle: Uuid,
+    empreinte: &[u8; 32],
+) -> Result<Option<Resultat>, ErreurApi> {
+    let Some((existante, connue)) = demande_par_cle(tx, auteur, cle).await? else {
+        return Ok(None);
+    };
+    if connue != empreinte.as_slice() {
+        return Err(conflit(MotifConflit::CleDemandeAutreContenu, None));
+    }
+    let lue = lire_demande(tx, existante).await?.ok_or_else(donnee)?;
+    let mut trace = Trace::new(
+        PorteeAudit::Dossier(dossier.id()),
+        "demande_client",
+        existante,
+    );
+    trace.donnees.push(("issue", "rejeu".to_owned()));
+    Ok(Some(Resultat {
+        reponse: (StatusCode::OK, Json(vue(&lue))).into_response(),
+        traces: vec![trace],
+    }))
+}
+
 async fn creer(
     tx: &mut TransactionTenant,
     dossier: &DossierAutorise,
@@ -312,18 +350,25 @@ async fn creer(
         }
         _ => return Err(ErreurApi::RequeteInvalide),
     };
+    // Sous le verrou du dossier (les créations d'un même dossier se suivent) : rejeu de la clé,
+    // puis plafond de demandes non closes et lignes déjà demandées, relus.
+    if !crate::pieces::base::verrouiller_dossier(tx).await? {
+        return Err(ErreurApi::Introuvable);
+    }
+    let auteur = tx.contexte().id_utilisateur().uuid();
+    let empreinte = empreinte_demande(c.client, nature, message.as_deref(), &c.lignes);
+    if let Some(r) = rejouer(tx, dossier, auteur, c.cle, &empreinte).await? {
+        return Ok(r);
+    }
     // Le destinataire est un client affecté à ce dossier : sinon, comme une ressource absente.
     if !client_affecte(tx, c.client).await? {
         return Err(ErreurApi::Introuvable);
     }
-    // Les lignes sont du dossier et ouvertes ; une ligne inconnue ou déjà pointée refuse la demande.
+    // Les lignes sont du dossier et « à justifier » (statut de L3) ; une ligne inconnue ou déjà
+    // justifiée ou comptabilisée refuse la demande.
     let candidates = lignes_candidates(tx, &c.lignes).await?;
-    if candidates.len() != c.lignes.len() || candidates.iter().any(|l| !l.ouverte) {
+    if candidates.len() != c.lignes.len() || candidates.iter().any(|l| !l.a_justifier) {
         return Err(ErreurApi::RequeteInvalide);
-    }
-    // Sous le verrou du dossier : plafond de demandes non closes et lignes déjà demandées relus.
-    if !crate::pieces::base::verrouiller_dossier(tx).await? {
-        return Err(ErreurApi::Introuvable);
     }
     if nombre_demandes_ouvertes(tx).await? >= reglages.demandes_ouvertes_max {
         return Err(conflit(
@@ -347,7 +392,6 @@ async fn creer(
         });
     }
     let id = Uuid::new_v4();
-    let auteur = tx.contexte().id_utilisateur().uuid();
     inserer_demande(
         tx,
         &NouvelleDemande {
@@ -357,6 +401,8 @@ async fn creer(
             message: message.as_deref(),
             auteur,
             instant: instant(requete),
+            cle: c.cle,
+            empreinte,
         },
         &lignes,
     )

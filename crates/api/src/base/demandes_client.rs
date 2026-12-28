@@ -89,12 +89,19 @@ pub struct LigneCandidate {
     pub montant: String,
     /// Devise du fichier, brute.
     pub devise: Option<String>,
-    /// Vrai si le résiduel (non pointé) n'est pas nul.
-    pub ouverte: bool,
+    /// Vrai si la ligne est « à justifier » au sens de L3 (statut `a_justifier`, spec §9.6).
+    pub a_justifier: bool,
 }
 
 /// Lignes de relevé `ids` du dossier du contexte (une ligne d'un autre dossier ou inexistante est
-/// absente), avec leur état « ouverte » (résiduel non nul).
+/// absente), avec leur statut « à justifier ».
+///
+/// **Règle** (celle de L3 : `docs/lots/L3.md:56`, statut `a_justifier` de
+/// `routes/releves/import.rs`, `statut`) : la **dernière** proposition de la ligne (proposition de
+/// relevé ou d'opération de prélèvement, la plus récente) est de nature `attente` (contrepartie
+/// sur le compte d'attente désigné par le dossier) et son brouillon existe encore ou a été validé.
+/// Le pointage bancaire n'y change rien : il apparie la ligne à une écriture de trésorerie, pas à
+/// une justification.
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
@@ -105,16 +112,31 @@ pub async fn lignes_candidates(
     let (cabinet, dossier) = tenant(tx)?;
     let lues = sqlx::query!(
         r#"SELECT l.id, l.date, l.libelle, l.montant::text AS "montant!", l.devise,
-                  (l.montant - COALESCE((
-                      SELECT sum(k.montant) FROM pointage_releve k
-                       WHERE k.cabinet_id = l.cabinet_id AND k.dossier_id = l.dossier_id
-                         AND k.ligne_releve_id = l.id
-                         AND NOT EXISTS (SELECT 1 FROM pointage_rupture r
-                                          WHERE r.cabinet_id = k.cabinet_id
-                                            AND r.dossier_id = k.dossier_id
-                                            AND r.pointage_id = k.pointage_id)), 0)) <> 0
-                      AS "ouverte!"
+                  (p.nature = 'attente'
+                   AND (EXISTS (SELECT 1 FROM ecriture_validee e
+                                 WHERE e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id
+                                   AND e.id = p.brouillon_id)
+                        OR EXISTS (SELECT 1 FROM brouillon b
+                                    WHERE b.cabinet_id = l.cabinet_id
+                                      AND b.dossier_id = l.dossier_id
+                                      AND b.id = p.brouillon_id))) AS "a_justifier"
              FROM ligne_releve l
+             LEFT JOIN LATERAL (
+                 SELECT u.brouillon_id, u.nature FROM (
+                     SELECT q.brouillon_id, q.nature, q.cree_le, q.id FROM proposition_releve q
+                      WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id
+                        AND q.ligne_releve_id = l.id
+                     UNION ALL
+                     SELECT r.brouillon_id, 'prelevement', r.cree_le, r.id
+                       FROM proposition_prelevement_ligne s
+                       JOIN proposition_prelevement r
+                         ON r.cabinet_id = s.cabinet_id AND r.dossier_id = s.dossier_id
+                        AND r.id = s.proposition_id
+                      WHERE s.cabinet_id = l.cabinet_id AND s.dossier_id = l.dossier_id
+                        AND s.ligne_releve_id = l.id
+                 ) u
+                 ORDER BY u.cree_le DESC, u.id DESC LIMIT 1
+             ) p ON true
             WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.id = ANY($3::uuid[])
             ORDER BY l.date, l.id"#,
         cabinet,
@@ -131,7 +153,7 @@ pub async fn lignes_candidates(
             libelle: l.libelle,
             montant: decimal_canonique(&l.montant),
             devise: l.devise,
-            ouverte: l.ouverte,
+            a_justifier: l.a_justifier.unwrap_or(false),
         })
         .collect())
 }
@@ -212,6 +234,60 @@ pub struct NouvelleDemande<'a> {
     pub auteur: Uuid,
     /// Instant de création.
     pub instant: OffsetDateTime,
+    /// Clé d'idempotence de l'auteur (même motif que le dépôt du portail, `0662`).
+    pub cle: Uuid,
+    /// SHA-256 du contenu demandé ([`empreinte_demande`]).
+    pub empreinte: [u8; 32],
+}
+
+/// Empreinte du contenu d'une demande (client, nature, message, lignes dans l'ordre demandé) :
+/// sert à distinguer le rejeu d'une même demande de la réutilisation d'une clé pour une autre.
+/// Chaque champ est précédé de sa longueur (aucune ambiguïté de découpage).
+#[must_use]
+pub fn empreinte_demande(
+    client: Uuid,
+    nature: &str,
+    message: Option<&str>,
+    lignes: &[Uuid],
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    fn champ(h: &mut Sha256, octets: &[u8]) {
+        h.update((octets.len() as u64).to_be_bytes());
+        h.update(octets);
+    }
+    let mut h = Sha256::new();
+    champ(&mut h, b"sigma-demande-client-v1");
+    champ(&mut h, client.as_bytes());
+    champ(&mut h, nature.as_bytes());
+    champ(&mut h, message.unwrap_or("").as_bytes());
+    h.update((lignes.len() as u64).to_be_bytes());
+    for l in lignes {
+        champ(&mut h, l.as_bytes());
+    }
+    h.finalize().into()
+}
+
+/// Demande déjà créée par `auteur` avec la clé `cle` : son identifiant et son empreinte.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn demande_par_cle(
+    tx: &mut TransactionTenant,
+    auteur: Uuid,
+    cle: Uuid,
+) -> Result<Option<(Uuid, Vec<u8>)>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query!(
+        r#"SELECT id, empreinte FROM demande_client
+            WHERE cabinet_id = $1 AND dossier_id = $2 AND cree_par = $3 AND cle = $4"#,
+        cabinet,
+        dossier,
+        auteur,
+        cle,
+    )
+    .fetch_optional(tx.connexion())
+    .await?
+    .map(|r| (r.id, r.empreinte)))
 }
 
 /// Ligne d'une nouvelle demande : instantané déjà nettoyé.
@@ -242,8 +318,8 @@ pub async fn inserer_demande(
     let (cabinet, dossier) = tenant(tx)?;
     sqlx::query!(
         "INSERT INTO demande_client (cabinet_id, dossier_id, id, utilisateur_id, nature, message, \
-                                     cree_le, cree_par) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                                     cree_le, cree_par, cle, empreinte) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         cabinet,
         dossier,
         demande.id,
@@ -252,6 +328,8 @@ pub async fn inserer_demande(
         demande.message,
         demande.instant,
         demande.auteur,
+        demande.cle,
+        demande.empreinte.as_slice(),
     )
     .execute(tx.connexion())
     .await?;
