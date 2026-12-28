@@ -55,6 +55,7 @@ pub mod engagement;
 pub mod evenement;
 pub mod extraction;
 pub mod facteurs;
+pub mod file_validation;
 pub mod imputation;
 pub mod integrite;
 pub mod jetons;

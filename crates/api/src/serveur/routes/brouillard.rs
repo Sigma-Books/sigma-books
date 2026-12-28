@@ -51,6 +51,7 @@ use crate::serveur::erreur::{CategorieErreur, ErreurApi, MotifConflit};
 use crate::serveur::pipeline::{DossierAutorise, Garde, id_chemin};
 
 mod contre_passation;
+mod file;
 mod lot;
 mod saisie;
 pub mod validation;
@@ -88,6 +89,9 @@ pub enum Cas {
     ValiderParLot,
     /// Contre-passer une écriture validée (PR 13c).
     ContrePasser,
+    /// File de validation : propositions de l'IA au brouillard, avec niveau, raisons et
+    /// éligibilité à la validation par lot (L4, PR 16a).
+    FileValidation,
 }
 
 /// Tranche du module.
@@ -198,6 +202,13 @@ pub const ROUTES: &[Route] = &[
     ),
     route(
         Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/file-validation",
+        Action::AccederDossier,
+        Portee::Dossier,
+        Cas::FileValidation,
+    ),
+    route(
+        Methode::Get,
         "/api/cabinets/{cabinet}/dossiers/{dossier}/ecritures",
         Action::AccederDossier,
         Portee::Dossier,
@@ -233,6 +244,7 @@ pub(crate) async fn executer(
     match cas {
         Cas::Lister => lister(tx, requete).await,
         Cas::Lire => lire(tx, requete).await,
+        Cas::FileValidation => file::lister(tx, requete).await,
         Cas::ListerEcritures => validation::lister(tx, requete).await,
         Cas::LireEcriture => validation::lire(tx, requete).await,
         Cas::Valider => validation::valider(tx, garde, &dossier, requete).await,
