@@ -1346,6 +1346,61 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             )
             .await
         } else if route.cas_usage
+            == CasUsage::DemandesClient(api::serveur::routes::demandes_client::Cas::Clore)
+        {
+            // Une demande à part, déjà répondue par son client (la clôture « traitée » exige une
+            // réponse ; la demande du harnais est annulée par la route précédente).
+            let ligne: uuid::Uuid = sqlx::query_scalar(
+                "SELECT id FROM ligne_releve WHERE cabinet_id = $1 AND dossier_id = $2 \
+                 ORDER BY import_id, ligne LIMIT 1",
+            )
+            .bind(c.cabinet.uuid())
+            .bind(c.dossier.uuid())
+            .fetch_one(&env.admin)
+            .await
+            .unwrap();
+            let copie = uuid::Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO ligne_releve (cabinet_id, dossier_id, id, import_id, \
+                     compte_tresorerie_id, ligne, date, libelle, montant, brut, empreinte, rang, \
+                     confirmee) \
+                 SELECT cabinet_id, dossier_id, $2, import_id, compte_tresorerie_id, \
+                        (SELECT max(ligne) + 1 FROM ligne_releve WHERE import_id = l.import_id), \
+                        date, libelle, montant, brut, \
+                        decode(md5(random()::text) || md5(random()::text), 'hex'), 1, false \
+                   FROM ligne_releve l WHERE id = $1",
+            )
+            .bind(ligne)
+            .bind(copie)
+            .execute(&env.admin)
+            .await
+            .unwrap();
+            let seconde = commun::demandes_client::doter(
+                &env.admin,
+                c.cabinet,
+                c.dossier,
+                c.administrateur,
+                client_demande,
+                copie,
+            )
+            .await;
+            commun::demandes_client::repondre(
+                &env.admin,
+                c.cabinet,
+                c.dossier,
+                seconde,
+                "Justifié",
+            )
+            .await;
+            commun::serveur::envoyer(
+                &routeur,
+                &chemin.replace(&demande_client.to_string(), &seconde.to_string()),
+                Some(c.administrateur),
+                "",
+                None,
+            )
+            .await
+        } else if route.cas_usage
             == CasUsage::ReglesImputation(api::serveur::routes::regles_imputation::Cas::Activer)
         {
             // Activation (PR 11b) : la règle saisie par la route précédente est active ; le système

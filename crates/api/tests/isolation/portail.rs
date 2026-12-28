@@ -22,15 +22,18 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
     let absent = || Resultat::Statut(StatusCode::NOT_FOUND);
     match route.chemin {
         "/api/cabinets/{cabinet}/dossiers/{dossier}/portail/pieces"
-        | "/api/cabinets/{cabinet}/dossiers/{dossier}/portail/demandes" => Some(vec![
-            attendu(a.administrateur, a.cabinet, a.dossier, absent()),
-            attendu(a.administrateur, a.cabinet, a.autre_dossier, absent()),
-            attendu(a.collaborateur, a.cabinet, a.dossier, absent()),
-            attendu(m.valideur, a.cabinet, a.dossier, absent()),
-            attendu(m.auditeur, a.cabinet, a.dossier, absent()),
-            attendu(m.multi, b.cabinet, b.dossier, absent()),
-            attendu(b.administrateur, b.cabinet, b.dossier, absent()),
-        ]),
+        | "/api/cabinets/{cabinet}/dossiers/{dossier}/portail/demandes"
+        | "/api/cabinets/{cabinet}/dossiers/{dossier}/portail/demandes/{demande_client}/reponses" => {
+            Some(vec![
+                attendu(a.administrateur, a.cabinet, a.dossier, absent()),
+                attendu(a.administrateur, a.cabinet, a.autre_dossier, absent()),
+                attendu(a.collaborateur, a.cabinet, a.dossier, absent()),
+                attendu(m.valideur, a.cabinet, a.dossier, absent()),
+                attendu(m.auditeur, a.cabinet, a.dossier, absent()),
+                attendu(m.multi, b.cabinet, b.dossier, absent()),
+                attendu(b.administrateur, b.cabinet, b.dossier, absent()),
+            ])
+        }
         _ => None,
     }
 }
