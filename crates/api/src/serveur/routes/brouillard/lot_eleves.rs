@@ -7,23 +7,28 @@
 //! est **rejouée ici sous verrou**, par la même fonction ([`motifs_ineligibilite`]).
 //!
 //! # Déroulement
-//! Calendrier, brouillons (`FOR UPDATE`, par identifiant), rôle, puis, pour les brouillons retenus
-//! (version attendue fournie par le client), comptes, tiers et pièces (`FOR SHARE`) et **relecture
-//! des faits dans la transaction** ([`super::lot::valider_retenus`]) ; chaque brouillon éligible est
-//! validé par le chemin de la validation unitaire (aucune écriture construite à côté).
+//! Calendrier, brouillons demandés (`FOR UPDATE`, par identifiant croissant), rôle relu, **une seule
+//! décision Cedar** sur le dossier et les brouillons présents (séparation des tâches, délégation),
+//! puis, pour les brouillons retenus (version attendue fournie par le client), comptes, tiers (ceux
+//! des lignes **et** ceux des propositions de l'IA, ordre croissant, ADR 0020) et pièces
+//! (`FOR SHARE`), et **relecture des faits dans la transaction** ([`super::lot::valider_retenus`]) ;
+//! chaque brouillon est validé par le chemin de la validation unitaire (aucune écriture construite
+//! à côté).
 //!
-//! # Résultat par brouillon, lot partiel
-//! `200` avec un élément par identifiant demandé, dans l'ordre de la requête : `valide`
-//! (numéro, rang), `deja_valide` (rejeu : le brouillon est devenu l'écriture de même identifiant,
-//! pas une erreur) ou `refuse` (codes stables). Un refus propre à un brouillon (inéligible, version
-//! périmée, séparation des tâches, validation refusée) **n'a aucun effet** et n'empêche pas les
-//! autres ; tout refus global (rôle, session, erreur interne) annule l'ensemble. Un identifiant
-//! absent, d'un autre dossier ou cabinet, ou non d'origine `ia` est refusé (`brouillon_absent`,
-//! `origine_non_ia`), jamais omis ni distingué d'un inconnu.
+//! # Tout ou rien (ADR 0021 décision 1, ADR 0039)
+//! Comme le lot L2, un seul refus (identifiant absent, d'un autre dossier ou cabinet, non `ia`,
+//! niveau abaissé, alerte, doublon, tiers inactif, pièce absorbée, version périmée, validation
+//! refusée) n'écrit **rien** et rend `409 lot_refuse` avec **tous** les couples (brouillon, code) ;
+//! un identifiant d'un autre dossier ou cabinet porte le même code qu'un inconnu
+//! (`brouillon_absent`). Un refus global (rôle, session, Cedar, séparation des tâches) est un 403
+//! ou 404 global. Un brouillon **déjà validé** (rejeu : devenu l'écriture de même identifiant)
+//! n'est pas un refus : `deja_valide`, sans nouvelle écriture ; si tous le sont, `200` sans
+//! écriture (idempotent).
 //!
 //! # Audit
 //! Une entrée par validation (mêmes champs que la validation par lot L2) et une entrée de synthèse
-//! du lot (nombres seulement) : un lot sans validation laisse sa trace.
+//! listant les identifiants validés. Un lot refusé annule la transaction (ADR 0011) : il ne laisse
+//! qu'une ligne du journal applicatif (nombre et codes).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,7 +48,7 @@ use crate::base::file_validation::ecritures_validees;
 use crate::base::organisation::lire_cabinet;
 use crate::base::validation as base;
 use crate::serveur::audit::Trace;
-use crate::serveur::erreur::{ErreurApi, MotifConflit, RefusLot};
+use crate::serveur::erreur::{ErreurApi, MotifConflit, RefusLot, reponse_lot_refuse};
 use crate::serveur::pipeline::{DossierAutorise, Garde};
 use crate::serveur::routes::{Requete, Resultat};
 
@@ -64,14 +69,12 @@ struct Element {
 #[derive(Debug, Serialize)]
 struct VueElement {
     brouillon: String,
-    /// `valide`, `deja_valide` ou `refuse`.
+    /// `valide` ou `deja_valide` (un lot refusé n'a pas de `200`).
     resultat: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     numero: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rang: Option<i64>,
-    /// Codes stables des motifs de refus (vide sinon).
-    motifs: Vec<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -79,7 +82,6 @@ struct VueLot {
     elements: Vec<VueElement>,
     valides: usize,
     deja_valides: usize,
-    refuses: usize,
 }
 
 /// Liste fermée des identifiants du corps : canoniques, sans doublon, de 1 au plafond d'instance.
@@ -103,57 +105,30 @@ fn elements(requete: &Requete<'_>) -> Result<Vec<(Uuid, i32)>, ErreurApi> {
     Ok(liste)
 }
 
-/// Un élément par identifiant demandé, dans l'ordre de la requête, et les trois nombres.
-fn vue_des_elements(
-    demandees: &[(Uuid, i32)],
-    vues: &[VueValidation],
-    refus: &[RefusLot],
-    deja: &BTreeSet<Uuid>,
-    mut motifs: BTreeMap<Uuid, Vec<&'static str>>,
-) -> (Vec<VueElement>, usize, usize, usize) {
+/// Un élément par identifiant demandé, dans l'ordre de la requête (lot accepté : tout est `valide`
+/// ou `deja_valide`).
+fn vue_des_elements(demandees: &[(Uuid, i32)], vues: &[VueValidation]) -> Vec<VueElement> {
     let valides: BTreeMap<&str, &VueValidation> = vues.iter().map(|v| (v.id.as_str(), v)).collect();
-    let mut elements = Vec::with_capacity(demandees.len());
-    let (mut n_valides, mut n_deja, mut n_refuses) = (0, 0, 0);
-    for (id, _) in demandees {
-        let element = if let Some(v) = valides.get(id.to_string().as_str()) {
-            n_valides += 1;
+    demandees
+        .iter()
+        .map(|(id, _)| {
+            let v = valides.get(id.to_string().as_str());
             VueElement {
                 brouillon: id.to_string(),
-                resultat: "valide",
-                numero: Some(v.numero.clone()),
-                rang: Some(v.rang),
-                motifs: Vec::new(),
+                resultat: if v.is_some() { "valide" } else { "deja_valide" },
+                numero: v.map(|v| v.numero.clone()),
+                rang: v.map(|v| v.rang),
             }
-        } else if deja.contains(id) {
-            n_deja += 1;
-            VueElement {
-                brouillon: id.to_string(),
-                resultat: "deja_valide",
-                numero: None,
-                rang: None,
-                motifs: Vec::new(),
-            }
-        } else {
-            n_refuses += 1;
-            let codes = motifs.remove(id).unwrap_or_else(|| {
-                vec![
-                    refus
-                        .iter()
-                        .find(|r| r.ecriture == *id)
-                        .map_or("non_traite", |r| r.code),
-                ]
-            });
-            VueElement {
-                brouillon: id.to_string(),
-                resultat: "refuse",
-                numero: None,
-                rang: None,
-                motifs: codes,
-            }
-        };
-        elements.push(element);
-    }
-    (elements, n_valides, n_deja, n_refuses)
+        })
+        .collect()
+}
+
+/// Tous les refus, dans l'ordre de la requête puis des codes (réponse déterministe).
+fn trier_refus(demandees: &[(Uuid, i32)], mut refus: Vec<RefusLot>) -> Vec<RefusLot> {
+    let rang = |id: Uuid| demandees.iter().position(|(d, _)| *d == id);
+    refus.sort_by(|a, b| (rang(a.ecriture), a.code).cmp(&(rang(b.ecriture), b.code)));
+    refus.dedup_by(|a, b| a.ecriture == b.ecriture && a.code == b.code);
+    refus
 }
 
 #[allow(clippy::too_many_lines)]
@@ -170,66 +145,67 @@ pub(super) async fn valider(
     if !garde.session_fraiche() {
         return Err(ErreurApi::Interdit);
     }
-    let mut refus: Vec<RefusLot> = Vec::new();
-    let mut motifs: BTreeMap<Uuid, Vec<&'static str>> = BTreeMap::new();
-    let refuser = |refus: &mut Vec<RefusLot>, id: Uuid, code: &'static str| {
-        refus.push(RefusLot { ecriture: id, code });
-    };
 
-    // Décision Cedar par brouillon (séparation des tâches, délégation) : un refus ne vise que lui.
-    // Un brouillon absent du dossier est classé plus bas, comme un identifiant inconnu.
-    let mut autorises: Vec<Uuid> = Vec::with_capacity(demandees.len());
-    for (id, _) in &demandees {
-        match garde.decider_lot(tx, dossier.id(), &[*id]).await {
-            Ok(()) => autorises.push(*id),
-            Err(ErreurApi::Interdit) => refuser(&mut refus, *id, "non_autorise"),
-            Err(ErreurApi::Introuvable) => {}
-            Err(e) => return Err(e),
-        }
-    }
-
-    // Verrous, dans l'ordre de l'ADR 0020 : calendrier, puis brouillons par identifiant.
+    // Verrous, dans l'ordre de l'ADR 0020 : calendrier, puis brouillons par identifiant. Les
+    // brouillons verrouillés ne peuvent plus disparaître : l'ensemble des présents est stable.
     base::verrouiller_calendrier(tx).await?;
-    autorises.sort_unstable();
+    let mut tries: Vec<Uuid> = demandees.iter().map(|(id, _)| *id).collect();
+    tries.sort_unstable();
     let mut versions = BTreeMap::new();
-    for id in &autorises {
+    for id in &tries {
         if let Some(v) = brouillard::verrouiller(tx, *id).await? {
             versions.insert(*id, v);
         }
     }
     // Rôle relu **après** les verrous : administrateur ou valideur seulement (jamais de délégation).
     exiger_valideur_de_lot(tx).await?;
+
+    // Décision Cedar **unique**, sur le dossier et sur les brouillons présents (séparation des
+    // tâches, délégation) : un refus est global (403), jamais réparti entre les éléments. Un
+    // identifiant absent, d'un autre dossier ou d'un autre cabinet n'est pas décidé : il est
+    // refusé plus bas par le même code, sans rien révéler.
+    let presents: Vec<Uuid> = tries
+        .iter()
+        .copied()
+        .filter(|id| versions.contains_key(id))
+        .collect();
+    if !presents.is_empty() {
+        garde.decider_lot(tx, dossier.id(), &presents).await?;
+    }
     let cabinet = lire_cabinet(tx).await?.ok_or(ErreurApi::Introuvable)?;
 
+    let mut refus: Vec<RefusLot> = Vec::new();
     let mut candidates: Vec<BrouillonStocke> = Vec::new();
     let mut absents: Vec<Uuid> = Vec::new();
     for (id, version) in &demandees {
-        if refus.iter().any(|r| r.ecriture == *id) {
-            continue;
-        }
-        let courante = match versions.get(id) {
-            Some(_) => brouillard::lire(tx, *id).await?,
-            None => None,
-        };
-        let Some(b) = courante else {
+        let Some(b) = brouillard::lire(tx, *id).await? else {
             absents.push(*id);
             continue;
         };
+        // Séparation des tâches relue sous verrou : refus global, comme le lot L2.
         if cabinet.separation_taches && b.contributeurs.contains(&utilisateur) {
-            refuser(&mut refus, *id, "separation_des_taches");
-        } else if versions.get(id) != Some(version) {
-            refuser(&mut refus, *id, MotifConflit::BrouillonPerime.code());
-        } else {
+            return Err(ErreurApi::Interdit);
+        }
+        if versions.get(id) == Some(version) {
             candidates.push(b);
+        } else {
+            refus.push(RefusLot {
+                ecriture: *id,
+                code: MotifConflit::BrouillonPerime.code(),
+            });
         }
     }
-    // Absent du brouillard : déjà validé (devenu l'écriture de même identifiant, rejeu) ou inconnu.
+    // Absent du brouillard : déjà validé (devenu l'écriture de même identifiant, rejeu : pas un
+    // refus) ou inconnu (même code qu'un identifiant d'un autre dossier ou cabinet).
     let deja: BTreeSet<Uuid> = ecritures_validees(tx, &absents)
         .await?
         .into_iter()
         .collect();
     for id in absents.iter().filter(|id| !deja.contains(id)) {
-        refuser(&mut refus, *id, "brouillon_absent");
+        refus.push(RefusLot {
+            ecriture: *id,
+            code: "brouillon_absent",
+        });
     }
 
     let sortie = valider_retenus(
@@ -239,18 +215,31 @@ pub(super) async fn valider(
         candidates,
         refus,
         Mode {
-            partiel: true,
             eligibilite: true,
             operation: "validation_lot_eleves",
         },
     )
     .await?;
-    motifs.extend(sortie.motifs);
+    // Tout ou rien (ADR 0021) : un seul refus et rien n'est écrit, le 409 les liste tous. La
+    // réponse d'erreur annule la transaction (pipeline) : seul le journal applicatif garde le
+    // nombre et les codes, sans identifiant ni donnée comptable.
+    if !sortie.refus.is_empty() {
+        let refus = trier_refus(&demandees, sortie.refus);
+        let codes: BTreeSet<&str> = refus.iter().map(|r| r.code).collect();
+        tracing::info!(
+            demandes = demandees.len(),
+            refus = refus.len(),
+            codes = ?codes,
+            "lot des élevés refusé : rien n'est écrit"
+        );
+        return Ok(Resultat::lecture(reponse_lot_refuse(&refus)));
+    }
 
-    let (elements, n_valides, n_deja, n_refuses) =
-        vue_des_elements(&demandees, &sortie.vues, &sortie.refus, &deja, motifs);
+    let elements = vue_des_elements(&demandees, &sortie.vues);
+    let (n_valides, n_deja) = (sortie.vues.len(), deja.len());
 
-    // Une entrée par validation (celles du chemin commun) et une de synthèse : nombres seulement.
+    // Une entrée par validation (celles du chemin commun) et une de synthèse : les identifiants
+    // des brouillons validés (un lot sans validation laisse aussi sa trace).
     let mut traces = sortie.traces;
     let mut synthese = Trace::new(
         PorteeAudit::Dossier(dossier.id()),
@@ -263,9 +252,16 @@ pub(super) async fn valider(
     synthese
         .donnees
         .push(("demandes", demandees.len().to_string()));
-    synthese.donnees.push(("valides", n_valides.to_string()));
+    synthese.donnees.push((
+        "valides",
+        sortie
+            .vues
+            .iter()
+            .map(|v| v.id.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+    ));
     synthese.donnees.push(("deja_valides", n_deja.to_string()));
-    synthese.donnees.push(("refuses", n_refuses.to_string()));
     traces.push(synthese);
     Ok(Resultat {
         reponse: (
@@ -274,7 +270,6 @@ pub(super) async fn valider(
                 elements,
                 valides: n_valides,
                 deja_valides: n_deja,
-                refuses: n_refuses,
             }),
         )
             .into_response(),

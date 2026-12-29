@@ -44,7 +44,9 @@ use super::validation::{
 use super::{conflit, corps, sans_parametres, trace_de};
 use crate::base::TransactionTenant;
 use crate::base::brouillard::{self, BrouillonStocke};
-use crate::base::file_validation::{FaitsProposition, lire_faits, motifs_ineligibilite};
+use crate::base::file_validation::{
+    FaitsProposition, lire_faits, motifs_ineligibilite, tiers_des_propositions,
+};
 use crate::base::organisation::{lire_appartenance, lire_cabinet, lire_contexte_du_dossier};
 use crate::base::referentiel::charger;
 use crate::base::validation::{self as base, Circonstances, Inscription, PieceVerrouillee, Tete};
@@ -204,7 +206,6 @@ pub(super) async fn valider_par_lot(
         candidates,
         refus,
         Mode {
-            partiel: false,
             eligibilite: false,
             operation: "validation_par_lot",
         },
@@ -229,27 +230,24 @@ pub(super) async fn valider_par_lot(
 /// Mode de validation d'un ensemble de brouillons retenus.
 #[derive(Clone, Copy)]
 pub(super) struct Mode {
-    /// Un refus propre à un brouillon laisse valider les autres (sinon : tout ou rien, ADR 0021).
-    pub partiel: bool,
     /// Rejouer sous verrou l'éligibilité des « élevés » (L4 PR 16a-2).
     pub eligibilite: bool,
     /// Libellé de l'opération au journal d'audit.
     pub operation: &'static str,
 }
 
-/// Ce que produit [`valider_retenus`] : les validations faites (rien si un refus annule tout), les
-/// traces à inscrire, les refus par brouillon et, pour l'éligibilité, tous leurs motifs.
+/// Ce que produit [`valider_retenus`] : les validations faites (rien si un seul refus : tout ou
+/// rien, ADR 0021), les traces à inscrire et **tous** les refus (un par brouillon et par code).
 pub(super) struct Sortie {
     pub vues: Vec<VueValidation>,
     pub traces: Vec<Trace>,
     pub refus: Vec<RefusLot>,
-    pub motifs: BTreeMap<Uuid, Vec<&'static str>>,
 }
 
 /// Valide les brouillons `candidates` (déjà verrouillés par l'appelant, **version contrôlée**) :
 /// verrous des comptes, tiers et pièces, contrôles, validation pure puis insertions, par le chemin
 /// de la validation unitaire (aucune écriture construite à côté). Source commune du lot L2 (tout ou
-/// rien) et du lot des « élevés » (partiel).
+/// rien) et du lot des « élevés » (tout ou rien aussi).
 #[allow(clippy::too_many_lines)]
 pub(super) async fn valider_retenus(
     tx: &mut TransactionTenant,
@@ -261,16 +259,22 @@ pub(super) async fn valider_retenus(
 ) -> Result<Sortie, ErreurApi> {
     let registre = requete.registre_fiscal()?;
     let utilisateur = tx.contexte().id_utilisateur().uuid();
-    let mut details: BTreeMap<Uuid, Vec<&'static str>> = BTreeMap::new();
     // Comptes et tiers (union du lot, par ordre croissant), puis référentiel, puis pièces.
     let comptes: Vec<String> = candidates
         .iter()
         .flat_map(|b| b.contenu.lignes.iter().map(|l| l.compte.clone()))
         .collect();
-    let tiers: Vec<Uuid> = candidates
+    let mut tiers: Vec<Uuid> = candidates
         .iter()
         .flat_map(|b| b.contenu.lignes.iter().filter_map(|l| l.tiers))
         .collect();
+    // Éligibilité des « élevés » : le tiers de la **proposition** (`proposition_ia.tiers_id`) est
+    // verrouillé avec ceux des lignes, dans le même ordre croissant (ADR 0020) : il ne peut être
+    // archivé ni désactivé entre la relecture des faits et la validation.
+    if mode.eligibilite {
+        let ids: Vec<Uuid> = candidates.iter().map(|b| b.id).collect();
+        tiers.extend(tiers_des_propositions(tx, &ids).await?);
+    }
     base::verrouiller_comptes_et_tiers(tx, &comptes, &tiers).await?;
     // Comptes de trésorerie des journaux du lot, même rang (par ordre de leur identifiant).
     let journaux: Vec<String> = candidates
@@ -318,11 +322,11 @@ pub(super) async fn valider_retenus(
             if motifs.is_empty() {
                 retenus.push(b);
             } else {
-                refus.push(RefusLot {
+                // Tous les motifs d'un brouillon, un par ligne de refus (liste complète du 409).
+                refus.extend(motifs.into_iter().map(|code| RefusLot {
                     ecriture: b.id,
-                    code: motifs[0],
-                });
-                details.insert(b.id, motifs);
+                    code,
+                }));
             }
         }
         candidates = retenus;
@@ -332,7 +336,6 @@ pub(super) async fn valider_retenus(
             vues: Vec::new(),
             traces: Vec::new(),
             refus,
-            motifs: details,
         });
     }
 
@@ -456,12 +459,11 @@ pub(super) async fn valider_retenus(
             }),
         }
     }
-    if !refus.is_empty() && !mode.partiel {
+    if !refus.is_empty() {
         return Ok(Sortie {
             vues: Vec::new(),
             traces: Vec::new(),
             refus,
-            motifs: details,
         });
     }
 
@@ -520,6 +522,5 @@ pub(super) async fn valider_retenus(
         vues,
         traces,
         refus,
-        motifs: details,
     })
 }
