@@ -269,6 +269,137 @@ pub async fn lister_reponses(
     .collect())
 }
 
+/// Réponse `id` de la demande `demande` dans le dossier du contexte (cabinet) ; absente si elle est
+/// d'une autre demande, d'un autre dossier ou d'un autre cabinet.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn reponse_de_la_demande(
+    tx: &mut TransactionTenant,
+    demande: Uuid,
+    id: Uuid,
+) -> Result<Option<ReponseArchivee>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query!(
+        r#"SELECT id, demande_id, utilisateur_id, cree_le, empreinte_entree, contenu, empreinte
+             FROM reponse_client
+            WHERE cabinet_id = $1 AND dossier_id = $2 AND demande_id = $3 AND id = $4"#,
+        cabinet,
+        dossier,
+        demande,
+        id,
+    )
+    .fetch_optional(tx.connexion())
+    .await?
+    .map(|r| ReponseArchivee {
+        id: r.id,
+        demande: r.demande_id,
+        client: r.utilisateur_id,
+        cree_le: r.cree_le,
+        empreinte_entree: r.empreinte_entree,
+        contenu: r.contenu,
+        empreinte: r.empreinte,
+    }))
+}
+
+/// Pièces internes déjà créées pour les réponses de la demande `demande` : (réponse, pièce).
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn pieces_des_reponses(
+    tx: &mut TransactionTenant,
+    demande: Uuid,
+) -> Result<Vec<(Uuid, Uuid)>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query!(
+        r#"SELECT p.reponse_id, p.piece_id
+             FROM reponse_client_piece p
+             JOIN reponse_client r ON r.cabinet_id = p.cabinet_id AND r.dossier_id = p.dossier_id
+                                  AND r.id = p.reponse_id
+            WHERE p.cabinet_id = $1 AND p.dossier_id = $2 AND r.demande_id = $3"#,
+        cabinet,
+        dossier,
+        demande,
+    )
+    .fetch_all(tx.connexion())
+    .await?
+    .into_iter()
+    .map(|r| (r.reponse_id, r.piece_id))
+    .collect())
+}
+
+/// Nombre de réponses de la demande sans pièce interne.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn reponses_sans_piece(
+    tx: &mut TransactionTenant,
+    demande: Uuid,
+) -> Result<i64, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM reponse_client r
+            WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.demande_id = $3
+              AND NOT EXISTS (SELECT 1 FROM reponse_client_piece p
+                               WHERE p.cabinet_id = r.cabinet_id AND p.dossier_id = r.dossier_id
+                                 AND p.reponse_id = r.id)"#,
+        cabinet,
+        dossier,
+        demande,
+    )
+    .fetch_one(tx.connexion())
+    .await?)
+}
+
+/// Nombre de réponses du client liées à la pièce `piece` (une pièce liée ne s'écarte pas).
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn reponses_liees_a_la_piece(
+    tx: &mut TransactionTenant,
+    piece: Uuid,
+) -> Result<i64, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM reponse_client_piece
+            WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3"#,
+        cabinet,
+        dossier,
+        piece,
+    )
+    .fetch_one(tx.connexion())
+    .await?)
+}
+
+/// Relie la réponse `reponse` à sa pièce interne `piece` (ajout seul). La base vérifie que la pièce
+/// est interne, non écartée, de l'empreinte et de la taille de l'archive.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL (dont le refus du déclencheur).
+pub async fn lier_piece(
+    tx: &mut TransactionTenant,
+    reponse: Uuid,
+    piece: Uuid,
+    instant: OffsetDateTime,
+) -> Result<(), ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let par = tx.contexte().id_utilisateur().uuid();
+    sqlx::query!(
+        "INSERT INTO reponse_client_piece (cabinet_id, dossier_id, reponse_id, piece_id, cree_le, \
+                                           cree_par) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+        cabinet,
+        dossier,
+        reponse,
+        piece,
+        instant,
+        par,
+    )
+    .execute(tx.connexion())
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

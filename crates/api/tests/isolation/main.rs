@@ -126,6 +126,7 @@ fn inscrire_sous_ressource(dossier: IdDossier, nom: &'static str, id: Uuid) {
         .insert((dossier.uuid(), nom), id);
 }
 
+#[allow(clippy::too_many_lines)] // Harnais : une fixture par sous-ressource du monde.
 async fn monde(admin: &PgPool) -> Monde {
     let a = creer_cabinet(admin, "Cabinet A").await;
     let b = creer_cabinet(admin, "Cabinet B").await;
@@ -219,6 +220,11 @@ async fn monde(admin: &PgPool) -> Monde {
             )
             .await;
             inscrire_sous_ressource(dossier, "demande_client", demande);
+            // Sa réponse, écrite par le client (L4, PR 13b-2b-1), sous-ressource `{reponse}`.
+            let reponse =
+                commun::demandes_client::repondre(admin, c.cabinet, dossier, demande, "Justifié")
+                    .await;
+            inscrire_sous_ressource(dossier, "reponse", reponse);
             fixtures.insert(dossier, f);
         }
     }

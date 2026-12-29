@@ -21,7 +21,10 @@ type Objets = HashMap<(String, String), Vec<u8>>;
 
 /// Stockage en mémoire, partagé entre le test et l'application.
 #[derive(Debug, Clone, Default)]
-pub struct StockageMemoire(pub Arc<Mutex<Objets>>);
+pub struct StockageMemoire(
+    pub Arc<Mutex<Objets>>,
+    Arc<Mutex<HashMap<String, OffsetDateTime>>>,
+);
 
 impl StockageMemoire {
     /// Stockage partagé de tout le binaire de test : celui des applications de
@@ -46,6 +49,12 @@ impl StockageMemoire {
         n
     }
 
+    /// Fin de rétention demandée au dépôt de l'objet de clé `cle` (celle que le stockage S3 pose
+    /// en verrou d'objet) ; `None` si l'objet est inconnu.
+    pub fn retention(&self, cle: &str) -> Option<OffsetDateTime> {
+        self.1.lock().expect("retentions").get(cle).copied()
+    }
+
     /// Retire tous les objets de clé `cle`.
     pub fn supprimer(&self, cle: &str) {
         self.0.lock().expect("objets").retain(|(c, _), _| c != cle);
@@ -65,6 +74,10 @@ impl Stockage for StockageMemoire {
                 return Err(ErreurStockage::Refus(412));
             }
             let version = Uuid::new_v4().to_string();
+            self.1
+                .lock()
+                .expect("retentions")
+                .insert(objet.cle.as_str().to_owned(), objet.retenir_jusqu_au);
             objets.insert(
                 (objet.cle.as_str().to_owned(), version.clone()),
                 objet.contenu.to_vec(),

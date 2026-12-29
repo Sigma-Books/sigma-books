@@ -108,6 +108,14 @@ client), SELECT pour le cabinet et pour le portail ; aucun UPDATE ni DELETE, mê
 propriétaire (déclencheur de `0672`). Une correction est une nouvelle réponse."""
 
 [[ajout_seul]]
+nom = "reponse_client_piece"
+justification = """
+Lien d'une réponse du client à sa pièce interne WORM (`0674`) : créé par le cabinet seul sur action \
+humaine (SELECT et INSERT pour le rôle applicatif ; rien pour le portail ni l'IA), le déclencheur \
+vérifie que la pièce a l'empreinte et la taille de l'archive ; aucun UPDATE ni DELETE, même pour le \
+propriétaire. Un lien ne se corrige pas : la pièce est celle de la réponse."""
+
+[[ajout_seul]]
 nom = "depot_portail"
 justification = """
 Registre des pièces déposées par un client (clé d'idempotence, empreinte, métadonnées) : INSERT et \

@@ -55,7 +55,10 @@ use crate::base::demandes_client::{
     nombre_demandes_ouvertes,
 };
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
-use crate::base::reponses_client::{essayer_verrou_reponses, lister_reponses, nombre_reponses};
+use crate::base::reponses_client::{
+    ReponseArchivee, essayer_verrou_reponses, lier_piece, lister_reponses, nombre_reponses,
+    pieces_des_reponses, reponse_de_la_demande, reponses_sans_piece,
+};
 use crate::pieces::interne;
 use crate::pieces::reponse_client::{Contenu, ReponseClient};
 use crate::serveur::audit::Trace;
@@ -81,6 +84,8 @@ pub enum Cas {
     Annuler,
     /// Réponses du client à une demande (PR 13b-2).
     Reponses,
+    /// Matérialisation d'une réponse en pièce interne WORM (PR 13b-2b-1).
+    Materialiser,
     /// Clôture « traitée » d'une demande répondue (PR 13b-2).
     Clore,
 }
@@ -120,14 +125,19 @@ pub const ROUTES: &[Route] = &[
         Cas::Lire,
     ),
     route(
-        Methode::Post,
-        "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}/annulation",
-        Cas::Annuler,
-    ),
-    route(
         Methode::Get,
         "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}/reponses",
         Cas::Reponses,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}/reponses/{reponse}/piece",
+        Cas::Materialiser,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}/annulation",
+        Cas::Annuler,
     ),
     route(
         Methode::Post,
@@ -241,6 +251,7 @@ pub(crate) async fn executer(
         Cas::Creer => creer(tx, &dossier, requete).await,
         Cas::Annuler => annuler(tx, &dossier, requete).await,
         Cas::Reponses => reponses(tx, requete).await,
+        Cas::Materialiser => materialiser(tx, &dossier, requete).await,
         Cas::Clore => clore(tx, &dossier, requete).await,
     }
 }
@@ -460,10 +471,26 @@ async fn annuler(
     if !demande_existe(tx, id).await? {
         return Err(ErreurApi::Introuvable);
     }
-    // Sans attente : une réponse du client en cours fait répondre 429 (le déclencheur de `0673`
+    // Sans attente : une réponse du client en cours fait répondre 429 (le déclencheur de `0675`
     // attendrait le même verrou).
     if !essayer_verrou_reponses(tx, id).await? {
         return Err(ErreurApi::TropDeRequetes { reessayer_dans: 1 });
+    }
+    // Déjà close (sous le verrou, donc définitivement) : 409 `demande_client_cloturee`, avant tout
+    // contrôle des réponses.
+    if lire_demande(tx, id)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?
+        .cloture
+        .is_some()
+    {
+        return Err(conflit(MotifConflit::DemandeClientCloturee, None));
+    }
+    // Une demande répondue ne s'annule qu'une fois chaque réponse matérialisée en pièce interne WORM
+    // (sinon l'annulation contournerait la clôture « traitée » ; la base le refuse aussi, `0675`).
+    // Une demande sans réponse reste annulable.
+    if reponses_sans_piece(tx, id).await? > 0 {
+        return Err(conflit(MotifConflit::ReponseNonMaterialisee, None));
     }
     let par = tx.contexte().id_utilisateur().uuid();
     if !cloturer_demande(tx, id, "annulee", par, instant(requete)).await? {
@@ -510,6 +537,8 @@ struct VueReponseCabinet {
     nature: &'static str,
     /// Message du cabinet, tel que le client l'a lu.
     message: Option<String>,
+    /// Pièce interne WORM de la réponse (`reponse-client-v1`), si le cabinet l'a créée.
+    piece: Option<String>,
     mouvements: Vec<VueMouvement>,
     /// Réponse à une question libre : **donnée non fiable**, à afficher comme du texte.
     texte: Option<String>,
@@ -529,16 +558,9 @@ async fn reponses(
         return Err(ErreurApi::Introuvable);
     }
     let mut vues = Vec::new();
+    let pieces = pieces_des_reponses(tx, id).await?;
     for r in lister_reponses(tx, id).await? {
-        let empreinte = Empreinte::calculer(r.contenu.as_bytes());
-        if empreinte.octets().as_slice() != r.empreinte.as_slice() {
-            tracing::error!(
-                target: crate::serveur::journal::CIBLE,
-                alerte = "reponse_client_alteree",
-                "alerte de sécurité : réponse du client non conforme à son empreinte"
-            );
-            return Err(donnee());
-        }
+        let empreinte = verifier_archive(&r)?;
         let lue = ReponseClient::lire(&r.contenu).map_err(|_| donnee())?;
         let (mouvements, texte) = match lue.contenu() {
             Contenu::Mouvements {
@@ -569,6 +591,10 @@ async fn reponses(
             empreinte: empreinte.to_string(),
             nature: lue.nature(),
             message: lue.message().map(str::to_owned),
+            piece: pieces
+                .iter()
+                .find(|(reponse, _)| *reponse == r.id)
+                .map(|(_, piece)| piece.to_string()),
             mouvements,
             texte,
         });
@@ -578,7 +604,112 @@ async fn reponses(
     ))
 }
 
-/// Clôture « traitée » : le cabinet a lu les réponses. Une demande sans réponse n'est pas
+/// Empreinte de l'archive, **recalculée** : une archive qui ne correspond pas à son empreinte est
+/// une erreur interne et une alerte, jamais servie ni matérialisée.
+fn verifier_archive(r: &ReponseArchivee) -> Result<Empreinte, ErreurApi> {
+    let empreinte = Empreinte::calculer(r.contenu.as_bytes());
+    if empreinte.octets().as_slice() != r.empreinte.as_slice() {
+        tracing::error!(
+            target: crate::serveur::journal::CIBLE,
+            alerte = "reponse_client_alteree",
+            "alerte de sécurité : réponse du client non conforme à son empreinte"
+        );
+        return Err(donnee());
+    }
+    Ok(empreinte)
+}
+
+#[derive(Debug, Serialize)]
+struct VuePiece {
+    reponse: String,
+    piece: String,
+    /// SHA-256 de la pièce : celle de l'archive.
+    empreinte: String,
+}
+
+/// Matérialise une réponse du client en **pièce interne WORM** (conservation d'au moins dix ans,
+/// ADR 0015) : le texte canonique `reponse-client-v1` de l'archive, tel que haché, devient une pièce
+/// du dossier sur laquelle une écriture peut s'appuyer. **Action humaine du cabinet** (Cedar
+/// `CreerDemandeClient`, rôle `sigma_application` ; jamais le portail, l'IA ni le superviseur).
+/// Idempotente : une réponse déjà matérialisée rend sa pièce (200) sans en créer une seconde ; la
+/// base refuse de lier une pièce d'une autre empreinte. Réponse ou demande inconnue, d'un autre
+/// dossier ou d'un autre cabinet : 404. Verrou consultatif sans attente (429).
+async fn materialiser(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    parametres(requete.parametres, &[])?;
+    let demande_id = id_chemin(requete.chemin, "demande_client")?;
+    let reponse_id = id_chemin(requete.chemin, "reponse")?;
+    if !demande_existe(tx, demande_id).await? {
+        return Err(ErreurApi::Introuvable);
+    }
+    let reponse = reponse_de_la_demande(tx, demande_id, reponse_id)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    // Sans attente : une réponse du client, une clôture ou une autre matérialisation en cours font
+    // répondre 429 (aucun objet n'est écrit avant d'avoir le verrou).
+    if !essayer_verrou_reponses(tx, demande_id).await? {
+        return Err(ErreurApi::TropDeRequetes { reessayer_dans: 1 });
+    }
+    let empreinte = verifier_archive(&reponse)?;
+    let mut trace = Trace::new(
+        PorteeAudit::Dossier(dossier.id()),
+        "reponse_client",
+        reponse_id,
+    );
+    trace.donnees.push(("demande", demande_id.to_string()));
+    if let Some((_, piece)) = pieces_des_reponses(tx, demande_id)
+        .await?
+        .into_iter()
+        .find(|(r, _)| *r == reponse_id)
+    {
+        trace.donnees.push(("issue", "rejeu".to_owned()));
+        return Ok(Resultat {
+            reponse: (
+                StatusCode::OK,
+                Json(VuePiece {
+                    reponse: reponse_id.to_string(),
+                    piece: piece.to_string(),
+                    empreinte: empreinte.to_string(),
+                }),
+            )
+                .into_response(),
+            traces: vec![trace],
+        });
+    }
+    // Date de la réponse dans le fuseau du dossier (jamais celle d'UTC), comme la rétention.
+    let jour = dossier.contexte().date_du_jour(reponse.cree_le)?;
+    let (piece, trace_piece) = super::pieces::creer_piece_interne(
+        tx,
+        dossier,
+        requete,
+        &reponse.contenu,
+        format!("reponse-client-{}.txt", interne::date(jour)),
+        "Réponse du client".to_owned(),
+    )
+    .await?;
+    lier_piece(tx, reponse_id, piece.id, piece.deposee_le).await?;
+    trace.donnees.push(("piece", piece.id.to_string()));
+    trace
+        .champs
+        .push(("empreinte", None, Some(empreinte.to_string())));
+    Ok(Resultat {
+        reponse: (
+            StatusCode::CREATED,
+            Json(VuePiece {
+                reponse: reponse_id.to_string(),
+                piece: piece.id.to_string(),
+                empreinte: empreinte.to_string(),
+            }),
+        )
+            .into_response(),
+        traces: vec![trace_piece, trace],
+    })
+}
+
+/// Clôture « traitée » : le cabinet a lu les réponses, dont chacune est une pièce interne. Une demande sans réponse n'est pas
 /// « traitée » (elle s'annule), une demande déjà close ne se clôt pas deux fois (409).
 async fn clore(
     tx: &mut TransactionTenant,
@@ -598,6 +729,10 @@ async fn clore(
     }
     if nombre_reponses(tx, id).await? == 0 {
         return Err(conflit(MotifConflit::DemandeClientSansReponse, None));
+    }
+    // Chaque réponse est d'abord matérialisée en pièce interne WORM (la base le refuse aussi).
+    if reponses_sans_piece(tx, id).await? > 0 {
+        return Err(conflit(MotifConflit::ReponseNonMaterialisee, None));
     }
     let par = tx.contexte().id_utilisateur().uuid();
     if !cloturer_demande(tx, id, "traitee", par, instant(requete)).await? {

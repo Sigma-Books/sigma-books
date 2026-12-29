@@ -338,7 +338,9 @@ pub async fn ecarter_piece(
     if verrou.is_none() {
         return Ok(IssueEcart::Absente);
     }
-    if crate::base::brouillard::brouillons_lies_a_la_piece(tx, id).await? > 0 {
+    if crate::base::brouillard::brouillons_lies_a_la_piece(tx, id).await? > 0
+        || crate::base::reponses_client::reponses_liees_a_la_piece(tx, id).await? > 0
+    {
         return Ok(IssueEcart::Liee);
     }
     let ligne = sqlx::query_as!(

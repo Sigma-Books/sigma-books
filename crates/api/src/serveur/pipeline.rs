@@ -1136,8 +1136,8 @@ mod tests {
         // affectation d'un client, dépôt du client), et la revue et l'import d'un relevé PDF ou
         // image (L4 PR 12a-2 : correction, import), et les règles d'imputation (L4 PR 11a :
         // création, désactivation ; PR 11b : activation), et la décision sur un doublon (L4 PR
-        // 10b), et l'émission d'une adresse de dépôt par courriel (L4 PR 14b-1), et les demandes au client (L4 PR 13b-1 : création, annulation ; PR 13b-2 : clôture, réponse du client) : 85 `POST`.
-        assert_eq!(posts, 85);
+        // 10b), et l'émission d'une adresse de dépôt par courriel (L4 PR 14b-1), et les demandes au client (L4 PR 13b-1 : création, annulation ; PR 13b-2 : clôture, réponse du client ; PR 13b-2b-1 : matérialisation de la réponse) : 86 `POST`.
+        assert_eq!(posts, 86);
         // `DELETE` : sept retraits ou annulations du module d'administration (L2, PR 9 ; L4 PR
         // 13a : retrait d'un client) et la révocation de l'adresse de dépôt (L4 PR 14b-1).
         assert_eq!(suppressions, 8);
