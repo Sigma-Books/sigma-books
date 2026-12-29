@@ -53,6 +53,8 @@ use crate::serveur::pipeline::{DossierAutorise, Garde, id_chemin};
 mod contre_passation;
 mod file;
 mod lot;
+mod lot_eleves;
+pub use lot::LOT_MAX;
 mod saisie;
 pub mod validation;
 
@@ -87,6 +89,9 @@ pub enum Cas {
     LireEcriture,
     /// Valider un lot de brouillons, tout ou rien, après ré-authentification (PR 13c).
     ValiderParLot,
+    /// Validation par lot des « élevés » de la file de validation, éligibilité revérifiée sous
+    /// verrou, résultat par brouillon (L4 PR 16a-2).
+    ValiderLotEleves,
     /// Contre-passer une écriture validée (PR 13c).
     ContrePasser,
     /// File de validation : propositions de l'IA au brouillard, avec niveau, raisons et
@@ -201,6 +206,13 @@ pub const ROUTES: &[Route] = &[
         Cas::ValiderParLot,
     ),
     route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/file-validation/validation-par-lot",
+        Action::ValiderParLot,
+        Portee::Dossier,
+        Cas::ValiderLotEleves,
+    ),
+    route(
         Methode::Get,
         "/api/cabinets/{cabinet}/dossiers/{dossier}/file-validation",
         Action::AccederDossier,
@@ -249,6 +261,7 @@ pub(crate) async fn executer(
         Cas::LireEcriture => validation::lire(tx, requete).await,
         Cas::Valider => validation::valider(tx, garde, &dossier, requete).await,
         Cas::ValiderParLot => lot::valider_par_lot(tx, garde, &dossier, requete).await,
+        Cas::ValiderLotEleves => lot_eleves::valider(tx, garde, &dossier, requete).await,
         Cas::ContrePasser => contre_passation::contre_passer(tx, garde, &dossier, requete).await,
         Cas::Creer => {
             exiger_saisisseur(tx).await?;

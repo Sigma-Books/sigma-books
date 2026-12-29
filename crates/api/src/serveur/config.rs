@@ -194,6 +194,15 @@ impl Configuration {
         let ia = crate::ia::config::configurer(&env)?;
         // Voie L4, pipeline d'extraction (PR 8) : bornes de la sortie du modèle, jamais de défaut.
         let extraction = crate::extraction::config::configurer(&env, ia.as_ref())?;
+        // Voie L4, lot des « élevés » (PR 16a-2) : plafond d'un lot, de 1 à la borne du lot L2.
+        if let Some(v) = env.facultative("SIGMA_LOT_ELEVES_MAX") {
+            reglages.lot_eleves_max = v
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=super::routes::brouillard::LOT_MAX).contains(n))
+                .ok_or(ErreurConfiguration::Invalide("SIGMA_LOT_ELEVES_MAX"))?;
+        }
         // Voie L4, portail client (PR 13a) : limites des dépôts et URL du rôle `sigma_portail`.
         let url_portail = super::routes::portail::configurer(&env, &mut reglages.portail)?;
         // Voie L4, dépôt par courriel (PR 14b-1) : domaine des adresses de dépôt.
@@ -343,6 +352,26 @@ mod tests {
         // La clé de l'instance est lue ; `Debug` n'en montre que l'identifiant.
         assert!(config.reglages.facteurs.cle_instance.is_some());
         assert!(!format!("{config:?}").contains("AAAAAAAA"));
+    }
+
+    #[test]
+    fn le_plafond_du_lot_des_eleves_est_valide_au_chargement() {
+        let avec = |v: &'static str| {
+            let mut paires = complete();
+            paires.push(("SIGMA_LOT_ELEVES_MAX", v));
+            Configuration::depuis(lire(&paires))
+        };
+        assert_eq!(avec("20").unwrap().reglages.lot_eleves_max, 20);
+        assert_eq!(
+            Configuration::depuis(lire(&complete()))
+                .unwrap()
+                .reglages
+                .lot_eleves_max,
+            50
+        );
+        for refuse in ["0", "101", "abc", "-1"] {
+            assert!(avec(refuse).is_err(), "{refuse}");
+        }
     }
 
     #[test]

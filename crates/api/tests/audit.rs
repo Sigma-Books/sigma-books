@@ -1019,6 +1019,21 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                         format!(r#"{{"ecritures":[{{"ecriture":"{second}","version":1}}]}}"#),
                     )
                 }
+                // Lot des « élevés » : un brouillon humain (refusé, `origine_non_ia`) : rien n'est
+                // validé et la synthèse du lot laisse pourtant sa trace (PR 16a-2).
+                Cas::ValiderLotEleves => {
+                    let humain = commun::brouillard::doter(
+                        &env.admin,
+                        c.cabinet,
+                        c.dossier,
+                        c.administrateur,
+                    )
+                    .await;
+                    (
+                        chemin,
+                        format!(r#"{{"brouillons":[{{"brouillon":"{humain}","version":1}}]}}"#),
+                    )
+                }
                 Cas::ContrePasser => (
                     chemin,
                     format!(
@@ -1031,7 +1046,10 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             // Le drapeau se lève par un autre acteur que celui qui l'a posé.
             let acteur = if cas == Cas::LeverARevoir {
                 c.collaborateur
-            } else if cas == Cas::Valider || cas == Cas::ValiderParLot {
+            } else if matches!(
+                cas,
+                Cas::Valider | Cas::ValiderParLot | Cas::ValiderLotEleves
+            ) {
                 commun::ajouter_affecte(&env.admin, &c, "valideur").await
             } else {
                 c.administrateur

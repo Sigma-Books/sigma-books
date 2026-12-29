@@ -2,7 +2,10 @@
 //! au brouillard, avec le niveau, les raisons et les alertes **portés par la base**, et leur
 //! éligibilité à la validation par lot **calculée par l'API**.
 //!
-//! Isolation de la route par rôle, dossier et cabinet : `tests/isolation/brouillard.rs`.
+//! Validation par lot des « élevés » (PR 16a-2) : éligibilité **rejouée sous verrou**, résultat par
+//! brouillon, rejeu, concurrence, dérive entre l'affichage et la validation.
+//!
+//! Isolation des routes par rôle, dossier et cabinet : `tests/isolation/brouillard.rs`.
 #![cfg(feature = "tests-postgres")]
 // Fichier de test : les `expect`/`unwrap` y sont voulus.
 #![allow(
@@ -138,7 +141,7 @@ async fn proposer_dans(
     .await
     .unwrap();
     for (position, compte, sens) in [
-        (1i16, comptes().base.as_str(), "debit"),
+        (1i16, comptes().caisse.as_str(), "debit"),
         (2, comptes().banque.as_str(), "credit"),
     ] {
         sqlx::query(
@@ -611,4 +614,367 @@ async fn un_tiers_inactif_meme_sans_archivage_rend_inelligible() {
         .unwrap();
     let page = file(&b, "").await;
     assert_eq!(motifs(ligne(&page, id)), ["tiers_inutilisable"]);
+}
+
+// --- Validation par lot des « élevés » (PR 16a-2) ------------------------------------------------
+
+fn chemin_lot(b: &Banc) -> String {
+    format!("{}/validation-par-lot", chemin(b))
+}
+
+async fn lot_eleves(
+    b: &Banc,
+    u: api::base::IdUtilisateur,
+    anciennete: Option<i64>,
+    elements: &[(Uuid, i32)],
+) -> commun::serveur::Reponse {
+    let liste: Vec<String> = elements
+        .iter()
+        .map(|(id, v)| format!(r#"{{"brouillon":"{id}","version":{v}}}"#))
+        .collect();
+    envoyer(
+        &b.routeur,
+        &chemin_lot(b),
+        Some(u),
+        &format!(r#"{{"brouillons":[{}]}}"#, liste.join(",")),
+        anciennete,
+    )
+    .await
+}
+
+/// Résultat du brouillon `id` dans la réponse du lot : (résultat, motifs).
+fn resultat(r: &Value, id: Uuid) -> (String, Vec<String>) {
+    let e = r["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["brouillon"] == id.to_string())
+        .unwrap_or_else(|| panic!("élément {id} absent : {r}"));
+    (
+        e["resultat"].as_str().unwrap().to_owned(),
+        e["motifs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m.as_str().unwrap().to_owned())
+            .collect(),
+    )
+}
+
+async fn nombre_d_ecritures(b: &Banc) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM ecriture_validee WHERE dossier_id = $1")
+        .bind(b.c.dossier.uuid())
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn le_lot_valide_les_eleves_et_refuse_le_reste_par_element() {
+    let b = banc().await;
+    let (e1, _) = proposer(&b, &Proposition::default()).await;
+    let (e2, _) = proposer(&b, &Proposition::default()).await;
+    let (moyen, _) = proposer(
+        &b,
+        &Proposition {
+            niveau: "moyen",
+            ..Proposition::default()
+        },
+    )
+    .await;
+    let humain = b.creer(&saisie("Saisie humaine", None)).await;
+    let inconnu = Uuid::new_v4();
+    // L'éligibilité affichée est celle que le lot reconnaît.
+    let page = file(&b, "").await;
+    assert_eq!(ligne(&page, e1)["eligible_lot"], true);
+    assert_eq!(ligne(&page, moyen)["eligible_lot"], false);
+
+    let r = lot_eleves(
+        &b,
+        b.valideur,
+        None,
+        &[(moyen, 1), (e2, 1), (humain, 1), (inconnu, 1), (e1, 1)],
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let j = r.json();
+    assert_eq!(
+        (j["valides"].clone(), j["refuses"].clone()),
+        (2.into(), 3.into())
+    );
+    assert_eq!(resultat(&j, e1), ("valide".into(), vec![]));
+    assert_eq!(resultat(&j, e2), ("valide".into(), vec![]));
+    assert_eq!(
+        resultat(&j, moyen),
+        ("refuse".into(), vec!["niveau_non_eleve".into()])
+    );
+    assert_eq!(
+        resultat(&j, humain),
+        ("refuse".into(), vec!["origine_non_ia".into()])
+    );
+    assert_eq!(
+        resultat(&j, inconnu),
+        ("refuse".into(), vec!["brouillon_absent".into()])
+    );
+    // L'ordre de la réponse est celui de la requête ; les numéros suivent l'attribution du lot L2.
+    assert_eq!(j["elements"][0]["brouillon"], moyen.to_string());
+    assert!(j["elements"][4]["numero"].as_str().is_some());
+    // Les validés sont des écritures (le brouillon disparaît), les refusés restent au brouillard.
+    assert_eq!(nombre_d_ecritures(&b).await, 2);
+    let restants: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM brouillon WHERE dossier_id = $1")
+        .bind(b.c.dossier.uuid())
+        .fetch_all(&b.env.admin)
+        .await
+        .unwrap();
+    assert!(restants.contains(&moyen) && restants.contains(&humain));
+    assert!(!restants.contains(&e1) && !restants.contains(&e2));
+    // Audit : une entrée par validation et une de synthèse, nombres seulement.
+    let audits: Vec<String> =
+        sqlx::query_scalar("SELECT contenu FROM audit_dossier WHERE dossier_id = $1 ORDER BY rang")
+            .bind(b.c.dossier.uuid())
+            .fetch_all(&b.env.admin)
+            .await
+            .unwrap();
+    let lots: Vec<&String> = audits
+        .iter()
+        .filter(|a| a.contains("validation_lot_eleves"))
+        .collect();
+    assert_eq!(lots.len(), 3, "{lots:?}");
+    assert!(
+        lots.iter()
+            .any(|a| a.contains("donnee=valides\nvaleur=2\n"))
+    );
+    assert!(audits.iter().all(|a| !a.contains("Facture proposée")));
+
+    // Rejeu : rien n'est validé deux fois, les validés sont « déjà validés » (pas une erreur).
+    let r = lot_eleves(&b, b.valideur, None, &[(e1, 1), (e2, 1), (moyen, 1)]).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let j = r.json();
+    assert_eq!(resultat(&j, e1).0, "deja_valide");
+    assert_eq!(resultat(&j, e2).0, "deja_valide");
+    assert_eq!(resultat(&j, moyen).0, "refuse");
+    assert_eq!(nombre_d_ecritures(&b).await, 2);
+}
+
+#[tokio::test]
+async fn refus_par_defaut_reauthentification_et_plafond() {
+    let b = banc().await;
+    let (e, _) = proposer(&b, &Proposition::default()).await;
+    for u in [b.auditeur, b.c.collaborateur] {
+        let r = lot_eleves(&b, u, None, &[(e, 1)]).await;
+        assert_eq!(r.statut, StatusCode::FORBIDDEN, "{}", r.texte());
+    }
+    // Session non fraîche : refusée, rien n'est validé.
+    let r = lot_eleves(&b, b.valideur, Some(3600), &[(e, 1)]).await;
+    assert_eq!(r.statut, StatusCode::FORBIDDEN, "{}", r.texte());
+    // Lot vide, doublon dans le corps, identifiant non canonique, au-delà du plafond : 400.
+    let r = lot_eleves(&b, b.valideur, None, &[]).await;
+    assert_eq!(r.statut, StatusCode::BAD_REQUEST);
+    let r = lot_eleves(&b, b.valideur, None, &[(e, 1), (e, 1)]).await;
+    assert_eq!(r.statut, StatusCode::BAD_REQUEST);
+    let trop: Vec<(Uuid, i32)> = (0..51).map(|_| (Uuid::new_v4(), 1)).collect();
+    let r = lot_eleves(&b, b.valideur, None, &trop).await;
+    assert_eq!(r.statut, StatusCode::BAD_REQUEST);
+    assert_eq!(nombre_d_ecritures(&b).await, 0);
+    // Le lot L2 (tout ou rien) refuse toujours un brouillon que ce lot-ci ne connaît pas.
+    let r = envoyer(
+        &b.routeur,
+        &format!(
+            "{}/brouillard/validation-par-lot",
+            chemin(&b).trim_end_matches("/file-validation")
+        ),
+        Some(b.valideur),
+        r#"{"ecritures":[]}"#,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn ce_qui_change_entre_l_affichage_et_la_validation_est_refuse_sans_toucher_aux_autres() {
+    let b = banc().await;
+    let mut ids = Vec::new();
+    for _ in 0..6 {
+        ids.push(proposer(&b, &Proposition::default()).await);
+    }
+    let page = file(&b, "").await;
+    assert!(
+        ids.iter()
+            .all(|(id, _)| ligne(&page, *id)["eligible_lot"] == true)
+    );
+    let [
+        (bon, _),
+        (abaisse, _),
+        (alerte, _),
+        (doublon, p_doublon),
+        (tiers, _),
+        (version, _),
+    ] = ids[..]
+    else {
+        unreachable!()
+    };
+    let admin = &b.env.admin;
+    sqlx::query("UPDATE brouillon SET confiance = 'moyen' WHERE id = $1")
+        .bind(abaisse)
+        .execute(admin)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE brouillon SET alertes = ARRAY['tiers_nouveau'] WHERE id = $1")
+        .bind(alerte)
+        .execute(admin)
+        .await
+        .unwrap();
+    let (_, autre_piece) = proposer(&b, &Proposition::default()).await;
+    proposer_doublon(&b, p_doublon, autre_piece, "fusion").await;
+    let r = lot_eleves(
+        &b,
+        b.valideur,
+        None,
+        &[
+            (bon, 1),
+            (abaisse, 1),
+            (alerte, 1),
+            (doublon, 1),
+            (version, 7),
+        ],
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let j = r.json();
+    assert_eq!(resultat(&j, bon).0, "valide");
+    assert_eq!(
+        resultat(&j, abaisse).1,
+        ["niveau_non_eleve", "niveau_incoherent"]
+    );
+    assert_eq!(resultat(&j, alerte).1, ["alertes_presentes"]);
+    assert_eq!(resultat(&j, doublon).1, ["doublon_en_attente"]);
+    assert_eq!(
+        resultat(&j, version),
+        ("refuse".into(), vec!["brouillon_perime".into()])
+    );
+    assert_eq!(nombre_d_ecritures(&b).await, 1);
+    // Tiers désactivé entre l'affichage et la validation : le dernier brouillon est refusé.
+    sqlx::query("UPDATE tiers SET actif = false WHERE id = $1")
+        .bind(b.f.tiers)
+        .execute(admin)
+        .await
+        .unwrap();
+    let r = lot_eleves(&b, b.valideur, None, &[(tiers, 1)]).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(resultat(&r.json(), tiers).1, ["tiers_inutilisable"]);
+    assert_eq!(nombre_d_ecritures(&b).await, 1);
+}
+
+#[tokio::test]
+async fn deux_lots_simultanes_sur_les_memes_elements_n_en_valident_qu_un() {
+    let b = banc().await;
+    let (x, _) = proposer(&b, &Proposition::default()).await;
+    let (y, _) = proposer(&b, &Proposition::default()).await;
+    let (xy, yx) = ([(x, 1), (y, 1)], [(y, 1), (x, 1)]);
+    let (r1, r2) = tokio::join!(
+        lot_eleves(&b, b.valideur, None, &xy),
+        lot_eleves(&b, b.c.administrateur, None, &yx),
+    );
+    assert_eq!(
+        (r1.statut, r2.statut),
+        (StatusCode::OK, StatusCode::OK),
+        "{} {}",
+        r1.texte(),
+        r2.texte()
+    );
+    let (j1, j2) = (r1.json(), r2.json());
+    let valides = j1["valides"].as_i64().unwrap() + j2["valides"].as_i64().unwrap();
+    let deja = j1["deja_valides"].as_i64().unwrap() + j2["deja_valides"].as_i64().unwrap();
+    assert_eq!((valides, deja), (2, 2), "{j1} {j2}");
+    assert_eq!(nombre_d_ecritures(&b).await, 2);
+}
+
+#[tokio::test]
+async fn un_brouillon_d_un_autre_dossier_ou_cabinet_est_refuse_sans_effet() {
+    let b = banc().await;
+    let (propre, _) = proposer(&b, &Proposition::default()).await;
+    let f = commun::referentiel::doter(
+        &b.env.application,
+        b.c.cabinet,
+        b.c.autre_dossier,
+        b.c.administrateur,
+    )
+    .await;
+    let (autre_dossier, _) = proposer_dans(
+        &b,
+        b.c.cabinet,
+        b.c.autre_dossier,
+        f.journal,
+        f.tiers,
+        &Proposition::default(),
+    )
+    .await;
+    let c2 = creer_cabinet(&b.env.admin, "Autre cabinet").await;
+    let f2 = commun::referentiel::doter(
+        &b.env.application,
+        c2.cabinet,
+        c2.dossier,
+        c2.administrateur,
+    )
+    .await;
+    let (autre_cabinet, _) = proposer_dans(
+        &b,
+        c2.cabinet,
+        c2.dossier,
+        f2.journal,
+        f2.tiers,
+        &Proposition::default(),
+    )
+    .await;
+    let r = lot_eleves(
+        &b,
+        b.valideur,
+        None,
+        &[(autre_dossier, 1), (propre, 1), (autre_cabinet, 1)],
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let j = r.json();
+    assert_eq!(resultat(&j, propre).0, "valide");
+    for id in [autre_dossier, autre_cabinet] {
+        assert_eq!(
+            resultat(&j, id),
+            ("refuse".into(), vec!["brouillon_absent".into()])
+        );
+    }
+    let restants: i64 = sqlx::query_scalar("SELECT count(*) FROM brouillon WHERE id = ANY($1)")
+        .bind(vec![autre_dossier, autre_cabinet])
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap();
+    assert_eq!(restants, 2);
+}
+
+#[tokio::test]
+async fn un_lot_sans_aucun_eligible_n_est_pas_une_erreur_et_laisse_sa_trace() {
+    let b = banc().await;
+    let (moyen, _) = proposer(
+        &b,
+        &Proposition {
+            niveau: "moyen",
+            ..Proposition::default()
+        },
+    )
+    .await;
+    let r = lot_eleves(&b, b.valideur, None, &[(moyen, 1)]).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let j = r.json();
+    assert_eq!(
+        (j["valides"].clone(), j["refuses"].clone()),
+        (0.into(), 1.into())
+    );
+    let traces: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_dossier WHERE dossier_id = $1 AND contenu LIKE '%validation_lot_eleves%'",
+    )
+    .bind(b.c.dossier.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(traces, 1);
 }

@@ -426,6 +426,8 @@ pub struct Requete<'a> {
     pub pool: &'a PgPool,
     /// Nombre maximal d'écritures lues pour une édition (réglage `editions_ecritures_max`).
     pub editions_max: i64,
+    /// Plafond d'un lot de validation des « élevés » (réglage d'instance `lot_eleves_max`).
+    pub lot_eleves_max: usize,
     /// Paramètres du chemin, dont les sous-ressources (`{compte}`, `{tiers}`, `{piece}`…), à
     /// lire par `id_chemin`.
     pub chemin: &'a RawPathParams,

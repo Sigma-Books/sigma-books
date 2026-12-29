@@ -120,18 +120,23 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
         ],
         // Lot (PR 13c) : le corps d'exemple (lot vide) est refusé dès la lecture (400) par ceux
         // que Cedar laisse passer ; l'auditeur et le collaborateur sont refusés (403).
-        (Methode::Post, c) if c == racine.to_owned() + "/validation-par-lot" => vec![
-            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
-            attendu(a.collaborateur, a.cabinet, a.dossier, interdit()),
-            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
-            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
-            attendu(
-                m.valideur,
-                a.cabinet,
-                a.dossier,
-                Statut(StatusCode::BAD_REQUEST),
-            ),
-        ],
+        (Methode::Post, c)
+            if c == racine.to_owned() + "/validation-par-lot"
+                || c == "/api/cabinets/{cabinet}/dossiers/{dossier}/file-validation/validation-par-lot" =>
+        {
+            vec![
+                attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+                attendu(a.collaborateur, a.cabinet, a.dossier, interdit()),
+                attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+                attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+                attendu(
+                    m.valideur,
+                    a.cabinet,
+                    a.dossier,
+                    Statut(StatusCode::BAD_REQUEST),
+                ),
+            ]
+        }
         // Contre-passation (PR 13c) : l'écriture d'un autre dossier ou cabinet est absente (404) ;
         // le corps d'exemple (motif avec caractère de contrôle) est refusé dès la lecture (400).
         (

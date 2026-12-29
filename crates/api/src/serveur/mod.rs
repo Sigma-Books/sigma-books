@@ -123,6 +123,9 @@ pub struct Reglages {
     /// Nombre maximal d'écritures lues pour une édition (PR 14) ; au-delà, 409
     /// `edition_trop_volumineuse`.
     pub editions_ecritures_max: i64,
+    /// Plafond d'un lot de validation des « élevés » (L4 PR 16a-2, `SIGMA_LOT_ELEVES_MAX`, 1 à
+    /// [`routes::brouillard::LOT_MAX`]) : la tête de chaîne est tenue pendant tout le lot.
+    pub lot_eleves_max: usize,
     /// Relevés importés (L3-22, ADR 0034 point 6) : limites des fichiers et des profils, passées
     /// à `formats` (valeurs initiales de l'ADR, ajustables par l'instance).
     pub releves: routes::releves::ReglagesReleves,
@@ -166,6 +169,7 @@ impl Reglages {
             sessions: DureesSession::default(),
             facteurs: facteurs::ReglagesFacteurs::default(),
             editions_ecritures_max: crate::base::editions::ECRITURES_MAX,
+            lot_eleves_max: 50,
             releves: routes::releves::ReglagesReleves::default(),
             lettrage: routes::lettrage::ReglagesLettrage::default(),
             rapprochement: routes::rapprochement::ReglagesRapprochement::default(),
