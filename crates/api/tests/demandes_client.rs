@@ -1864,78 +1864,372 @@ async fn la_base_garde_l_archive_en_ajout_seul_et_borne_le_role_du_portail() {
             .expect_err("écriture hors du rôle du portail");
         assert_eq!(code_sql(&e).as_deref(), Some("42501"), "{role:?} : {e}");
     }
-    // Le rôle du portail ne peut pas écrire pour un autre client (politique de ligne).
-    let r = inserer(contenu.clone(), sha, autre.uuid(), portail).await;
-    assert!(
-        r.is_err() || r.is_ok_and(|x| x.rows_affected() == 0),
-        "au nom d'un autre client"
+    // Le rôle du portail ne peut pas écrire pour un autre client. En marche normale, le déclencheur
+    // refuse d'abord (la demande, lue sous la RLS de `demande_client`, n'est pas celle de ce
+    // contexte : 23503). La **politique de ligne** de `reponse_client` (WITH CHECK
+    // `utilisateur_id = sigma.utilisateur`) est prouvée seule : dans une transaction annulée, le
+    // déclencheur de garde est désactivé et l'on rejoue les valeurs exactes de la ligne existante
+    // sous le contexte d'un autre client : 42501 (politique), avant toute contrainte ; sous le
+    // bon contexte, la même insertion n'échoue que sur la clé primaire (23505), ce qui prouve que
+    // seule la politique distingue les deux cas.
+    let ligne: (Uuid, Uuid, time::OffsetDateTime, Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT id, demande_id, cree_le, empreinte_entree, empreinte FROM reponse_client \
+          WHERE id = $1",
+    )
+    .bind(id_lu)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    let rejouer_ligne = |contexte: Uuid, sans_garde: bool| {
+        let pool = b.env.admin.clone();
+        let (cab, dos, titulaire) = (b.a.cabinet.uuid(), b.a.dossier.uuid(), client.uuid());
+        let (ligne, contenu) = (ligne.clone(), contenu.clone());
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            if sans_garde {
+                // Transactionnel : invisible hors de cette transaction, annulé à sa fin.
+                sqlx::query("ALTER TABLE reponse_client DISABLE TRIGGER reponse_client_garde")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query("SET LOCAL ROLE sigma_portail")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "SELECT set_config('sigma.cabinet', $1, true), \
+                        set_config('sigma.dossier', $2, true), \
+                        set_config('sigma.utilisateur', $3, true)",
+            )
+            .bind(cab.to_string())
+            .bind(dos.to_string())
+            .bind(contexte.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO reponse_client (cabinet_id, dossier_id, id, demande_id, \
+                     utilisateur_id, cree_le, cle, empreinte_entree, contenu, empreinte) \
+                 VALUES ($1, $2, $3, $4, $5, $6, gen_random_uuid(), $7, $8, $9)",
+            )
+            .bind(cab)
+            .bind(dos)
+            .bind(ligne.0)
+            .bind(ligne.1)
+            .bind(titulaire)
+            .bind(ligne.2)
+            .bind(ligne.3)
+            .bind(contenu)
+            .bind(ligne.4)
+            .execute(&mut *tx)
+            .await
+        }
+    };
+    let e = rejouer_ligne(autre.uuid(), false)
+        .await
+        .expect_err("au nom d'un autre client, déclencheur actif");
+    assert_eq!(code_sql(&e).as_deref(), Some("23503"), "{e}");
+    let e = rejouer_ligne(autre.uuid(), true)
+        .await
+        .expect_err("au nom d'un autre client, politique seule");
+    assert_eq!(
+        code_sql(&e).as_deref(),
+        Some("42501"),
+        "politique de ligne : {e}"
     );
+    let e = rejouer_ligne(client.uuid(), true)
+        .await
+        .expect_err("doublon de clé primaire");
+    assert_eq!(code_sql(&e).as_deref(), Some("23505"), "{e}");
     let _ = (demande_id, autre);
 }
 
+impl Banc {
+    /// Corps JSON complété d'espaces (valides entre les éléments) jusqu'à `taille` octets exactement.
+    fn corps_de_taille(base: &Value, taille: usize) -> String {
+        let mut corps = base.to_string();
+        assert!(corps.len() <= taille, "base de {} octets", corps.len());
+        corps.push_str(&" ".repeat(taille - corps.len()));
+        corps
+    }
+
+    async fn repondre_brut(&self, s: &Session, demande: &str, corps: &str) -> Reponse {
+        self.appel(
+            "POST",
+            &Self::chemin_reponses_portail(&self.a, self.a.dossier, demande),
+            s,
+            corps,
+        )
+        .await
+    }
+
+    /// Demande de `n` mouvements au client, créée en une transaction par le super-utilisateur
+    /// (lignes de relevé copiées : la route de création, ses contrôles « à justifier » mis à part,
+    /// est couverte par les autres tests). Les lignes ne se créent que dans la transaction de la
+    /// demande (déclencheur de `0671`).
+    async fn demande_pleine(&self, client: IdUtilisateur, n: i32) -> String {
+        let (cab, dos) = (self.a.cabinet.uuid(), self.a.dossier.uuid());
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO ligne_releve (cabinet_id, dossier_id, id, import_id, compte_tresorerie_id, \
+                 ligne, date, libelle, montant, brut, empreinte, rang, confirmee) \
+             SELECT l.cabinet_id, l.dossier_id, gen_random_uuid(), l.import_id, l.compte_tresorerie_id, \
+                    (SELECT max(ligne) FROM ligne_releve WHERE import_id = l.import_id) + g, \
+                    l.date, 'Ligne ' || g, l.montant, 'brut', \
+                    decode(md5(random()::text) || md5(random()::text), 'hex'), 1, false \
+               FROM ligne_releve l, generate_series(1, $3::int) g WHERE l.id = $4 AND l.cabinet_id = $1 \
+                AND l.dossier_id = $2",
+        )
+        .bind(cab)
+        .bind(dos)
+        .bind(n)
+        .bind(self.lignes[0])
+        .execute(&self.env.admin)
+        .await
+        .unwrap();
+        let mut tx = self.env.admin.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO demande_client (cabinet_id, dossier_id, id, utilisateur_id, nature, message, \
+                 cree_le, cree_par, cle, empreinte) \
+             VALUES ($1, $2, $3, $4, 'mouvements', 'Merci de justifier.', now(), $5, \
+                     gen_random_uuid(), decode(md5($3::text) || md5($3::text), 'hex'))",
+        )
+        .bind(cab)
+        .bind(dos)
+        .bind(id)
+        .bind(client.uuid())
+        .bind(self.a.administrateur.uuid())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO demande_client_ligne (cabinet_id, dossier_id, demande_id, utilisateur_id, \
+                 rang, ligne_releve_id, date, montant, libelle) \
+             SELECT $1, $2, $3, $4, (row_number() OVER (ORDER BY l.ligne))::smallint, l.id, l.date, \
+                    l.montant, l.libelle \
+               FROM ligne_releve l \
+              WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.libelle LIKE 'Ligne %' \
+                AND l.id NOT IN (SELECT ligne_releve_id FROM demande_client_ligne) \
+              ORDER BY l.ligne LIMIT $5",
+        )
+        .bind(cab)
+        .bind(dos)
+        .bind(id)
+        .bind(client.uuid())
+        .bind(i64::from(n))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        id.to_string()
+    }
+}
+
 #[tokio::test]
-async fn le_corps_d_une_reponse_suit_le_plafond_de_lignes_et_le_debit_du_client_est_borne() {
+async fn le_corps_d_une_reponse_suit_exactement_la_formule_par_ligne() {
+    // 10 lignes au plus : 10 x (3 x 1 000 + 64) + 1 024 = 31 664 octets (au-dessus du plancher
+    // d'une question, 3 x 4 000 + 1 024 = 13 024).
     let mut r = reglages();
-    r.portail.demande_lignes_max = 3;
-    r.portail.reponses_client_jour_max = 3;
-    // Corps maximal : 3 lignes = 3 x (2 x 1 000 + 64) + 1 024 = 7 216 octets, mais jamais moins
-    // que celui d'une question (2 x 4 000 + 1 024 = 9 024) ; les autres routes gardent 64 Kio.
+    r.portail.demande_lignes_max = 10;
     assert_eq!(
         api::serveur::routes::portail::corps_reponse_max(&r.portail),
-        9024
+        31_664
     );
     let b = banc_avec(r).await;
     let client = b.client(&b.a, b.a.dossier).await;
     let sc = b.session(client).await;
     let demande = b.demande_de_mouvements(client, &[0, 1, 2]).await;
     let j = |rang: u16, texte: &str| json!({"rang": rang, "texte": texte});
-    // Trois justifications pleines (1 000 octets) : acceptée.
-    let pleines = "x".repeat(1000);
+    let base = |cle: Uuid| json!({"cle": cle, "justifications": [j(1, "a"), j(2, "b"), j(3, "c")]});
+    // Exactement la limite : acceptée ; un octet de plus : 413 (la lecture s'arrête, rien d'écrit).
     let r = b
-        .repondre(
+        .repondre_brut(
             &sc,
             &demande,
-            &json!({"justifications": [j(1, &pleines), j(2, &pleines), j(3, &pleines)]}),
+            &Banc::corps_de_taille(&base(Uuid::new_v4()), 31_664),
         )
         .await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
-    // Pleines et très échappées (guillemets : doublés par JSON) : encore dans la limite.
-    let guillemets = "\"".repeat(1000);
     let r = b
-        .repondre(
+        .repondre_brut(
             &sc,
             &demande,
-            &json!({"justifications": [j(1, &guillemets), j(2, &guillemets), j(3, &guillemets)]}),
-        )
-        .await;
-    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
-    // Au-delà du maximum : 413, rien d'écrit.
-    let trop = "x".repeat(3400);
-    let r = b
-        .repondre(
-            &sc,
-            &demande,
-            &json!({"justifications": [j(1, &trop), j(2, &trop), j(3, &trop)]}),
+            &Banc::corps_de_taille(&base(Uuid::new_v4()), 31_665),
         )
         .await;
     assert_eq!(r.statut, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.texte());
-    assert_eq!(b.compter("reponse_client").await, 2);
-    // Débit par client, par jour et par dossier : la troisième réponse passe, la quatrième non.
+    assert_eq!(b.compter("reponse_client").await, 1);
+
+    // Plancher : avec une seule ligne la formule donne 4 088, mais une question garde 13 024.
+    let mut r = reglages();
+    r.portail.demande_lignes_max = 1;
+    assert_eq!(
+        api::serveur::routes::portail::corps_reponse_max(&r.portail),
+        13_024
+    );
+    let b = banc_avec(r).await;
+    let client = b.client(&b.a, b.a.dossier).await;
+    let sc = b.session(client).await;
+    let question = b.question(client).await;
+    let base = |cle: Uuid| json!({"cle": cle, "texte": "Réponse"});
     let r = b
-        .repondre(
+        .repondre_brut(
             &sc,
-            &demande,
-            &json!({"justifications": [j(1, "a"), j(2, "b"), j(3, "c")]}),
+            &question,
+            &Banc::corps_de_taille(&base(Uuid::new_v4()), 13_024),
         )
         .await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
     let r = b
-        .repondre(
+        .repondre_brut(
             &sc,
-            &demande,
-            &json!({"justifications": [j(1, "d"), j(2, "e"), j(3, "f")]}),
+            &question,
+            &Banc::corps_de_taille(&base(Uuid::new_v4()), 13_025),
         )
         .await;
+    assert_eq!(r.statut, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.texte());
+}
+
+#[tokio::test]
+async fn une_demande_de_200_lignes_pleines_recoit_sa_reponse_et_les_autres_routes_restent_a_64_kio()
+{
+    let b = banc().await;
+    let client = b.client(&b.a, b.a.dossier).await;
+    let sc = b.session(client).await;
+    let admin = b.session(b.a.administrateur).await;
+    let demande = b.demande_pleine(client, 200).await;
+    // 200 justifications de 1 000 octets : le corps dépasse 64 Kio et passe (limite de la route).
+    let pleines = "x".repeat(1000);
+    let justifications: Vec<Value> = (1..=200)
+        .map(|rang| json!({"rang": rang, "texte": pleines}))
+        .collect();
+    let corps = json!({"cle": Uuid::new_v4(), "justifications": justifications}).to_string();
+    assert!(
+        corps.len() > 64 * 1024 && corps.len() < 613_824,
+        "{}",
+        corps.len()
+    );
+    let r = b.repondre_brut(&sc, &demande, &corps).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    // Le cabinet relit les 200 mouvements et leurs justifications.
+    let lue = b.reponses_du_cabinet(&admin, &demande).await;
+    assert_eq!(lue.statut, StatusCode::OK, "{}", lue.texte());
+    assert_eq!(
+        lue.json()["reponses"][0]["mouvements"]
+            .as_array()
+            .unwrap()
+            .len(),
+        200
+    );
+    // Même volume avec des accents écrits `\u00e9` (6 octets pour 2) : encore accepté.
+    let accents = "\\u00e9".repeat(500);
+    let elements: Vec<String> = (1..=200)
+        .map(|rang| format!(r#"{{"rang":{rang},"texte":"{accents}"}}"#))
+        .collect();
+    let corps = format!(
+        r#"{{"cle":"{}","justifications":[{}]}}"#,
+        Uuid::new_v4(),
+        elements.join(",")
+    );
+    assert!(
+        corps.len() > 600_000 && corps.len() <= 613_824,
+        "{}",
+        corps.len()
+    );
+    let r = b.repondre_brut(&sc, &demande, &corps).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let lue = b.reponses_du_cabinet(&admin, &demande).await;
+    let texte = lue.json()["reponses"][1]["mouvements"][0]["justification"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(texte, "é".repeat(500));
+    // Au-delà de la limite de la route : 413.
+    let base = json!({"cle": Uuid::new_v4(), "justifications": [{"rang": 1, "texte": "a"}]});
+    let r = b
+        .repondre_brut(&sc, &demande, &Banc::corps_de_taille(&base, 613_825))
+        .await;
+    assert_eq!(r.statut, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(b.compter("reponse_client").await, 2);
+    // Une autre route reste à 64 Kio : la création d'une demande par le cabinet.
+    let base = json!({"client": client.uuid(), "nature": "question", "message": "Où est la facture ?",
+                      "cle": Uuid::new_v4()});
+    let chemin = Banc::chemin_cabinet(&b.a, b.a.dossier);
+    let r = b
+        .appel(
+            "POST",
+            &chemin,
+            &admin,
+            &Banc::corps_de_taille(&base, 64 * 1024),
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let base = json!({"client": client.uuid(), "nature": "question", "message": "Autre ?",
+                      "cle": Uuid::new_v4()});
+    let r = b
+        .appel(
+            "POST",
+            &chemin,
+            &admin,
+            &Banc::corps_de_taille(&base, 64 * 1024 + 1),
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.texte());
+}
+
+#[tokio::test]
+async fn le_debit_du_client_sur_24_h_glissantes_est_borne_meme_en_parallele() {
+    let mut r = reglages();
+    r.portail.reponses_client_jour_max = 2;
+    let b = banc_avec(r).await;
+    let client = b.client(&b.a, b.a.dossier).await;
+    let sc = b.session(client).await;
+    let mut demandes = Vec::new();
+    for _ in 0..6 {
+        demandes.push(b.question(client).await);
+    }
+    // Six réponses simultanées, à six demandes : le comptage est sous un verrou commun au client,
+    // le plafond (2) n'est jamais dépassé ; les autres reçoivent 429 (verrou pris ou plafond).
+    let corps = |t: &str| json!({"texte": t});
+    let c: Vec<Value> = ["a", "b", "c", "d", "e", "f"]
+        .iter()
+        .map(|t| corps(t))
+        .collect();
+    let (r0, r1, r2, r3, r4, r5) = tokio::join!(
+        b.repondre(&sc, &demandes[0], &c[0]),
+        b.repondre(&sc, &demandes[1], &c[1]),
+        b.repondre(&sc, &demandes[2], &c[2]),
+        b.repondre(&sc, &demandes[3], &c[3]),
+        b.repondre(&sc, &demandes[4], &c[4]),
+        b.repondre(&sc, &demandes[5], &c[5]),
+    );
+    let statuts: Vec<StatusCode> = [r0, r1, r2, r3, r4, r5].iter().map(|r| r.statut).collect();
+    let crees = statuts
+        .iter()
+        .filter(|s| **s == StatusCode::CREATED)
+        .count();
+    assert!(
+        statuts
+            .iter()
+            .all(|s| *s == StatusCode::CREATED || *s == StatusCode::TOO_MANY_REQUESTS),
+        "{statuts:?}"
+    );
+    assert!((1..=2).contains(&crees), "{statuts:?}");
+    assert_eq!(
+        b.compter("reponse_client").await,
+        i64::try_from(crees).unwrap()
+    );
+    // En série, le plafond de 24 h glissantes s'applique : on complète jusqu'à 2, le reste est refusé.
+    for d in &demandes {
+        let r = b.repondre(&sc, d, &corps("z")).await;
+        assert!(
+            r.statut == StatusCode::CREATED || r.statut == StatusCode::TOO_MANY_REQUESTS,
+            "{}",
+            r.texte()
+        );
+    }
+    assert_eq!(b.compter("reponse_client").await, 2);
+    let r = b.repondre(&sc, &demandes[0], &corps("encore")).await;
     assert_eq!(r.statut, StatusCode::TOO_MANY_REQUESTS, "{}", r.texte());
-    assert_eq!(b.compter("reponse_client").await, 3);
 }

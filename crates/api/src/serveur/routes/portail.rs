@@ -49,8 +49,9 @@ use crate::base::portail::{
     essayer_verrou_depots, inserer_depot, lister_depots, recevoir_piece,
 };
 use crate::base::reponses_client::{
-    NouvelleReponse, ReponseArchivee, empreinte_entree, essayer_verrou_reponses, inserer_reponse,
-    nombre_reponses, reponse_par_cle, reponses_du_client_depuis,
+    NouvelleReponse, ReponseArchivee, empreinte_entree, essayer_verrou_debit_client,
+    essayer_verrou_reponses, inserer_reponse, nombre_reponses, reponse_par_cle,
+    reponses_du_client_depuis,
 };
 use crate::pieces::base::{NouvellePiece, inserer_piece};
 use crate::pieces::interne;
@@ -141,8 +142,8 @@ pub struct ReglagesPortail {
     pub demandes_ouvertes_max: i64,
     /// Réponses du client à une même demande (PR 13b-2, menace F3.4).
     pub reponses_max: i64,
-    /// Réponses d'un client par jour et par dossier (PR 13b-2, menace F3.4), toutes demandes
-    /// confondues.
+    /// Réponses d'un client par dossier sur **24 h glissantes** (PR 13b-2, menace F3.4), toutes
+    /// demandes confondues ; comptage sous un verrou par client (exact, sans dépassement).
     pub reponses_client_jour_max: i64,
 }
 
@@ -190,8 +191,8 @@ impl std::fmt::Debug for UrlBasePortail {
 /// (1 à 100 000), `SIGMA_PORTAIL_DEMANDE_LIGNES_MAX` (1 à 1 000) et
 /// `SIGMA_PORTAIL_DEMANDES_OUVERTES_MAX` (1 à 10 000 ; demandes au client, PR 13b-1) et
 /// `SIGMA_PORTAIL_REPONSES_MAX` (1 à 1 000 ; réponses à une même demande, PR 13b-2) et
-/// `SIGMA_PORTAIL_REPONSES_CLIENT_JOUR_MAX` (1 à 100 000 ; réponses d'un client par jour et par
-/// dossier). Les durées de session sont lues avec celles du cabinet
+/// `SIGMA_PORTAIL_REPONSES_CLIENT_JOUR_MAX` (1 à 100 000 ; réponses d'un client par dossier sur 24 h
+/// glissantes). Les durées de session sont lues avec celles du cabinet
 /// ([`crate::serveur::session::configurer`]).
 ///
 /// # Errors
@@ -248,22 +249,29 @@ pub fn configurer(
         .map(|u| UrlBasePortail(u.trim().to_owned())))
 }
 
+/// Plafond dur du corps d'une réponse, quel que soit `SIGMA_PORTAIL_DEMANDE_LIGNES_MAX` (1 000 au
+/// plus : 3 065 024 octets par la formule ci-dessous, sous ce plafond).
+pub const CORPS_REPONSE_PLAFOND: usize = 4 * 1024 * 1024;
+
 /// Taille maximale du corps d'une réponse, calculée sur le plafond de lignes d'une demande
 /// (`SIGMA_PORTAIL_DEMANDE_LIGNES_MAX`) : une réponse complète porte une justification par ligne.
-/// Par ligne : `JUSTIFICATION_MAX` octets de texte, **doublés** (échappements JSON des guillemets,
-/// des sauts de ligne et des caractères non ASCII écrits en `\uXXXX`), plus 64 octets de
-/// structure (`{"rang":65535,"texte":""},`) ; plus 1 Kio pour la clé et le reste. À 200 lignes :
-/// 200 x (2 000 + 64) + 1 024 = 413 824 octets (environ 404 Kio). Un texte plus dense en
-/// échappements est refusé (413) : le client le raccourcit. Jamais moins que le corps d'une
-/// question (2 x `TEXTE_QUESTION_MAX` + 1 Kio). La limite des autres routes reste celle
-/// du serveur (64 Kio).
+/// Par ligne : `JUSTIFICATION_MAX` octets de texte **triplés** (les clients qui échappent le non
+/// ASCII, comme `json.dumps` de Python par défaut, écrivent `\u00e9` : 6 octets pour un caractère
+/// de 2 octets ; un caractère de 3 octets fait aussi 6 octets, un de 4 octets deux fois 6 : au plus
+/// trois fois la taille UTF-8 ; les guillemets et sauts de ligne échappés n'en font que le double),
+/// plus 64 octets de structure (`{"rang":65535,"texte":""},`) ; plus 1 Kio pour la clé et le reste.
+/// À 200 lignes : 200 x (3 000 + 64) + 1 024 = 613 824 octets (environ 600 Kio). Un texte plus dense
+/// en échappements (caractères de contrôle écrits `\u0007`, six fois leur taille, que
+/// l'assainissement supprime de toute façon) est refusé (413) : le client le raccourcit. Jamais
+/// moins que le corps d'une question (3 x `TEXTE_QUESTION_MAX` + 1 Kio) ; jamais plus que
+/// [`CORPS_REPONSE_PLAFOND`]. La limite des autres routes reste celle du serveur (64 Kio).
 #[must_use]
 pub fn corps_reponse_max(reglages: &ReglagesPortail) -> usize {
     reglages
         .demande_lignes_max
-        .saturating_mul(2 * JUSTIFICATION_MAX + 64)
+        .saturating_mul(3 * JUSTIFICATION_MAX + 64)
         .saturating_add(1024)
-        .max(TEXTE_QUESTION_MAX * 2 + 1024)
+        .clamp(3 * TEXTE_QUESTION_MAX + 1024, CORPS_REPONSE_PLAFOND)
 }
 
 /// Limites propres d'une route : le dépôt reçoit une pièce entière, bornée pendant la réception
@@ -868,8 +876,13 @@ async fn plafonner_reponses(
             nombre: u32::try_from(requete.portail.reponses_max).ok(),
         });
     }
-    // Débit par client, par jour et par dossier (toutes demandes confondues, F3.4).
-    let depuis = maintenant() - time::Duration::days(1);
+    // Débit par client et par dossier sur 24 h glissantes (toutes demandes confondues, F3.4). Le
+    // comptage n'est exact que sous un verrou commun à toutes les demandes du client : des réponses
+    // parallèles à plusieurs demandes ne le dépassent pas (verrou sans attente, 429 si pris).
+    if !essayer_verrou_debit_client(tx, client).await? {
+        return Err(ErreurApi::TropDeRequetes { reessayer_dans: 1 });
+    }
+    let depuis = maintenant() - time::Duration::hours(24);
     if reponses_du_client_depuis(tx, client, depuis).await?
         >= requete.portail.reponses_client_jour_max
     {
@@ -1074,8 +1087,17 @@ mod tests {
         assert_eq!(r.demandes_ouvertes_max, 100);
         assert_eq!(r.reponses_max, 20);
         assert_eq!(r.reponses_client_jour_max, 200);
-        // 200 lignes : 200 x (2 x 1 000 + 64) + 1 024, au-dessus des 64 Kio du serveur.
-        assert_eq!(corps_reponse_max(&r), 413_824);
+        // 200 lignes : 200 x (3 x 1 000 + 64) + 1 024, au-dessus des 64 Kio du serveur.
+        assert_eq!(corps_reponse_max(&r), 613_824);
+        // Plafond dur, même au maximum réglable (1 000 lignes).
+        let mut grand = r;
+        grand.demande_lignes_max = 1_000;
+        assert_eq!(corps_reponse_max(&grand), 3_065_024);
+        grand.demande_lignes_max = usize::MAX;
+        assert_eq!(corps_reponse_max(&grand), CORPS_REPONSE_PLAFOND);
+        // Une seule ligne : le corps d'une question (3 x 4 000 + 1 024).
+        grand.demande_lignes_max = 1;
+        assert_eq!(corps_reponse_max(&grand), 13_024);
     }
 
     #[test]

@@ -487,3 +487,63 @@ async fn le_pool_refuse_un_membre_noinherit_du_role_de_migration() {
         "{resultat:?}"
     );
 }
+
+/// Pool d'une connexion qui prend `role` (`SET ROLE`) à l'ouverture.
+async fn pool_en_role(role: &'static str) -> PgPool {
+    use sqlx::Executor;
+    PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |connexion, _| {
+            Box::pin(async move {
+                connexion
+                    .execute(sqlx::AssertSqlSafe(format!("SET ROLE {role}")))
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&variable("SIGMA_TEST_ADMIN_URL"))
+        .await
+        .unwrap()
+}
+
+/// Le rôle applicatif ne doit pas pouvoir devenir `sigma_portail` : sinon le cabinet écrirait une
+/// réponse au nom d'un client (`0672`). Rôle de test `NOINHERIT` membre de `sigma_portail`.
+#[tokio::test]
+async fn le_pool_applicatif_refuse_un_membre_du_role_du_portail() {
+    use api::base::verifier_application_hors_portail;
+    use sqlx::Executor;
+
+    let env = env().await;
+    env.admin
+        .execute(
+            "DO $$ BEGIN \
+                 CREATE ROLE sigma_test_membre_portail NOLOGIN NOINHERIT; \
+             EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; \
+             END $$",
+        )
+        .await
+        .unwrap();
+    env.admin
+        .execute("GRANT sigma_portail TO sigma_test_membre_portail")
+        .await
+        .unwrap();
+    let membre = pool_en_role("sigma_test_membre_portail").await;
+    let refus = verifier_application_hors_portail(&membre).await;
+    membre.close().await;
+    // Le rôle applicatif réel, lui, passe.
+    let application = pool_en_role("sigma_application").await;
+    let accepte = verifier_application_hors_portail(&application).await;
+    application.close().await;
+    env.admin
+        .execute("DROP ROLE sigma_test_membre_portail")
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            refus,
+            Err(ErreurBase::RoleTropPrivilegie("membre de sigma_portail"))
+        ),
+        "{refus:?}"
+    );
+    assert!(accepte.is_ok(), "{accepte:?}");
+}

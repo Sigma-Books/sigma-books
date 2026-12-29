@@ -135,6 +135,31 @@ pub async fn nombre_reponses(tx: &mut TransactionTenant, demande: Uuid) -> Resul
     .await?)
 }
 
+/// Prend, sans attente, le verrou du débit des réponses de `client` dans le dossier du contexte
+/// (levé à la fin de la transaction) : le comptage des réponses des dernières 24 h, puis
+/// l'insertion, ne sont exacts que si les réponses d'un même client à **plusieurs demandes**
+/// se suivent. Clé par cabinet, dossier et client, distincte de celle de la demande. Faux : une
+/// autre réponse du client est en cours, l'appelant répond 429.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn essayer_verrou_debit_client(
+    tx: &mut TransactionTenant,
+    client: Uuid,
+) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query_scalar!(
+        r#"SELECT pg_try_advisory_xact_lock(hashtextextended(
+                      'reponse_client_debit:' || $1::text || ':' || $2::text || ':' || $3::text, 0))
+                  AS "pris!""#,
+        cabinet.to_string(),
+        dossier.to_string(),
+        client.to_string(),
+    )
+    .fetch_one(tx.connexion())
+    .await?)
+}
+
 /// Réponses que `client` a écrites dans le dossier du contexte depuis `depuis` (débit par client,
 /// menace F3.4).
 ///

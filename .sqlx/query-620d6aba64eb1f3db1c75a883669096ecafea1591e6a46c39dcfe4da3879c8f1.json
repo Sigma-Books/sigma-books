@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT 1 FROM pg_catalog.pg_roles m\n                WHERE m.rolname = 'sigma_portail' AND pg_has_role(current_user, m.oid, 'MEMBER')\n           ) AS \"membre!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "membre!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "620d6aba64eb1f3db1c75a883669096ecafea1591e6a46c39dcfe4da3879c8f1"
+}
