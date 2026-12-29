@@ -57,13 +57,29 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
         // Contenu et historique des états : les rôles qui consultent ; pièce d'un autre dossier
         // absente.
         "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/contenu"
-        | "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/traitement" => vec![
+        | "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/traitement"
+        | "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/pages" => vec![
             attendu(a.administrateur, a.cabinet, a.dossier, ok()),
             attendu(m.auditeur, a.cabinet, a.dossier, ok()),
             attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
             attendu(m.multi, b.cabinet, b.dossier, ok()),
             // Pièce du second dossier de A, sous le premier : absente même pour
             // l'administrateur.
+            attendu_croise(
+                a.administrateur,
+                a.cabinet,
+                a.dossier,
+                a.autre_dossier,
+                absent(),
+            ),
+        ],
+        // Image d'une page (PR 16a-3) : les pièces du monde n'ont aucun dérivé, donc 404 pour tous
+        // (la pièce d'un autre dossier aussi) ; images réelles : `tests/images_derivees.rs`.
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/image" => vec![
+            attendu(a.administrateur, a.cabinet, a.dossier, absent()),
+            attendu(m.auditeur, a.cabinet, a.dossier, absent()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(m.multi, b.cabinet, b.dossier, absent()),
             attendu_croise(
                 a.administrateur,
                 a.cabinet,

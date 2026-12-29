@@ -378,6 +378,31 @@ async fn demarrer() -> Result<(), String> {
         .map_err(|e| format!("pièces : {e} ; le serveur refuse de démarrer (ADR 0015)"))?;
     let stockage: Arc<dyn api::pieces::Stockage> = Arc::new(stockage);
     let pieces = Pieces::new(Arc::clone(&stockage), config.pieces.reglages);
+    // Visionneuse (L4 PR 16a-3) : le serveur HTTP ne reçoit que la **lecture** des dérivés, avec
+    // les identifiants de lecture seule s'ils sont configurés (jamais le dépôt ni la purge).
+    if let Some(analyse) = &config.analyse {
+        if let Ok(lecture) =
+            api::pieces::derives::StockageDerivesS3::new(analyse.derives_lecture.clone())
+        {
+            // Taille maximale d'une page : celle du message du bac à sable (validée au chargement).
+            let taille_max = usize::try_from(analyse.limites.taille_sortie).unwrap_or(usize::MAX);
+            // Une seule fois, avant de servir : le rejeu est impossible, le résultat est sans objet.
+            let _ = pieces.brancher_derives(Arc::new(lecture), taille_max);
+            if !analyse.derives_lecture_dediee {
+                tracing::warn!(
+                    target: journal::CIBLE,
+                    code = "derives_lecture_non_dediee",
+                    "visionneuse : SIGMA_DERIVES_S3_LECTURE_CLE absente, le serveur HTTP lit les dérivés avec les identifiants du superviseur (écriture et suppression comprises) ; en production, poser des identifiants en lecture seule"
+                );
+            }
+        } else {
+            tracing::error!(
+                target: journal::CIBLE,
+                erreur = "derives_lecture",
+                "visionneuse : lecture des dérivés refusée, aucune image ne sera servie"
+            );
+        }
+    }
     // Voie L4, traitement des pièces (PR 4) : le pipeline est optionnel et **échoue fermé**
     // (ADR 0035 point 3). Sans bac à sable qui se confine, sans antivirus, il ne démarre pas :
     // aucune analyse n'est planifiée, les pièces restent en traitement manuel, l'instance démarre.

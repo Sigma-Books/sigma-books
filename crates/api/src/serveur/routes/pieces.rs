@@ -21,6 +21,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 mod doublons;
+mod images;
 
 use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, Route};
 use crate::base::TransactionTenant;
@@ -65,6 +66,10 @@ pub enum Cas {
     Doublons,
     /// Décision humaine sur un doublon proposé : fusion, lien ou distinct (PR 10b, `DecideDoublon`).
     DecideDoublon,
+    /// Pages rasterisées servables d'une pièce (métadonnées, L4 PR 16a-3).
+    Pages,
+    /// Une page rasterisée, en PNG, pour la visionneuse (L4 PR 16a-3).
+    Image,
 }
 
 /// Tranche du module. Champ de journal propre : `alerte` (liste fermée : `piece_alteree`,
@@ -107,6 +112,24 @@ pub const ROUTES: &[Route] = &[
         action: ActionRoute::Cabinet(Action::ConsulterEditions),
         portee: Portee::Dossier,
         cas_usage: CasUsage::Pieces(Cas::Telecharger),
+    },
+    // Visionneuse (L4 PR 16a-3) : pages rasterisées d'une pièce et image d'une page. Même action
+    // que le téléchargement (`ConsulterEditions` : les quatre rôles du cabinet ; le client du
+    // portail n'a aucun droit, spec §20 ; lacune de la matrice §20 notée pour C14, aucune ligne
+    // propre aux images dérivées).
+    Route {
+        methode: Methode::Get,
+        chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/pages",
+        action: ActionRoute::Cabinet(Action::ConsulterEditions),
+        portee: Portee::Dossier,
+        cas_usage: CasUsage::Pieces(Cas::Pages),
+    },
+    Route {
+        methode: Methode::Get,
+        chemin: "/api/cabinets/{cabinet}/dossiers/{dossier}/pieces/{piece}/image",
+        action: ActionRoute::Cabinet(Action::ConsulterEditions),
+        portee: Portee::Dossier,
+        cas_usage: CasUsage::Pieces(Cas::Image),
     },
     // Écart d'un dépôt erroné : les rôles qui déposent.
     Route {
@@ -208,6 +231,8 @@ pub(crate) async fn executer(
         Cas::Traitement => traitement(tx, requete).await,
         Cas::Doublons => doublons::lister(tx, requete).await,
         Cas::DecideDoublon => doublons::decider(tx, &dossier, requete).await,
+        Cas::Pages => images::pages(tx, requete).await,
+        Cas::Image => images::image(tx, &dossier, requete).await,
     }
 }
 
@@ -852,7 +877,7 @@ async fn lister(
 
 /// Pièce du chemin (`{piece}`) : 400 si ce n'est pas un UUID, 404 si elle n'est pas dans le
 /// dossier du contexte.
-async fn piece_du_chemin(
+pub(super) async fn piece_du_chemin(
     tx: &mut TransactionTenant,
     requete: &Requete<'_>,
 ) -> Result<Piece, ErreurApi> {

@@ -886,6 +886,62 @@ pub async fn lister_derives(
     .collect())
 }
 
+/// Page rasterisée servable à la visionneuse : dérivé non purgé de la dernière tentative qui en a.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageServable {
+    /// Numéro de page, à partir de 1.
+    pub page: i32,
+    /// Clé de l'objet dans le compartiment des dérivés.
+    pub cle: String,
+    /// Taille inscrite, en octets.
+    pub taille: i32,
+    /// SHA-256 inscrit du PNG.
+    pub empreinte: Vec<u8>,
+    /// Largeur, en pixels.
+    pub largeur: i32,
+    /// Hauteur, en pixels.
+    pub hauteur: i32,
+}
+
+/// Pages **servables** de la pièce (L4 PR 16a-3) : celles, non purgées, de la plus récente
+/// tentative qui en a, par numéro de page ; `page` en restreint la liste à une seule. Filtre par
+/// cabinet et dossier du contexte, sous RLS : la pièce d'un autre tenant n'a aucune page.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn pages_servables(
+    tx: &mut TransactionTenant,
+    piece: Uuid,
+    page: Option<i32>,
+) -> Result<Vec<PageServable>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query!(
+        "SELECT page, cle_objet, taille, empreinte, largeur, hauteur FROM derive_piece \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND purgee_le IS NULL \
+           AND tentative = (SELECT max(tentative) FROM derive_piece \
+                            WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 \
+                              AND purgee_le IS NULL) \
+           AND ($4::int IS NULL OR page = $4) \
+         ORDER BY page",
+        cabinet.uuid(),
+        dossier.uuid(),
+        piece,
+        page,
+    )
+    .fetch_all(tx.connexion())
+    .await?
+    .into_iter()
+    .map(|l| PageServable {
+        page: l.page,
+        cle: l.cle_objet,
+        taille: l.taille,
+        empreinte: l.empreinte,
+        largeur: l.largeur,
+        hauteur: l.hauteur,
+    })
+    .collect())
+}
+
 /// Marque un dérivé purgé (une seule fois : le déclencheur refuse la suite). L'appelant a
 /// supprimé l'objet du compartiment.
 ///

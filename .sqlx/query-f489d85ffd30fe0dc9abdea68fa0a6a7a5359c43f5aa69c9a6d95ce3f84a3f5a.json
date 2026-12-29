@@ -1,0 +1,91 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT page, cle_objet, taille, empreinte, largeur, hauteur FROM derive_piece WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND purgee_le IS NULL AND tentative = (SELECT max(tentative) FROM derive_piece WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3 AND purgee_le IS NULL) AND ($4::int IS NULL OR page = $4) ORDER BY page",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "page",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "page"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "cle_objet",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "cle_objet"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "taille",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "taille"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "empreinte",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "empreinte"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "largeur",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "largeur"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "hauteur",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "derive_piece",
+            "name": "hauteur"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f489d85ffd30fe0dc9abdea68fa0a6a7a5359c43f5aa69c9a6d95ce3f84a3f5a"
+}
