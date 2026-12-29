@@ -18,7 +18,8 @@
 //! # Tout ou rien (ADR 0021 décision 1, ADR 0039)
 //! Comme le lot L2, un seul refus (identifiant absent, d'un autre dossier ou cabinet, non `ia`,
 //! niveau abaissé, alerte, doublon, tiers inactif, pièce absorbée, version périmée, validation
-//! refusée) n'écrit **rien** et rend `409 lot_refuse` avec **tous** les couples (brouillon, code) ;
+//! refusée) n'écrit **rien** et rend `409 lot_refuse` : chaque brouillon refusé y figure, avec les codes de la première étape
+//! qui l'a refusé seulement (périmé ou absent, puis éligibilité, puis contrôles de forme), comme le lot L2 ;
 //! un identifiant d'un autre dossier ou cabinet porte le même code qu'un inconnu
 //! (`brouillon_absent`). Un refus global (rôle, session, Cedar, séparation des tâches) est un 403
 //! ou 404 global. Un brouillon **déjà validé** (rejeu : devenu l'écriture de même identifiant)

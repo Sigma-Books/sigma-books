@@ -237,7 +237,8 @@ pub(super) struct Mode {
 }
 
 /// Ce que produit [`valider_retenus`] : les validations faites (rien si un seul refus : tout ou
-/// rien, ADR 0021), les traces à inscrire et **tous** les refus (un par brouillon et par code).
+/// rien, ADR 0021), les traces à inscrire et les refus : chaque brouillon refusé y figure, avec les codes de la première étape
+/// qui l'a refusé (éligibilité, puis contrôles de forme et validation).
 pub(super) struct Sortie {
     pub vues: Vec<VueValidation>,
     pub traces: Vec<Trace>,
