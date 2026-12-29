@@ -125,11 +125,6 @@ pub const ROUTES: &[Route] = &[
         Cas::Lire,
     ),
     route(
-        Methode::Post,
-        "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}/annulation",
-        Cas::Annuler,
-    ),
-    route(
         Methode::Get,
         "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}/reponses",
         Cas::Reponses,
@@ -138,6 +133,11 @@ pub const ROUTES: &[Route] = &[
         Methode::Post,
         "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}/reponses/{reponse}/piece",
         Cas::Materialiser,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}/annulation",
+        Cas::Annuler,
     ),
     route(
         Methode::Post,
@@ -476,6 +476,12 @@ async fn annuler(
     if !essayer_verrou_reponses(tx, id).await? {
         return Err(ErreurApi::TropDeRequetes { reessayer_dans: 1 });
     }
+    // Une demande répondue ne s'annule qu'une fois chaque réponse matérialisée en pièce interne WORM
+    // (sinon l'annulation contournerait la clôture « traitée » ; la base le refuse aussi, `0675`).
+    // Une demande sans réponse reste annulable.
+    if reponses_sans_piece(tx, id).await? > 0 {
+        return Err(conflit(MotifConflit::ReponseNonMaterialisee, None));
+    }
     let par = tx.contexte().id_utilisateur().uuid();
     if !cloturer_demande(tx, id, "annulee", par, instant(requete)).await? {
         return Err(conflit(MotifConflit::DemandeClientCloturee, None));
@@ -663,7 +669,8 @@ async fn materialiser(
             traces: vec![trace],
         });
     }
-    let jour = reponse.cree_le.to_offset(time::UtcOffset::UTC).date();
+    // Date de la réponse dans le fuseau du dossier (jamais celle d'UTC), comme la rétention.
+    let jour = dossier.contexte().date_du_jour(reponse.cree_le)?;
     let (piece, trace_piece) = super::pieces::creer_piece_interne(
         tx,
         dossier,
