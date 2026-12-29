@@ -471,10 +471,20 @@ async fn annuler(
     if !demande_existe(tx, id).await? {
         return Err(ErreurApi::Introuvable);
     }
-    // Sans attente : une réponse du client en cours fait répondre 429 (le déclencheur de `0673`
+    // Sans attente : une réponse du client en cours fait répondre 429 (le déclencheur de `0675`
     // attendrait le même verrou).
     if !essayer_verrou_reponses(tx, id).await? {
         return Err(ErreurApi::TropDeRequetes { reessayer_dans: 1 });
+    }
+    // Déjà close (sous le verrou, donc définitivement) : 409 `demande_client_cloturee`, avant tout
+    // contrôle des réponses.
+    if lire_demande(tx, id)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?
+        .cloture
+        .is_some()
+    {
+        return Err(conflit(MotifConflit::DemandeClientCloturee, None));
     }
     // Une demande répondue ne s'annule qu'une fois chaque réponse matérialisée en pièce interne WORM
     // (sinon l'annulation contournerait la clôture « traitée » ; la base le refuse aussi, `0675`).
