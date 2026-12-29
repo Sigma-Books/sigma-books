@@ -25,13 +25,13 @@ pub mod reponse_client;
 pub mod s3;
 pub mod stockage;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use time::OffsetDateTime;
 
-pub use derives::{CleDerive, StockageDerives};
+pub use derives::{CleDerive, LectureDerives, StockageDerives};
 pub use stockage::{CleObjet, Depot, ErreurStockage, ObjetADeposer, ObjetRepris, Stockage};
 
 /// Taille maximale d'une pièce déposée, par défaut : 20 Mio (ADR 0015).
@@ -71,6 +71,9 @@ pub struct Pieces {
     /// dépôt d'une pièce analysable crée alors sa tâche `analyse`. Faux (défaut) : dépôt de L2
     /// inchangé, la pièce reste en traitement manuel.
     analyse_active: AtomicBool,
+    /// Lecture seule des dérivés (images rasterisées) pour la visionneuse (L4, PR 16a-3) ; absente
+    /// tant que l'analyse n'est pas configurée : aucune image n'est alors servie (404).
+    derives: OnceLock<Arc<dyn LectureDerives>>,
 }
 
 impl std::fmt::Debug for Pieces {
@@ -89,6 +92,7 @@ impl Pieces {
             stockage,
             reglages,
             analyse_active: AtomicBool::new(false),
+            derives: OnceLock::new(),
         }
     }
 
@@ -96,6 +100,23 @@ impl Pieces {
     /// À appeler **après** l'auto-test du bac à sable ([`crate::superviseur`]).
     pub fn activer_analyse(&self) {
         self.analyse_active.store(true, Ordering::Release);
+    }
+
+    /// Branche la lecture des dérivés, une seule fois, avant de servir.
+    ///
+    /// # Errors
+    /// La lecture rendue si elle était déjà branchée.
+    pub fn brancher_derives(
+        &self,
+        derives: Arc<dyn LectureDerives>,
+    ) -> Result<(), Arc<dyn LectureDerives>> {
+        self.derives.set(derives)
+    }
+
+    /// La lecture des dérivés, si elle est branchée.
+    #[must_use]
+    pub fn derives(&self) -> Option<&dyn LectureDerives> {
+        self.derives.get().map(AsRef::as_ref)
     }
 
     /// L'analyse des pièces tourne-t-elle ?

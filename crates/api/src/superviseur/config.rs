@@ -22,6 +22,7 @@
 //! | `SIGMA_ANTIVIRUS_SIGNATURES_AGE_MAX_HEURES` | oui | Âge maximal des signatures avant suspension des analyses (1 à 720) |
 //! | `SIGMA_DERIVES_S3_COMPARTIMENT` | oui | Compartiment **sans verrou** des dérivés, distinct de celui des pièces ; mêmes point d'accès, région et style que les pièces |
 //! | `SIGMA_DERIVES_S3_CLE`, `SIGMA_DERIVES_S3_SECRET` | non | Identifiants propres aux dérivés (les deux ou aucun) ; à défaut, ceux des pièces |
+//! | `SIGMA_DERIVES_S3_LECTURE_CLE`, `SIGMA_DERIVES_S3_LECTURE_SECRET` | non | Identifiants **de lecture seule** (politique limitée à `*/derive/*`) du serveur HTTP qui sert les images à la visionneuse (les deux ou aucun) ; à défaut, ceux des dérivés : un déploiement de production pose ces deux variables |
 //! | `SIGMA_DERIVES_PURGE_HEURES` | oui | Conservation des dérivés avant purge (1 à 8 760) |
 //! | `SIGMA_ANALYSE_PERIODE_SECONDES` | non | Délai entre deux passages de la boucle : 5 par défaut (1 à 3 600) |
 //! | `SIGMA_ANALYSE_TENTATIVES_MAX` | non | Prises d'une même analyse avant de la ranger ou de l'abandonner : 5 par défaut (1 à 50) |
@@ -58,6 +59,9 @@ pub struct ConfigurationAnalyse {
     pub antivirus: ReglagesClamav,
     /// Compartiment des dérivés.
     pub derives: ConfigurationS3,
+    /// Même compartiment, lu par le serveur HTTP (visionneuse, L4 PR 16a-3) : identifiants de
+    /// lecture seule si `SIGMA_DERIVES_S3_LECTURE_*` est posée.
+    pub derives_lecture: ConfigurationS3,
 }
 
 /// Lit la configuration du pipeline ; `None` s'il n'est pas activé. `taille_fichier` : taille
@@ -126,6 +130,7 @@ pub fn configurer(
     let age_max = obligatoire(env, "SIGMA_ANTIVIRUS_SIGNATURES_AGE_MAX_HEURES", 1, 720)?;
     let purge = obligatoire(env, "SIGMA_DERIVES_PURGE_HEURES", 1, 8_760)?;
     let derives = derives_s3(env, pieces)?;
+    let derives_lecture = derives_lecture_s3(env, &derives)?;
     let periode = facultatif(env, "SIGMA_ANALYSE_PERIODE_SECONDES", 1, 3600)?.unwrap_or(5);
     let tentatives = facultatif(env, "SIGMA_ANALYSE_TENTATIVES_MAX", 1, 50)?.unwrap_or(5);
     let lot = facultatif(env, "SIGMA_ANALYSE_LOT", 1, 1000)?.unwrap_or(10);
@@ -166,7 +171,37 @@ pub fn configurer(
             age_max: time::Duration::hours(i64::try_from(age_max).unwrap_or(24)),
         },
         derives,
+        derives_lecture,
     }))
+}
+
+/// Compartiment des dérivés vu par le serveur HTTP : mêmes point d'accès, nom, région et style ;
+/// identifiants de lecture seule facultatifs (par paire), sinon ceux des dérivés.
+fn derives_lecture_s3(
+    env: &Environnement<'_>,
+    derives: &ConfigurationS3,
+) -> Result<ConfigurationS3, ErreurConfiguration> {
+    let identifiants = match (
+        env.facultative("SIGMA_DERIVES_S3_LECTURE_CLE"),
+        env.facultative("SIGMA_DERIVES_S3_LECTURE_SECRET"),
+    ) {
+        (Some(cle), Some(secret)) => Credentials::new(cle.trim(), secret.trim()),
+        (None, None) => derives.identifiants.clone(),
+        (Some(_), None) => {
+            return Err(ErreurConfiguration::Manquante(
+                "SIGMA_DERIVES_S3_LECTURE_SECRET",
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(ErreurConfiguration::Manquante(
+                "SIGMA_DERIVES_S3_LECTURE_CLE",
+            ));
+        }
+    };
+    Ok(ConfigurationS3 {
+        identifiants,
+        ..derives.clone()
+    })
 }
 
 /// Compartiment des dérivés : celui de `SIGMA_DERIVES_S3_COMPARTIMENT` (distinct de celui des
@@ -423,5 +458,27 @@ mod tests_identifiants {
         .unwrap()
         .unwrap();
         assert_eq!(c.derives.identifiants.key(), "cle-d");
+        // Sans identifiants de lecture : ceux des dérivés ; avec : ceux de lecture, jamais une moitié.
+        assert_eq!(c.derives_lecture.identifiants.key(), "cle-d");
+        assert_eq!(
+            lire(&[("SIGMA_DERIVES_S3_LECTURE_CLE", "x")]),
+            Err(ErreurConfiguration::Manquante(
+                "SIGMA_DERIVES_S3_LECTURE_SECRET"
+            ))
+        );
+        assert_eq!(
+            lire(&[("SIGMA_DERIVES_S3_LECTURE_SECRET", "x")]),
+            Err(ErreurConfiguration::Manquante(
+                "SIGMA_DERIVES_S3_LECTURE_CLE"
+            ))
+        );
+        let c = lire(&[
+            ("SIGMA_DERIVES_S3_LECTURE_CLE", "cle-l"),
+            ("SIGMA_DERIVES_S3_LECTURE_SECRET", "sec-l"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(c.derives_lecture.identifiants.key(), "cle-l");
+        assert_eq!(c.derives_lecture.compartiment, c.derives.compartiment);
     }
 }

@@ -66,6 +66,19 @@ impl fmt::Debug for CleDerive {
     }
 }
 
+/// Lecture **seule** d'un dérivé : ce que le serveur HTTP reçoit pour servir la visionneuse (L4,
+/// PR 16a-3). Le type n'offre ni écriture ni suppression : un défaut du serveur ne peut pas altérer
+/// le compartiment. En production, les identifiants de cette instance sont une politique de
+/// **lecture seule** sur `*/derive/*` (`SIGMA_DERIVES_S3_LECTURE_CLE`).
+pub trait LectureDerives: Send + Sync + 'static {
+    /// Lit un dérivé, au plus `taille_max` octets ([`ErreurStockage::TropGrand`] au-delà).
+    fn lire<'a>(
+        &'a self,
+        cle: &'a CleDerive,
+        taille_max: usize,
+    ) -> Futur<'a, Result<Vec<u8>, ErreurStockage>>;
+}
+
 /// Stockage des dérivés : écriture, lecture, **suppression** (purge).
 pub trait StockageDerives: Send + Sync + 'static {
     /// Écrit un PNG sous une clé neuve ; refuse d'écraser.
@@ -148,6 +161,21 @@ impl StockageDerivesS3 {
         }
     }
 
+    async fn lire_cle(
+        &self,
+        cle: &CleDerive,
+        taille_max: usize,
+    ) -> Result<Vec<u8>, ErreurStockage> {
+        let action = GetObject::new(&self.compartiment, Some(&self.identifiants), cle.as_str());
+        let url = action.sign(VALIDITE_SIGNATURE);
+        let r = echanger(Method::GET, &url, &[], Bytes::new(), taille_max).await?;
+        match r.statut {
+            StatusCode::OK => Ok(r.corps),
+            StatusCode::NOT_FOUND => Err(ErreurStockage::Absent),
+            s => Err(ErreurStockage::Refus(s.as_u16())),
+        }
+    }
+
     /// Écrit le PNG ; rend l'identifiant de version annoncé par le service, s'il y en a un.
     async fn deposer_cle(&self, cle: &str, png: &[u8]) -> Result<Option<String>, ErreurStockage> {
         let entetes = [
@@ -199,6 +227,16 @@ impl StockageDerivesS3 {
     }
 }
 
+impl LectureDerives for StockageDerivesS3 {
+    fn lire<'a>(
+        &'a self,
+        cle: &'a CleDerive,
+        taille_max: usize,
+    ) -> Futur<'a, Result<Vec<u8>, ErreurStockage>> {
+        Box::pin(self.lire_cle(cle, taille_max))
+    }
+}
+
 impl StockageDerives for StockageDerivesS3 {
     fn deposer<'a>(
         &'a self,
@@ -213,16 +251,7 @@ impl StockageDerives for StockageDerivesS3 {
         cle: &'a CleDerive,
         taille_max: usize,
     ) -> Futur<'a, Result<Vec<u8>, ErreurStockage>> {
-        Box::pin(async move {
-            let action = GetObject::new(&self.compartiment, Some(&self.identifiants), cle.as_str());
-            let url = action.sign(VALIDITE_SIGNATURE);
-            let r = echanger(Method::GET, &url, &[], Bytes::new(), taille_max).await?;
-            match r.statut {
-                StatusCode::OK => Ok(r.corps),
-                StatusCode::NOT_FOUND => Err(ErreurStockage::Absent),
-                s => Err(ErreurStockage::Refus(s.as_u16())),
-            }
-        })
+        Box::pin(self.lire_cle(cle, taille_max))
     }
 
     fn supprimer<'a>(&'a self, cle: &'a CleDerive) -> Futur<'a, Result<(), ErreurStockage>> {

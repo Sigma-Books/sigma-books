@@ -67,9 +67,19 @@ pub fn poser(entetes: &mut HeaderMap, api: bool) {
         HeaderValue::from_static(csp),
     );
     if api {
-        entetes.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        // Seule exception admise : `private, no-store` (image d'une pièce, L4 PR 16a-3), plus
+        // stricte sur le cache partagé ; toute autre valeur posée par un cas d'usage est remplacée.
+        let prive = entetes
+            .get(header::CACHE_CONTROL)
+            .is_some_and(|v| v == PRIVE_SANS_STOCKAGE);
+        if !prive {
+            entetes.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        }
     }
 }
+
+/// `Cache-Control` des images de pièces : jamais de cache partagé ni de stockage.
+pub const PRIVE_SANS_STOCKAGE: &str = "private, no-store";
 
 /// Intergiciel : en-têtes de sécurité sur toute réponse, erreurs comprises.
 pub async fn securiser(requete: Request, suivant: Next) -> Response {
@@ -82,6 +92,26 @@ pub async fn securiser(requete: Request, suivant: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn le_cache_control_de_l_api_est_no_store_sauf_prive_sans_stockage() {
+        for (pose, attendu) in [
+            (None, "no-store"),
+            (Some("public, max-age=3600"), "no-store"),
+            (Some(PRIVE_SANS_STOCKAGE), PRIVE_SANS_STOCKAGE),
+        ] {
+            let mut e = HeaderMap::new();
+            if let Some(v) = pose {
+                e.insert(header::CACHE_CONTROL, HeaderValue::from_static(v));
+            }
+            poser(&mut e, true);
+            assert_eq!(e[header::CACHE_CONTROL], attendu);
+        }
+        // Hors API : aucun en-tête de cache n'est posé.
+        let mut e = HeaderMap::new();
+        poser(&mut e, false);
+        assert!(e.get(header::CACHE_CONTROL).is_none());
+    }
 
     #[test]
     fn le_prefixe_de_l_api_est_exact() {
