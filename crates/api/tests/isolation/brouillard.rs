@@ -49,6 +49,18 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             attendu(m.multi, b.cabinet, b.dossier, ok()),
             attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
         ],
+        // File de validation (PR 16a) : lecture des quatre rôles ; un dossier non affecté ou d'un
+        // autre cabinet est introuvable (la liste d'un dossier ne montre rien d'un autre :
+        // `tests/file_validation.rs`).
+        (Methode::Get, "/api/cabinets/{cabinet}/dossiers/{dossier}/file-validation") => {
+            vec![
+                attendu(a.administrateur, a.cabinet, a.autre_dossier, ok()),
+                attendu(m.auditeur, a.cabinet, a.dossier, ok()),
+                attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+                attendu(m.multi, b.cabinet, b.dossier, ok()),
+                attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+            ]
+        }
         (Methode::Get, c) if c == sur("") => vec![
             attendu(a.administrateur, a.cabinet, a.dossier, ok()),
             attendu(m.auditeur, a.cabinet, a.dossier, ok()),

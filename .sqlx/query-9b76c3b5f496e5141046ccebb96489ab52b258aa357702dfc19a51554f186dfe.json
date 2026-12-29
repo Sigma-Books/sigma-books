@@ -1,0 +1,238 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT b.id, b.version, b.libelle, b.date_comptable, j.code AS journal, b.a_revoir,\n               b.confiance AS \"confiance?\", b.confiance_raisons, b.alertes,\n               (SELECT COALESCE(sum(l.montant) FILTER (WHERE l.sens = 'debit'), 0)::text\n                  FROM brouillon_ligne l\n                 WHERE l.cabinet_id = b.cabinet_id AND l.dossier_id = b.dossier_id\n                   AND l.brouillon_id = b.id) AS \"total_debit!\",\n               EXISTS (SELECT 1 FROM brouillon_contributeur c\n                        WHERE c.cabinet_id = b.cabinet_id AND c.dossier_id = b.dossier_id\n                          AND c.brouillon_id = b.id\n                          AND c.utilisateur_id <> b.cree_par) AS \"retouche_humaine!\",\n               bp.piece_id AS \"piece?\",\n               (p.ecartee_le IS NOT NULL) AS \"piece_ecartee?\",\n               (SELECT t.etat FROM traitement_piece t\n                 WHERE t.cabinet_id = b.cabinet_id AND t.dossier_id = b.dossier_id\n                   AND t.piece_id = bp.piece_id\n                 ORDER BY t.rang DESC LIMIT 1) AS \"piece_etat?\",\n               pi.niveau AS \"proposition_niveau?\", pi.alertes AS \"proposition_alertes?\",\n               pi.origine_imputation AS \"origine_imputation?\", pi.tiers_id AS \"tiers?\",\n               (ti.archive_le IS NOT NULL OR NOT ti.actif) AS \"tiers_archive?\",\n               (SELECT count(DISTINCT (d.piece_a, d.piece_b, d.couche))\n                  FROM brouillon_piece l\n                  JOIN doublon_piece d ON d.cabinet_id = l.cabinet_id\n                                      AND d.dossier_id = l.dossier_id\n                                      AND (d.piece_a = l.piece_id OR d.piece_b = l.piece_id)\n                 WHERE l.cabinet_id = b.cabinet_id AND l.dossier_id = b.dossier_id\n                   AND l.brouillon_id = b.id\n                   AND NOT EXISTS (SELECT 1 FROM decision_doublon x\n                                    WHERE x.cabinet_id = d.cabinet_id\n                                      AND x.dossier_id = d.dossier_id\n                                      AND x.piece_a = d.piece_a AND x.piece_b = d.piece_b\n                                      AND x.couche = d.couche)) AS \"doublons_en_attente!\",\n               EXISTS (SELECT 1 FROM brouillon_piece l\n                         JOIN decision_doublon x ON x.cabinet_id = l.cabinet_id\n                                                AND x.dossier_id = l.dossier_id\n                                                AND x.decision = 'fusion'\n                                                AND x.piece_conservee <> l.piece_id\n                                                AND (x.piece_a = l.piece_id\n                                                     OR x.piece_b = l.piece_id)\n                        WHERE l.cabinet_id = b.cabinet_id AND l.dossier_id = b.dossier_id\n                          AND l.brouillon_id = b.id\n                          AND l.role = 'principale') AS \"piece_absorbee!\"\n        FROM brouillon b\n        JOIN journal j ON j.cabinet_id = b.cabinet_id AND j.dossier_id = b.dossier_id\n                      AND j.id = b.journal_id\n        LEFT JOIN brouillon_piece bp ON bp.cabinet_id = b.cabinet_id\n                      AND bp.dossier_id = b.dossier_id AND bp.brouillon_id = b.id\n                      AND bp.role = 'principale'\n        LEFT JOIN piece p ON p.cabinet_id = bp.cabinet_id AND p.dossier_id = bp.dossier_id\n                      AND p.id = bp.piece_id\n        LEFT JOIN proposition_ia pi ON pi.cabinet_id = b.cabinet_id\n                      AND pi.dossier_id = b.dossier_id AND pi.brouillon_id = b.id\n        LEFT JOIN tiers ti ON ti.cabinet_id = pi.cabinet_id AND ti.dossier_id = pi.dossier_id\n                      AND ti.id = pi.tiers_id\n        WHERE b.cabinet_id = $1 AND b.dossier_id = $2 AND b.origine = 'ia'\n          AND ($3::uuid[] IS NULL OR b.id = ANY($3))\n          AND ($4::date IS NULL OR (b.date_comptable, b.id) > ($4, $5::uuid))\n        ORDER BY b.date_comptable, b.id\n        LIMIT $6\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "brouillon",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "brouillon",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "libelle",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "brouillon",
+            "name": "libelle"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "date_comptable",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "brouillon",
+            "name": "date_comptable"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "journal",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "journal",
+            "name": "code"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "a_revoir",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "brouillon",
+            "name": "a_revoir"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "confiance?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "brouillon",
+            "name": "confiance"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "confiance_raisons",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "brouillon",
+            "name": "confiance_raisons"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "alertes",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "brouillon",
+            "name": "alertes"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "total_debit!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "retouche_humaine!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "piece?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "brouillon_piece",
+            "name": "piece_id"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "piece_ecartee?",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "piece_etat?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "proposition_niveau?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "niveau"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "proposition_alertes?",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "alertes"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "origine_imputation?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "origine_imputation"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "tiers?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "tiers_id"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "tiers_archive?",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "doublons_en_attente!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 20,
+        "name": "piece_absorbee!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray",
+        "Date",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      null,
+      null,
+      false,
+      null,
+      null,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "9b76c3b5f496e5141046ccebb96489ab52b258aa357702dfc19a51554f186dfe"
+}

@@ -141,6 +141,9 @@ Routes d'un dossier, action Cedar `GererAdresseDepot` (administrateur seul, relu
 - Table `adresse_depot` (`0680`) : empreinte SHA-256 seule, **illisible du rôle applicatif** (`SELECT` par colonnes), une adresse vivante par dossier, fermeture sans suppression ni réouverture (déclencheur). `sigma_ia` et `sigma_portail` : aucun droit. `sigma_courriel` : quatre colonnes (jamais l'empreinte), la ligne se trouve par la politique porteur `adresse_depot_porteur` (`0683`).
 - Audit chaîné du dossier : identifiants et motif, jamais l'adresse, le jeton ni l'empreinte.
 
+## File de validation (L4, PR 16a ; ADR 0039)
+`GET …/dossiers/{dossier}/file-validation[?apres=&limite=]` (`AccederDossier`, les quatre rôles du cabinet ; lecture seule) : les brouillons d'origine `ia` du dossier, par date comptable puis identifiant, avec niveau, raisons et alertes **portés par la base** (écrits par `sigma_ia` seul), pièce, état de la pièce, tiers, doublons sans décision et `eligible_lot` avec ses `motifs_ineligibilite` (codes stables, `base::file_validation::motifs_ineligibilite`, pure : niveau « élevé » et alertes vides, brouillon non retouché par un humain ni « à revoir », proposition cohérente, tiers utilisable, pièce `proposee` non écartée, aucun doublon sans décision, pièce principale non absorbée par une fusion). L'API ne recalcule pas le score : elle relit ce que le niveau inscrit suppose. La validation par lot rejouera la même fonction sous verrou (PR 16a-2).
+
 ## Règles d'imputation (L4, PR 11a ; ADR 0041)
 Routes d'un dossier, décidées par Cedar (`roles/ia.cedar`) ; le rôle est relu en base pour la saisie et la désactivation. Une règle **saisie** naît active ; une règle **apprise** naît `proposee` (observation des corrections dans la surveillance du dossier) et n'a aucun effet : l'activation (`ActiverRegleApprise`), l'application à l'imputation et la suspension sont la PR 11b (ci-dessous).
 
