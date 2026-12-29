@@ -876,6 +876,9 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
     // L4, PR 13b-1 : `{demande_client}` est celle que crée la route de création (avant son
     // annulation), adressée à un client affecté au dossier.
     let mut demande_client = uuid::Uuid::nil();
+    // L4, PR 13b-2b-1 : `{reponse}` est la réponse d'une demande à part (nil dans le chemin, remplacé
+    // par le cas qui crée la demande répondue).
+    let reponse_client = uuid::Uuid::nil();
     let client_demande =
         commun::demandes_client::client(&env.admin, c.cabinet, c.dossier, c.administrateur).await;
     let mut import = uuid::Uuid::nil();
@@ -923,6 +926,7 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 "regle" => regle,
                 "regle_imputation" => regle_imputation,
                 "demande_client" => demande_client,
+                "reponse" => reponse_client,
                 "import" => import,
                 "extrait" => extrait,
                 "condition" => condition,
@@ -1345,56 +1349,33 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                 None,
             )
             .await
-        } else if route.cas_usage
-            == CasUsage::DemandesClient(api::serveur::routes::demandes_client::Cas::Clore)
+        } else if let CasUsage::DemandesClient(cas @ (DcCas::Clore | DcCas::Materialiser)) =
+            route.cas_usage
         {
             // Une demande à part, déjà répondue par son client (la clôture « traitée » exige une
-            // réponse ; la demande du harnais est annulée par la route précédente).
-            let ligne: uuid::Uuid = sqlx::query_scalar(
-                "SELECT id FROM ligne_releve WHERE cabinet_id = $1 AND dossier_id = $2 \
-                 ORDER BY import_id, ligne LIMIT 1",
-            )
-            .bind(c.cabinet.uuid())
-            .bind(c.dossier.uuid())
-            .fetch_one(&env.admin)
-            .await
-            .unwrap();
-            let copie = uuid::Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO ligne_releve (cabinet_id, dossier_id, id, import_id, \
-                     compte_tresorerie_id, ligne, date, libelle, montant, brut, empreinte, rang, \
-                     confirmee) \
-                 SELECT cabinet_id, dossier_id, $2, import_id, compte_tresorerie_id, \
-                        (SELECT max(ligne) + 1 FROM ligne_releve WHERE import_id = l.import_id), \
-                        date, libelle, montant, brut, \
-                        decode(md5(random()::text) || md5(random()::text), 'hex'), 1, false \
-                   FROM ligne_releve l WHERE id = $1",
-            )
-            .bind(ligne)
-            .bind(copie)
-            .execute(&env.admin)
-            .await
-            .unwrap();
-            let seconde = commun::demandes_client::doter(
-                &env.admin,
-                c.cabinet,
-                c.dossier,
-                c.administrateur,
-                client_demande,
-                copie,
-            )
-            .await;
-            commun::demandes_client::repondre(
-                &env.admin,
-                c.cabinet,
-                c.dossier,
-                seconde,
-                "Justifié",
-            )
-            .await;
+            // réponse matérialisée ; la demande du harnais est annulée par la route précédente).
+            let (seconde, reponse_id) = demande_repondue(&env, &c, client_demande).await;
+            let cabinet = format!(
+                "/api/cabinets/{}/dossiers/{}/demandes-client/{seconde}",
+                c.cabinet, c.dossier
+            );
+            if cas == DcCas::Clore {
+                // La matérialisation est une action humaine préalable (route testée plus loin).
+                let r = commun::serveur::envoyer(
+                    &routeur,
+                    &format!("{cabinet}/reponses/{reponse_id}/piece"),
+                    Some(c.administrateur),
+                    "",
+                    None,
+                )
+                .await;
+                assert_eq!(r.statut, axum::http::StatusCode::CREATED);
+            }
             commun::serveur::envoyer(
                 &routeur,
-                &chemin.replace(&demande_client.to_string(), &seconde.to_string()),
+                &chemin
+                    .replace(&demande_client.to_string(), &seconde.to_string())
+                    .replace(&reponse_client.to_string(), &reponse_id.to_string()),
                 Some(c.administrateur),
                 "",
                 None,
@@ -1637,4 +1618,53 @@ async fn un_rang_hors_limites_dans_la_pagination_donne_400() {
         assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
         assert_eq!(r.json()["entrees"], serde_json::json!([]));
     }
+}
+
+use api::serveur::routes::demandes_client::Cas as DcCas;
+
+/// Une demande à part, déjà répondue par son client (réponse écrite sous le rôle du portail) :
+/// rend la demande et la réponse.
+async fn demande_repondue(
+    env: &commun::Env,
+    c: &commun::CabinetTest,
+    client: api::base::IdUtilisateur,
+) -> (uuid::Uuid, uuid::Uuid) {
+    let ligne: uuid::Uuid = sqlx::query_scalar(
+        "SELECT id FROM ligne_releve WHERE cabinet_id = $1 AND dossier_id = $2 \
+         ORDER BY import_id, ligne LIMIT 1",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap();
+    let copie = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO ligne_releve (cabinet_id, dossier_id, id, import_id, \
+             compte_tresorerie_id, ligne, date, libelle, montant, brut, empreinte, rang, \
+             confirmee) \
+         SELECT cabinet_id, dossier_id, $2, import_id, compte_tresorerie_id, \
+                (SELECT max(ligne) + 1 FROM ligne_releve WHERE import_id = l.import_id), \
+                date, libelle, montant, brut, \
+                decode(md5(random()::text) || md5(random()::text), 'hex'), 1, false \
+           FROM ligne_releve l WHERE id = $1",
+    )
+    .bind(ligne)
+    .bind(copie)
+    .execute(&env.admin)
+    .await
+    .unwrap();
+    let demande = commun::demandes_client::doter(
+        &env.admin,
+        c.cabinet,
+        c.dossier,
+        c.administrateur,
+        client,
+        copie,
+    )
+    .await;
+    let reponse =
+        commun::demandes_client::repondre(&env.admin, c.cabinet, c.dossier, demande, "Justifié")
+            .await;
+    (demande, reponse)
 }

@@ -1206,6 +1206,36 @@ impl Banc {
         .await
     }
 
+    /// Matérialise la réponse en pièce interne (action humaine du cabinet).
+    async fn materialiser(&self, s: &Session, demande: &str, reponse: &str) -> Reponse {
+        self.appel(
+            "POST",
+            &format!(
+                "{}/{demande}/reponses/{reponse}/piece",
+                Banc::chemin_cabinet(&self.a, self.a.dossier)
+            ),
+            s,
+            "",
+        )
+        .await
+    }
+
+    /// Matérialise toutes les réponses de la demande ; rend le nombre de pièces créées.
+    async fn tout_materialiser(&self, s: &Session, demande: &str) -> usize {
+        let lues = self.reponses_du_cabinet(s, demande).await;
+        let ids: Vec<String> = lues.json()["reponses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .collect();
+        for id in &ids {
+            let r = self.materialiser(s, demande, id).await;
+            assert!(r.statut.is_success(), "{}", r.texte());
+        }
+        ids.len()
+    }
+
     async fn etat_de(&self, s: &Session, demande: &str) -> String {
         let r = self
             .appel(
@@ -1293,20 +1323,27 @@ async fn le_client_repond_et_le_cabinet_lit_sans_que_rien_ne_soit_comptabilise()
     // Aucune écriture, aucun brouillon, aucune proposition, aucune pièce : la réponse est lue par le
     // comptable, qui décide (règle absolue 6) ; les lignes restent « à justifier ».
     assert_eq!(
-        avant,
+        (avant.0, avant.1, avant.2,),
         (
             b.compter("ecriture_validee").await,
             b.compter("brouillon").await,
             b.compter("proposition_releve").await,
-            b.compter("piece").await
         )
     );
+    // La seule pièce nouvelle est celle que le cabinet crée en matérialisant (voir plus bas).
+    assert_eq!(b.compter("piece").await, avant.3);
 
-    // Le cabinet clôt la demande « traitée » ; le client ne peut plus répondre (404 uniforme).
+    // Le cabinet ne clôt pas « traitée » tant que la réponse n'est pas matérialisée en pièce interne.
     let chemin = format!(
         "{}/{demande}/cloture",
         Banc::chemin_cabinet(&b.a, b.a.dossier)
     );
+    let r = b.appel("POST", &chemin, &admin, "").await;
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    assert_eq!(r.json()["erreur"], "reponse_non_materialisee");
+    assert_eq!(b.tout_materialiser(&admin, &demande).await, 1);
+    assert_eq!(b.compter("piece").await, avant.3 + 1);
+    // Puis il clôt la demande « traitée » ; le client ne peut plus répondre (404 uniforme).
     let r = b.appel("POST", &chemin, &admin, "").await;
     assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
     assert_eq!(r.json()["etat"], "traitee");
@@ -1559,6 +1596,7 @@ async fn rejouer_la_meme_cle_rend_la_meme_reponse_et_corriger_est_une_nouvelle_r
         "{}/{demande}/cloture",
         Banc::chemin_cabinet(&b.a, b.a.dossier)
     );
+    assert_eq!(b.tout_materialiser(&admin, &demande).await, 3);
     assert_eq!(
         b.appel("POST", &chemin, &admin, "").await.statut,
         StatusCode::OK
@@ -1703,6 +1741,7 @@ async fn la_cloture_traitee_exige_une_reponse_et_la_devise_d_un_pays_factice_pas
     let lue = b.reponses_du_cabinet(&admin, &demande).await;
     assert_eq!(lue.json()["reponses"][0]["mouvements"][0]["devise"], "ZZD");
     assert_eq!(lue.json()["reponses"][0]["mouvements"][1]["devise"], "XOF");
+    assert_eq!(b.tout_materialiser(&admin, &demande).await, 1);
     assert_eq!(
         b.appel("POST", &chemin, &admin, "").await.statut,
         StatusCode::OK
@@ -2232,4 +2271,308 @@ async fn le_debit_du_client_sur_24_h_glissantes_est_borne_meme_en_parallele() {
     assert_eq!(b.compter("reponse_client").await, 2);
     let r = b.repondre(&sc, &demandes[0], &corps("encore")).await;
     assert_eq!(r.statut, StatusCode::TOO_MANY_REQUESTS, "{}", r.texte());
+}
+
+// --- Pièce interne WORM de la réponse (L4, PR 13b-2b-1 ; migrations `0674` et `0675`) -----------
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Un scénario : matérialisation, rejeu, contenu, lien, écart refusé.
+async fn le_cabinet_materialise_la_reponse_en_piece_interne_worm_et_elle_ne_s_ecarte_plus() {
+    let b = banc().await;
+    let client = b.client(&b.a, b.a.dossier).await;
+    let admin = b.session(b.a.administrateur).await;
+    let sc = b.session(client).await;
+    let demande = b.demande_de_mouvements(client, &[0, 1]).await;
+    let corps =
+        |t: &str| json!({"justifications": [{"rang": 1, "texte": t}, {"rang": 2, "texte": t}]});
+    assert_eq!(
+        b.repondre(&sc, &demande, &corps("Première")).await.statut,
+        StatusCode::CREATED
+    );
+    let lues = b.reponses_du_cabinet(&admin, &demande).await;
+    let premiere = lues.json()["reponses"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(lues.json()["reponses"][0]["piece"].is_null());
+    let avant = b.compter("piece").await;
+
+    // Le client ne peut rien matérialiser (route du cabinet : 404 pour lui), ni l'auditeur (403).
+    let chemin = format!(
+        "{}/{demande}/reponses/{premiere}/piece",
+        Banc::chemin_cabinet(&b.a, b.a.dossier)
+    );
+    assert_eq!(
+        b.appel("POST", &chemin, &sc, "").await.statut,
+        StatusCode::NOT_FOUND
+    );
+    // Une réponse inconnue, ou celle d'une autre demande : 404 identique.
+    let autre_demande = b.demande_de_mouvements(client, &[2]).await;
+    let inconnue = format!(
+        "{}/{demande}/reponses/{}/piece",
+        Banc::chemin_cabinet(&b.a, b.a.dossier),
+        Uuid::new_v4()
+    );
+    let croisee = format!(
+        "{}/{autre_demande}/reponses/{premiere}/piece",
+        Banc::chemin_cabinet(&b.a, b.a.dossier)
+    );
+    let ref_404 = b.appel("POST", &inconnue, &admin, "").await;
+    assert_eq!(ref_404.statut, StatusCode::NOT_FOUND);
+    assert_eq!(
+        b.appel("POST", &croisee, &admin, "").await.corps,
+        ref_404.corps
+    );
+    assert_eq!(b.compter("piece").await, avant);
+
+    // Matérialisation par un administrateur : 201, une pièce interne ; le rejeu (par un autre
+    // membre) rend la même pièce sans en créer une seconde.
+    let r = b.appel("POST", &chemin, &admin, "").await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let piece: Uuid = r.json()["piece"].as_str().unwrap().parse().unwrap();
+    let empreinte = r.json()["empreinte"].as_str().unwrap().to_owned();
+    let collaborateur = b.session(b.a.collaborateur).await;
+    let rejeu = b.appel("POST", &chemin, &collaborateur, "").await;
+    assert_eq!(rejeu.statut, StatusCode::OK, "{}", rejeu.texte());
+    assert_eq!(rejeu.json()["piece"], r.json()["piece"]);
+    assert_eq!(b.compter("piece").await, avant + 1);
+    assert_eq!(b.compter("reponse_client_piece").await, 1);
+
+    // La pièce : interne, texte canonique, WORM (rétention d'au moins dix ans), déposée par le
+    // cabinet, de l'empreinte et de la taille de l'archive.
+    let (nature, type_contenu, h, taille, nom, rete_ok, par): (
+        String,
+        String,
+        String,
+        i64,
+        String,
+        bool,
+        Uuid,
+    ) = sqlx::query_as(
+        "SELECT nature, type_contenu, encode(empreinte, 'hex'), taille, nom_origine, \
+                retenue_jusqu_au >= deposee_le + interval '10 years', deposee_par \
+           FROM piece WHERE id = $1",
+    )
+    .bind(piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(nature, "interne");
+    assert_eq!(type_contenu, "text/plain; charset=utf-8");
+    assert_eq!(h, empreinte);
+    assert!(
+        nom.starts_with("reponse-client-")
+            && std::path::Path::new(&nom)
+                .extension()
+                .is_some_and(|e| e == "txt"),
+        "{nom}"
+    );
+    assert!(rete_ok);
+    assert_eq!(par, b.a.administrateur.uuid());
+    let (contenu, octets): (String, i64) = sqlx::query_as(
+        "SELECT contenu, octet_length(contenu)::bigint FROM reponse_client WHERE id = $1::uuid",
+    )
+    .bind(&premiere)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(taille, octets);
+    // Le contenu servi est exactement l'archive.
+    let servi = b
+        .appel(
+            "GET",
+            &format!(
+                "/api/cabinets/{}/dossiers/{}/pieces/{piece}/contenu",
+                b.a.cabinet, b.a.dossier
+            ),
+            &admin,
+            "",
+        )
+        .await;
+    assert_eq!(servi.statut, StatusCode::OK);
+    assert_eq!(servi.texte(), contenu);
+    assert!(contenu.starts_with("sigma-books reponse-client v1\n"));
+    // La lecture du cabinet donne la pièce ; l'audit porte les identifiants, pas le texte.
+    let lues = b.reponses_du_cabinet(&admin, &demande).await;
+    assert_eq!(lues.json()["reponses"][0]["piece"], piece.to_string());
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT contenu FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
+    )
+    .bind(b.a.cabinet.uuid())
+    .bind(b.a.dossier.uuid())
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap();
+    assert!(audit.iter().any(|c| c.contains("action=CreerDemandeClient")
+        && c.contains(&premiere)
+        && c.contains(&piece.to_string())));
+    assert!(audit.iter().all(|c| !c.contains("Première")));
+
+    // La pièce liée à une réponse ne s'écarte pas (route et base).
+    let ecart = format!(
+        "/api/cabinets/{}/dossiers/{}/pieces/{piece}/ecart",
+        b.a.cabinet, b.a.dossier
+    );
+    let r = b
+        .appel("POST", &ecart, &admin, r#"{"motif":"Erreur de saisie"}"#)
+        .await;
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    assert_eq!(r.json()["erreur"], "piece_liee");
+    let e = sqlx::query("UPDATE piece SET ecartee_le = now(), ecartee_par = deposee_par, motif_ecart = 'x' WHERE id = $1")
+        .bind(piece)
+        .execute(&b.env.admin)
+        .await
+        .expect_err("écart direct refusé par la base");
+    assert_eq!(code_sql(&e).as_deref(), Some("23514"), "{e}");
+
+    // Une seconde réponse du client : la demande ne se clôt pas tant qu'elle n'est pas
+    // matérialisée (route et base) ; la matérialiser la débloque.
+    let r = b.repondre(&sc, &demande, &corps("Seconde")).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let cloture = format!(
+        "{}/{demande}/cloture",
+        Banc::chemin_cabinet(&b.a, b.a.dossier)
+    );
+    let r = b.appel("POST", &cloture, &admin, "").await;
+    assert_eq!(r.statut, StatusCode::CONFLICT);
+    assert_eq!(r.json()["erreur"], "reponse_non_materialisee");
+    let e = sqlx::query(
+        "INSERT INTO demande_client_cloture (cabinet_id, dossier_id, demande_id, utilisateur_id, \
+                                             motif, cree_le, cree_par) \
+         SELECT cabinet_id, dossier_id, id, utilisateur_id, 'traitee', now(), cree_par \
+           FROM demande_client WHERE id = $1::uuid",
+    )
+    .bind(&demande)
+    .execute(&b.env.admin)
+    .await
+    .expect_err("traitée avec une réponse non matérialisée");
+    assert_eq!(code_sql(&e).as_deref(), Some("23514"), "{e}");
+    assert_eq!(b.tout_materialiser(&admin, &demande).await, 2);
+    assert_eq!(b.compter("piece").await, avant + 2);
+    assert_eq!(
+        b.appel("POST", &cloture, &admin, "").await.statut,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn le_lien_de_la_piece_est_en_ajout_seul_et_la_base_exige_la_bonne_piece_et_le_bon_role() {
+    let b = banc().await;
+    let client = b.client(&b.a, b.a.dossier).await;
+    let admin = b.session(b.a.administrateur).await;
+    let sc = b.session(client).await;
+    let demande = b.demande_de_mouvements(client, &[0]).await;
+    let corps = |t: &str| json!({"justifications": [{"rang": 1, "texte": t}]});
+    for t in ["Un", "Deux"] {
+        assert_eq!(
+            b.repondre(&sc, &demande, &corps(t)).await.statut,
+            StatusCode::CREATED
+        );
+    }
+    let lues = b.reponses_du_cabinet(&admin, &demande).await;
+    let ids: Vec<Uuid> = lues.json()["reponses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    let r = b.materialiser(&admin, &demande, &ids[0].to_string()).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let piece_une: Uuid = r.json()["piece"].as_str().unwrap().parse().unwrap();
+
+    // Ni modification ni suppression : déclencheur pour le propriétaire, droit pour les autres.
+    for requete in [
+        "UPDATE reponse_client_piece SET cree_le = cree_le",
+        "DELETE FROM reponse_client_piece",
+    ] {
+        let e = sqlx::query(requete)
+            .execute(&b.env.admin)
+            .await
+            .expect_err(requete);
+        assert_eq!(code_sql(&e).as_deref(), Some("23514"), "{requete} : {e}");
+        let mut tx = api::base::ouvrir_transaction(
+            &b.env.application,
+            api::base::ContexteTenant::cabinet(b.a.cabinet, b.a.administrateur),
+        )
+        .await
+        .unwrap();
+        tx.restreindre_au_dossier(b.a.dossier).await.unwrap();
+        let e = sqlx::query(requete)
+            .execute(tx.connexion())
+            .await
+            .expect_err(requete);
+        assert_eq!(code_sql(&e).as_deref(), Some("42501"), "{requete} : {e}");
+    }
+    // Le portail et l'IA n'ont aucun droit sur la table (42501), ni en lecture ni en écriture.
+    let portail = pool_sous_role(ROLE_PORTAIL).await;
+    for requete in [
+        "SELECT 1 FROM reponse_client_piece LIMIT 1",
+        "INSERT INTO reponse_client_piece DEFAULT VALUES",
+    ] {
+        let e = sqlx::query(requete)
+            .execute(&portail)
+            .await
+            .expect_err(requete);
+        assert_eq!(code_sql(&e).as_deref(), Some("42501"), "{requete} : {e}");
+    }
+    let ia = pool_sous_role("sigma_ia").await;
+    let e = sqlx::query("SELECT 1 FROM reponse_client_piece LIMIT 1")
+        .execute(&ia)
+        .await
+        .expect_err("sigma_ia");
+    assert_eq!(code_sql(&e).as_deref(), Some("42501"), "{e}");
+
+    // Lier la pièce d'une réponse à une AUTRE réponse (autre empreinte) : refusé par le
+    // déclencheur (23514), pour le rôle applicatif réel ; hors de ce rôle (super-utilisateur,
+    // `sigma_ia`...), refusé (42501, preuve du seul super-utilisateur pour le déclencheur).
+    let lier = |role: Option<&'static str>| {
+        let pool = b.env.admin.clone();
+        let (cab, dos, par) = (
+            b.a.cabinet.uuid(),
+            b.a.dossier.uuid(),
+            b.a.administrateur.uuid(),
+        );
+        let (reponse, piece) = (ids[1], piece_une);
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            if let Some(role) = role {
+                sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role}")))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query(
+                "SELECT set_config('sigma.cabinet', $1, true), \
+                        set_config('sigma.dossier', $2, true), \
+                        set_config('sigma.utilisateur', $3, true)",
+            )
+            .bind(cab.to_string())
+            .bind(dos.to_string())
+            .bind(par.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO reponse_client_piece (cabinet_id, dossier_id, reponse_id, piece_id, \
+                                                   cree_le, cree_par) \
+                 VALUES ($1, $2, $3, $4, now(), $5)",
+            )
+            .bind(cab)
+            .bind(dos)
+            .bind(reponse)
+            .bind(piece)
+            .bind(par)
+            .execute(&mut *tx)
+            .await
+        }
+    };
+    let e = lier(Some("sigma_application"))
+        .await
+        .expect_err("pièce d'une autre empreinte");
+    assert_eq!(code_sql(&e).as_deref(), Some("23514"), "{e}");
+    for role in [Some("sigma_portail"), Some("sigma_ia"), None] {
+        let e = lier(role).await.expect_err("hors du rôle applicatif");
+        assert_eq!(code_sql(&e).as_deref(), Some("42501"), "{role:?} : {e}");
+    }
+    assert_eq!(b.compter("reponse_client_piece").await, 1);
 }

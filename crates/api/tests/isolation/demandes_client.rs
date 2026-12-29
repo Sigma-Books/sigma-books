@@ -41,6 +41,7 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
     let absent = || Statut(StatusCode::NOT_FOUND);
     let invalide = || Statut(StatusCode::BAD_REQUEST);
     let ok = || Statut(StatusCode::OK);
+    let cree = || Statut(StatusCode::CREATED);
     let deja = || Statut(StatusCode::CONFLICT);
     let croise =
         |r: Resultat| attendu_croise(a.administrateur, a.cabinet, a.dossier, a.autre_dossier, r);
@@ -134,6 +135,21 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             attendu(m.multi, b.cabinet, b.dossier, ok()),
             attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
             // Demande du second dossier de A, sous le premier : absente (aucune fuite).
+            croise(absent()),
+        ],
+        // La réponse du harnais (écrite par le client, sous le rôle du portail) se matérialise une
+        // fois : 201 au premier appel d'un dossier, 200 (rejeu) ensuite ; la demande est déjà
+        // annulée (route d'annulation précédente), ce qui n'empêche pas de garder la preuve.
+        Cas::Materialiser => vec![
+            attendu(a.administrateur, a.cabinet, a.dossier, cree()),
+            attendu(m.valideur, a.cabinet, a.dossier, ok()),
+            attendu(a.collaborateur, a.cabinet, a.dossier, ok()),
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(m.multi, a.cabinet, a.autre_dossier, cree()),
+            attendu(m.multi, b.cabinet, b.dossier, cree()),
+            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+            // Demande et réponse du second dossier de A, sous le premier : absentes.
             croise(absent()),
         ],
         // La demande est déjà annulée (route précédente) : 409 pour qui a le droit.
