@@ -1187,6 +1187,7 @@ async fn un_message_dont_la_piece_est_refusee_par_la_base_laisse_un_seul_objet_m
 
 #[tokio::test]
 async fn deux_travailleurs_concurrents_traitent_chaque_message_une_seule_fois() {
+    const TOURS_MAX: usize = 24;
     let b = banc().await;
     let c = creer_cabinet(&b.admin, "Cabinet courriel concurrence").await;
     let a = adresse(&b.admin, &c, c.dossier.uuid(), true).await;
@@ -1202,17 +1203,29 @@ async fn deux_travailleurs_concurrents_traitent_chaque_message_une_seule_fois() 
         )
         .await;
     }
-    for _ in 0..6 {
+    // Le verrou de réception d'un dossier est non bloquant (ADR 0044) : le travailleur qui le
+    // trouve pris par l'autre reporte son message de quelques secondes, sans erreur. Les 12
+    // messages sont du même dossier : à chaque tour, au moins le détenteur du verrou en termine un,
+    // mais sous charge l'autre en reporte parfois presque tous (jusqu'à 12 tours au pire, observé :
+    // 6 tours ne suffisaient pas sur un exécuteur chargé). On boucle donc jusqu'à une file vide,
+    // avec un nombre maximal de tours, et on avance l'horloge de plus que toute pause de reprise
+    // (verrou occupé : 5 s ; panne passagère : 1 min) pour que tout message reporté soit échu.
+    let mut tours = 0;
+    while tours < TOURS_MAX {
+        tours += 1;
         let (r1, r2) = tokio::join!(b.traiteur.passer(), second.passer());
         r1.unwrap();
         r2.unwrap();
         if b.file().await == 0 {
             break;
         }
-        // Un dossier occupé par l'autre travailleur est repris quelques secondes plus tard.
-        b.horloge.avancer(time::Duration::seconds(10));
+        b.horloge.avancer(time::Duration::minutes(2));
     }
-    assert_eq!(b.file().await, 0);
+    assert_eq!(
+        b.file().await,
+        0,
+        "la file n'est pas vide après {TOURS_MAX} tours de deux travailleurs concurrents"
+    );
     assert_eq!(b.recus(c.dossier.uuid()).await.len(), 12);
     assert_eq!(b.pieces(c.dossier.uuid()).await.len(), 12);
     assert_eq!(b.stockage.nombre(), 12);
