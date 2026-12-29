@@ -603,7 +603,7 @@ mc mb --with-lock local/sigma-pieces
 
 ### Images pour la visionneuse (L4 PR 16a-3 ; ADR 0035)
 
-`GET …/pieces/{piece}/pages` (liste) et `GET …/pieces/{piece}/image?page=N` (PNG de la page, 1 par défaut), action `ConsulterEditions`, jamais le client du portail. Type `image/png` fixe, `nosniff`, `Cache-Control: private, no-store`, `Range` ignoré ; taille, empreinte et signature revérifiées à la lecture ; 404 uniforme hors du dossier. Le serveur lit le compartiment des dérivés par le trait `LectureDerives` (lecture seule). Code : `src/serveur/routes/pieces/images.rs` ; tests : `tests/images_derivees.rs`.
+`GET …/pieces/{piece}/pages` (liste) et `GET …/pieces/{piece}/image?page=N` (PNG de la page, 1 par défaut), action `ConsulterEditions`, jamais le client du portail. Type `image/png` fixe, `nosniff`, `Cache-Control: private, no-store`, `Range` ignoré ; taille (borne : `SIGMA_ANALYSE_TAILLE_SORTIE_MIO`), empreinte et signature revérifiées à la lecture, un écart écrit une alerte et une entrée d'audit ; 404 uniforme hors du dossier. Le serveur lit le compartiment des dérivés par le trait `LectureDerives` (lecture seule). Code : `src/serveur/routes/pieces/images.rs` ; tests : `tests/images_derivees.rs`.
 
 ## File de tâches et horodatage (PR 15a ; ADR 0010, 0022)
 

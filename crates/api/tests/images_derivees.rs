@@ -35,11 +35,16 @@ const SIGNATURE_PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// Compartiment des dérivés en mémoire, en lecture seule : le type n'a ni écriture ni suppression
 /// côté serveur (celles du test passent par `deposer`, hors du trait).
 #[derive(Debug, Clone, Default)]
-struct Derives(Arc<Mutex<HashMap<String, Vec<u8>>>>);
+struct Derives {
+    objets: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    /// Purge « en cours » : à la lecture d'un objet absent, marque la page purgée (la purge
+    /// supprime les objets avant de marquer les lignes).
+    purge: Arc<Mutex<Option<(PgPool, Uuid)>>>,
+}
 
 impl Derives {
     fn deposer(&self, cle: &str, octets: &[u8]) {
-        self.0
+        self.objets
             .lock()
             .unwrap()
             .insert(cle.to_owned(), octets.to_vec());
@@ -53,16 +58,41 @@ impl LectureDerives for Derives {
         taille_max: usize,
     ) -> Futur<'a, Result<Vec<u8>, ErreurStockage>> {
         Box::pin(async move {
-            match self.0.lock().unwrap().get(cle.as_str()) {
-                None => Err(ErreurStockage::Absent),
+            let objet = self.objets.lock().unwrap().get(cle.as_str()).cloned();
+            match objet {
+                None => {
+                    let purge = self.purge.lock().unwrap().clone();
+                    if let Some((admin, piece)) = purge {
+                        sqlx::query(
+                            "UPDATE derive_piece SET purgee_le = now() + interval '1 second' \
+                             WHERE piece_id = $1",
+                        )
+                        .bind(piece)
+                        .execute(&admin)
+                        .await
+                        .unwrap();
+                    }
+                    Err(ErreurStockage::Absent)
+                }
                 Some(o) if o.len() > taille_max => Err(ErreurStockage::TropGrand),
-                Some(o) => Ok(o.clone()),
+                Some(o) => Ok(o),
             }
         })
     }
 }
 
+/// Taille maximale d'une image servie dans les tests (réglage d'instance).
+const BORNE: usize = 4096;
+
 fn application(env: &commun::Env, derives: Option<&Derives>) -> (Router, Etat) {
+    application_bornee(env, derives, BORNE)
+}
+
+fn application_bornee(
+    env: &commun::Env,
+    derives: Option<&Derives>,
+    taille_max: usize,
+) -> (Router, Etat) {
     let etat = Application::new(
         env.application.clone(),
         env.lecture_audit.clone(),
@@ -75,7 +105,11 @@ fn application(env: &commun::Env, derives: Option<&Derives>) -> (Router, Etat) {
         ReglagesPieces::default(),
     );
     if let Some(d) = derives {
-        assert!(pieces.brancher_derives(Arc::new(d.clone())).is_ok());
+        assert!(
+            pieces
+                .brancher_derives(Arc::new(d.clone()), taille_max)
+                .is_ok()
+        );
     }
     etat.brancher_pieces(pieces).unwrap();
     (routeur(&etat), etat)
@@ -135,6 +169,43 @@ async fn inscrire_ligne(
     .execute(admin)
     .await
     .expect("dérivé de test");
+}
+
+/// Contenus des entrées d'audit du dossier de `c`, dans l'ordre.
+async fn audit_du_dossier(admin: &PgPool, c: &CabinetTest) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT contenu FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2 ORDER BY rang",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .fetch_all(admin)
+    .await
+    .unwrap()
+}
+
+/// La dernière entrée d'audit du dossier est l'alerte `code` de la pièce `p` : action de
+/// consultation, page et empreinte attendue, jamais une clé de stockage.
+async fn alerte_auditee(admin: &PgPool, c: &CabinetTest, p: Uuid, code: &str) {
+    let audit = audit_du_dossier(admin, c).await;
+    let derniere = audit.last().expect("entrée d'audit");
+    assert!(
+        derniere.contains("action=ConsulterEditions\n"),
+        "{derniere}"
+    );
+    assert!(
+        derniere.contains(&format!("ressource=piece:{p}\n")),
+        "{derniere}"
+    );
+    assert!(
+        derniere.contains(&format!("donnee=alerte\nvaleur={code}\n")),
+        "{derniere}"
+    );
+    assert!(derniere.contains("donnee=page\nvaleur=1\n"), "{derniere}");
+    assert!(
+        derniere.contains("donnee=empreinte_attendue\n"),
+        "{derniere}"
+    );
+    assert!(!derniere.contains("derive/"), "{derniere}");
 }
 
 fn chemin(c: &CabinetTest, dossier: IdDossier, piece: Uuid, fin: &str) -> String {
@@ -241,31 +312,51 @@ async fn le_cloisonnement_donne_un_404_uniforme() {
         assert_eq!(r.statut, StatusCode::NOT_FOUND, "{uri}");
         assert_eq!(r.corps, absent.corps, "{uri}");
     }
-    // Un membre du cabinet B, sur le chemin de A puis sur le sien : jamais l'image.
-    for uri in [
-        chemin(&a, a.dossier, p, "image"),
-        chemin(&b, b.dossier, p, "image"),
-        format!(
-            "/api/cabinets/{}/dossiers/{}/pieces/{p}/image",
-            b.cabinet, a.dossier
-        ),
-    ] {
-        let r = lire(&routeur, &uri, Some(b.administrateur)).await;
-        assert!(
-            matches!(r.statut, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN),
-            "{uri} : {}",
-            r.statut
-        );
-        assert!(!r.corps.starts_with(SIGNATURE_PNG));
+    // Un membre du cabinet B, sur le chemin de A puis sur le sien : la réponse est **identique**
+    // (statut, corps, en-têtes) à celle d'une pièce qui n'existe pas.
+    for fin in ["image", "pages"] {
+        for (cab, dossier, etranger) in [
+            (a.cabinet, a.dossier, b.administrateur),
+            (b.cabinet, b.dossier, b.administrateur),
+            (b.cabinet, a.dossier, b.administrateur),
+            (a.cabinet, a.autre_dossier, a.administrateur),
+        ] {
+            let uri = |piece: Uuid| {
+                format!("/api/cabinets/{cab}/dossiers/{dossier}/pieces/{piece}/{fin}")
+            };
+            let reel = lire(&routeur, &uri(p), Some(etranger)).await;
+            let neuf = lire(&routeur, &uri(Uuid::new_v4()), Some(etranger)).await;
+            assert!(!reel.corps.starts_with(SIGNATURE_PNG));
+            assert!(
+                matches!(reel.statut, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN),
+                "{fin} : {}",
+                reel.statut
+            );
+            assert_eq!(vue(&reel), vue(&neuf), "{fin} {cab} {dossier}");
+        }
     }
-    // Les métadonnées d'une pièce d'autrui : le même 404.
+    // Les trois voies d'une pièce du dossier de A qui n'est pas servable donnent aussi la même
+    // réponse qu'une pièce inexistante : autre dossier, page absente (corps identiques).
     let r = lire(
         &routeur,
-        &chemin(&b, b.dossier, p, "pages"),
-        Some(b.administrateur),
+        &chemin(&a, a.autre_dossier, p, "image"),
+        Some(a.administrateur),
     )
     .await;
-    assert_eq!(r.statut, StatusCode::NOT_FOUND);
+    assert_eq!(vue(&r), vue(&absent));
+}
+
+/// Ce que voit un appelant : statut, corps et en-têtes (hors identifiant de requête, propre à
+/// chaque appel).
+fn vue(r: &commun::serveur::Reponse) -> (StatusCode, Vec<u8>, Vec<(String, String)>) {
+    let mut entetes: Vec<_> = r
+        .entetes
+        .iter()
+        .filter(|(n, _)| n.as_str() != "x-sigma-requete")
+        .map(|(n, v)| (n.to_string(), v.to_str().unwrap_or("?").to_owned()))
+        .collect();
+    entetes.sort();
+    (r.statut, r.corps.clone(), entetes)
 }
 
 #[tokio::test]
@@ -353,9 +444,10 @@ async fn objet_absent_altere_ou_trop_grand_n_est_pas_servi() {
         &png("a"),
     )
     .await;
-    derives.0.lock().unwrap().remove(&cle);
+    derives.objets.lock().unwrap().remove(&cle);
     let r = lire(&routeur, &uri(p), Some(c.administrateur)).await;
     assert_eq!(r.statut, StatusCode::INTERNAL_SERVER_ERROR);
+    alerte_auditee(&env.admin, &c, p, "derive_absent").await;
     assert!(!r.texte().contains("derive/"));
     // Même taille, autres octets (empreinte différente).
     let p = piece(&env.admin, &c, c.dossier).await;
@@ -373,6 +465,7 @@ async fn objet_absent_altere_ou_trop_grand_n_est_pas_servi() {
     derives.deposer(&cle, &png("bbbb"));
     let r = lire(&routeur, &uri(p), Some(c.administrateur)).await;
     assert_eq!(r.statut, StatusCode::INTERNAL_SERVER_ERROR);
+    alerte_auditee(&env.admin, &c, p, "derive_altere").await;
     assert!(!r.corps.starts_with(SIGNATURE_PNG));
     // Objet plus grand que l'inscription : refusé à la lecture, jamais servi en entier.
     let p = piece(&env.admin, &c, c.dossier).await;
@@ -390,6 +483,7 @@ async fn objet_absent_altere_ou_trop_grand_n_est_pas_servi() {
     derives.deposer(&cle, &png(&"x".repeat(5_000)));
     let r = lire(&routeur, &uri(p), Some(c.administrateur)).await;
     assert_eq!(r.statut, StatusCode::INTERNAL_SERVER_ERROR);
+    alerte_auditee(&env.admin, &c, p, "derive_altere").await;
     assert!(r.corps.len() < 200, "corps d'erreur uniforme");
     // Taille inscrite au-delà de la borne du serveur : refus sans lecture.
     let p = piece(&env.admin, &c, c.dossier).await;
@@ -408,6 +502,7 @@ async fn objet_absent_altere_ou_trop_grand_n_est_pas_servi() {
     .await;
     let r = lire(&routeur, &uri(p), Some(c.administrateur)).await;
     assert_eq!(r.statut, StatusCode::INTERNAL_SERVER_ERROR);
+    alerte_auditee(&env.admin, &c, p, "derive_incoherent").await;
     // Clé d'un autre dossier inscrite sur la ligne : refusée avant toute lecture.
     let p = piece(&env.admin, &c, c.dossier).await;
     let etrangere = CleDerive::nouvelle(c.cabinet, c.autre_dossier)
@@ -425,6 +520,7 @@ async fn objet_absent_altere_ou_trop_grand_n_est_pas_servi() {
     .await;
     let r = lire(&routeur, &uri(p), Some(c.administrateur)).await;
     assert_eq!(r.statut, StatusCode::INTERNAL_SERVER_ERROR);
+    alerte_auditee(&env.admin, &c, p, "derive_incoherent").await;
     assert!(!r.corps.starts_with(SIGNATURE_PNG));
 }
 
@@ -590,4 +686,113 @@ async fn sans_lecture_des_derives_la_configuration_n_est_pas_absorbee() {
     )
     .await;
     assert_eq!(r.statut, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn une_purge_en_cours_n_est_pas_une_alerte() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "A").await;
+    let derives = Derives::default();
+    let (routeur, _) = application(&env, Some(&derives));
+    let p = piece(&env.admin, &c, c.dossier).await;
+    let cle = inscrire(
+        &env.admin,
+        &derives,
+        c.cabinet,
+        c.dossier,
+        p,
+        1,
+        1,
+        &png("a"),
+    )
+    .await;
+    derives.objets.lock().unwrap().remove(&cle);
+    // La purge a supprimé l'objet et marque la ligne pendant la lecture : page absente, sans
+    // alerte ni entrée d'audit.
+    *derives.purge.lock().unwrap() = Some((env.admin.clone(), p));
+    let avant = audit_du_dossier(&env.admin, &c).await.len();
+    let r = lire(
+        &routeur,
+        &chemin(&c, c.dossier, p, "image"),
+        Some(c.administrateur),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND);
+    assert_eq!(audit_du_dossier(&env.admin, &c).await.len(), avant);
+}
+
+#[tokio::test]
+async fn la_borne_de_taille_est_un_reglage_d_instance() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "A").await;
+    let derives = Derives::default();
+    let grosse = png(&"z".repeat(3_000));
+    let p = piece(&env.admin, &c, c.dossier).await;
+    inscrire(&env.admin, &derives, c.cabinet, c.dossier, p, 1, 1, &grosse).await;
+    let uri = chemin(&c, c.dossier, p, "image");
+    // Au-dessus de la borne de l'instance : refus (la page est pourtant listée par `/pages`).
+    let (strict, _) = application_bornee(&env, Some(&derives), 2_048);
+    let r = lire(&strict, &uri, Some(c.administrateur)).await;
+    assert_eq!(r.statut, StatusCode::INTERNAL_SERVER_ERROR);
+    alerte_auditee(&env.admin, &c, p, "derive_incoherent").await;
+    let r = lire(
+        &strict,
+        &chemin(&c, c.dossier, p, "pages"),
+        Some(c.administrateur),
+    )
+    .await;
+    assert_eq!(r.json()["pages"].as_array().unwrap().len(), 1);
+    // Une borne plus large (celle du bac à sable de l'instance) sert la même page.
+    let (large, _) = application_bornee(&env, Some(&derives), 8_192);
+    let r = lire(&large, &uri, Some(c.administrateur)).await;
+    assert_eq!((r.statut, r.corps), (StatusCode::OK, grosse));
+}
+
+#[tokio::test]
+async fn head_ne_sert_aucun_octet_et_suit_les_memes_controles() {
+    let env = env().await;
+    let a = creer_cabinet(&env.admin, "A").await;
+    let b = creer_cabinet(&env.admin, "B").await;
+    let derives = Derives::default();
+    let (routeur, _) = application(&env, Some(&derives));
+    let p = piece(&env.admin, &a, a.dossier).await;
+    inscrire(
+        &env.admin,
+        &derives,
+        a.cabinet,
+        a.dossier,
+        p,
+        1,
+        1,
+        &png("a"),
+    )
+    .await;
+    let uri = chemin(&a, a.dossier, p, "image");
+    let head = |u: String, qui: Option<api::base::IdUtilisateur>| {
+        let mut r = Request::head(u);
+        if let Some(q) = qui {
+            r = r.header(EN_TETE_UTILISATEUR, q.to_string());
+        }
+        appeler(&routeur, r.body(Body::empty()).unwrap())
+    };
+    for (qui, attendu) in [
+        (Some(a.administrateur), vec![StatusCode::OK]),
+        (
+            Some(b.administrateur),
+            vec![StatusCode::NOT_FOUND, StatusCode::FORBIDDEN],
+        ),
+        (None, vec![StatusCode::UNAUTHORIZED]),
+    ] {
+        let r = head(uri.clone(), qui).await;
+        assert!(attendu.contains(&r.statut), "{}", r.statut);
+        assert!(r.corps.is_empty(), "HEAD ne porte aucun corps");
+        if r.statut == StatusCode::OK {
+            assert_eq!(r.entetes[header::CONTENT_TYPE], "image/png");
+            assert_eq!(r.entetes[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        }
+    }
+    // Pièce absente : le même refus qu'en `GET`.
+    let neuf = chemin(&a, a.dossier, Uuid::new_v4(), "image");
+    let r = head(neuf, Some(a.administrateur)).await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND);
 }

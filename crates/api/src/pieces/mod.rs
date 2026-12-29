@@ -73,7 +73,7 @@ pub struct Pieces {
     analyse_active: AtomicBool,
     /// Lecture seule des dérivés (images rasterisées) pour la visionneuse (L4, PR 16a-3) ; absente
     /// tant que l'analyse n'est pas configurée : aucune image n'est alors servie (404).
-    derives: OnceLock<Arc<dyn LectureDerives>>,
+    derives: OnceLock<(Arc<dyn LectureDerives>, usize)>,
 }
 
 impl std::fmt::Debug for Pieces {
@@ -102,21 +102,25 @@ impl Pieces {
         self.analyse_active.store(true, Ordering::Release);
     }
 
-    /// Branche la lecture des dérivés, une seule fois, avant de servir.
+    /// Branche la lecture des dérivés, une seule fois, avant de servir, avec la taille maximale
+    /// d'une image servie, en octets (au moins 1).
     ///
     /// # Errors
     /// La lecture rendue si elle était déjà branchée.
     pub fn brancher_derives(
         &self,
         derives: Arc<dyn LectureDerives>,
+        taille_max: usize,
     ) -> Result<(), Arc<dyn LectureDerives>> {
-        self.derives.set(derives)
+        self.derives
+            .set((derives, taille_max.max(1)))
+            .map_err(|(d, _)| d)
     }
 
-    /// La lecture des dérivés, si elle est branchée.
+    /// La lecture des dérivés et la taille maximale d'une image servie, si elle est branchée.
     #[must_use]
-    pub fn derives(&self) -> Option<&dyn LectureDerives> {
-        self.derives.get().map(AsRef::as_ref)
+    pub fn derives(&self) -> Option<(&dyn LectureDerives, usize)> {
+        self.derives.get().map(|(d, t)| (d.as_ref(), *t))
     }
 
     /// L'analyse des pièces tourne-t-elle ?

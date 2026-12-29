@@ -62,6 +62,9 @@ pub struct ConfigurationAnalyse {
     /// Même compartiment, lu par le serveur HTTP (visionneuse, L4 PR 16a-3) : identifiants de
     /// lecture seule si `SIGMA_DERIVES_S3_LECTURE_*` est posée.
     pub derives_lecture: ConfigurationS3,
+    /// `SIGMA_DERIVES_S3_LECTURE_*` est posée : le serveur HTTP lit avec des identifiants distincts
+    /// de ceux du superviseur. Faux : il reprend ceux des dérivés (écriture et suppression comprises).
+    pub derives_lecture_dediee: bool,
 }
 
 /// Lit la configuration du pipeline ; `None` s'il n'est pas activé. `taille_fichier` : taille
@@ -131,6 +134,7 @@ pub fn configurer(
     let purge = obligatoire(env, "SIGMA_DERIVES_PURGE_HEURES", 1, 8_760)?;
     let derives = derives_s3(env, pieces)?;
     let derives_lecture = derives_lecture_s3(env, &derives)?;
+    let derives_lecture_dediee = env.facultative("SIGMA_DERIVES_S3_LECTURE_CLE").is_some();
     let periode = facultatif(env, "SIGMA_ANALYSE_PERIODE_SECONDES", 1, 3600)?.unwrap_or(5);
     let tentatives = facultatif(env, "SIGMA_ANALYSE_TENTATIVES_MAX", 1, 50)?.unwrap_or(5);
     let lot = facultatif(env, "SIGMA_ANALYSE_LOT", 1, 1000)?.unwrap_or(10);
@@ -172,6 +176,7 @@ pub fn configurer(
         },
         derives,
         derives_lecture,
+        derives_lecture_dediee,
     }))
 }
 
@@ -460,6 +465,7 @@ mod tests_identifiants {
         assert_eq!(c.derives.identifiants.key(), "cle-d");
         // Sans identifiants de lecture : ceux des dérivés ; avec : ceux de lecture, jamais une moitié.
         assert_eq!(c.derives_lecture.identifiants.key(), "cle-d");
+        assert!(!c.derives_lecture_dediee);
         assert_eq!(
             lire(&[("SIGMA_DERIVES_S3_LECTURE_CLE", "x")]),
             Err(ErreurConfiguration::Manquante(
@@ -479,6 +485,7 @@ mod tests_identifiants {
         .unwrap()
         .unwrap();
         assert_eq!(c.derives_lecture.identifiants.key(), "cle-l");
+        assert!(c.derives_lecture_dediee);
         assert_eq!(c.derives_lecture.compartiment, c.derives.compartiment);
     }
 }
