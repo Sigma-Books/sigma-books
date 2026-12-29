@@ -370,11 +370,14 @@ pub enum MotifConflit {
     ReponseClientMax,
     /// La demande au client n'a reçu aucune réponse : elle ne peut pas être clôturée « traitée ».
     DemandeClientSansReponse,
+    /// Une réponse du client n'est pas encore matérialisée en pièce interne : la demande ne se
+    /// clôt pas « traitée » (L4, PR 13b-2b-1).
+    ReponseNonMaterialisee,
 }
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 99] = [
+    pub const TOUS: [Self; 100] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -474,6 +477,7 @@ impl MotifConflit {
         Self::CleReponseAutreContenu,
         Self::ReponseClientMax,
         Self::DemandeClientSansReponse,
+        Self::ReponseNonMaterialisee,
     ];
 
     /// Code du corps de la réponse.
@@ -580,6 +584,7 @@ impl MotifConflit {
             Self::CleReponseAutreContenu => "cle_reponse_autre_contenu",
             Self::ReponseClientMax => "reponse_client_max",
             Self::DemandeClientSansReponse => "demande_client_sans_reponse",
+            Self::ReponseNonMaterialisee => "reponse_non_materialisee",
         }
     }
 }
