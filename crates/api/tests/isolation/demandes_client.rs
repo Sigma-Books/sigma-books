@@ -6,11 +6,14 @@
 //! dossier, placée sous un dossier de A, est absente (404 identique à un identifiant inexistant) ;
 //! la liste d'un dossier ne contient jamais la demande d'un autre dossier ni d'un autre cabinet.
 //! La création du harnais est un corps **invalide** (aucune ligne) : 400 pour qui a le droit, rien
-//! n'est écrit ; les créations réelles sont dans `tests/demandes_client.rs`. L'annulation est la
-//! route d'annulation vient avant la clôture : la première aboutit (200), les suivantes sur la même
-//! demande rendent 409, et la clôture « traitée » d'une demande annulée rend 409 pour qui a le
-//! droit (la clôture d'une demande répondue est dans `tests/demandes_client.rs`). La liste des
-//! réponses d'une demande sans réponse est vide (200) pour qui a le droit, 404 sinon.
+//! n'est écrit ; les créations réelles sont dans `tests/demandes_client.rs`. Chaque demande du
+//! harnais a une réponse du client (`{reponse}`) : la matérialisation en pièce interne vient avant
+//! l'annulation (PR 13b-2b-1 : une demande répondue ne s'annule qu'une fois chaque réponse
+//! matérialisée) : le premier appel d'un dossier crée la pièce (201), les suivants la rejouent (200).
+//! Puis la première annulation aboutit (200), les suivantes sur la même demande rendent 409, et la
+//! clôture « traitée » d'une demande annulée rend 409 pour qui a le droit (la clôture d'une demande
+//! répondue est dans `tests/demandes_client.rs`). La liste des réponses a une réponse (200) pour qui
+//! a le droit, 404 sinon.
 
 use api::serveur::routes::demandes_client::Cas;
 use api::serveur::routes::{CasUsage, Route};
@@ -138,8 +141,7 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             croise(absent()),
         ],
         // La réponse du harnais (écrite par le client, sous le rôle du portail) se matérialise une
-        // fois : 201 au premier appel d'un dossier, 200 (rejeu) ensuite ; la demande est déjà
-        // annulée (route d'annulation précédente), ce qui n'empêche pas de garder la preuve.
+        // fois : 201 au premier appel d'un dossier, 200 (rejeu) ensuite.
         Cas::Materialiser => vec![
             attendu(a.administrateur, a.cabinet, a.dossier, cree()),
             attendu(m.valideur, a.cabinet, a.dossier, ok()),

@@ -195,6 +195,20 @@ pub async fn repondre(
     demande: Uuid,
     texte: &str,
 ) -> Uuid {
+    repondre_le(admin, cabinet, dossier, demande, texte, None).await
+}
+
+/// Comme [`repondre`], à un instant donné (au lieu de l'instant du système) : pour les tests de
+/// fuseau.
+#[allow(clippy::too_many_lines)] // Un jeu d'essai linéaire : lecture de la demande, texte canonique, insertion.
+pub async fn repondre_le(
+    admin: &PgPool,
+    cabinet: IdCabinet,
+    dossier: IdDossier,
+    demande: Uuid,
+    texte: &str,
+    a: Option<time::OffsetDateTime>,
+) -> Uuid {
     use api::pieces::reponse_client::{Contenu, Mouvement, ReponseClient};
     use rust_decimal::Decimal;
     use sqlx::Row;
@@ -243,7 +257,7 @@ pub async fn repondre(
         }
     };
     let id = Uuid::new_v4();
-    let maintenant = time::OffsetDateTime::now_utc();
+    let maintenant = a.unwrap_or_else(time::OffsetDateTime::now_utc);
     let instant = maintenant
         .replace_nanosecond(maintenant.nanosecond() / 1000 * 1000)
         .unwrap();

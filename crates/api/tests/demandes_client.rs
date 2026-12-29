@@ -49,8 +49,39 @@ fn reglages() -> Reglages {
 }
 
 async fn banc_avec(reglages: Reglages) -> Banc {
+    banc_avec_registre(reglages, None, None).await
+}
+
+/// Banc dont le registre fiscal peut être substitué (paquet factice : rétention d'un autre pays) et
+/// dont le premier dossier de A peut être tenu dans un autre pays et fuseau (`(pays, fuseau)`),
+/// **avant** toute écriture (le pays se fige avec la première pièce ou le premier brouillon).
+async fn banc_avec_registre(
+    reglages: Reglages,
+    registre: Option<fiscal::Registre>,
+    pays_fuseau: Option<(&str, &str)>,
+) -> Banc {
     let env = env().await;
     let a = creer_cabinet(&env.admin, "Cabinet A").await;
+    if let Some((pays, fuseau)) = pays_fuseau {
+        let mut tx = env.admin.begin().await.unwrap();
+        sqlx::query(
+            "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true)",
+        )
+        .bind(a.cabinet.to_string())
+        .bind(a.dossier.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE dossier SET pays = $3, fuseau = $4 WHERE cabinet_id = $1 AND id = $2")
+            .bind(a.cabinet.uuid())
+            .bind(a.dossier.uuid())
+            .bind(pays)
+            .bind(fuseau)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
     let b = creer_cabinet(&env.admin, "Cabinet B").await;
     let horloge = HorlogeTest::default();
     let etat = application_sessions_avec(
@@ -60,6 +91,9 @@ async fn banc_avec(reglages: Reglages) -> Banc {
         reglages,
     );
     brancher_pieces_memoire(&etat);
+    if let Some(registre) = registre {
+        assert!(etat.remplacer_registre_fiscal(registre).is_ok());
+    }
     assert!(
         etat.brancher_portail(pool_sous_role(ROLE_PORTAIL).await)
             .is_ok()
@@ -1218,6 +1252,20 @@ impl Banc {
             "",
         )
         .await
+    }
+
+    /// Matérialise la réponse de rang `rang` (ordre d'arrivée) de la demande.
+    async fn materialiser_reponse(&self, s: &Session, demande: &str, rang: usize) -> Reponse {
+        let lues = self.reponses_du_cabinet(s, demande).await;
+        let id = lues.json()["reponses"][rang]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        self.materialiser(s, demande, &id).await
+    }
+
+    async fn materialiser_une(&self, s: &Session, demande: &str, rang: usize) -> StatusCode {
+        self.materialiser_reponse(s, demande, rang).await.statut
     }
 
     /// Matérialise toutes les réponses de la demande ; rend le nombre de pièces créées.
@@ -2575,4 +2623,197 @@ async fn le_lien_de_la_piece_est_en_ajout_seul_et_la_base_exige_la_bonne_piece_e
         assert_eq!(code_sql(&e).as_deref(), Some("42501"), "{role:?} : {e}");
     }
     assert_eq!(b.compter("reponse_client_piece").await, 1);
+}
+
+/// Nombre de réponses d'une demande **close** sans pièce interne (doit rester nul).
+async fn reponses_closes_sans_piece(b: &Banc, demande: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM reponse_client r \
+          WHERE r.demande_id = $1::uuid \
+            AND EXISTS (SELECT 1 FROM demande_client_cloture c WHERE c.demande_id = r.demande_id) \
+            AND NOT EXISTS (SELECT 1 FROM reponse_client_piece p WHERE p.reponse_id = r.id)",
+    )
+    .bind(demande)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Un scénario : refus, base, acceptation, demande sans réponse.
+async fn l_annulation_d_une_demande_repondue_exige_aussi_la_materialisation() {
+    let b = banc().await;
+    let client = b.client(&b.a, b.a.dossier).await;
+    let admin = b.session(b.a.administrateur).await;
+    let sc = b.session(client).await;
+    let corps = json!({"justifications": [{"rang": 1, "texte": "Un"}]});
+    let annuler = |d: &str| format!("{}/{d}/annulation", Banc::chemin_cabinet(&b.a, b.a.dossier));
+
+    // Une demande sans réponse reste annulable, sans aucune matérialisation.
+    let vide = b.demande_de_mouvements(client, &[2]).await;
+    let r = b.appel("POST", &annuler(&vide), &admin, "").await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+
+    // Une demande répondue, non matérialisée : l'annulation est refusée (409, même code que la
+    // clôture « traitée »), la demande reste ouverte et la base refuse aussi (23514).
+    let demande = b.demande_de_mouvements(client, &[0]).await;
+    assert_eq!(
+        b.repondre(&sc, &demande, &corps).await.statut,
+        StatusCode::CREATED
+    );
+    let r = b.appel("POST", &annuler(&demande), &admin, "").await;
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    assert_eq!(r.json()["erreur"], "reponse_non_materialisee");
+    assert_eq!(b.etat_de(&admin, &demande).await, "repondue");
+    assert_eq!(b.compter("demande_client_cloture").await, 1);
+    let e = sqlx::query(
+        "INSERT INTO demande_client_cloture (cabinet_id, dossier_id, demande_id, utilisateur_id, \
+                                             motif, cree_le, cree_par) \
+         SELECT cabinet_id, dossier_id, id, utilisateur_id, 'annulee', now(), cree_par \
+           FROM demande_client WHERE id = $1::uuid",
+    )
+    .bind(&demande)
+    .execute(&b.env.admin)
+    .await
+    .expect_err("annulée avec une réponse non matérialisée");
+    assert_eq!(code_sql(&e).as_deref(), Some("23514"), "{e}");
+    // Le client peut encore répondre (la demande n'est pas close) ; une seconde réponse non
+    // matérialisée bloque de même.
+    assert_eq!(
+        b.repondre(
+            &sc,
+            &demande,
+            &json!({"justifications": [{"rang": 1, "texte": "Deux"}]})
+        )
+        .await
+        .statut,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        b.materialiser_une(&admin, &demande, 0).await,
+        StatusCode::CREATED
+    );
+    let r = b.appel("POST", &annuler(&demande), &admin, "").await;
+    assert_eq!(r.statut, StatusCode::CONFLICT);
+    assert_eq!(r.json()["erreur"], "reponse_non_materialisee");
+
+    // Chaque réponse matérialisée : l'annulation passe ; la ligne est libérée ; plus de réponse.
+    assert_eq!(
+        b.materialiser_une(&admin, &demande, 1).await,
+        StatusCode::CREATED
+    );
+    let r = b.appel("POST", &annuler(&demande), &admin, "").await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(b.etat_de(&admin, &demande).await, "annulee");
+    assert_eq!(reponses_closes_sans_piece(&b, &demande).await, 0);
+    assert_eq!(
+        b.repondre(&sc, &demande, &corps).await.statut,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn une_reponse_et_une_annulation_concurrentes_ne_laissent_jamais_une_reponse_sans_piece() {
+    let b = banc().await;
+    let client = b.client(&b.a, b.a.dossier).await;
+    let admin = b.session(b.a.administrateur).await;
+    let sc = b.session(client).await;
+    let corps = json!({"justifications": [{"rang": 1, "texte": "Un"}]});
+    for tour in 0..6 {
+        let demande = b.demande_de_mouvements(client, &[0]).await;
+        // Une première réponse, matérialisée ; la seconde arrive en même temps que l'annulation.
+        assert_eq!(
+            b.repondre(&sc, &demande, &corps).await.statut,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            b.materialiser_une(&admin, &demande, 0).await,
+            StatusCode::CREATED
+        );
+        let chemin = format!(
+            "{}/{demande}/annulation",
+            Banc::chemin_cabinet(&b.a, b.a.dossier)
+        );
+        let seconde = json!({"justifications": [{"rang": 1, "texte": format!("Tour {tour}")}]});
+        let (reponse, annulation) = tokio::join!(
+            b.repondre(&sc, &demande, &seconde),
+            b.appel("POST", &chemin, &admin, "")
+        );
+        // Réponse arrivée avant l'annulation : l'annulation est refusée (409, non matérialisée) ;
+        // annulation d'abord : la réponse est refusée (404) ; un verrou pris : 429.
+        let (r, a) = (reponse.statut, annulation.statut);
+        assert!(
+            matches!(
+                (r.as_u16(), a.as_u16()),
+                (201 | 429, 409 | 429) | (404 | 429, 200)
+            ),
+            "tour {tour} : réponse {r}, annulation {a}"
+        );
+        // Dans tous les cas : aucune demande close n'a une réponse sans pièce interne.
+        assert_eq!(
+            reponses_closes_sans_piece(&b, &demande).await,
+            0,
+            "tour {tour}"
+        );
+        // Rend la ligne à la boucle suivante : matérialiser puis annuler, s'il le faut.
+        if a != 200 {
+            b.tout_materialiser(&admin, &demande).await;
+            let r = b.appel("POST", &chemin, &admin, "").await;
+            assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+        }
+    }
+}
+
+/// Réponse écrite à 23 h 30 UTC le 10 mars 2027 puis matérialisée : nom de la pièce et années de
+/// rétention. Le 10 mars à Dakar (UTC) ; déjà le 11 à Douala (UTC+1).
+async fn piece_de_la_reponse_tardive(b: &Banc) -> (String, i32) {
+    let client = b.client(&b.a, b.a.dossier).await;
+    let admin = b.session(b.a.administrateur).await;
+    let demande = b.demande_de_mouvements(client, &[0]).await;
+    commun::demandes_client::repondre_le(
+        &b.env.admin,
+        b.a.cabinet,
+        b.a.dossier,
+        demande.parse().unwrap(),
+        "Un",
+        Some(time::macros::datetime!(2027-03-10 23:30 UTC)),
+    )
+    .await;
+    let r = b.materialiser_reponse(&admin, &demande, 0).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let (nom, deposee, retenue): (String, time::OffsetDateTime, time::OffsetDateTime) =
+        sqlx::query_as(
+            "SELECT nom_origine, deposee_le, retenue_jusqu_au FROM piece WHERE id = $1::uuid",
+        )
+        .bind(r.json()["piece"].as_str().unwrap())
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap();
+    (nom, retenue.year() - deposee.year())
+}
+
+#[tokio::test]
+async fn la_piece_porte_la_date_du_fuseau_du_dossier_et_dix_ans_de_retention_au_senegal() {
+    let b = banc().await;
+    assert_eq!(
+        piece_de_la_reponse_tardive(&b).await,
+        ("reponse-client-2027-03-10.txt".to_owned(), 10)
+    );
+}
+
+#[tokio::test]
+async fn un_dossier_d_un_autre_pays_et_fuseau_a_la_date_et_la_retention_de_son_paquet() {
+    use commun::paquets_de_test::registre_cm;
+    let annee = time::OffsetDateTime::now_utc().year();
+    // Paquet factice (pays CM, valeurs inventées) : douze ans de rétention ; celui du Sénégal, dix.
+    let registre = registre_cm(&[(
+        "2024.1",
+        time::Date::from_calendar_date(annee - 1, time::Month::January, 1).unwrap(),
+        "15",
+    )]);
+    let b = banc_avec_registre(reglages(), Some(registre), Some(("CM", "Africa/Douala"))).await;
+    assert_eq!(
+        piece_de_la_reponse_tardive(&b).await,
+        ("reponse-client-2027-03-11.txt".to_owned(), 12)
+    );
 }
