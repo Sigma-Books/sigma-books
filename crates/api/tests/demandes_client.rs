@@ -2706,6 +2706,10 @@ async fn l_annulation_d_une_demande_repondue_exige_aussi_la_materialisation() {
     assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
     assert_eq!(b.etat_de(&admin, &demande).await, "annulee");
     assert_eq!(reponses_closes_sans_piece(&b, &demande).await, 0);
+    // Une demande déjà close répond « close » (jamais « non matérialisée »).
+    let r = b.appel("POST", &annuler(&demande), &admin, "").await;
+    assert_eq!(r.statut, StatusCode::CONFLICT);
+    assert_eq!(r.json()["erreur"], "demande_client_cloturee");
     assert_eq!(
         b.repondre(&sc, &demande, &corps).await.statut,
         StatusCode::NOT_FOUND
@@ -2739,16 +2743,19 @@ async fn une_reponse_et_une_annulation_concurrentes_ne_laissent_jamais_une_repon
             b.repondre(&sc, &demande, &seconde),
             b.appel("POST", &chemin, &admin, "")
         );
-        // Réponse arrivée avant l'annulation : l'annulation est refusée (409, non matérialisée) ;
-        // annulation d'abord : la réponse est refusée (404) ; un verrou pris : 429.
-        let (r, a) = (reponse.statut, annulation.statut);
+        // Deux issues seulement : la réponse passe d'abord (201) et l'annulation est refusée, la
+        // seconde réponse n'étant pas matérialisée (409 `reponse_non_materialisee`) ; ou
+        // l'annulation passe d'abord (200) et la réponse est refusée (404, demande close). Le
+        // verrou de la demande, pris sans attente par les deux routes, peut aussi refuser la
+        // requête qui arrive seconde (429) : alors l'autre aboutit, jamais les deux.
+        let (r, a) = (reponse.statut.as_u16(), annulation.statut.as_u16());
         assert!(
-            matches!(
-                (r.as_u16(), a.as_u16()),
-                (201 | 429, 409 | 429) | (404 | 429, 200)
-            ),
+            matches!((r, a), (201, 409 | 429) | (404 | 429, 200)),
             "tour {tour} : réponse {r}, annulation {a}"
         );
+        if a == 409 {
+            assert_eq!(annulation.json()["erreur"], "reponse_non_materialisee");
+        }
         // Dans tous les cas : aucune demande close n'a une réponse sans pièce interne.
         assert_eq!(
             reponses_closes_sans_piece(&b, &demande).await,
@@ -2765,7 +2772,9 @@ async fn une_reponse_et_une_annulation_concurrentes_ne_laissent_jamais_une_repon
 }
 
 /// Réponse écrite à 23 h 30 UTC le 10 mars 2027 puis matérialisée : nom de la pièce et années de
-/// rétention. Le 10 mars à Dakar (UTC) ; déjà le 11 à Douala (UTC+1).
+/// rétention, lue **sur la ligne de `piece` et sur l'objet stocké** (la rétention demandée au
+/// stockage, celle du verrou d'objet S3 en production). Le 10 mars à Dakar (UTC) ; déjà le 11 à
+/// Douala (UTC+1).
 async fn piece_de_la_reponse_tardive(b: &Banc) -> (String, i32) {
     let client = b.client(&b.a, b.a.dossier).await;
     let admin = b.session(b.a.administrateur).await;
@@ -2781,15 +2790,24 @@ async fn piece_de_la_reponse_tardive(b: &Banc) -> (String, i32) {
     .await;
     let r = b.materialiser_reponse(&admin, &demande, 0).await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
-    let (nom, deposee, retenue): (String, time::OffsetDateTime, time::OffsetDateTime) =
+    let (nom, deposee, retenue, cle): (String, time::OffsetDateTime, time::OffsetDateTime, String) =
         sqlx::query_as(
-            "SELECT nom_origine, deposee_le, retenue_jusqu_au FROM piece WHERE id = $1::uuid",
+            "SELECT nom_origine, deposee_le, retenue_jusqu_au, cle_objet FROM piece \
+          WHERE id = $1::uuid",
         )
         .bind(r.json()["piece"].as_str().unwrap())
         .fetch_one(&b.env.admin)
         .await
         .unwrap();
-    (nom, retenue.year() - deposee.year())
+    let objet = commun::pieces::StockageMemoire::partage()
+        .retention(&cle)
+        .expect("objet stocké avec sa rétention");
+    // Même échéance sur l'objet et sur la ligne (à la microseconde de la colonne près).
+    assert!(
+        (objet - retenue).abs() < time::Duration::milliseconds(1),
+        "objet {objet}, ligne {retenue}"
+    );
+    (nom, objet.year() - deposee.year())
 }
 
 #[tokio::test]
