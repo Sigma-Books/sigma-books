@@ -21,6 +21,7 @@ pub mod config;
 pub mod derives;
 pub mod etat_rapprochement;
 pub mod interne;
+pub mod reponse_client;
 pub mod s3;
 pub mod stockage;
 

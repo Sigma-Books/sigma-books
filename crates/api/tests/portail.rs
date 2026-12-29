@@ -1469,6 +1469,15 @@ async fn les_routes_du_portail_ne_lisent_que_la_liste_blanche_du_role() {
             .replace("{cabinet}", &b.a.cabinet.to_string())
             .replace("{dossier}", &b.a.dossier.to_string());
         let rep = match route.methode.nom() {
+            // Réponse à une demande (PR 13b-2) : sa lecture des tables est exercée, avec de vraies
+            // demandes, par `tests/demandes_client.rs` ; ici, une demande inconnue (404).
+            "POST" if route.chemin.contains("{demande_client}") => {
+                let corps = format!(r#"{{"cle":"{}","texte":"a"}}"#, uuid::Uuid::new_v4());
+                let chemin = chemin.replace("{demande_client}", &uuid::Uuid::new_v4().to_string());
+                let r = b.appel("POST", &chemin, &s, &corps).await;
+                assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+                r
+            }
             "POST" => {
                 let r1 = b.appel("POST", &format!("{chemin}?{k}"), &s, PDF).await;
                 let r2 = b.appel("POST", &format!("{chemin}?{k}"), &s, PDF).await;

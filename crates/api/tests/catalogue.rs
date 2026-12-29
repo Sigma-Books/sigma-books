@@ -233,7 +233,7 @@ struct PolitiqueSansContexte {
 }
 
 /// Droits de `sigma_ia` sur une table (ADR 0037 point 2, règle absolue 6) : le test compare cette
-/// liste aux droits réels, dans les deux sens. `update_colonnes`, `select_colonnes` : `UPDATE`, `SELECT` colonne par colonne.
+/// liste aux droits réels, dans les deux sens. `update_colonnes`, `select_colonnes`, `insert_colonnes` : `UPDATE`, `SELECT`, `INSERT` colonne par colonne.
 /// `a_venir` : table qu'une PR ultérieure du lot crée (nom de la PR) ; absente du schéma, elle
 /// n'est pas exigée, présente, ses droits sont comparés comme les autres.
 #[derive(Deserialize)]
@@ -252,6 +252,9 @@ struct DroitIa {
     /// `SELECT` colonne par colonne (aucun droit sur la table entière).
     #[serde(default)]
     select_colonnes: Vec<String>,
+    /// `INSERT` colonne par colonne (aucun droit d'insertion sur la table entière).
+    #[serde(default)]
+    insert_colonnes: Vec<String>,
     a_venir: Option<String>,
     justification: String,
 }
@@ -323,6 +326,11 @@ fn lire_droits(
             let mut colonnes = d.select_colonnes.clone();
             colonnes.sort();
             droits.insert(format!("SELECT({})", colonnes.join(",")));
+        }
+        if !d.insert_colonnes.is_empty() {
+            let mut colonnes = d.insert_colonnes.clone();
+            colonnes.sort();
+            droits.insert(format!("INSERT({})", colonnes.join(",")));
         }
         if !d.update_colonnes.is_empty() {
             let mut colonnes = d.update_colonnes.clone();

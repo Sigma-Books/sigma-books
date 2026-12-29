@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.id, d.utilisateur_id, d.nature, d.message, d.cree_le, d.cree_par,\n                  c.motif AS \"cloture?\"\n             FROM demande_client d\n             LEFT JOIN demande_client_cloture c\n                    ON c.cabinet_id = d.cabinet_id AND c.dossier_id = d.dossier_id\n                   AND c.demande_id = d.id\n            WHERE d.cabinet_id = $1 AND d.dossier_id = $2 AND d.id = $3",
+  "query": "SELECT d.id, d.utilisateur_id, d.nature, d.message, d.cree_le, d.cree_par,\n                  c.motif AS \"cloture?\",\n                  (SELECT count(*) FROM reponse_client r\n                    WHERE r.cabinet_id = d.cabinet_id AND r.dossier_id = d.dossier_id\n                      AND r.demande_id = d.id) AS \"reponses!\"\n             FROM demande_client d\n             LEFT JOIN demande_client_cloture c\n                    ON c.cabinet_id = d.cabinet_id AND c.dossier_id = d.dossier_id\n                   AND c.demande_id = d.id\n            WHERE d.cabinet_id = $1 AND d.dossier_id = $2 AND d.id = $3",
   "describe": {
     "columns": [
       {
@@ -79,6 +79,12 @@
             "name": "motif"
           }
         }
+      },
+      {
+        "ordinal": 7,
+        "name": "reponses!",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -95,8 +101,9 @@
       true,
       false,
       false,
-      false
+      false,
+      null
     ]
   },
-  "hash": "bcdc2b3b9b190c3b5b07ef27d1373fc1b0d311755bec1c065ae8b5a66a8e9263"
+  "hash": "c6e2139eb61c469a4550491c64878f76ee8667b5caf8e0c2d85bf7dead1280a4"
 }

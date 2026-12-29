@@ -40,6 +40,7 @@ use authz::{Action, Role};
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use integrite::Empreinte;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -54,7 +55,9 @@ use crate::base::demandes_client::{
     nombre_demandes_ouvertes,
 };
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
+use crate::base::reponses_client::{essayer_verrou_reponses, lister_reponses, nombre_reponses};
 use crate::pieces::interne;
+use crate::pieces::reponse_client::{Contenu, ReponseClient};
 use crate::serveur::audit::Trace;
 use crate::serveur::erreur::{CategorieErreur, ErreurApi, MotifConflit};
 use crate::serveur::pipeline::{DossierAutorise, Garde, id_chemin};
@@ -76,6 +79,10 @@ pub enum Cas {
     Creer,
     /// Annulation d'une demande non close.
     Annuler,
+    /// Réponses du client à une demande (PR 13b-2).
+    Reponses,
+    /// Clôture « traitée » d'une demande répondue (PR 13b-2).
+    Clore,
 }
 
 /// Tranche du module (aucun champ de journal propre).
@@ -117,6 +124,16 @@ pub const ROUTES: &[Route] = &[
         "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}/annulation",
         Cas::Annuler,
     ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}/reponses",
+        Cas::Reponses,
+    ),
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}/cloture",
+        Cas::Clore,
+    ),
 ];
 
 // --- Corps et vues -----------------------------------------------------------------------------
@@ -154,8 +171,11 @@ struct VueDemande {
     client: String,
     nature: String,
     message: Option<String>,
-    /// `ouverte`, `annulee` ou `repondue`.
+    /// `ouverte` (aucune réponse), `repondue` (au moins une réponse, pas close), `annulee` ou
+    /// `traitee`.
     etat: String,
+    /// Nombre de réponses du client.
+    reponses: i64,
     creee_le: String,
     creee_par: String,
     lignes: Vec<VueLigne>,
@@ -167,7 +187,15 @@ fn vue(d: &DemandeLue) -> VueDemande {
         client: d.client.to_string(),
         nature: d.nature.clone(),
         message: d.message.clone(),
-        etat: d.cloture.clone().unwrap_or_else(|| "ouverte".to_owned()),
+        etat: d.cloture.clone().unwrap_or_else(|| {
+            if d.reponses > 0 {
+                "repondue"
+            } else {
+                "ouverte"
+            }
+            .to_owned()
+        }),
+        reponses: d.reponses,
         creee_le: interne::instant(d.cree_le),
         creee_par: d.cree_par.to_string(),
         lignes: d
@@ -212,6 +240,8 @@ pub(crate) async fn executer(
         Cas::Lire => lire(tx, requete).await,
         Cas::Creer => creer(tx, &dossier, requete).await,
         Cas::Annuler => annuler(tx, &dossier, requete).await,
+        Cas::Reponses => reponses(tx, requete).await,
+        Cas::Clore => clore(tx, &dossier, requete).await,
     }
 }
 
@@ -430,6 +460,11 @@ async fn annuler(
     if !demande_existe(tx, id).await? {
         return Err(ErreurApi::Introuvable);
     }
+    // Sans attente : une réponse du client en cours fait répondre 429 (le déclencheur de `0673`
+    // attendrait le même verrou).
+    if !essayer_verrou_reponses(tx, id).await? {
+        return Err(ErreurApi::TropDeRequetes { reessayer_dans: 1 });
+    }
     let par = tx.contexte().id_utilisateur().uuid();
     if !cloturer_demande(tx, id, "annulee", par, instant(requete)).await? {
         return Err(conflit(MotifConflit::DemandeClientCloturee, None));
@@ -440,6 +475,140 @@ async fn annuler(
         "etat",
         Some("ouverte".to_owned()),
         Some("annulee".to_owned()),
+    ));
+    Ok(Resultat {
+        reponse: (StatusCode::OK, Json(vue(&lue))).into_response(),
+        traces: vec![trace],
+    })
+}
+
+// --- Réponses du client ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+struct VueMouvement {
+    rang: u16,
+    date: String,
+    montant: String,
+    devise: Option<String>,
+    libelle: String,
+    /// Justification du client : **donnée non fiable**, à afficher comme du texte.
+    justification: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ListeReponses {
+    reponses: Vec<VueReponseCabinet>,
+}
+
+#[derive(Debug, Serialize)]
+struct VueReponseCabinet {
+    id: String,
+    client: String,
+    recue_le: String,
+    /// SHA-256 de l'archive `reponse-client-v1` (recalculée à la lecture).
+    empreinte: String,
+    nature: &'static str,
+    /// Message du cabinet, tel que le client l'a lu.
+    message: Option<String>,
+    mouvements: Vec<VueMouvement>,
+    /// Réponse à une question libre : **donnée non fiable**, à afficher comme du texte.
+    texte: Option<String>,
+}
+
+/// Les réponses d'une demande, plus anciennes d'abord (au plus `SIGMA_PORTAIL_REPONSES_MAX`). Pour
+/// chacune, l'empreinte est **recalculée** et le texte relu strictement : une archive altérée ou
+/// non canonique est une erreur interne, jamais servie. La réponse est lue, jamais appliquée : elle
+/// ne change le statut d'aucune ligne.
+async fn reponses(
+    tx: &mut TransactionTenant,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    parametres(requete.parametres, &[])?;
+    let id = id_chemin(requete.chemin, "demande_client")?;
+    if !demande_existe(tx, id).await? {
+        return Err(ErreurApi::Introuvable);
+    }
+    let mut vues = Vec::new();
+    for r in lister_reponses(tx, id).await? {
+        let empreinte = Empreinte::calculer(r.contenu.as_bytes());
+        if empreinte.octets().as_slice() != r.empreinte.as_slice() {
+            tracing::error!(
+                target: crate::serveur::journal::CIBLE,
+                alerte = "reponse_client_alteree",
+                "alerte de sécurité : réponse du client non conforme à son empreinte"
+            );
+            return Err(donnee());
+        }
+        let lue = ReponseClient::lire(&r.contenu).map_err(|_| donnee())?;
+        let (mouvements, texte) = match lue.contenu() {
+            Contenu::Mouvements {
+                mouvements,
+                justifications,
+                ..
+            } => (
+                mouvements
+                    .iter()
+                    .zip(justifications)
+                    .map(|(m, j)| VueMouvement {
+                        rang: m.rang,
+                        date: interne::date(m.date),
+                        montant: crate::pieces::etat_rapprochement::decimal(m.montant),
+                        devise: m.devise.clone(),
+                        libelle: m.libelle.clone(),
+                        justification: j.clone(),
+                    })
+                    .collect(),
+                None,
+            ),
+            Contenu::Question { texte } => (Vec::new(), Some(texte.clone())),
+        };
+        vues.push(VueReponseCabinet {
+            id: r.id.to_string(),
+            client: r.client.to_string(),
+            recue_le: interne::instant(r.cree_le),
+            empreinte: empreinte.to_string(),
+            nature: lue.nature(),
+            message: lue.message().map(str::to_owned),
+            mouvements,
+            texte,
+        });
+    }
+    Ok(Resultat::lecture(
+        Json(ListeReponses { reponses: vues }).into_response(),
+    ))
+}
+
+/// Clôture « traitée » : le cabinet a lu les réponses. Une demande sans réponse n'est pas
+/// « traitée » (elle s'annule), une demande déjà close ne se clôt pas deux fois (409).
+async fn clore(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    parametres(requete.parametres, &[])?;
+    let id = id_chemin(requete.chemin, "demande_client")?;
+    let demande = lire_demande(tx, id).await?.ok_or(ErreurApi::Introuvable)?;
+    if demande.cloture.is_some() {
+        return Err(conflit(MotifConflit::DemandeClientCloturee, None));
+    }
+    // Même verrou que la réponse du client, sans attente : une réponse en cours fait répondre 429
+    // (le cabinet réessaie) au lieu de bloquer une connexion du pool.
+    if !essayer_verrou_reponses(tx, id).await? {
+        return Err(ErreurApi::TropDeRequetes { reessayer_dans: 1 });
+    }
+    if nombre_reponses(tx, id).await? == 0 {
+        return Err(conflit(MotifConflit::DemandeClientSansReponse, None));
+    }
+    let par = tx.contexte().id_utilisateur().uuid();
+    if !cloturer_demande(tx, id, "traitee", par, instant(requete)).await? {
+        return Err(conflit(MotifConflit::DemandeClientCloturee, None));
+    }
+    let lue = lire_demande(tx, id).await?.ok_or_else(donnee)?;
+    let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "demande_client", id);
+    trace.champs.push((
+        "etat",
+        Some("repondue".to_owned()),
+        Some("traitee".to_owned()),
     ));
     Ok(Resultat {
         reponse: (StatusCode::OK, Json(vue(&lue))).into_response(),

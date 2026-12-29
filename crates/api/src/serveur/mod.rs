@@ -369,11 +369,15 @@ impl Application {
                 routes::releves::limites(cas, &self.reglages.releves).unwrap_or(defaut)
             }
             // Lot L4, PR 13a : le dépôt du client (taille propre du portail, au plus celle des
-            // pièces).
-            routes::CasUsage::Portail(cas) => {
-                routes::portail::limites(cas, self.pieces(), &self.reglages.portail)
-                    .unwrap_or(defaut)
-            }
+            // pièces) ; PR 13b-2 : la réponse du client (corps dimensionné sur le plafond de
+            // lignes d'une demande).
+            routes::CasUsage::Portail(cas) => routes::portail::limites(
+                cas,
+                self.pieces(),
+                &self.reglages.portail,
+                self.reglages.delai_requete,
+            )
+            .unwrap_or(defaut),
             _ => defaut,
         }
     }

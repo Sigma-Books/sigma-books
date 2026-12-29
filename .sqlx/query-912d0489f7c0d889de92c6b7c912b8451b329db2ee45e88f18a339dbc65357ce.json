@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.id, d.utilisateur_id, d.nature, d.message, d.cree_le, d.cree_par,\n                  c.motif AS \"cloture?\"\n             FROM demande_client d\n             LEFT JOIN demande_client_cloture c\n                    ON c.cabinet_id = d.cabinet_id AND c.dossier_id = d.dossier_id\n                   AND c.demande_id = d.id\n            WHERE d.cabinet_id = $1 AND d.dossier_id = $2\n              AND ($3::uuid IS NULL OR d.utilisateur_id = $3)\n              AND (NOT $4 OR c.motif IS NULL)\n              AND ($5::uuid IS NULL OR (d.cree_le, d.id) < (\n                    SELECT p.cree_le, p.id FROM demande_client p\n                     WHERE p.cabinet_id = $1 AND p.dossier_id = $2 AND p.id = $5\n                       AND ($3::uuid IS NULL OR p.utilisateur_id = $3)))\n            ORDER BY d.cree_le DESC, d.id DESC\n            LIMIT $6",
+  "query": "SELECT d.id, d.utilisateur_id, d.nature, d.message, d.cree_le, d.cree_par,\n                  c.motif AS \"cloture?\",\n                  (SELECT count(*) FROM reponse_client r\n                    WHERE r.cabinet_id = d.cabinet_id AND r.dossier_id = d.dossier_id\n                      AND r.demande_id = d.id) AS \"reponses!\"\n             FROM demande_client d\n             LEFT JOIN demande_client_cloture c\n                    ON c.cabinet_id = d.cabinet_id AND c.dossier_id = d.dossier_id\n                   AND c.demande_id = d.id\n            WHERE d.cabinet_id = $1 AND d.dossier_id = $2\n              AND ($3::uuid IS NULL OR d.utilisateur_id = $3)\n              AND (NOT $4 OR c.motif IS NULL)\n              AND ($5::uuid IS NULL OR (d.cree_le, d.id) < (\n                    SELECT p.cree_le, p.id FROM demande_client p\n                     WHERE p.cabinet_id = $1 AND p.dossier_id = $2 AND p.id = $5\n                       AND ($3::uuid IS NULL OR p.utilisateur_id = $3)))\n            ORDER BY d.cree_le DESC, d.id DESC\n            LIMIT $6",
   "describe": {
     "columns": [
       {
@@ -79,6 +79,12 @@
             "name": "motif"
           }
         }
+      },
+      {
+        "ordinal": 7,
+        "name": "reponses!",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -98,8 +104,9 @@
       true,
       false,
       false,
-      false
+      false,
+      null
     ]
   },
-  "hash": "efa6ff306b2807fae2c7c8362ae7a8951d7e90bbbbeb41f067ec04603da32131"
+  "hash": "912d0489f7c0d889de92c6b7c912b8451b329db2ee45e88f18a339dbc65357ce"
 }

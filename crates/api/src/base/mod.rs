@@ -72,6 +72,7 @@ pub mod referentiel;
 pub mod regles;
 pub mod releve_extrait;
 pub mod releves;
+pub mod reponses_client;
 pub mod session;
 pub mod taches;
 pub mod tiers;
@@ -275,7 +276,31 @@ pub async fn ouvrir_pool_application(
         .connect(url)
         .await?;
     verifier_role_application(&pool).await?;
+    verifier_application_hors_portail(&pool).await?;
     Ok(pool)
+}
+
+/// Vérifie que le rôle applicatif n'est membre (direct ou hérité, `MEMBER` : `NOINHERIT` n'empêche
+/// pas `SET ROLE`) ni de `sigma_portail` : le déclencheur de `reponse_client` (`0672`) et les
+/// politiques de ligne du portail reposent sur `current_user = 'sigma_portail'` ; un cabinet qui
+/// pourrait devenir ce rôle écrirait au nom d'un client (spec §26, valeur probante). Un rôle
+/// `sigma_portail` absent (portail non installé) n'est pas une erreur.
+///
+/// # Errors
+/// [`ErreurBase::RoleTropPrivilegie`], ou erreur de PostgreSQL.
+pub async fn verifier_application_hors_portail(pool: &PgPool) -> Result<(), ErreurBase> {
+    let membre = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM pg_catalog.pg_roles m
+                WHERE m.rolname = 'sigma_portail' AND pg_has_role(current_user, m.oid, 'MEMBER')
+           ) AS "membre!""#
+    )
+    .fetch_one(pool)
+    .await?;
+    if membre {
+        return Err(ErreurBase::RoleTropPrivilegie("membre de sigma_portail"));
+    }
+    Ok(())
 }
 
 /// Vérifie que le rôle courant (`current_user`) des connexions du pool est un rôle applicatif :

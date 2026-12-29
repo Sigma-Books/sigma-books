@@ -16,7 +16,7 @@ pub fn corps(cas: api::serveur::routes::demandes_client::Cas) -> &'static str {
         Cas::Creer => {
             r#"{"client":"00000000-0000-4000-8000-000000000001","nature":"mouvements","lignes":[],"cle":"00000000-0000-4000-8000-000000000002"}"#
         }
-        Cas::Lister | Cas::Lire | Cas::Annuler => "",
+        Cas::Lister | Cas::Lire | Cas::Annuler | Cas::Reponses | Cas::Clore => "",
     }
 }
 
@@ -180,4 +180,116 @@ pub async fn proposer(
     .await
     .expect("proposition de test");
     brouillon
+}
+
+/// Inscrit, par le super-utilisateur, une réponse du client à la demande `demande` : la pièce
+/// interne `reponse-client-v1` construite d'après la demande lue en base (le test n'exerce pas la
+/// route) **sous le rôle du portail** (seul à pouvoir écrire une réponse). `texte` répond à chaque mouvement (ou à la question). Rend l'identifiant de la réponse.
+#[allow(clippy::too_many_lines)] // Un jeu d'essai linéaire : lecture de la demande, texte canonique, insertion.
+pub async fn repondre(
+    admin: &PgPool,
+    cabinet: IdCabinet,
+    dossier: IdDossier,
+    demande: Uuid,
+    texte: &str,
+) -> Uuid {
+    use api::pieces::reponse_client::{Contenu, Mouvement, ReponseClient};
+    use rust_decimal::Decimal;
+    use sqlx::Row;
+    let d = sqlx::query(
+        "SELECT utilisateur_id, nature, message, cree_le FROM demande_client \
+          WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3",
+    )
+    .bind(cabinet.uuid())
+    .bind(dossier.uuid())
+    .bind(demande)
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let client: Uuid = d.get("utilisateur_id");
+    let nature: String = d.get("nature");
+    let demande_le: time::OffsetDateTime = d.get("cree_le");
+    let contenu = if nature == "question" {
+        Contenu::Question {
+            texte: texte.to_owned(),
+        }
+    } else {
+        let lignes = sqlx::query(
+            "SELECT rang, date, montant::text AS montant, devise, libelle FROM demande_client_ligne \
+              WHERE cabinet_id = $1 AND dossier_id = $2 AND demande_id = $3 ORDER BY rang",
+        )
+        .bind(cabinet.uuid())
+        .bind(dossier.uuid())
+        .bind(demande)
+        .fetch_all(admin)
+        .await
+        .unwrap();
+        let mouvements: Vec<Mouvement> = lignes
+            .iter()
+            .map(|l| Mouvement {
+                rang: u16::try_from(l.get::<i16, _>("rang")).unwrap(),
+                date: l.get("date"),
+                montant: l.get::<String, _>("montant").parse::<Decimal>().unwrap(),
+                devise: l.get("devise"),
+                libelle: l.get("libelle"),
+            })
+            .collect();
+        Contenu::Mouvements {
+            justifications: vec![texte.to_owned(); mouvements.len()],
+            mouvements,
+            pieces: vec![],
+        }
+    };
+    let id = Uuid::new_v4();
+    let maintenant = time::OffsetDateTime::now_utc();
+    let instant = maintenant
+        .replace_nanosecond(maintenant.nanosecond() / 1000 * 1000)
+        .unwrap();
+    let reponse = ReponseClient::new(
+        cabinet.uuid(),
+        dossier.uuid(),
+        demande,
+        id,
+        client,
+        instant,
+        demande_le,
+        d.get("message"),
+        contenu,
+    )
+    .expect("réponse de test");
+    let texte = reponse.serialiser();
+    let mut tx = admin.begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE sigma_portail")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true), \
+                set_config('sigma.utilisateur', $3, true)",
+    )
+    .bind(cabinet.uuid().to_string())
+    .bind(dossier.uuid().to_string())
+    .bind(client.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO reponse_client (cabinet_id, dossier_id, id, demande_id, utilisateur_id, \
+                                     cree_le, cle, empreinte_entree, contenu, empreinte) \
+         VALUES ($1, $2, $3, $4, $5, $6, gen_random_uuid(), sha256($7::bytea), $8, $9)",
+    )
+    .bind(cabinet.uuid())
+    .bind(dossier.uuid())
+    .bind(id)
+    .bind(demande)
+    .bind(client)
+    .bind(reponse.instant())
+    .bind(id.as_bytes().as_slice())
+    .bind(&texte)
+    .bind(reponse.empreinte().octets().as_slice())
+    .execute(&mut *tx)
+    .await
+    .expect("réponse de test");
+    tx.commit().await.unwrap();
+    id
 }

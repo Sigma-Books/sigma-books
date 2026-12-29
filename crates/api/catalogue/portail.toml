@@ -51,6 +51,12 @@ nom = "demande_client_cloture"
 justification = """
 Fin de vie d'une demande : même borne que la demande, `0671`."""
 
+[[propre_au_client]]
+nom = "reponse_client"
+justification = """
+Le client ne lit que **ses** réponses : `utilisateur_id = sigma.utilisateur` pour `sigma_portail`, \
+`0672`. Un autre client du même dossier n'en voit aucune ; le cabinet lit toutes celles du dossier."""
+
 [[propre_au_depot]]
 nom = "suivi_piece_portail"
 justification = """
@@ -89,8 +95,17 @@ création, jamais modifié, pour que le client ne lise jamais `ligne_releve`."""
 [[ajout_seul]]
 nom = "demande_client_cloture"
 justification = """
-Fin de vie d'une demande (`annulee` par le cabinet ; `repondue` : PR 13b-2), une seule ligne par \
-demande : l'annulation est un fait de plus, pas une modification."""
+Fin de vie d'une demande (`annulee` ou `traitee` par le cabinet, `0673` ; « répondue » est dérivé de \
+`reponse_client`), une seule ligne par demande : la clôture est un fait de plus, pas une \
+modification."""
+
+[[ajout_seul]]
+nom = "reponse_client"
+justification = """
+Réponse du client à une demande (archive `reponse-client-v1` : texte canonique et empreinte SHA-256) : \
+INSERT par le seul rôle du portail (colonnes explicites ; le cabinet ne répond pas à la place du \
+client), SELECT pour le cabinet et pour le portail ; aucun UPDATE ni DELETE, même pour le \
+propriétaire (déclencheur de `0672`). Une correction est une nouvelle réponse."""
 
 [[ajout_seul]]
 nom = "depot_portail"
@@ -181,7 +196,7 @@ select_colonnes = ["cabinet_id", "dossier_id", "id", "utilisateur_id", "nature",
 justification = """
 Demandes du cabinet adressées au client (`0671`) : lecture seule, bornée à ses propres demandes par \
 la politique de ligne, **sept colonnes** : jamais l'auteur au cabinet, la clé d'idempotence ni \
-l'empreinte ; la réponse est la PR 13b-2."""
+l'empreinte."""
 
 [[droit_portail]]
 nom = "demande_client_ligne"
@@ -190,6 +205,15 @@ justification = """
 Instantané des lignes « à justifier » de ses demandes (date, montant, devise, libellé nettoyé) : le \
 client ne lit jamais `ligne_releve`, ni solde, ni référence, ni tiers, ni l'identifiant de la ligne \
 de relevé (colonne `ligne_releve_id` exclue)."""
+
+[[droit_portail]]
+nom = "reponse_client"
+select = true
+insert_colonnes = ["cabinet_id", "dossier_id", "id", "demande_id", "utilisateur_id", "cree_le", "cle", "empreinte_entree", "contenu", "empreinte"]
+justification = """
+Réponse du client à ses demandes (`0672`) : `INSERT` de la réponse (le déclencheur de base vérifie que \
+le contenu archivé décrit la ligne, que la demande lui est adressée et n'est pas close) et `SELECT` de \
+**ses** réponses (rejeu idempotent, politique de ligne `utilisateur_id = sigma.utilisateur`) ; ajout seul."""
 
 [[droit_portail]]
 nom = "demande_client_cloture"

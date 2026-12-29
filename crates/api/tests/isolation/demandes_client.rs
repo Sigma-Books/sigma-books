@@ -7,7 +7,10 @@
 //! la liste d'un dossier ne contient jamais la demande d'un autre dossier ni d'un autre cabinet.
 //! La création du harnais est un corps **invalide** (aucune ligne) : 400 pour qui a le droit, rien
 //! n'est écrit ; les créations réelles sont dans `tests/demandes_client.rs`. L'annulation est la
-//! dernière route : la première aboutit (200), les suivantes sur la même demande rendent 409.
+//! route d'annulation vient avant la clôture : la première aboutit (200), les suivantes sur la même
+//! demande rendent 409, et la clôture « traitée » d'une demande annulée rend 409 pour qui a le
+//! droit (la clôture d'une demande répondue est dans `tests/demandes_client.rs`). La liste des
+//! réponses d'une demande sans réponse est vide (200) pour qui a le droit, 404 sinon.
 
 use api::serveur::routes::demandes_client::Cas;
 use api::serveur::routes::{CasUsage, Route};
@@ -30,6 +33,7 @@ fn demande_de(dossier: api::base::IdDossier) -> Uuid {
         .expect("demande au client du dossier de test")
 }
 
+#[allow(clippy::too_many_lines)] // Table des attentes : une ligne par acteur et par route.
 fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
     use Resultat::{ListeContient, Ressource, Statut};
     let (a, b) = (&m.a, &m.b);
@@ -119,6 +123,29 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             attendu(m.multi, b.cabinet, b.dossier, ok()),
             attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
             // Demande du second dossier de A, sous le premier : absente.
+            croise(absent()),
+        ],
+        Cas::Reponses => vec![
+            attendu(a.administrateur, a.cabinet, a.dossier, ok()),
+            attendu(m.valideur, a.cabinet, a.dossier, ok()),
+            attendu(a.collaborateur, a.cabinet, a.dossier, ok()),
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(m.multi, b.cabinet, b.dossier, ok()),
+            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+            // Demande du second dossier de A, sous le premier : absente (aucune fuite).
+            croise(absent()),
+        ],
+        // La demande est déjà annulée (route précédente) : 409 pour qui a le droit.
+        Cas::Clore => vec![
+            attendu(a.administrateur, a.cabinet, a.dossier, deja()),
+            attendu(m.valideur, a.cabinet, a.dossier, deja()),
+            attendu(a.collaborateur, a.cabinet, a.dossier, deja()),
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(m.multi, a.cabinet, a.autre_dossier, deja()),
+            attendu(m.multi, b.cabinet, b.dossier, deja()),
+            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
             croise(absent()),
         ],
     })
