@@ -244,6 +244,72 @@ pub async fn essayer_repondre_avec_pieces(
     jointes: &[(u16, Uuid, [u8; 32])],
     lier: bool,
 ) -> Result<Uuid, sqlx::Error> {
+    let (id, client, reponse) =
+        archive_de_test(admin, cabinet, dossier, demande, texte, a, jointes).await;
+    let texte = reponse.serialiser();
+    let mut tx = admin.begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE sigma_portail")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true), \
+                set_config('sigma.utilisateur', $3, true)",
+    )
+    .bind(cabinet.uuid().to_string())
+    .bind(dossier.uuid().to_string())
+    .bind(client.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO reponse_client (cabinet_id, dossier_id, id, demande_id, utilisateur_id, \
+                                     cree_le, cle, empreinte_entree, contenu, empreinte) \
+         VALUES ($1, $2, $3, $4, $5, $6, gen_random_uuid(), sha256($7::bytea), $8, $9)",
+    )
+    .bind(cabinet.uuid())
+    .bind(dossier.uuid())
+    .bind(id)
+    .bind(demande)
+    .bind(client)
+    .bind(reponse.instant())
+    .bind(id.as_bytes().as_slice())
+    .bind(&texte)
+    .bind(reponse.empreinte().octets().as_slice())
+    .execute(&mut *tx)
+    .await?;
+    if lier {
+        for (rang, piece, h) in jointes {
+            sqlx::query(
+                "INSERT INTO reponse_client_jointe (cabinet_id, dossier_id, reponse_id, \
+                     utilisateur_id, rang, piece_id, empreinte) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(cabinet.uuid())
+            .bind(dossier.uuid())
+            .bind(id)
+            .bind(client)
+            .bind(i32::from(*rang))
+            .bind(piece)
+            .bind(h.as_slice())
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Archive `reponse-client-v1` d'une réponse de test (identifiant, client, archive), citant `jointes`.
+#[allow(clippy::too_many_lines)] // Jeu d'essai linéaire.
+async fn archive_de_test(
+    admin: &PgPool,
+    cabinet: IdCabinet,
+    dossier: IdDossier,
+    demande: Uuid,
+    texte: &str,
+    a: Option<time::OffsetDateTime>,
+    jointes: &[(u16, Uuid, [u8; 32])],
+) -> (Uuid, Uuid, api::pieces::reponse_client::ReponseClient) {
     use api::pieces::reponse_client::{Contenu, Mouvement, ReponseClient};
     use rust_decimal::Decimal;
     use sqlx::Row;
@@ -315,22 +381,40 @@ pub async fn essayer_repondre_avec_pieces(
         contenu,
     )
     .expect("réponse de test");
+    (id, client, reponse)
+}
+
+fn hex(octets: &[u8]) -> String {
+    use std::fmt::Write as _;
+    octets.iter().fold(String::new(), |mut s, o| {
+        let _ = write!(s, "{o:02x}");
+        s
+    })
+}
+
+/// Réponse de test écrite **par `api`** : l'archive est insérée dans une transaction du pool du
+/// portail, puis `ecarte` s'exécute (le cabinet écarte une pièce, validé) **avant** que
+/// `lier_pieces_jointes` relie la réponse à ses pièces : la course entre la lecture et l'insertion.
+/// Rend le résultat de `lier_pieces_jointes` ; la transaction est annulée.
+#[allow(clippy::too_many_arguments)] // Jeu d'essai.
+pub async fn lier_apres<F: std::future::Future<Output = ()>>(
+    admin: &PgPool,
+    portail: &PgPool,
+    cabinet: IdCabinet,
+    dossier: IdDossier,
+    demande: Uuid,
+    jointes: &[(u16, Uuid, [u8; 32])],
+    ecarte: F,
+) -> Result<bool, api::base::ErreurBase> {
+    use api::base::{ContexteTenant, IdUtilisateur, ouvrir_transaction};
+    let (id, client, reponse) =
+        archive_de_test(admin, cabinet, dossier, demande, "x", None, jointes).await;
     let texte = reponse.serialiser();
-    let mut tx = admin.begin().await.unwrap();
-    sqlx::query("SET LOCAL ROLE sigma_portail")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    sqlx::query(
-        "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true), \
-                set_config('sigma.utilisateur', $3, true)",
+    let mut tx = ouvrir_transaction(
+        portail,
+        ContexteTenant::dossier(cabinet, dossier, IdUtilisateur::depuis_uuid(client)),
     )
-    .bind(cabinet.uuid().to_string())
-    .bind(dossier.uuid().to_string())
-    .bind(client.to_string())
-    .execute(&mut *tx)
-    .await
-    .unwrap();
+    .await?;
     sqlx::query(
         "INSERT INTO reponse_client (cabinet_id, dossier_id, id, demande_id, utilisateur_id, \
                                      cree_le, cle, empreinte_entree, contenu, empreinte) \
@@ -345,33 +429,8 @@ pub async fn essayer_repondre_avec_pieces(
     .bind(id.as_bytes().as_slice())
     .bind(&texte)
     .bind(reponse.empreinte().octets().as_slice())
-    .execute(&mut *tx)
+    .execute(tx.connexion())
     .await?;
-    if lier {
-        for (rang, piece, h) in jointes {
-            sqlx::query(
-                "INSERT INTO reponse_client_jointe (cabinet_id, dossier_id, reponse_id, \
-                     utilisateur_id, rang, piece_id, empreinte) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            )
-            .bind(cabinet.uuid())
-            .bind(dossier.uuid())
-            .bind(id)
-            .bind(client)
-            .bind(i32::from(*rang))
-            .bind(piece)
-            .bind(h.as_slice())
-            .execute(&mut *tx)
-            .await?;
-        }
-    }
-    tx.commit().await?;
-    Ok(id)
-}
-
-fn hex(octets: &[u8]) -> String {
-    use std::fmt::Write as _;
-    octets.iter().fold(String::new(), |mut s, o| {
-        let _ = write!(s, "{o:02x}");
-        s
-    })
+    ecarte.await;
+    api::base::reponses_client::lier_pieces_jointes(&mut tx, id, jointes).await
 }

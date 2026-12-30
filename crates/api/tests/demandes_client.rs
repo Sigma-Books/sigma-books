@@ -1273,10 +1273,18 @@ impl Banc {
     /// Dépôt d'un PDF par le client, par la **route de dépôt du portail** (13a) : rend la pièce et
     /// son empreinte hexadécimale.
     async fn deposer_pdf(&self, s: &Session, etiquette: &str) -> (Uuid, String) {
+        self.deposer_pdf_dans(s, self.a.dossier, etiquette).await
+    }
+
+    async fn deposer_pdf_dans(
+        &self,
+        s: &Session,
+        dossier: IdDossier,
+        etiquette: &str,
+    ) -> (Uuid, String) {
         let chemin = format!(
-            "/api/cabinets/{}/dossiers/{}/portail/pieces?cle={}",
+            "/api/cabinets/{}/dossiers/{dossier}/portail/pieces?cle={}",
             self.a.cabinet,
-            self.a.dossier,
             Uuid::new_v4()
         );
         let pdf = format!("%PDF-1.7\n% {etiquette}\n%%EOF\n");
@@ -2970,6 +2978,15 @@ async fn le_client_joint_des_pieces_deposees_par_la_route_du_portail_et_tout_est
             .map(|(rang, piece, h)| (u64::from(*rang), piece.to_string(), h.clone()))
             .collect::<Vec<_>>()
     );
+    // Le cabinet lit aussi le verdict (état de traitement), l'écart éventuel et la fin de rétention
+    // de chaque pièce citée (calculée depuis son dépôt) : rien n'est figé dans l'archive.
+    let toutes = lue.json()["reponses"][0]["pieces_jointes"].clone();
+    for v in toutes.as_array().unwrap() {
+        assert_eq!(v["etat"], "recue", "{v}");
+        assert_eq!(v["ecartee"], false, "{v}");
+        let retenue = v["retenue_jusqu_au"].as_str().unwrap();
+        assert!(retenue.starts_with("20"), "{retenue}");
+    }
     // L'audit porte le nombre de pièces, ni leur nom ni un texte du client.
     let audit: Vec<String> = sqlx::query_scalar(
         "SELECT contenu FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
@@ -3024,6 +3041,75 @@ async fn le_client_joint_des_pieces_deposees_par_la_route_du_portail_et_tout_est
     .await
     .unwrap();
     assert_eq!(externes, 2);
+    // Un écart du cabinet n'efface pas la citation : elle reste archivée et l'écart se lit.
+    let r = b
+        .appel(
+            "POST",
+            &format!(
+                "/api/cabinets/{}/dossiers/{}/pieces/{p2}/ecart",
+                b.a.cabinet, b.a.dossier
+            ),
+            &admin,
+            r#"{"motif":"Illisible","motif_client":{"code":"illisible"}}"#,
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let lue = b.reponses_du_cabinet(&admin, &demande).await;
+    let apres = lue.json()["reponses"][0]["pieces_jointes"].clone();
+    for v in apres.as_array().unwrap() {
+        assert_eq!(
+            v["ecartee"],
+            v["piece"].as_str().unwrap() == p2.to_string(),
+            "{v}"
+        );
+    }
+    assert_eq!(b.compter("reponse_client_jointe").await, 3);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Course : la réponse et l'écart du cabinet, en parallèle.
+async fn un_ecart_du_cabinet_pendant_la_reponse_donne_201_ou_400_jamais_une_erreur_interne() {
+    let b = banc().await;
+    let client = b.client(&b.a, b.a.dossier).await;
+    let admin = b.session(b.a.administrateur).await;
+    let sc = b.session(client).await;
+    let mut taches = Vec::new();
+    for i in 0..3 {
+        let (piece, _) = b.deposer_pdf(&sc, &format!("course {i}")).await;
+        let demande = b.demande_de_mouvements(client, &[i]).await;
+        taches.push((piece, demande));
+    }
+    let b = std::sync::Arc::new(b);
+    let mut attentes = Vec::new();
+    for (piece, demande) in taches {
+        let (b1, b2, sc1, ad1) = (b.clone(), b.clone(), sc.clone(), admin.clone());
+        let repondre = tokio::spawn(async move {
+            let corps = json!({"justifications": [{"rang": 1}], "pieces": [citer(1, piece)]});
+            b1.repondre(&sc1, &demande, &corps).await.statut
+        });
+        let ecarter = tokio::spawn(async move {
+            b2.appel(
+                "POST",
+                &format!(
+                    "/api/cabinets/{}/dossiers/{}/pieces/{piece}/ecart",
+                    b2.a.cabinet, b2.a.dossier
+                ),
+                &ad1,
+                r#"{"motif":"Illisible","motif_client":{"code":"illisible"}}"#,
+            )
+            .await
+            .statut
+        });
+        attentes.push((repondre, ecarter));
+    }
+    for (repondre, ecarter) in attentes {
+        let (r, e) = (repondre.await.unwrap(), ecarter.await.unwrap());
+        assert!(
+            r == StatusCode::CREATED || r == StatusCode::BAD_REQUEST,
+            "réponse : {r}"
+        );
+        assert_eq!(e, StatusCode::OK);
+    }
 }
 
 #[tokio::test]
@@ -3056,6 +3142,38 @@ async fn une_piece_citee_qui_n_est_pas_un_depot_admis_du_client_refuse_la_repons
         )
         .await;
     assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    // Un dépôt **du même client**, mais dans un autre dossier (il y est aussi affecté) ; une pièce
+    // d'un autre cabinet ; la pièce interne WORM d'une réponse déjà matérialisée.
+    sqlx::query(
+        "INSERT INTO acces_client (cabinet_id, dossier_id, id, utilisateur_id, cree_le, cree_par) \
+         VALUES ($1, $2, $3, $4, now(), $5)",
+    )
+    .bind(b.a.cabinet.uuid())
+    .bind(b.a.autre_dossier.uuid())
+    .bind(Uuid::new_v4())
+    .bind(client.uuid())
+    .bind(b.a.administrateur.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    let (autre_dossier, _) = b
+        .deposer_pdf_dans(&sc, b.a.autre_dossier, "autre dossier")
+        .await;
+    let autre_cabinet =
+        commun::pieces::doter(&b.env.admin, b.b.cabinet, b.b.dossier, b.b.administrateur).await;
+    let deja = b.demande_de_mouvements(client, &[2]).await;
+    let r = b
+        .repondre(
+            &sc,
+            &deja,
+            &json!({"justifications": [{"rang": 1, "texte": "x"}]}),
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let r = b.materialiser_reponse(&admin, &deja, 0).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let interne: Uuid = r.json()["piece"].as_str().unwrap().parse().unwrap();
+    let avant = b.compter("reponse_client").await;
     let demande = b.demande_de_mouvements(client, &[0, 1]).await;
     let question = b.demande_de_question(client).await;
     let j = |texte: &str| json!([{"rang": 1, "texte": texte}, {"rang": 2, "texte": "b"}]);
@@ -3075,6 +3193,21 @@ async fn une_piece_citee_qui_n_est_pas_un_depot_admis_du_client_refuse_la_repons
             "pièce du cabinet",
             &demande,
             json!({"justifications": j("a"), "pieces": [citer(1, du_cabinet)]}),
+        ),
+        (
+            "pièce d'un autre dossier",
+            &demande,
+            json!({"justifications": j("a"), "pieces": [citer(1, autre_dossier)]}),
+        ),
+        (
+            "pièce d'un autre cabinet",
+            &demande,
+            json!({"justifications": j("a"), "pieces": [citer(1, autre_cabinet)]}),
+        ),
+        (
+            "pièce interne reponse-client-v1",
+            &demande,
+            json!({"justifications": j("a"), "pieces": [citer(1, interne)]}),
         ),
         (
             "pièce refusée par le cabinet",
@@ -3127,7 +3260,7 @@ async fn une_piece_citee_qui_n_est_pas_un_depot_admis_du_client_refuse_la_repons
             assert_eq!(&r.texte(), c, "{nom}");
         }
     }
-    assert_eq!(b.compter("reponse_client").await, 0);
+    assert_eq!(b.compter("reponse_client").await, avant);
     assert_eq!(b.compter("reponse_client_jointe").await, 0);
     // La pièce propre, sous le plafond, passe.
     let ok = json!({"justifications": j("a"), "pieces": [citer(1, p1), citer(2, p1)]});
@@ -3221,14 +3354,75 @@ async fn la_base_lie_les_pieces_jointes_en_ajout_seul_et_verifie_l_archive_et_le
     .expect_err("citer sans lier doit échouer au COMMIT");
     assert_eq!(code_sql(&refus).as_deref(), Some("23514"), "{refus}");
     assert_eq!(b.compter("reponse_client").await, 1);
-    for (reponse, rang, piece, h, nom) in [
-        (bonne, 2, p1, h1, "rang non cité par l'archive"),
-        (bonne, 1, d_autrui, h_autrui, "pièce d'un autre client"),
-        (bonne, 1, p1, h_autrui, "empreinte fausse"),
+    // 1er contrôle : l'archive doit citer exactement la ligne (ici le rang 2 n'est pas cité).
+    let e = jointe(bonne, 2, p1, h1).await.expect_err("rang non cité");
+    assert_eq!(code_sql(&e).as_deref(), Some("23514"), "{e}");
+    assert!(e.to_string().contains("ne cite pas cette pièce"), "{e}");
+    // 2e contrôle (dépôt du même client, même empreinte, non refusé) : chaque cas écrit une archive
+    // qui **cite réellement** la pièce, avec son lien ; seul ce contrôle peut alors refuser.
+    let admin = b.session(b.a.administrateur).await;
+    let (refusee, h_refusee) = b.deposer_pdf(&sc, "refusée").await;
+    let r = b
+        .appel(
+            "POST",
+            &format!("/api/cabinets/{cab}/dossiers/{dos}/pieces/{refusee}/ecart"),
+            &admin,
+            r#"{"motif":"Illisible","motif_client":{"code":"illisible"}}"#,
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    for (piece, h, nom) in [
+        (d_autrui, h_autrui, "pièce déposée par un autre client"),
+        (refusee, octets(&h_refusee), "pièce refusée par le cabinet"),
+        (p1, h_autrui, "empreinte différente de celle du dépôt"),
+        (Uuid::new_v4(), h1, "pièce sans dépôt du portail"),
     ] {
-        let e = jointe(reponse, rang, piece, h).await.expect_err(nom);
+        let e = commun::demandes_client::essayer_repondre_avec_pieces(
+            &b.env.admin,
+            cab,
+            dos,
+            demande,
+            "ko",
+            None,
+            &jointes(piece, h),
+            true,
+        )
+        .await
+        .expect_err(nom);
+        // Le déclencheur précède la clé étrangère : le refus est celui du contrôle de dépôt, reconnu
+        // à son nom de contrainte (celui que `api` mappe sur 400).
         assert_eq!(code_sql(&e).as_deref(), Some("23514"), "{nom} : {e}");
+        assert_eq!(
+            e.as_database_error().and_then(|d| d.constraint()),
+            Some("reponse_client_jointe_depot_admis"),
+            "{nom} : {e}"
+        );
     }
+    // L'empreinte du lien est celle de la **pièce** (clé étrangère composite, `0676`) : un registre
+    // de dépôt falsifié (écrit ici par le super-utilisateur) ne suffit pas, le lien est refusé (23503).
+    let (p3, h3) = b.deposer_pdf(&sc, "falsifiée").await;
+    let faux = [0xAB_u8; 32];
+    assert_ne!(octets(&h3), faux);
+    sqlx::query("UPDATE depot_portail SET empreinte = $1 WHERE piece_id = $2")
+        .bind(faux.as_slice())
+        .bind(p3)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    let e = commun::demandes_client::essayer_repondre_avec_pieces(
+        &b.env.admin,
+        cab,
+        dos,
+        demande,
+        "ko",
+        None,
+        &jointes(p3, faux),
+        true,
+    )
+    .await
+    .expect_err("empreinte non liée à la pièce");
+    assert_eq!(code_sql(&e).as_deref(), Some("23503"), "{e}");
+    assert_eq!(b.compter("reponse_client").await, 1);
     // Lecture bornée à soi : le client voit son lien, l'autre client du dossier n'en voit aucun.
     for (lecteur, attendu) in [(client, 1_i64), (autre_client, 0)] {
         let mut tx = b.env.admin.begin().await.unwrap();
@@ -3294,4 +3488,66 @@ async fn la_base_lie_les_pieces_jointes_en_ajout_seul_et_verifie_l_archive_et_le
     .await
     .expect_err("le cabinet n'écrit pas la pièce jointe d'un client");
     assert_eq!(code_sql(&e).as_deref(), Some("42501"), "{e}");
+}
+
+#[tokio::test]
+async fn la_base_refuse_une_piece_ecartee_entre_la_lecture_et_le_lien_et_api_le_distingue() {
+    let b = banc().await;
+    let client = b.client(&b.a, b.a.dossier).await;
+    let admin = b.session(b.a.administrateur).await;
+    let sc = b.session(client).await;
+    let (piece, h) = b.deposer_pdf(&sc, "écartée en route").await;
+    let octets: [u8; 32] = (0..32)
+        .map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap())
+        .collect::<Vec<u8>>()
+        .try_into()
+        .unwrap();
+    let demande: Uuid = b.demande_de_mouvements(client, &[0]).await.parse().unwrap();
+    let portail = pool_sous_role(ROLE_PORTAIL).await;
+    let chemin = format!(
+        "/api/cabinets/{}/dossiers/{}/pieces/{piece}/ecart",
+        b.a.cabinet, b.a.dossier
+    );
+    // Écart du cabinet (validé) après l'archive et avant le lien : la base refuse, `api` le sait
+    // (`false`), sans erreur de PostgreSQL à la surface.
+    let issue = commun::demandes_client::lier_apres(
+        &b.env.admin,
+        &portail,
+        b.a.cabinet,
+        b.a.dossier,
+        demande,
+        &[(1, piece, octets)],
+        async {
+            let r = b
+                .appel(
+                    "POST",
+                    &chemin,
+                    &admin,
+                    r#"{"motif":"Illisible","motif_client":{"code":"illisible"}}"#,
+                )
+                .await;
+            assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+        },
+    )
+    .await;
+    assert!(matches!(issue, Ok(false)), "{issue:?}");
+    // Sans écart, le même enchaînement lie la pièce (témoin positif : le chemin est bon).
+    let (piece2, h2) = b.deposer_pdf(&sc, "intacte").await;
+    let octets2: [u8; 32] = (0..32)
+        .map(|i| u8::from_str_radix(&h2[2 * i..2 * i + 2], 16).unwrap())
+        .collect::<Vec<u8>>()
+        .try_into()
+        .unwrap();
+    let issue = commun::demandes_client::lier_apres(
+        &b.env.admin,
+        &portail,
+        b.a.cabinet,
+        b.a.dossier,
+        demande,
+        &[(1, piece2, octets2)],
+        async {},
+    )
+    .await;
+    assert!(matches!(issue, Ok(true)), "{issue:?}");
+    assert_eq!(b.compter("reponse_client_jointe").await, 0);
 }
