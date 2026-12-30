@@ -3085,20 +3085,33 @@ async fn un_ecart_du_cabinet_pendant_la_reponse_donne_201_ou_400_jamais_une_erre
         let (b1, b2, sc1, ad1) = (b.clone(), b.clone(), sc.clone(), admin.clone());
         let repondre = tokio::spawn(async move {
             let corps = json!({"justifications": [{"rang": 1}], "pieces": [citer(1, piece)]});
-            b1.repondre(&sc1, &demande, &corps).await.statut
+            // Un 429 (verrou du client ou de la demande, sans attente) se rejoue, comme le fait le
+            // client : seul le résultat final compte.
+            let mut statut = b1.repondre(&sc1, &demande, &corps).await.statut;
+            for _ in 0..100 {
+                if statut != StatusCode::TOO_MANY_REQUESTS {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                statut = b1.repondre(&sc1, &demande, &corps).await.statut;
+            }
+            statut
         });
         let ecarter = tokio::spawn(async move {
-            b2.appel(
-                "POST",
-                &format!(
-                    "/api/cabinets/{}/dossiers/{}/pieces/{piece}/ecart",
-                    b2.a.cabinet, b2.a.dossier
-                ),
-                &ad1,
-                r#"{"motif":"Illisible","motif_client":{"code":"illisible"}}"#,
-            )
-            .await
-            .statut
+            let chemin = format!(
+                "/api/cabinets/{}/dossiers/{}/pieces/{piece}/ecart",
+                b2.a.cabinet, b2.a.dossier
+            );
+            let corps = r#"{"motif":"Illisible","motif_client":{"code":"illisible"}}"#;
+            let mut statut = b2.appel("POST", &chemin, &ad1, corps).await.statut;
+            for _ in 0..100 {
+                if statut != StatusCode::TOO_MANY_REQUESTS {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                statut = b2.appel("POST", &chemin, &ad1, corps).await.statut;
+            }
+            statut
         });
         attentes.push((repondre, ecarter));
     }
