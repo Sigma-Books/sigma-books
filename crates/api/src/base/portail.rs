@@ -40,6 +40,7 @@ const LECTURES_PORTAIL: &[&str] = &[
     "demande\\_client\\_ligne",
     "demande\\_client\\_cloture",
     "reponse\\_client",
+    "reponse\\_client\\_jointe",
     "traitement\\_piece",
     "audit\\_tete\\_dossier",
 ];
@@ -51,6 +52,7 @@ const ECRITURES_PORTAIL: &[&str] = &[
     "depot\\_portail",
     "depot\\_portail\\_decompte",
     "reponse\\_client",
+    "reponse\\_client\\_jointe",
     "traitement\\_piece",
     "tache",
     "audit\\_dossier",

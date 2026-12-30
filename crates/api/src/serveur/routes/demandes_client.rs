@@ -57,7 +57,7 @@ use crate::base::demandes_client::{
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
 use crate::base::reponses_client::{
     ReponseArchivee, essayer_verrou_reponses, lier_piece, lister_reponses, nombre_reponses,
-    pieces_des_reponses, reponse_de_la_demande, reponses_sans_piece,
+    pieces_citees_vues, pieces_des_reponses, reponse_de_la_demande, reponses_sans_piece,
 };
 use crate::pieces::interne;
 use crate::pieces::reponse_client::{Contenu, ReponseClient};
@@ -523,6 +523,21 @@ struct VueMouvement {
 }
 
 #[derive(Debug, Serialize)]
+struct VuePieceJointe {
+    rang: u16,
+    piece: String,
+    /// SHA-256 citée par l'archive (celle de la pièce, liée par clé étrangère en base).
+    empreinte: String,
+    /// Verdict courant du traitement de la pièce (`quarantaine` : infectée ou sans verdict fiable,
+    /// jamais servie) ; absent si la pièce n'a pas été reçue par le traitement.
+    etat: Option<&'static str>,
+    /// Le cabinet a écarté ce justificatif depuis (la citation et l'empreinte restent archivées).
+    ecartee: bool,
+    /// Fin de rétention de la pièce, calculée **depuis son dépôt** (pas depuis la réponse).
+    retenue_jusqu_au: String,
+}
+
+#[derive(Debug, Serialize)]
 struct ListeReponses {
     reponses: Vec<VueReponseCabinet>,
 }
@@ -539,6 +554,9 @@ struct VueReponseCabinet {
     message: Option<String>,
     /// Pièce interne WORM de la réponse (`reponse-client-v1`), si le cabinet l'a créée.
     piece: Option<String>,
+    /// Pièces que le client a déposées (route de dépôt du portail) et citées par rang de mouvement
+    /// (PR 13b-2b-2) : leurs empreintes sont dans le texte archivé, donc dans la pièce interne.
+    pieces_jointes: Vec<VuePieceJointe>,
     mouvements: Vec<VueMouvement>,
     /// Réponse à une question libre : **donnée non fiable**, à afficher comme du texte.
     texte: Option<String>,
@@ -559,29 +577,59 @@ async fn reponses(
     }
     let mut vues = Vec::new();
     let pieces = pieces_des_reponses(tx, id).await?;
+    // Toutes les archives d'abord, puis **une seule** requête pour l'écart, la rétention et le
+    // verdict de toutes les pièces citées (pas une requête par pièce) ; le nombre de réponses est
+    // borné par `SIGMA_PORTAIL_REPONSES_MAX` et le produit par pièces citées par `configurer`.
+    let mut lues = Vec::new();
+    let mut citees_ids = BTreeSet::new();
     for r in lister_reponses(tx, id).await? {
         let empreinte = verifier_archive(&r)?;
         let lue = ReponseClient::lire(&r.contenu).map_err(|_| donnee())?;
+        if let Contenu::Mouvements { pieces: citees, .. } = lue.contenu() {
+            citees_ids.extend(citees.iter().map(|p| p.piece));
+        }
+        lues.push((r, empreinte, lue));
+    }
+    let citees_ids: Vec<Uuid> = citees_ids.into_iter().collect();
+    let vues_pieces = pieces_citees_vues(tx, &citees_ids).await?;
+    for (r, empreinte, lue) in lues {
+        let mut jointes = Vec::new();
         let (mouvements, texte) = match lue.contenu() {
             Contenu::Mouvements {
                 mouvements,
                 justifications,
-                ..
-            } => (
-                mouvements
-                    .iter()
-                    .zip(justifications)
-                    .map(|(m, j)| VueMouvement {
-                        rang: m.rang,
-                        date: interne::date(m.date),
-                        montant: crate::pieces::etat_rapprochement::decimal(m.montant),
-                        devise: m.devise.clone(),
-                        libelle: m.libelle.clone(),
-                        justification: j.clone(),
-                    })
-                    .collect(),
-                None,
-            ),
+                pieces: citees,
+            } => {
+                for p in citees {
+                    let v = vues_pieces
+                        .iter()
+                        .find(|v| v.piece == p.piece)
+                        .ok_or_else(donnee)?;
+                    jointes.push(VuePieceJointe {
+                        rang: p.rang,
+                        piece: p.piece.to_string(),
+                        empreinte: p.empreinte.to_string(),
+                        etat: v.etat,
+                        ecartee: v.ecartee,
+                        retenue_jusqu_au: interne::instant(v.retenue_jusqu_au),
+                    });
+                }
+                (
+                    mouvements
+                        .iter()
+                        .zip(justifications)
+                        .map(|(m, j)| VueMouvement {
+                            rang: m.rang,
+                            date: interne::date(m.date),
+                            montant: crate::pieces::etat_rapprochement::decimal(m.montant),
+                            devise: m.devise.clone(),
+                            libelle: m.libelle.clone(),
+                            justification: j.clone(),
+                        })
+                        .collect(),
+                    None,
+                )
+            }
             Contenu::Question { texte } => (Vec::new(), Some(texte.clone())),
         };
         vues.push(VueReponseCabinet {
@@ -595,6 +643,7 @@ async fn reponses(
                 .iter()
                 .find(|(reponse, _)| *reponse == r.id)
                 .map(|(_, piece)| piece.to_string()),
+            pieces_jointes: jointes,
             mouvements,
             texte,
         });

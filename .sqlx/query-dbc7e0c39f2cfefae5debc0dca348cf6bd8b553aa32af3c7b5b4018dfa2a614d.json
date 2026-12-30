@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO reponse_client_jointe (cabinet_id, dossier_id, reponse_id, utilisateur_id, rang, piece_id, empreinte) SELECT $1, $2, $3, $4, j.rang, j.piece, j.empreinte FROM UNNEST($5::int4[], $6::uuid[], $7::bytea[]) AS j(rang, piece, empreinte)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4Array",
+        "UuidArray",
+        "ByteaArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dbc7e0c39f2cfefae5debc0dca348cf6bd8b553aa32af3c7b5b4018dfa2a614d"
+}

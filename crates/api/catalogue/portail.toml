@@ -57,6 +57,13 @@ justification = """
 Le client ne lit que **ses** réponses : `utilisateur_id = sigma.utilisateur` pour `sigma_portail`, \
 `0672`. Un autre client du même dossier n'en voit aucune ; le cabinet lit toutes celles du dossier."""
 
+[[propre_au_client]]
+nom = "reponse_client_jointe"
+justification = """
+Pièces jointes à **ses** réponses : même borne que la réponse (`utilisateur_id` répété sur la ligne, \
+clé étrangère composite vers la réponse et son client), `0676`, sans sous-requête. Le cabinet lit \
+toutes celles du dossier."""
+
 [[propre_au_depot]]
 nom = "suivi_piece_portail"
 justification = """
@@ -106,6 +113,15 @@ Réponse du client à une demande (archive `reponse-client-v1` : texte canonique
 INSERT par le seul rôle du portail (colonnes explicites ; le cabinet ne répond pas à la place du \
 client), SELECT pour le cabinet et pour le portail ; aucun UPDATE ni DELETE, même pour le \
 propriétaire (déclencheur de `0672`). Une correction est une nouvelle réponse."""
+
+[[ajout_seul]]
+nom = "reponse_client_jointe"
+justification = """
+Lien d'une réponse du client aux pièces qu'il a déposées et citées (`0676`) : INSERT par colonnes \
+pour le seul rôle du portail dans la transaction de la réponse (le déclencheur vérifie que l'archive \
+cite la pièce, que c'est un dépôt non refusé du même client, de la même empreinte ; une contrainte \
+différée vérifie que toutes les pièces citées sont liées), SELECT pour le portail et le cabinet ; \
+aucun UPDATE ni DELETE, même pour le propriétaire. Une correction est une nouvelle réponse."""
 
 [[ajout_seul]]
 nom = "reponse_client_piece"
@@ -222,6 +238,17 @@ justification = """
 Réponse du client à ses demandes (`0672`) : `INSERT` de la réponse (le déclencheur de base vérifie que \
 le contenu archivé décrit la ligne, que la demande lui est adressée et n'est pas close) et `SELECT` de \
 **ses** réponses (rejeu idempotent, politique de ligne `utilisateur_id = sigma.utilisateur`) ; ajout seul."""
+
+[[droit_portail]]
+nom = "reponse_client_jointe"
+select = true
+insert_colonnes = ["cabinet_id", "dossier_id", "reponse_id", "utilisateur_id", "rang", "piece_id", "empreinte"]
+justification = """
+Pièces que le client cite dans sa réponse (`0676`) : `INSERT` des liens dans la transaction de la \
+réponse (le déclencheur de base vérifie le dépôt, l'empreinte et la citation dans l'archive) et \
+`SELECT` de **ses** liens (politique de ligne `utilisateur_id = sigma.utilisateur`, contrainte \
+différée de complétude) ; ajout seul. Aucune lecture de `piece` : le fichier a été déposé par la \
+route de dépôt du portail."""
 
 [[droit_portail]]
 nom = "demande_client_cloture"
