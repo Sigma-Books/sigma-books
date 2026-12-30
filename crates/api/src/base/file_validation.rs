@@ -17,8 +17,9 @@
 //! **Limites** : une règle d'imputation `suspendue` après la proposition n'est pas relue
 //! (`proposition_ia` ne porte pas l'identifiant de la règle appliquée) ; la qualité d'image et le
 //! tiers connu sont ceux du calcul initial. `lire_faits` ne pose **aucun verrou** et omet sans erreur
-//! un identifiant qui n'est pas d'origine `ia` : la validation par lot devra verrouiller brouillons
-//! et pièces, puis traiter tout identifiant absent comme inéligible.
+//! un identifiant qui n'est pas d'origine `ia` : la validation par lot des « élevés » (PR 16a-2) verrouille brouillons,
+//! tiers (ceux des lignes et ceux des propositions, [`tiers_des_propositions`]) et pièces, relit les
+//! faits dans sa transaction et refuse tout identifiant absent (tout ou rien).
 //!
 //! Le résultat est une liste de **codes stables** (jamais un texte) : vide, la proposition est
 //! éligible. « Élevé » ne rend l'écriture qu'**éligible** (règle absolue 6, B'3) : la validation reste
@@ -35,6 +36,49 @@ fn tenant(tx: &TransactionTenant) -> Result<(IdCabinet, IdDossier), ErreurBase> 
         "file de validation hors du contexte d'un dossier",
     ))?;
     Ok((c.id_cabinet(), dossier))
+}
+
+/// Tiers reconnus par les propositions de l'IA des brouillons `ids` (ceux que l'éligibilité relit :
+/// `tiers_inutilisable`), à verrouiller avant de relire les faits.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn tiers_des_propositions(
+    tx: &mut TransactionTenant,
+    ids: &[Uuid],
+) -> Result<Vec<Uuid>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query_scalar!(
+        r#"SELECT DISTINCT pi.tiers_id AS "tiers!" FROM proposition_ia pi
+           WHERE pi.cabinet_id = $1 AND pi.dossier_id = $2 AND pi.brouillon_id = ANY($3)
+             AND pi.tiers_id IS NOT NULL"#,
+        cabinet.uuid(),
+        dossier.uuid(),
+        ids,
+    )
+    .fetch_all(tx.connexion())
+    .await?)
+}
+
+/// Parmi `ids`, ceux qui sont des **écritures validées** du dossier du contexte (le brouillon validé
+/// disparaît et son identifiant devient celui de l'écriture : rejouer un lot les reconnaît).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn ecritures_validees(
+    tx: &mut TransactionTenant,
+    ids: &[Uuid],
+) -> Result<Vec<Uuid>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query_scalar!(
+        "SELECT id FROM ecriture_validee \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND id = ANY($3)",
+        cabinet.uuid(),
+        dossier.uuid(),
+        ids,
+    )
+    .fetch_all(tx.connexion())
+    .await?)
 }
 
 /// Ce que la base dit d'un brouillon d'origine `ia`. Les booléens sont des faits distincts relus

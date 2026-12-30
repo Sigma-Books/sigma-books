@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT pi.tiers_id AS \"tiers!\" FROM proposition_ia pi\n           WHERE pi.cabinet_id = $1 AND pi.dossier_id = $2 AND pi.brouillon_id = ANY($3)\n             AND pi.tiers_id IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tiers!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "tiers_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c6ded66d76761d25a8628b81ac54e3049c967a67e8c2bd42218fdb71b33d6692"
+}

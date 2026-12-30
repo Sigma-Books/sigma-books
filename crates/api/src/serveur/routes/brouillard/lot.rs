@@ -44,11 +44,15 @@ use super::validation::{
 use super::{conflit, corps, sans_parametres, trace_de};
 use crate::base::TransactionTenant;
 use crate::base::brouillard::{self, BrouillonStocke};
+use crate::base::file_validation::{
+    FaitsProposition, lire_faits, motifs_ineligibilite, tiers_des_propositions,
+};
 use crate::base::organisation::{lire_appartenance, lire_cabinet, lire_contexte_du_dossier};
 use crate::base::referentiel::charger;
 use crate::base::validation::{self as base, Circonstances, Inscription, PieceVerrouillee, Tete};
 use crate::parametres_fiscaux::{ParametresDuDossier, lire_propres};
 use crate::pieces::interne;
+use crate::serveur::audit::Trace;
 use crate::serveur::erreur::{ErreurApi, MotifConflit, RefusLot, reponse_lot_refuse};
 use crate::serveur::pipeline::{DossierAutorise, Garde};
 use crate::serveur::routes::{Requete, Resultat};
@@ -122,7 +126,7 @@ fn elements(requete: &Requete<'_>) -> Result<Vec<(Uuid, i32)>, ErreurApi> {
 }
 
 /// Rôle relu en base : administrateur ou valideur (jamais de délégation pour un lot, §20).
-async fn exiger_valideur_de_lot(tx: &mut TransactionTenant) -> Result<(), ErreurApi> {
+pub(super) async fn exiger_valideur_de_lot(tx: &mut TransactionTenant) -> Result<(), ErreurApi> {
     let a = lire_appartenance(tx)
         .await?
         .filter(|a| a.actif)
@@ -143,7 +147,6 @@ pub(super) async fn valider_par_lot(
 ) -> Result<Resultat, ErreurApi> {
     sans_parametres(requete)?;
     let demandees = elements(requete)?;
-    let registre = requete.registre_fiscal()?;
     let utilisateur = tx.contexte().id_utilisateur().uuid();
 
     // Ré-authentification : recontrôlée ici, même si Cedar se trompait.
@@ -196,15 +199,83 @@ pub(super) async fn valider_par_lot(
         return Err(conflit(MotifConflit::LotSansEcritureAValider));
     }
 
+    let sortie = valider_retenus(
+        tx,
+        dossier,
+        requete,
+        candidates,
+        refus,
+        Mode {
+            eligibilite: false,
+            operation: "validation_par_lot",
+        },
+    )
+    .await?;
+    if !sortie.refus.is_empty() {
+        return Ok(Resultat::lecture(reponse_lot_refuse(&sortie.refus)));
+    }
+    Ok(Resultat {
+        reponse: (
+            StatusCode::OK,
+            Json(VueLot {
+                ecritures: sortie.vues,
+                exclues_a_revoir: exclues,
+            }),
+        )
+            .into_response(),
+        traces: sortie.traces,
+    })
+}
+
+/// Mode de validation d'un ensemble de brouillons retenus.
+#[derive(Clone, Copy)]
+pub(super) struct Mode {
+    /// Rejouer sous verrou l'éligibilité des « élevés » (L4 PR 16a-2).
+    pub eligibilite: bool,
+    /// Libellé de l'opération au journal d'audit.
+    pub operation: &'static str,
+}
+
+/// Ce que produit [`valider_retenus`] : les validations faites (rien si un seul refus : tout ou
+/// rien, ADR 0021), les traces à inscrire et les refus : chaque brouillon refusé y figure, avec les codes de la première étape
+/// qui l'a refusé (éligibilité, puis contrôles de forme et validation).
+pub(super) struct Sortie {
+    pub vues: Vec<VueValidation>,
+    pub traces: Vec<Trace>,
+    pub refus: Vec<RefusLot>,
+}
+
+/// Valide les brouillons `candidates` (déjà verrouillés par l'appelant, **version contrôlée**) :
+/// verrous des comptes, tiers et pièces, contrôles, validation pure puis insertions, par le chemin
+/// de la validation unitaire (aucune écriture construite à côté). Source commune du lot L2 (tout ou
+/// rien) et du lot des « élevés » (tout ou rien aussi).
+#[allow(clippy::too_many_lines)]
+pub(super) async fn valider_retenus(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    requete: &Requete<'_>,
+    candidates: Vec<BrouillonStocke>,
+    mut refus: Vec<RefusLot>,
+    mode: Mode,
+) -> Result<Sortie, ErreurApi> {
+    let registre = requete.registre_fiscal()?;
+    let utilisateur = tx.contexte().id_utilisateur().uuid();
     // Comptes et tiers (union du lot, par ordre croissant), puis référentiel, puis pièces.
     let comptes: Vec<String> = candidates
         .iter()
         .flat_map(|b| b.contenu.lignes.iter().map(|l| l.compte.clone()))
         .collect();
-    let tiers: Vec<Uuid> = candidates
+    let mut tiers: Vec<Uuid> = candidates
         .iter()
         .flat_map(|b| b.contenu.lignes.iter().filter_map(|l| l.tiers))
         .collect();
+    // Éligibilité des « élevés » : le tiers de la **proposition** (`proposition_ia.tiers_id`) est
+    // verrouillé avec ceux des lignes, dans le même ordre croissant (ADR 0020) : il ne peut être
+    // archivé ni désactivé entre la relecture des faits et la validation.
+    if mode.eligibilite {
+        let ids: Vec<Uuid> = candidates.iter().map(|b| b.id).collect();
+        tiers.extend(tiers_des_propositions(tx, &ids).await?);
+    }
     base::verrouiller_comptes_et_tiers(tx, &comptes, &tiers).await?;
     // Comptes de trésorerie des journaux du lot, même rang (par ordre de leur identifiant).
     let journaux: Vec<String> = candidates
@@ -226,6 +297,48 @@ pub(super) async fn valider_par_lot(
         .into_iter()
         .collect();
     let verrouillees = base::verrouiller_pieces(tx, &toutes_pieces).await?;
+
+    // Éligibilité des « élevés » (L4 PR 16a-2), rejouée **sous verrou** : brouillons, tiers et
+    // pièces du lot sont verrouillés ; les faits sont relus ici, dans la transaction, par la
+    // fonction que la file de validation affiche. Un identifiant sans proposition de l'IA (absent
+    // ou d'une autre origine) est inéligible, jamais omis.
+    let mut candidates = candidates;
+    if mode.eligibilite {
+        let ids: Vec<Uuid> = candidates.iter().map(|b| b.id).collect();
+        let faits: BTreeMap<Uuid, FaitsProposition> = lire_faits(
+            tx,
+            Some(&ids),
+            None,
+            i64::try_from(ids.len()).unwrap_or(i64::MAX),
+        )
+        .await?
+        .into_iter()
+        .map(|f| (f.brouillon, f))
+        .collect();
+        let mut retenus = Vec::with_capacity(candidates.len());
+        for b in candidates {
+            let motifs = faits
+                .get(&b.id)
+                .map_or_else(|| vec!["origine_non_ia"], motifs_ineligibilite);
+            if motifs.is_empty() {
+                retenus.push(b);
+            } else {
+                // Tous les motifs d'un brouillon, un par ligne de refus (liste complète du 409).
+                refus.extend(motifs.into_iter().map(|code| RefusLot {
+                    ecriture: b.id,
+                    code,
+                }));
+            }
+        }
+        candidates = retenus;
+    }
+    if candidates.is_empty() {
+        return Ok(Sortie {
+            vues: Vec::new(),
+            traces: Vec::new(),
+            refus,
+        });
+    }
 
     // Contrôles de forme de chaque écriture retenue, sans rien consommer.
     let mut retenues: Vec<Retenue> = Vec::with_capacity(candidates.len());
@@ -348,7 +461,11 @@ pub(super) async fn valider_par_lot(
         }
     }
     if !refus.is_empty() {
-        return Ok(Resultat::lecture(reponse_lot_refuse(&refus)));
+        return Ok(Sortie {
+            vues: Vec::new(),
+            traces: Vec::new(),
+            refus,
+        });
     }
 
     // (C) Insertions, dans l'ordre d'attribution.
@@ -379,7 +496,7 @@ pub(super) async fn valider_par_lot(
         base::inserer(tx, &inscription).await?;
         precedente = d.empreinte;
         base::supprimer_brouillon(tx, b.id).await?;
-        let mut trace = trace_de(dossier, b.id, "validation_par_lot");
+        let mut trace = trace_de(dossier, b.id, mode.operation);
         trace.donnees.push(("numero", numero.to_string()));
         trace.donnees.push(("rang", d.rang.to_string()));
         trace.donnees.push(("empreinte", d.empreinte.to_string()));
@@ -402,15 +519,9 @@ pub(super) async fn valider_par_lot(
     for ((journal, exercice), dernier) in compteurs {
         base::mettre_a_jour_compteur(tx, journal, exercice, dernier).await?;
     }
-    Ok(Resultat {
-        reponse: (
-            StatusCode::OK,
-            Json(VueLot {
-                ecritures: vues,
-                exclues_a_revoir: exclues,
-            }),
-        )
-            .into_response(),
+    Ok(Sortie {
+        vues,
         traces,
+        refus,
     })
 }
