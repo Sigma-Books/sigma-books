@@ -209,6 +209,41 @@ pub async fn repondre_le(
     texte: &str,
     a: Option<time::OffsetDateTime>,
 ) -> Uuid {
+    repondre_avec_pieces(admin, cabinet, dossier, demande, texte, a, &[], true).await
+}
+
+/// Comme [`repondre_le`], l'archive citant les pièces `jointes` (rang, pièce, empreinte) par la
+/// ligne `piece=` du format. `lier` : les liens `reponse_client_jointe` sont écrits dans la même
+/// transaction (sinon la contrainte différée de complétude refuse le `COMMIT`).
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)] // Jeu d'essai linéaire.
+pub async fn repondre_avec_pieces(
+    admin: &PgPool,
+    cabinet: IdCabinet,
+    dossier: IdDossier,
+    demande: Uuid,
+    texte: &str,
+    a: Option<time::OffsetDateTime>,
+    jointes: &[(u16, Uuid, [u8; 32])],
+    lier: bool,
+) -> Uuid {
+    essayer_repondre_avec_pieces(admin, cabinet, dossier, demande, texte, a, jointes, lier)
+        .await
+        .expect("réponse de test")
+}
+
+/// Comme [`repondre_avec_pieces`], mais rend l'erreur de PostgreSQL (insertion ou `COMMIT`) au lieu
+/// de paniquer : pour prouver un refus de la base.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)] // Jeu d'essai linéaire.
+pub async fn essayer_repondre_avec_pieces(
+    admin: &PgPool,
+    cabinet: IdCabinet,
+    dossier: IdDossier,
+    demande: Uuid,
+    texte: &str,
+    a: Option<time::OffsetDateTime>,
+    jointes: &[(u16, Uuid, [u8; 32])],
+    lier: bool,
+) -> Result<Uuid, sqlx::Error> {
     use api::pieces::reponse_client::{Contenu, Mouvement, ReponseClient};
     use rust_decimal::Decimal;
     use sqlx::Row;
@@ -253,7 +288,14 @@ pub async fn repondre_le(
         Contenu::Mouvements {
             justifications: vec![texte.to_owned(); mouvements.len()],
             mouvements,
-            pieces: vec![],
+            pieces: jointes
+                .iter()
+                .map(|(rang, piece, h)| api::pieces::reponse_client::PieceCitee {
+                    rang: *rang,
+                    piece: *piece,
+                    empreinte: integrite::Empreinte::parse(&hex(h)).unwrap(),
+                })
+                .collect(),
         }
     };
     let id = Uuid::new_v4();
@@ -304,8 +346,32 @@ pub async fn repondre_le(
     .bind(&texte)
     .bind(reponse.empreinte().octets().as_slice())
     .execute(&mut *tx)
-    .await
-    .expect("réponse de test");
-    tx.commit().await.unwrap();
-    id
+    .await?;
+    if lier {
+        for (rang, piece, h) in jointes {
+            sqlx::query(
+                "INSERT INTO reponse_client_jointe (cabinet_id, dossier_id, reponse_id, \
+                     utilisateur_id, rang, piece_id, empreinte) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(cabinet.uuid())
+            .bind(dossier.uuid())
+            .bind(id)
+            .bind(client)
+            .bind(i32::from(*rang))
+            .bind(piece)
+            .bind(h.as_slice())
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(id)
+}
+
+fn hex(octets: &[u8]) -> String {
+    use std::fmt::Write as _;
+    octets.iter().fold(String::new(), |mut s, o| {
+        let _ = write!(s, "{o:02x}");
+        s
+    })
 }
