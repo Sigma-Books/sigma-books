@@ -523,6 +523,13 @@ struct VueMouvement {
 }
 
 #[derive(Debug, Serialize)]
+struct VuePieceJointe {
+    rang: u16,
+    piece: String,
+    empreinte: String,
+}
+
+#[derive(Debug, Serialize)]
 struct ListeReponses {
     reponses: Vec<VueReponseCabinet>,
 }
@@ -539,6 +546,9 @@ struct VueReponseCabinet {
     message: Option<String>,
     /// Pièce interne WORM de la réponse (`reponse-client-v1`), si le cabinet l'a créée.
     piece: Option<String>,
+    /// Pièces que le client a déposées (route de dépôt du portail) et citées par rang de mouvement
+    /// (PR 13b-2b-2) : leurs empreintes sont dans le texte archivé, donc dans la pièce interne.
+    pieces_jointes: Vec<VuePieceJointe>,
     mouvements: Vec<VueMouvement>,
     /// Réponse à une question libre : **donnée non fiable**, à afficher comme du texte.
     texte: Option<String>,
@@ -562,26 +572,37 @@ async fn reponses(
     for r in lister_reponses(tx, id).await? {
         let empreinte = verifier_archive(&r)?;
         let lue = ReponseClient::lire(&r.contenu).map_err(|_| donnee())?;
+        let mut jointes = Vec::new();
         let (mouvements, texte) = match lue.contenu() {
             Contenu::Mouvements {
                 mouvements,
                 justifications,
-                ..
-            } => (
-                mouvements
+                pieces: citees,
+            } => {
+                jointes = citees
                     .iter()
-                    .zip(justifications)
-                    .map(|(m, j)| VueMouvement {
-                        rang: m.rang,
-                        date: interne::date(m.date),
-                        montant: crate::pieces::etat_rapprochement::decimal(m.montant),
-                        devise: m.devise.clone(),
-                        libelle: m.libelle.clone(),
-                        justification: j.clone(),
+                    .map(|p| VuePieceJointe {
+                        rang: p.rang,
+                        piece: p.piece.to_string(),
+                        empreinte: p.empreinte.to_string(),
                     })
-                    .collect(),
-                None,
-            ),
+                    .collect();
+                (
+                    mouvements
+                        .iter()
+                        .zip(justifications)
+                        .map(|(m, j)| VueMouvement {
+                            rang: m.rang,
+                            date: interne::date(m.date),
+                            montant: crate::pieces::etat_rapprochement::decimal(m.montant),
+                            devise: m.devise.clone(),
+                            libelle: m.libelle.clone(),
+                            justification: j.clone(),
+                        })
+                        .collect(),
+                    None,
+                )
+            }
             Contenu::Question { texte } => (Vec::new(), Some(texte.clone())),
         };
         vues.push(VueReponseCabinet {
@@ -595,6 +616,7 @@ async fn reponses(
                 .iter()
                 .find(|(reponse, _)| *reponse == r.id)
                 .map(|(_, piece)| piece.to_string()),
+            pieces_jointes: jointes,
             mouvements,
             texte,
         });

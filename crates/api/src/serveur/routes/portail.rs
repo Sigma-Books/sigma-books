@@ -49,14 +49,15 @@ use crate::base::portail::{
     essayer_verrou_depots, inserer_depot, lister_depots, recevoir_piece,
 };
 use crate::base::reponses_client::{
-    NouvelleReponse, ReponseArchivee, empreinte_entree, essayer_verrou_debit_client,
-    essayer_verrou_reponses, inserer_reponse, nombre_reponses, reponse_par_cle,
-    reponses_du_client_depuis,
+    NouvelleReponse, PieceJointe, ReponseArchivee, empreinte_entree, essayer_verrou_debit_client,
+    essayer_verrou_reponses, inserer_reponse, lier_pieces_jointes, nombre_reponses,
+    pieces_citables, reponse_par_cle, reponses_du_client_depuis,
 };
 use crate::pieces::base::{NouvellePiece, inserer_piece};
 use crate::pieces::interne;
 use crate::pieces::reponse_client::{
-    Contenu, JUSTIFICATION_MAX, Mouvement, ReponseClient, TEXTE_QUESTION_MAX,
+    Contenu, JUSTIFICATION_MAX, Mouvement, PIECES_PAR_MOUVEMENT_MAX, PieceCitee, ReponseClient,
+    TEXTE_QUESTION_MAX,
 };
 use crate::pieces::{Nature, Pieces, SourcePiece, TypePiece};
 use crate::serveur::audit::Trace;
@@ -145,6 +146,10 @@ pub struct ReglagesPortail {
     /// Réponses d'un client par dossier sur **24 h glissantes** (PR 13b-2, menace F3.4), toutes
     /// demandes confondues ; comptage sous un verrou par client (exact, sans dépassement).
     pub reponses_client_jour_max: i64,
+    /// Pièces déjà déposées que le client cite dans **une** réponse (PR 13b-2b-2, menace F3.4) :
+    /// borne la taille de la réponse et le nombre de contrôles ; les fichiers eux-mêmes sont bornés
+    /// par les débits du dépôt.
+    pub reponse_pieces_max: usize,
 }
 
 impl Default for ReglagesPortail {
@@ -161,6 +166,7 @@ impl Default for ReglagesPortail {
             demandes_ouvertes_max: 100,
             reponses_max: 20,
             reponses_client_jour_max: 200,
+            reponse_pieces_max: 50,
         }
     }
 }
@@ -192,7 +198,8 @@ impl std::fmt::Debug for UrlBasePortail {
 /// `SIGMA_PORTAIL_DEMANDES_OUVERTES_MAX` (1 à 10 000 ; demandes au client, PR 13b-1) et
 /// `SIGMA_PORTAIL_REPONSES_MAX` (1 à 1 000 ; réponses à une même demande, PR 13b-2) et
 /// `SIGMA_PORTAIL_REPONSES_CLIENT_JOUR_MAX` (1 à 100 000 ; réponses d'un client par dossier sur 24 h
-/// glissantes). Les durées de session sont lues avec celles du cabinet
+/// glissantes) et `SIGMA_PORTAIL_REPONSE_PIECES_MAX` (1 à 2 000 ; pièces citées dans une réponse,
+/// PR 13b-2b-2). Les durées de session sont lues avec celles du cabinet
 /// ([`crate::serveur::session::configurer`]).
 ///
 /// # Errors
@@ -244,14 +251,20 @@ pub fn configurer(
     if let Some(n) = entier(env, "SIGMA_PORTAIL_REPONSES_CLIENT_JOUR_MAX", 1..=100_000)? {
         r.reponses_client_jour_max = n;
     }
+    if let Some(n) = entier(env, "SIGMA_PORTAIL_REPONSE_PIECES_MAX", 1..=2_000)? {
+        r.reponse_pieces_max = usize::try_from(n).unwrap_or(50);
+    }
     Ok(env
         .facultative("SIGMA_URL_BASE_PORTAIL")
         .map(|u| UrlBasePortail(u.trim().to_owned())))
 }
 
 /// Plafond dur du corps d'une réponse, quel que soit `SIGMA_PORTAIL_DEMANDE_LIGNES_MAX` (1 000 au
-/// plus : 3 065 024 octets par la formule ci-dessous, sous ce plafond).
+/// plus : 3 068 224 octets par la formule ci-dessous, sous ce plafond).
 pub const CORPS_REPONSE_PLAFOND: usize = 4 * 1024 * 1024;
+
+/// Octets d'une pièce citée dans le corps d'une réponse, avec sa structure (arrondi de 62).
+const PIECE_CITEE_JSON: usize = 64;
 
 /// Taille maximale du corps d'une réponse, calculée sur le plafond de lignes d'une demande
 /// (`SIGMA_PORTAIL_DEMANDE_LIGNES_MAX`) : une réponse complète porte une justification par ligne.
@@ -259,8 +272,10 @@ pub const CORPS_REPONSE_PLAFOND: usize = 4 * 1024 * 1024;
 /// ASCII, comme `json.dumps` de Python par défaut, écrivent `\u00e9` : 6 octets pour un caractère
 /// de 2 octets ; un caractère de 3 octets fait aussi 6 octets, un de 4 octets deux fois 6 : au plus
 /// trois fois la taille UTF-8 ; les guillemets et sauts de ligne échappés n'en font que le double),
-/// plus 64 octets de structure (`{"rang":65535,"texte":""},`) ; plus 1 Kio pour la clé et le reste.
-/// À 200 lignes : 200 x (3 000 + 64) + 1 024 = 613 824 octets (environ 600 Kio). Un texte plus dense
+/// plus 64 octets de structure (`{"rang":65535,"texte":""},`) ; plus 1 Kio pour la clé et le reste ;
+/// plus [`PIECE_CITEE_JSON`] octets par pièce citable (`SIGMA_PORTAIL_REPONSE_PIECES_MAX`, 50 par
+/// défaut : `{"rang":65535,"piece":"<uuid>"},` fait 62 octets). À 200 lignes et 50 pièces :
+/// 200 x (3 000 + 64) + 1 024 + 50 x 64 = 617 024 octets (environ 600 Kio). Un texte plus dense
 /// en échappements (caractères de contrôle écrits `\u0007`, six fois leur taille, que
 /// l'assainissement supprime de toute façon) est refusé (413) : le client le raccourcit. Jamais
 /// moins que le corps d'une question (3 x `TEXTE_QUESTION_MAX` + 1 Kio) ; jamais plus que
@@ -271,6 +286,7 @@ pub fn corps_reponse_max(reglages: &ReglagesPortail) -> usize {
         .demande_lignes_max
         .saturating_mul(3 * JUSTIFICATION_MAX + 64)
         .saturating_add(1024)
+        .saturating_add(reglages.reponse_pieces_max.saturating_mul(PIECE_CITEE_JSON))
         .clamp(3 * TEXTE_QUESTION_MAX + 1024, CORPS_REPONSE_PLAFOND)
 }
 
@@ -770,13 +786,26 @@ struct CorpsReponse {
     /// Réponse à une question libre.
     #[serde(default)]
     texte: Option<String>,
+    /// Pièces **déjà déposées par ce client** (route de dépôt du portail : bac à sable, antivirus,
+    /// doublons, plafonds) que la réponse cite, par rang de mouvement (PR 13b-2b-2).
+    #[serde(default)]
+    pieces: Vec<CorpsPiece>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CorpsJustification {
     rang: u16,
+    /// Vide seulement si le mouvement a au moins une pièce citée.
+    #[serde(default)]
     texte: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpsPiece {
+    rang: u16,
+    piece: Uuid,
 }
 
 /// Texte du client assaini : caractères de contrôle (sauts de ligne et tabulations compris), de
@@ -807,31 +836,58 @@ fn texte_borne(brut: &str, max: usize) -> Result<String, ErreurApi> {
     Ok(t)
 }
 
-/// Ce que le client a répondu, assaini et ordonné par rang (rang 0 pour une question).
+/// Ce que le client a répondu, assaini et ordonné par rang (rang 0 pour une question), et les
+/// pièces qu'il cite, par (rang, pièce) strictement croissants.
 struct Entree {
     nature: &'static str,
     textes: Vec<(u16, String)>,
+    pieces: Vec<(u16, Uuid)>,
 }
 
-fn lire_entree(c: &CorpsReponse) -> Result<Entree, ErreurApi> {
+fn lire_entree(c: &CorpsReponse, pieces_max: usize) -> Result<Entree, ErreurApi> {
     match (&c.texte, c.justifications.is_empty()) {
-        (Some(t), true) => Ok(Entree {
+        (Some(t), true) if c.pieces.is_empty() => Ok(Entree {
             nature: "question",
             textes: vec![(0, texte_borne(t, TEXTE_QUESTION_MAX)?)],
+            pieces: Vec::new(),
         }),
         (None, false) => {
+            let mut pieces: Vec<(u16, Uuid)> = c.pieces.iter().map(|p| (p.rang, p.piece)).collect();
+            pieces.sort_unstable();
+            // Une pièce ne se cite qu'une fois par mouvement ; bornes par mouvement (format) et par
+            // réponse (réglage d'instance, F3.4).
+            if pieces.len() > pieces_max
+                || pieces.windows(2).any(|w| w[0] == w[1])
+                || pieces
+                    .chunk_by(|a, b| a.0 == b.0)
+                    .any(|g| g.len() > PIECES_PAR_MOUVEMENT_MAX)
+            {
+                return Err(ErreurApi::RequeteInvalide);
+            }
             let mut textes = Vec::with_capacity(c.justifications.len());
             for j in &c.justifications {
-                textes.push((j.rang, texte_borne(&j.texte, JUSTIFICATION_MAX)?));
+                let t = texte_assaini(&j.texte);
+                // Un texte vide n'est admis que pour un mouvement qui a une pièce.
+                if t.len() > JUSTIFICATION_MAX
+                    || (t.is_empty() && !pieces.iter().any(|(r, _)| *r == j.rang))
+                {
+                    return Err(ErreurApi::RequeteInvalide);
+                }
+                textes.push((j.rang, t));
             }
             textes.sort_by_key(|(rang, _)| *rang);
-            // Un rang ne se répond qu'une fois.
-            if textes.windows(2).any(|w| w[0].0 == w[1].0) {
+            // Un rang ne se répond qu'une fois ; une pièce ne cite qu'un rang répondu.
+            if textes.windows(2).any(|w| w[0].0 == w[1].0)
+                || pieces
+                    .iter()
+                    .any(|(r, _)| textes.binary_search_by_key(r, |(rang, _)| *rang).is_err())
+            {
                 return Err(ErreurApi::RequeteInvalide);
             }
             Ok(Entree {
                 nature: "mouvements",
                 textes,
+                pieces,
             })
         }
         _ => Err(ErreurApi::RequeteInvalide),
@@ -898,6 +954,7 @@ async fn plafonner_reponses(
 fn contenu_de_reponse(
     demande: &DemandeDuClient,
     textes: Vec<(u16, String)>,
+    pieces: Vec<PieceCitee>,
 ) -> Result<Contenu, ErreurApi> {
     let donnee = || ErreurApi::Interne(CategorieErreur::Donnee);
     if demande.nature == "question" {
@@ -925,7 +982,7 @@ fn contenu_de_reponse(
     Ok(Contenu::Mouvements {
         mouvements,
         justifications: textes.into_iter().map(|(_, t)| t).collect(),
-        pieces: Vec::new(),
+        pieces,
     })
 }
 
@@ -937,6 +994,9 @@ fn contenu_de_reponse(
 ///
 /// Idempotente par la clé du corps (même motif que le dépôt) : même clé et même contenu, 200 et la
 /// réponse déjà archivée ; autre contenu, 409. Plafond de réponses par demande (F3.4).
+// Une seule transaction, dans l'ordre des contrôles (rejeu, demande, verrou, plafond, pièces,
+// archive, liens, audit) : la scinder séparerait des étapes qui doivent rester sous le même verrou.
+#[allow(clippy::too_many_lines)]
 async fn repondre(
     tx: &mut TransactionTenant,
     dossier: &DossierAutorise,
@@ -949,13 +1009,13 @@ async fn repondre(
     }
     let demande_id = id_chemin(requete.chemin, "demande_client")?;
     let client = tx.contexte().id_utilisateur().uuid();
-    let entree = lire_entree(&corps)?;
+    let entree = lire_entree(&corps, requete.portail.reponse_pieces_max)?;
     let textes: Vec<(u16, &str)> = entree
         .textes
         .iter()
         .map(|(r, t)| (*r, t.as_str()))
         .collect();
-    let empreinte_in = empreinte_entree(demande_id, entree.nature, &textes);
+    let empreinte_in = empreinte_entree(demande_id, entree.nature, &textes, &entree.pieces);
     let n_textes = textes.len();
 
     // Rejeu d'abord (sans verrou). Puis la demande : ouverte et adressée à ce client, sinon comme
@@ -987,7 +1047,10 @@ async fn repondre(
     plafonner_reponses(tx, requete, demande_id, client).await?;
     let donnee = || ErreurApi::Interne(CategorieErreur::Donnee);
     let contexte = *tx.contexte();
-    let contenu = contenu_de_reponse(&demande, entree.textes)?;
+    // Les pièces citées sont des dépôts de ce client (même route de dépôt que la 13a : bac à sable,
+    // antivirus, doublons, plafonds), non refusés ; sinon 400, sans dire laquelle est en cause.
+    let (jointes, citees) = pieces_jointes(tx, &entree.pieces).await?;
+    let contenu = contenu_de_reponse(&demande, entree.textes, citees)?;
     let id = Uuid::new_v4();
     let instant = maintenant();
     let reponse = ReponseClient::new(
@@ -1019,6 +1082,7 @@ async fn repondre(
         },
     )
     .await?;
+    lier_pieces_jointes(tx, id, &jointes).await?;
     let vue = ReponseArchivee {
         id,
         demande: demande_id,
@@ -1036,6 +1100,11 @@ async fn repondre(
     trace
         .champs
         .push(("textes", None, Some(n_textes.to_string())));
+    if !jointes.is_empty() {
+        trace
+            .champs
+            .push(("pieces", None, Some(jointes.len().to_string())));
+    }
     trace
         .champs
         .push(("empreinte", None, Some(hex(&empreinte))));
@@ -1043,6 +1112,42 @@ async fn repondre(
         reponse: (StatusCode::CREATED, Json(vue_reponse(&vue))).into_response(),
         traces: vec![trace],
     })
+}
+
+/// Les pièces citées avec leur empreinte, relue en base : chacune doit être un dépôt non refusé de ce
+/// client dans ce dossier ; sinon 400 (identique pour une pièce inconnue, d'autrui ou refusée).
+async fn pieces_jointes(
+    tx: &mut TransactionTenant,
+    citees: &[(u16, Uuid)],
+) -> Result<(Vec<PieceJointe>, Vec<PieceCitee>), ErreurApi> {
+    if citees.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut ids: Vec<Uuid> = citees.iter().map(|(_, p)| *p).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let trouvees = pieces_citables(tx, &ids).await?;
+    let mut jointes = Vec::with_capacity(citees.len());
+    let mut archivees = Vec::with_capacity(citees.len());
+    for (rang, piece) in citees {
+        let (_, empreinte) = trouvees
+            .iter()
+            .find(|(p, _)| p == piece)
+            .ok_or(ErreurApi::RequeteInvalide)?;
+        let octets: [u8; 32] = empreinte
+            .as_slice()
+            .try_into()
+            .map_err(|_| ErreurApi::Interne(CategorieErreur::Donnee))?;
+        let empreinte = Empreinte::parse(&hex(&octets))
+            .map_err(|_| ErreurApi::Interne(CategorieErreur::Donnee))?;
+        jointes.push((*rang, *piece, octets));
+        archivees.push(PieceCitee {
+            rang: *rang,
+            piece: *piece,
+            empreinte,
+        });
+    }
+    Ok((jointes, archivees))
 }
 
 /// Rejeu d'une réponse : même clé et même contenu, la réponse déjà archivée (200) ; même clé et
@@ -1087,12 +1192,13 @@ mod tests {
         assert_eq!(r.demandes_ouvertes_max, 100);
         assert_eq!(r.reponses_max, 20);
         assert_eq!(r.reponses_client_jour_max, 200);
-        // 200 lignes : 200 x (3 x 1 000 + 64) + 1 024, au-dessus des 64 Kio du serveur.
-        assert_eq!(corps_reponse_max(&r), 613_824);
+        assert_eq!(r.reponse_pieces_max, 50);
+        // 200 lignes : 200 x (3 x 1 000 + 64) + 1 024 + 50 x 64, au-dessus des 64 Kio du serveur.
+        assert_eq!(corps_reponse_max(&r), 617_024);
         // Plafond dur, même au maximum réglable (1 000 lignes).
         let mut grand = r;
         grand.demande_lignes_max = 1_000;
-        assert_eq!(corps_reponse_max(&grand), 3_065_024);
+        assert_eq!(corps_reponse_max(&grand), 3_068_224);
         grand.demande_lignes_max = usize::MAX;
         assert_eq!(corps_reponse_max(&grand), CORPS_REPONSE_PLAFOND);
         // Une seule ligne : le corps d'une question (3 x 4 000 + 1 024).

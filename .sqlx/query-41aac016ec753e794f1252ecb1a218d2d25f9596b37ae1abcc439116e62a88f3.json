@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.piece_id, d.empreinte\n             FROM depot_portail d\n            WHERE d.cabinet_id = $1 AND d.dossier_id = $2 AND d.utilisateur_id = $3\n              AND d.piece_id = ANY($4)\n              AND NOT EXISTS (SELECT 1 FROM suivi_piece_portail s\n                               WHERE s.cabinet_id = d.cabinet_id AND s.dossier_id = d.dossier_id\n                                 AND s.piece_id = d.piece_id AND s.statut = 'refusee')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "piece_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "depot_portail",
+            "name": "piece_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "empreinte",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "depot_portail",
+            "name": "empreinte"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "41aac016ec753e794f1252ecb1a218d2d25f9596b37ae1abcc439116e62a88f3"
+}
