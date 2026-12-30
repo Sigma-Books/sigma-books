@@ -8,11 +8,12 @@
 
 use std::sync::OnceLock;
 
+use api::base::acteur_ia::{FonctionTechnique, utilisateur_technique};
 use api::base::brouillard::{ContenuStocke, LigneStockee, creer};
 use api::base::referentiel::{Modele, charger};
 use api::base::{ContexteTenant, IdCabinet, IdDossier, IdUtilisateur, ouvrir_transaction};
 use api::serveur::routes::brouillard::Cas;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::referentiel::comptes;
@@ -144,6 +145,8 @@ pub fn corps(cas: Cas) -> &'static str {
         // d'usage sans valider ni contre-passer (les cas réels : `tests/lot.rs`).
         Cas::ValiderParLot => r#"{"ecritures":[]}"#,
         Cas::ValiderLotEleves => r#"{"brouillons":[]}"#,
+        // Motif avec un caractère de contrôle : refusé dès la lecture (400), sans atteindre la base.
+        Cas::RejeterProposition => r#"{"version":0,"motif":"a\nb"}"#,
         // Motif avec un caractère de contrôle : refusé dès la lecture du corps (400). Un motif vide
         // est accepté depuis que le motif est facultatif.
         Cas::ContrePasser => r#"{"date":"2026-11-19","libelle":"Contre-passation","motif":"a\nb"}"#,
@@ -236,4 +239,176 @@ pub async fn doter_validee(
     .await
     .unwrap();
     id
+}
+
+// --- Propositions de l'IA (L4, PR 16a et 16a-4) ----------------------------------------------
+
+/// Ce que le test fait varier d'une proposition à l'autre.
+pub struct Proposition<'a> {
+    pub niveau: &'a str,
+    pub alertes: &'a [&'a str],
+    /// États de traitement de la pièce, dans l'ordre (la dernière ligne est l'état courant).
+    pub etats: &'a [&'a str],
+}
+
+impl Default for Proposition<'_> {
+    fn default() -> Self {
+        Self {
+            niveau: "eleve",
+            alertes: &[],
+            etats: &["recue", "analysee", "classee", "extraite", "proposee"],
+        }
+    }
+}
+
+async fn tx_ia(pool: &PgPool, cabinet: Uuid, dossier: Uuid) -> Transaction<'static, Postgres> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true)",
+    )
+    .bind(cabinet.to_string())
+    .bind(dossier.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx
+}
+
+/// Écrit, comme le pipeline, une proposition de l'IA : pièce, états, extraction, brouillon d'origine
+/// `ia` (sous le rôle `sigma_ia`), pièce principale et `proposition_ia`. Rend (brouillon, pièce).
+#[allow(clippy::too_many_lines)]
+pub async fn proposer_ia(
+    admin: &PgPool,
+    application: &PgPool,
+    (cabinet, dossier, deposant): (IdCabinet, IdDossier, IdUtilisateur),
+    (journal, tiers): (Uuid, Uuid),
+    p: &Proposition<'_>,
+) -> (Uuid, Uuid) {
+    let (cabinet_id, dossier_id) = (cabinet, dossier);
+    let (cabinet, dossier) = (cabinet.uuid(), dossier.uuid());
+    let ia = utilisateur_technique(application, FonctionTechnique::Ia)
+        .await
+        .unwrap()
+        .expect("utilisateur technique ia")
+        .uuid();
+    let piece = super::pieces::doter(admin, cabinet_id, dossier_id, deposant).await;
+    for (rang, etat) in (1..).zip(p.etats) {
+        sqlx::query(
+            "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, \
+             etat, cree_le) VALUES ($1, $2, $3, $4, 1, $5, now())",
+        )
+        .bind(cabinet)
+        .bind(dossier)
+        .bind(piece)
+        .bind(rang)
+        .bind(*etat)
+        .execute(admin)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO extraction (cabinet_id, dossier_id, piece_id, tentative, etape, \
+         type_document, donnees, fournisseur, modele, prompt_nom, prompt_version, \
+         schema_version, cree_le) \
+         VALUES ($1, $2, $3, 1, 'extraction', 'facture_achat', '{}', 'modele_ouvert', \
+         'modele_ouvert_v1', 'extraction', 1, 1, now())",
+    )
+    .bind(cabinet)
+    .bind(dossier)
+    .bind(piece)
+    .execute(admin)
+    .await
+    .unwrap();
+    let id = Uuid::new_v4();
+    let pool_ia = super::pool_sous_role(super::ROLE_IA).await;
+    let mut tx = tx_ia(&pool_ia, cabinet, dossier).await;
+    sqlx::query(
+        "INSERT INTO brouillon (cabinet_id, dossier_id, id, journal_id, date_comptable, libelle, \
+         cree_par, cree_le, modifie_par, modifie_le, devise_tenue, decimales_tenue, origine, \
+         confiance, confiance_raisons, alertes) \
+         VALUES ($1, $2, $3, $4, current_date, $5, $6, now(), $6, now(), 'XOF', 0, 'ia', $7, \
+                 ARRAY['regle_validee', 'tiers_connu'], $8)",
+    )
+    .bind(cabinet)
+    .bind(dossier)
+    .bind(id)
+    .bind(journal)
+    .bind("<img src=x onerror=alert(1)> Facture proposée")
+    .bind(ia)
+    .bind(p.niveau)
+    .bind(
+        p.alertes
+            .iter()
+            .map(|a| (*a).to_owned())
+            .collect::<Vec<_>>(),
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for (position, compte, sens) in [
+        (1i16, super::referentiel::comptes().caisse.as_str(), "debit"),
+        (2, super::referentiel::comptes().banque.as_str(), "credit"),
+    ] {
+        sqlx::query(
+            "INSERT INTO brouillon_ligne (cabinet_id, dossier_id, brouillon_id, position, \
+             compte_numero, sens, montant) VALUES ($1, $2, $3, $4, $5, $6, 1000)",
+        )
+        .bind(cabinet)
+        .bind(dossier)
+        .bind(id)
+        .bind(position)
+        .bind(compte)
+        .bind(sens)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO brouillon_contributeur (cabinet_id, dossier_id, brouillon_id, utilisateur_id) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(cabinet)
+    .bind(dossier)
+    .bind(id)
+    .bind(ia)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO brouillon_piece (cabinet_id, dossier_id, brouillon_id, piece_id, role, \
+         lie_par) VALUES ($1, $2, $3, $4, 'principale', $5)",
+    )
+    .bind(cabinet)
+    .bind(dossier)
+    .bind(id)
+    .bind(piece)
+    .bind(ia)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query(
+        "INSERT INTO proposition_ia (cabinet_id, dossier_id, piece_id, tentative, brouillon_id, \
+         tiers_id, niveau, raisons, alertes, origine_imputation, ecriture_type, cree_le, \
+         journal_code, comptes_imputation, comptes_tva) \
+         VALUES ($1, $2, $3, 1, $4, $5, $6, ARRAY['regle_validee'], $7, 'historique', 'essai', now(), \
+                 'AC', $8, '{}')",
+    )
+    .bind(cabinet)
+    .bind(dossier)
+    .bind(piece)
+    .bind(id)
+    .bind(tiers)
+    .bind(p.niveau)
+    .bind(
+        p.alertes
+            .iter()
+            .map(|a| (*a).to_owned())
+            .collect::<Vec<_>>(),
+    )
+    .bind(vec![super::referentiel::comptes().base.as_str().to_owned()])
+    .execute(admin)
+    .await
+    .unwrap();
+    (id, piece)
 }

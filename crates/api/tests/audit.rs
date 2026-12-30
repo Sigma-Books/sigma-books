@@ -959,6 +959,22 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
                         r#"{"version":1}"#.to_owned(),
                     )
                 }
+                // Rejet d'une proposition de l'IA (PR 16a-4) : une proposition neuve (brouillon
+                // d'origine `ia`, pièce `proposee`), rejetée avec son motif.
+                Cas::RejeterProposition => {
+                    let (proposee, _) = commun::brouillard::proposer_ia(
+                        &env.admin,
+                        &env.application,
+                        (c.cabinet, c.dossier, c.administrateur),
+                        (fixtures.journal, fixtures.tiers),
+                        &commun::brouillard::Proposition::default(),
+                    )
+                    .await;
+                    (
+                        chemin.replace(&brouillon.to_string(), &proposee.to_string()),
+                        r#"{"version":1,"motif":"Montant erroné"}"#.to_owned(),
+                    )
+                }
                 Cas::LierPiece => (
                     chemin,
                     format!(

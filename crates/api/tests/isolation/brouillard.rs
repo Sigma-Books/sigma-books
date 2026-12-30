@@ -137,6 +137,19 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
                 ),
             ]
         }
+        // Rejet d'une proposition de l'IA (PR 16a-4, `RejeterProposition`) : l'auditeur est refusé
+        // (403) ; un dossier non affecté ou d'un autre cabinet est absent (404) ; le brouillon fixe
+        // du banc, saisi par un humain, n'est pas une proposition : 404 aussi, avant la lecture du
+        // corps (le corps d'exemple, à motif invalide, ne se distingue donc jamais). Les cas réels (proposition, version, concurrence) : `tests/file_validation.rs`.
+        (
+            Methode::Post,
+            "/api/cabinets/{cabinet}/dossiers/{dossier}/file-validation/{brouillon}/rejet",
+        ) => vec![
+            attendu(m.auditeur, a.cabinet, a.dossier, interdit()),
+            attendu(a.collaborateur, a.cabinet, a.autre_dossier, absent()),
+            attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
+            attendu(m.valideur, a.cabinet, a.dossier, absent()),
+        ],
         // Contre-passation (PR 13c) : l'écriture d'un autre dossier ou cabinet est absente (404) ;
         // le corps d'exemple (motif avec caractère de contrôle) est refusé dès la lecture (400).
         (
