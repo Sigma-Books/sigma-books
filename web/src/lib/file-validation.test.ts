@@ -1,0 +1,248 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { Proposition } from './api/file-validation.ts';
+import { lireUuid, type Uuid } from './api/types.ts';
+import {
+	actionFile,
+	aPlat,
+	classeNiveau,
+	grouperParPiece,
+	libelleAlerte,
+	libelleMotifIneligibilite,
+	libelleMotifDoublon,
+	libelleNiveau,
+	libelleRaison,
+	cibleFocus,
+	motifDecisionAdmis,
+	peutValider,
+	voisine
+} from './file-validation.ts';
+import { fr } from './i18n/fr.ts';
+
+const U: Record<string, Uuid> = {};
+const id = (nom: string): Uuid => {
+	const n = Object.keys(U).length + 1;
+	return (U[nom] ??= lireUuid(`00000000-0000-4000-8000-${String(n).padStart(12, '0')}`) as Uuid);
+};
+const prop = (brouillon: string, piece: string | null): Proposition => ({
+	brouillon: id(brouillon),
+	version: 1,
+	journal: 'AC',
+	date: '2026-03-15',
+	libelle: brouillon,
+	total_debit: '1',
+	a_revoir: false,
+	niveau: 'eleve',
+	raisons: [],
+	alertes: [],
+	origine_imputation: null,
+	piece: piece === null ? null : id(piece),
+	etat_piece: null,
+	tiers: null,
+	doublons_en_attente: 0,
+	eligible_lot: true,
+	motifs_ineligibilite: []
+});
+
+test('regroupement par pièce : ordre de la file, sans pièce à la fin', () => {
+	const g = grouperParPiece([prop('a', 'p1'), prop('b', null), prop('c', 'p2'), prop('d', 'p1')]);
+	assert.deepEqual(
+		g.map((x) => [x.piece, x.propositions.map((p) => p.brouillon)]),
+		[
+			[id('p1'), [id('a'), id('d')]],
+			[id('p2'), [id('c')]],
+			[null, [id('b')]]
+		]
+	);
+	assert.deepEqual(
+		aPlat(g).map((p) => p.brouillon),
+		[id('a'), id('d'), id('c'), id('b')]
+	);
+});
+
+test('les libellés viennent du catalogue ; un code inconnu est cité comme texte', () => {
+	assert.equal(libelleNiveau('eleve'), 'Élevé');
+	assert.equal(libelleNiveau(null), 'Non évalué');
+	assert.equal(libelleRaison('regle_validee'), fr['fv.raison.regle_validee']);
+	assert.match(libelleAlerte('code_futur'), /code_futur/);
+	// Même un code de forme hostile (que les gardes refusent) ne devient jamais du balisage évalué.
+	assert.equal(libelleAlerte('<b>x</b>').includes('<b>'), true);
+	assert.equal(classeNiveau('autre'), 'aucun');
+});
+
+test('chaque code que le serveur émet a un libellé', () => {
+	const raisons = [
+		'controle_bloquant',
+		'controles_non_executes',
+		'compte_hors_plan',
+		'compte_a_creer_signale',
+		'classification_illisible',
+		'classification_incomplete',
+		'champ_illisible',
+		'qualite_image_basse',
+		'imputation_non_confirmee',
+		'tiers_inconnu',
+		'alerte_controle',
+		'alerte_modele',
+		'qualite_image_intermediaire',
+		'montant_comparables_insuffisants',
+		'montant_anormal',
+		'montant_non_verifiable',
+		'coordonnees_differentes',
+		'coordonnees_inconnues',
+		'devise_etrangere',
+		'ecart_de_change',
+		'immobilisation_probable',
+		'avoir_deduit_du_total',
+		'regle_validee',
+		'imputation_identique_historique'
+	];
+	for (const r of raisons) assert.ok(`fv.raison.${r}` in fr, r);
+	const motifs = [
+		'niveau_non_eleve',
+		'alertes_presentes',
+		'a_revoir',
+		'retouche_humaine',
+		'proposition_absente',
+		'niveau_incoherent',
+		'tiers_inutilisable',
+		'piece_absente',
+		'piece_ecartee',
+		'piece_non_proposee',
+		'doublon_en_attente',
+		'piece_absorbee'
+	];
+	for (const m of motifs) assert.ok(!libelleMotifIneligibilite(m).includes('non reconnu'), m);
+});
+
+const touche = (key: string, plus: Partial<Parameters<typeof actionFile>[0]> = {}) =>
+	actionFile({
+		key,
+		ctrlKey: false,
+		metaKey: false,
+		altKey: false,
+		shiftKey: false,
+		surChamp: false,
+		...plus
+	});
+
+test('raccourcis : navigation, pages, correction ; valider seulement par Ctrl+Entrée', () => {
+	assert.equal(touche('j'), 'suivante');
+	assert.equal(touche('ArrowDown'), 'suivante');
+	assert.equal(touche('k'), 'precedente');
+	assert.equal(touche(']'), 'page-suivante');
+	assert.equal(touche('['), 'page-precedente');
+	assert.equal(touche('c'), 'corriger');
+	assert.equal(touche('v'), null);
+	assert.equal(touche('Enter'), null);
+	assert.equal(touche('Enter', { ctrlKey: true }), 'valider');
+	assert.equal(touche('Enter', { ctrlKey: true, shiftKey: true }), null);
+});
+
+test('raccourcis : sans effet dans un champ, avec Alt ou Méta, ou pendant une composition', () => {
+	assert.equal(touche('j', { surChamp: true }), null);
+	assert.equal(touche('c', { ctrlKey: true }), null);
+	assert.equal(touche('j', { altKey: true }), null);
+	assert.equal(touche('j', { metaKey: true }), null);
+	assert.equal(touche('Enter', { ctrlKey: true, isComposing: true }), null);
+	// Une validation définitive ne part jamais d'un champ de saisie (ni le motif d'une décision).
+	assert.equal(touche('Enter', { ctrlKey: true, surChamp: true }), null);
+});
+
+test('proposition voisine : bornée à la liste', () => {
+	const l = [prop('a', null), prop('b', null), prop('c', null)];
+	assert.equal(voisine(l, id('a'), -1), 0);
+	assert.equal(voisine(l, id('a'), 1), 1);
+	assert.equal(voisine(l, id('c'), 1), 2);
+	assert.equal(voisine(l, null, 1), 0);
+	assert.equal(voisine(l, 'inconnue', -1), 2);
+	assert.equal(voisine([], null, 1), -1);
+});
+
+test('motif de décision : non vide, sans contrôle, borné en octets', () => {
+	assert.equal(motifDecisionAdmis('Même facture'), true);
+	assert.equal(motifDecisionAdmis('   '), false);
+	assert.equal(motifDecisionAdmis('a\nb'), false);
+	assert.equal(motifDecisionAdmis('é'.repeat(500)), true);
+	assert.equal(motifDecisionAdmis('é'.repeat(501)), false);
+});
+
+test('les écrans de la file n’injectent jamais de HTML ni ne servent une adresse de stockage', async () => {
+	const { readFile } = await import('node:fs/promises');
+	const sources = [
+		'src/lib/composants/file-validation/FileValidation.svelte',
+		'src/lib/composants/file-validation/DetailProposition.svelte',
+		'src/routes/(app)/file-validation/+page.svelte'
+	];
+	for (const chemin of sources) {
+		const texte = await readFile(new URL(`../../${chemin}`, import.meta.url), 'utf8');
+		assert.equal(
+			/\{@html|innerHTML|outerHTML|insertAdjacentHTML|srcdoc/.test(texte),
+			false,
+			chemin
+		);
+		assert.equal(/https?:\/\/|blob:|data:/.test(texte), false, chemin);
+	}
+});
+
+test('une touche maintenue ne valide jamais deux fois ; un nouvel appui valide', () => {
+	assert.equal(touche('Enter', { ctrlKey: true, repeat: true }), null);
+	assert.equal(touche('Enter', { ctrlKey: true, repeat: false }), 'valider');
+	assert.equal(touche('Enter', { ctrlKey: true }), 'valider');
+});
+
+test('« Valider » seulement pour administrateur et valideur', () => {
+	assert.equal(peutValider('administrateur'), true);
+	assert.equal(peutValider('valideur'), true);
+	assert.equal(peutValider('collaborateur'), false);
+	assert.equal(peutValider('auditeur'), false);
+	assert.equal(peutValider('client'), false);
+});
+
+test('le focus revient à la proposition voisine, sinon à la liste, jamais nulle part', () => {
+	const l = [prop('a', null), prop('b', null)];
+	assert.equal(cibleFocus(l, 0), `proposition-${id('a')}`);
+	assert.equal(cibleFocus(l, 5), `proposition-${id('b')}`);
+	assert.equal(cibleFocus(l, -1), `proposition-${id('a')}`);
+	assert.equal(cibleFocus([], 0), 'liste-propositions');
+});
+
+test('chaque motif de doublon émis par le serveur a un libellé', async () => {
+	const { readFile } = await import('node:fs/promises');
+	const lire = (chemin: string) => readFile(new URL(`../../../${chemin}`, import.meta.url), 'utf8');
+	// Sources de vérité : les codes écrits dans `doublon_piece.motif` (couches 2 à 4).
+	const [doublon, avis, migration] = await Promise.all([
+		lire('crates/api/src/doublon.rs'),
+		lire('crates/api/src/avis.rs'),
+		lire('crates/api/migrations/0630_doublon_piece.sql')
+	]);
+	const codes = new Set<string>([
+		...[...doublon.matchAll(/"((?:logique|recu)_[a-z_]+)"/g)].map((m) => m[1]),
+		...[...avis.matchAll(/=> "(avis_[a-z_]+)"/g)].map((m) => m[1]),
+		...[...migration.matchAll(/`(logique_[a-z]+)`/g)].map((m) => m[1])
+	]);
+	for (const attendu of [
+		'logique_probable',
+		'logique_possible',
+		'recu_facture_achat',
+		'avis_reference',
+		'avis_montant_date'
+	]) {
+		assert.ok(codes.has(attendu), `la source ne cite plus ${attendu}`);
+	}
+	for (const code of codes) {
+		assert.ok(`fv.doublon.motif.${code}` in fr, `libellé manquant : ${code}`);
+		assert.equal(libelleMotifDoublon(code).includes('non reconnu'), false, code);
+	}
+});
+
+test('les refus 409 des décisions de doublon ont un message', () => {
+	for (const code of [
+		'doublon_deja_decide',
+		'piece_deja_absorbee',
+		'doublon_fusion_sans_effet',
+		'piece_en_quarantaine'
+	]) {
+		assert.ok(`saisie.motif.${code}` in fr, code);
+	}
+});
