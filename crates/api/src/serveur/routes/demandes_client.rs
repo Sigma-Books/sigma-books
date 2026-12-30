@@ -57,10 +57,8 @@ use crate::base::demandes_client::{
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
 use crate::base::reponses_client::{
     ReponseArchivee, essayer_verrou_reponses, lier_piece, lister_reponses, nombre_reponses,
-    pieces_des_reponses, reponse_de_la_demande, reponses_sans_piece,
+    pieces_citees_vues, pieces_des_reponses, reponse_de_la_demande, reponses_sans_piece,
 };
-use crate::base::traitement::etat_courant;
-use crate::pieces::base::lire_piece;
 use crate::pieces::interne;
 use crate::pieces::reponse_client::{Contenu, ReponseClient};
 use crate::serveur::audit::Trace;
@@ -579,9 +577,22 @@ async fn reponses(
     }
     let mut vues = Vec::new();
     let pieces = pieces_des_reponses(tx, id).await?;
+    // Toutes les archives d'abord, puis **une seule** requête pour l'écart, la rétention et le
+    // verdict de toutes les pièces citées (pas une requête par pièce) ; le nombre de réponses est
+    // borné par `SIGMA_PORTAIL_REPONSES_MAX` et le produit par pièces citées par `configurer`.
+    let mut lues = Vec::new();
+    let mut citees_ids = BTreeSet::new();
     for r in lister_reponses(tx, id).await? {
         let empreinte = verifier_archive(&r)?;
         let lue = ReponseClient::lire(&r.contenu).map_err(|_| donnee())?;
+        if let Contenu::Mouvements { pieces: citees, .. } = lue.contenu() {
+            citees_ids.extend(citees.iter().map(|p| p.piece));
+        }
+        lues.push((r, empreinte, lue));
+    }
+    let citees_ids: Vec<Uuid> = citees_ids.into_iter().collect();
+    let vues_pieces = pieces_citees_vues(tx, &citees_ids).await?;
+    for (r, empreinte, lue) in lues {
         let mut jointes = Vec::new();
         let (mouvements, texte) = match lue.contenu() {
             Contenu::Mouvements {
@@ -590,15 +601,17 @@ async fn reponses(
                 pieces: citees,
             } => {
                 for p in citees {
-                    let piece = lire_piece(tx, p.piece).await?.ok_or_else(donnee)?;
-                    let etat = etat_courant(tx, p.piece).await?;
+                    let v = vues_pieces
+                        .iter()
+                        .find(|v| v.piece == p.piece)
+                        .ok_or_else(donnee)?;
                     jointes.push(VuePieceJointe {
                         rang: p.rang,
                         piece: p.piece.to_string(),
                         empreinte: p.empreinte.to_string(),
-                        etat: etat.map(|e| e.etat.nom()),
-                        ecartee: piece.ecart.is_some(),
-                        retenue_jusqu_au: interne::instant(piece.retenue_jusqu_au),
+                        etat: v.etat,
+                        ecartee: v.ecartee,
+                        retenue_jusqu_au: interne::instant(v.retenue_jusqu_au),
                     });
                 }
                 (

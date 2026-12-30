@@ -254,6 +254,16 @@ pub fn configurer(
     if let Some(n) = entier(env, "SIGMA_PORTAIL_REPONSE_PIECES_MAX", 1..=2_000)? {
         r.reponse_pieces_max = usize::try_from(n).unwrap_or(50);
     }
+    // La lecture du cabinet (`GET .../reponses`) relit les pièces citées de **toutes** les réponses
+    // d'une demande, en une requête : leur nombre total est donc borné par l'instance.
+    let total = i64::try_from(r.reponse_pieces_max)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(r.reponses_max);
+    if total > PIECES_CITEES_PAR_DEMANDE_MAX {
+        return Err(ErreurConfiguration::Invalide(
+            "SIGMA_PORTAIL_REPONSE_PIECES_MAX x SIGMA_PORTAIL_REPONSES_MAX",
+        ));
+    }
     Ok(env
         .facultative("SIGMA_URL_BASE_PORTAIL")
         .map(|u| UrlBasePortail(u.trim().to_owned())))
@@ -262,6 +272,10 @@ pub fn configurer(
 /// Plafond dur du corps d'une réponse, quel que soit `SIGMA_PORTAIL_DEMANDE_LIGNES_MAX` (1 000 au
 /// plus : 3 068 224 octets par la formule ci-dessous, sous ce plafond).
 pub const CORPS_REPONSE_PLAFOND: usize = 4 * 1024 * 1024;
+
+/// Pièces citées au plus par l'ensemble des réponses d'une demande (`reponses_max` x
+/// `reponse_pieces_max`) : validé au démarrage, il borne la lecture du cabinet (une requête).
+const PIECES_CITEES_PAR_DEMANDE_MAX: i64 = 10_000;
 
 /// Octets d'une pièce citée dans le corps d'une réponse, avec sa structure (arrondi de 62).
 const PIECE_CITEE_JSON: usize = 64;
@@ -1233,6 +1247,21 @@ mod tests {
         let mut r = ReglagesPortail::default();
         assert!(configurer(&env, &mut r).unwrap().is_some());
         assert_eq!(r.taille_max, 1024);
+        // Le produit réponses x pièces par réponse est borné (lecture du cabinet en une requête).
+        let lire = |nom: &str| match nom {
+            "SIGMA_PORTAIL_REPONSES_MAX" => Some("1000".to_owned()),
+            "SIGMA_PORTAIL_REPONSE_PIECES_MAX" => Some("11".to_owned()),
+            _ => None,
+        };
+        let env = Environnement::new(&lire);
+        assert!(configurer(&env, &mut ReglagesPortail::default()).is_err());
+        let lire = |nom: &str| match nom {
+            "SIGMA_PORTAIL_REPONSES_MAX" => Some("1000".to_owned()),
+            "SIGMA_PORTAIL_REPONSE_PIECES_MAX" => Some("10".to_owned()),
+            _ => None,
+        };
+        let env = Environnement::new(&lire);
+        assert!(configurer(&env, &mut ReglagesPortail::default()).is_ok());
         // Absente : portail inactif.
         let vide = |_: &str| None;
         let env = Environnement::new(&vide);

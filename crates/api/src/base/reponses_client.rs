@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::traitement::EtatTraitement;
 use super::{ErreurBase, TransactionTenant};
 
 fn tenant(tx: &TransactionTenant) -> Result<(Uuid, Uuid), ErreurBase> {
@@ -334,6 +335,68 @@ pub async fn lier_pieces_jointes(
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// Ce que le cabinet lit d'une pièce citée par une réponse : écart, fin de rétention, verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PieceCiteeVue {
+    /// Pièce.
+    pub piece: Uuid,
+    /// Le cabinet l'a écartée.
+    pub ecartee: bool,
+    /// Fin de rétention, calculée depuis le dépôt.
+    pub retenue_jusqu_au: OffsetDateTime,
+    /// État courant du traitement (`None` : jamais reçue par le traitement).
+    pub etat: Option<&'static str>,
+}
+
+/// Écart, rétention et état courant de **toutes** les pièces `pieces` du dossier du contexte, en
+/// **une seule requête** (jamais une par pièce : le nombre de pièces citées est borné par
+/// l'instance, mais pas par la page).
+///
+/// # Errors
+/// Contexte sans dossier, état stocké inconnu, erreur de PostgreSQL.
+pub async fn pieces_citees_vues(
+    tx: &mut TransactionTenant,
+    pieces: &[Uuid],
+) -> Result<Vec<PieceCiteeVue>, ErreurBase> {
+    if pieces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (cabinet, dossier) = tenant(tx)?;
+    sqlx::query!(
+        r#"SELECT p.id, (p.ecartee_le IS NOT NULL) AS "ecartee!", p.retenue_jusqu_au,
+                  t.etat AS "etat?"
+             FROM piece p
+             LEFT JOIN LATERAL (SELECT etat FROM traitement_piece
+                                 WHERE cabinet_id = p.cabinet_id AND dossier_id = p.dossier_id
+                                   AND piece_id = p.id
+                                 ORDER BY rang DESC LIMIT 1) t ON true
+            WHERE p.cabinet_id = $1 AND p.dossier_id = $2 AND p.id = ANY($3)"#,
+        cabinet,
+        dossier,
+        pieces,
+    )
+    .fetch_all(tx.connexion())
+    .await?
+    .into_iter()
+    .map(|l| {
+        let etat = l
+            .etat
+            .map(|e| {
+                EtatTraitement::depuis_nom(&e)
+                    .map(EtatTraitement::nom)
+                    .ok_or(ErreurBase::Donnee("état de traitement inconnu"))
+            })
+            .transpose()?;
+        Ok(PieceCiteeVue {
+            piece: l.id,
+            ecartee: l.ecartee,
+            retenue_jusqu_au: l.retenue_jusqu_au,
+            etat,
+        })
+    })
+    .collect()
 }
 
 /// Réponses de la demande `demande` du dossier du contexte, plus anciennes d'abord (le nombre est

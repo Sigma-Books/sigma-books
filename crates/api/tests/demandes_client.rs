@@ -3564,3 +3564,47 @@ async fn la_base_refuse_une_piece_ecartee_entre_la_lecture_et_le_lien_et_api_le_
     assert!(matches!(issue, Ok(true)), "{issue:?}");
     assert_eq!(b.compter("reponse_client_jointe").await, 0);
 }
+
+#[tokio::test]
+async fn la_lecture_du_cabinet_relit_les_pieces_de_plusieurs_reponses_en_une_requete() {
+    let b = banc().await;
+    let client = b.client(&b.a, b.a.dossier).await;
+    let admin = b.session(b.a.administrateur).await;
+    let sc = b.session(client).await;
+    let (p1, _) = b.deposer_pdf(&sc, "une").await;
+    let (p2, _) = b.deposer_pdf(&sc, "deux").await;
+    let (p3, _) = b.deposer_pdf(&sc, "trois").await;
+    let demande = b.demande_de_mouvements(client, &[0, 1]).await;
+    // Trois réponses ; p1 est citée deux fois (deux réponses, un seul relevé).
+    for pieces in [vec![p1, p2], vec![p1], vec![p3]] {
+        let citees: Vec<Value> = pieces.iter().map(|p| citer(1, *p)).collect();
+        let corps = json!({"justifications": [{"rang": 1}, {"rang": 2, "texte": "b"}],
+                           "pieces": citees});
+        let r = b.repondre(&sc, &demande, &corps).await;
+        assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    }
+    let r = b
+        .appel(
+            "POST",
+            &format!(
+                "/api/cabinets/{}/dossiers/{}/pieces/{p2}/ecart",
+                b.a.cabinet, b.a.dossier
+            ),
+            &admin,
+            r#"{"motif":"Illisible","motif_client":{"code":"illisible"}}"#,
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let lue = b.reponses_du_cabinet(&admin, &demande).await;
+    assert_eq!(lue.statut, StatusCode::OK, "{}", lue.texte());
+    let mut vus = 0;
+    for reponse in lue.json()["reponses"].as_array().unwrap() {
+        for v in reponse["pieces_jointes"].as_array().unwrap() {
+            vus += 1;
+            assert_eq!(v["ecartee"], v["piece"].as_str().unwrap() == p2.to_string());
+            assert_eq!(v["etat"], "recue");
+            assert!(v["retenue_jusqu_au"].as_str().unwrap().starts_with("20"));
+        }
+    }
+    assert_eq!(vus, 4);
+}
