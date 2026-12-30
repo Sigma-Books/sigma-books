@@ -102,6 +102,11 @@ impl EtatTraitement {
 /// autorisé (migration `0690`, ADR 0035 §L). Réservé à cette transition.
 pub const CODE_LIBEREE: &str = "liberee";
 
+/// Code de la seule sortie de `proposee` : `proposee -> manuelle`, même tentative, par le rejet
+/// humain de la proposition de l'IA (migration `0699`, ADR 0039 amendement de la PR 16a-4).
+/// Réservé à cette transition ; jamais émis par le superviseur.
+pub const CODE_REJETEE: &str = "rejetee";
+
 /// Code stable d'un traitement manuel (ADR 0039 point 3, liste fermée ; la PR 4 en émet deux de
 /// plus, `stockage` et `empreinte`, consignés par l'amendement de l'ADR 0035).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,9 +304,21 @@ pub async fn ajouter_etat(
             }
             (c.rang + 1, c.tentative)
         }
+        Some(c) if c.etat == EtatTraitement::Proposee => {
+            // Seule sortie : le rejet, avec son code réservé, dans la même tentative.
+            if etat != EtatTraitement::Manuelle || code != Some(CODE_REJETEE) {
+                return Err(ErreurBase::Donnee("transition de traitement non admise"));
+            }
+            (c.rang + 1, c.tentative)
+        }
         Some(_) if code == Some(CODE_LIBEREE) => {
             return Err(ErreurBase::Donnee(
                 "le code liberee est réservé à la libération",
+            ));
+        }
+        Some(_) if code == Some(CODE_REJETEE) => {
+            return Err(ErreurBase::Donnee(
+                "le code rejetee est réservé au rejet d'une proposition",
             ));
         }
         Some(c) if c.etat.peut_aller_a(etat) => {

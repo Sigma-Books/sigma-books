@@ -70,6 +70,7 @@ pub mod rapprochement;
 pub mod reception_courriel;
 pub mod referentiel;
 pub mod regles;
+pub mod rejet_proposition;
 pub mod releve_extrait;
 pub mod releves;
 pub mod reponses_client;

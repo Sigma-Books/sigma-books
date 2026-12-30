@@ -177,6 +177,11 @@ pub enum MotifConflit {
     /// quarantaine (elle n'entre jamais dans le pipeline d'IA, ADR 0035 point 5) ou dont l'analyse
     /// est désactivée.
     PieceNonRetraitable,
+    /// Rejet demandé pour une proposition dont la pièce n'est plus à l'état `proposee` de sa
+    /// tentative (incohérence ou traitement repris) : rien n'est rejeté.
+    PropositionNonRejetable,
+    /// Proposition déjà rejetée, avec un autre motif que celui de la demande.
+    PropositionDejaRejetee,
     /// Le drapeau « à revoir » ne se lève pas par celui qui l'a posé.
     RevueParLePoseur,
     /// Trop de pièces liées au brouillon.
@@ -377,7 +382,7 @@ pub enum MotifConflit {
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 100] = [
+    pub const TOUS: [Self; 102] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -397,6 +402,8 @@ impl MotifConflit {
         Self::PieceEnQuarantaine,
         Self::PieceHorsQuarantaine,
         Self::PieceNonRetraitable,
+        Self::PropositionNonRejetable,
+        Self::PropositionDejaRejetee,
         Self::RevueParLePoseur,
         Self::TropDePieces,
         Self::LotSansEcritureAValider,
@@ -504,6 +511,8 @@ impl MotifConflit {
             Self::PieceEnQuarantaine => "piece_en_quarantaine",
             Self::PieceHorsQuarantaine => "piece_hors_quarantaine",
             Self::PieceNonRetraitable => "piece_non_retraitable",
+            Self::PropositionNonRejetable => "proposition_non_rejetable",
+            Self::PropositionDejaRejetee => "proposition_deja_rejetee",
             Self::RevueParLePoseur => "revue_par_le_poseur",
             Self::TropDePieces => "trop_de_pieces",
             Self::LotSansEcritureAValider => "lot_sans_ecriture_a_valider",
