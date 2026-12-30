@@ -17,55 +17,17 @@
 
 mod commun;
 
-use api::base::acteur_ia::{FonctionTechnique, utilisateur_technique};
 use api::base::{IdCabinet, IdDossier};
 use axum::http::StatusCode;
 use commun::banc::{Banc, banc, code};
-use commun::brouillard::saisie;
-use commun::referentiel::comptes;
+use commun::brouillard::{Proposition, proposer_ia, saisie};
+use commun::creer_cabinet;
 use commun::serveur::{envoyer, lire};
-use commun::{ROLE_IA, creer_cabinet, pool_sous_role};
 use serde_json::Value;
-use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-/// Ce que le test fait varier d'une proposition à l'autre.
-struct Proposition<'a> {
-    niveau: &'a str,
-    alertes: &'a [&'a str],
-    /// États de traitement de la pièce, dans l'ordre (la dernière ligne est l'état courant).
-    etats: &'a [&'a str],
-}
-
-impl Default for Proposition<'_> {
-    fn default() -> Self {
-        Self {
-            niveau: "eleve",
-            alertes: &[],
-            etats: &["recue", "analysee", "classee", "extraite", "proposee"],
-        }
-    }
-}
-
-async fn tx_ia(
-    pool: &sqlx::PgPool,
-    cabinet: Uuid,
-    dossier: Uuid,
-) -> Transaction<'static, Postgres> {
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query(
-        "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true)",
-    )
-    .bind(cabinet.to_string())
-    .bind(dossier.to_string())
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    tx
-}
-
-/// Écrit, comme le pipeline, une proposition de l'IA : pièce, états, extraction, brouillon d'origine
-/// `ia` (sous le rôle `sigma_ia`), pièce principale et `proposition_ia`. Rend (brouillon, pièce).
+/// Écrit, comme le pipeline, une proposition de l'IA (voir `commun::brouillard::proposer_ia`).
+/// Rend (brouillon, pièce).
 async fn proposer(b: &Banc, p: &Proposition<'_>) -> (Uuid, Uuid) {
     proposer_dans(b, b.c.cabinet, b.c.dossier, b.f.journal, b.f.tiers, p).await
 }
@@ -78,134 +40,14 @@ async fn proposer_dans(
     tiers: Uuid,
     p: &Proposition<'_>,
 ) -> (Uuid, Uuid) {
-    let admin = &b.env.admin;
-    let (cabinet_id, dossier_id) = (cabinet, dossier);
-    let (cabinet, dossier) = (cabinet.uuid(), dossier.uuid());
-    let ia = utilisateur_technique(&b.env.application, FonctionTechnique::Ia)
-        .await
-        .unwrap()
-        .expect("utilisateur technique ia")
-        .uuid();
-    let piece = commun::pieces::doter(admin, cabinet_id, dossier_id, b.c.administrateur).await;
-    for (rang, etat) in (1..).zip(p.etats) {
-        sqlx::query(
-            "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, \
-             etat, cree_le) VALUES ($1, $2, $3, $4, 1, $5, now())",
-        )
-        .bind(cabinet)
-        .bind(dossier)
-        .bind(piece)
-        .bind(rang)
-        .bind(*etat)
-        .execute(admin)
-        .await
-        .unwrap();
-    }
-    sqlx::query(
-        "INSERT INTO extraction (cabinet_id, dossier_id, piece_id, tentative, etape, \
-         type_document, donnees, fournisseur, modele, prompt_nom, prompt_version, \
-         schema_version, cree_le) \
-         VALUES ($1, $2, $3, 1, 'extraction', 'facture_achat', '{}', 'modele_ouvert', \
-         'modele_ouvert_v1', 'extraction', 1, 1, now())",
+    proposer_ia(
+        &b.env.admin,
+        &b.env.application,
+        (cabinet, dossier, b.c.administrateur),
+        (journal, tiers),
+        p,
     )
-    .bind(cabinet)
-    .bind(dossier)
-    .bind(piece)
-    .execute(admin)
     .await
-    .unwrap();
-    let id = Uuid::new_v4();
-    let pool_ia = pool_sous_role(ROLE_IA).await;
-    let mut tx = tx_ia(&pool_ia, cabinet, dossier).await;
-    sqlx::query(
-        "INSERT INTO brouillon (cabinet_id, dossier_id, id, journal_id, date_comptable, libelle, \
-         cree_par, cree_le, modifie_par, modifie_le, devise_tenue, decimales_tenue, origine, \
-         confiance, confiance_raisons, alertes) \
-         VALUES ($1, $2, $3, $4, current_date, $5, $6, now(), $6, now(), 'XOF', 0, 'ia', $7, \
-                 ARRAY['regle_validee', 'tiers_connu'], $8)",
-    )
-    .bind(cabinet)
-    .bind(dossier)
-    .bind(id)
-    .bind(journal)
-    .bind("<img src=x onerror=alert(1)> Facture proposée")
-    .bind(ia)
-    .bind(p.niveau)
-    .bind(
-        p.alertes
-            .iter()
-            .map(|a| (*a).to_owned())
-            .collect::<Vec<_>>(),
-    )
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    for (position, compte, sens) in [
-        (1i16, comptes().caisse.as_str(), "debit"),
-        (2, comptes().banque.as_str(), "credit"),
-    ] {
-        sqlx::query(
-            "INSERT INTO brouillon_ligne (cabinet_id, dossier_id, brouillon_id, position, \
-             compte_numero, sens, montant) VALUES ($1, $2, $3, $4, $5, $6, 1000)",
-        )
-        .bind(cabinet)
-        .bind(dossier)
-        .bind(id)
-        .bind(position)
-        .bind(compte)
-        .bind(sens)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    }
-    sqlx::query(
-        "INSERT INTO brouillon_contributeur (cabinet_id, dossier_id, brouillon_id, utilisateur_id) \
-         VALUES ($1, $2, $3, $4)",
-    )
-    .bind(cabinet)
-    .bind(dossier)
-    .bind(id)
-    .bind(ia)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO brouillon_piece (cabinet_id, dossier_id, brouillon_id, piece_id, role, \
-         lie_par) VALUES ($1, $2, $3, $4, 'principale', $5)",
-    )
-    .bind(cabinet)
-    .bind(dossier)
-    .bind(id)
-    .bind(piece)
-    .bind(ia)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-    sqlx::query(
-        "INSERT INTO proposition_ia (cabinet_id, dossier_id, piece_id, tentative, brouillon_id, \
-         tiers_id, niveau, raisons, alertes, origine_imputation, ecriture_type, cree_le, \
-         journal_code, comptes_imputation, comptes_tva) \
-         VALUES ($1, $2, $3, 1, $4, $5, $6, ARRAY['regle_validee'], $7, 'historique', 'essai', now(), \
-                 'AC', $8, '{}')",
-    )
-    .bind(cabinet)
-    .bind(dossier)
-    .bind(piece)
-    .bind(id)
-    .bind(tiers)
-    .bind(p.niveau)
-    .bind(
-        p.alertes
-            .iter()
-            .map(|a| (*a).to_owned())
-            .collect::<Vec<_>>(),
-    )
-    .bind(vec![comptes().base.as_str().to_owned()])
-    .execute(admin)
-    .await
-    .unwrap();
-    (id, piece)
 }
 
 fn chemin(b: &Banc) -> String {
@@ -1254,4 +1096,762 @@ async fn le_lot_vaut_aussi_pour_un_dossier_d_un_autre_pays() {
     let r = lot_eleves(&b, b.valideur, None, &[(e1, 1), (e2, 1)]).await;
     assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
     assert_eq!(nombre_d_ecritures(&b).await, 2);
+}
+
+// --- Rejet d'une proposition de l'IA (L4 PR 16a-4 ; migration `0699`) ------------------------------
+
+fn chemin_rejet(b: &Banc, brouillon: Uuid) -> String {
+    format!(
+        "/api/cabinets/{}/dossiers/{}/file-validation/{brouillon}/rejet",
+        b.c.cabinet, b.c.dossier
+    )
+}
+
+async fn rejeter(
+    b: &Banc,
+    u: api::base::IdUtilisateur,
+    brouillon: Uuid,
+    version: i32,
+    motif: &str,
+) -> commun::serveur::Reponse {
+    let corps = serde_json::json!({"version": version, "motif": motif}).to_string();
+    envoyer(
+        &b.routeur,
+        &chemin_rejet(b, brouillon),
+        Some(u),
+        &corps,
+        None,
+    )
+    .await
+}
+
+/// État courant de traitement de la pièce : (état, code, tentative).
+async fn traitement(b: &Banc, piece: Uuid) -> (String, Option<String>, i32) {
+    sqlx::query_as(
+        "SELECT etat, code, tentative FROM traitement_piece WHERE piece_id = $1 \
+         ORDER BY rang DESC LIMIT 1",
+    )
+    .bind(piece)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap()
+}
+
+async fn brouillons(b: &Banc, id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM brouillon WHERE id = $1")
+        .bind(id)
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap()
+}
+
+async fn rejets(b: &Banc, id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM rejet_proposition WHERE brouillon_id = $1")
+        .bind(id)
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn le_rejet_supprime_le_brouillon_libere_la_piece_et_garde_le_rejet() {
+    let b = banc().await;
+    let (x, piece) = proposer(&b, &Proposition::default()).await;
+    assert_eq!(traitement(&b, piece).await.0, "proposee");
+    let motif = "Montant illisible, facture à ressaisir";
+    let r = rejeter(&b, b.c.collaborateur, x, 1, motif).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let j = r.json();
+    assert_eq!(
+        (j["rejetee"].as_bool(), j["deja_rejetee"].as_bool()),
+        (Some(true), Some(false))
+    );
+    // Le brouillon n'existe plus ; aucune écriture n'est née ; la pièce est en traitement manuel,
+    // code `rejetee`, même tentative.
+    assert_eq!(brouillons(&b, x).await, 0);
+    assert_eq!(nombre_d_ecritures(&b).await, 0);
+    assert_eq!(
+        traitement(&b, piece).await,
+        ("manuelle".to_owned(), Some("rejetee".to_owned()), 1)
+    );
+    // Le rejet, relié à la proposition : motif, auteur, niveau et tiers lisibles par jointure.
+    let (m, par, niveau, tiers): (String, Uuid, String, Uuid) = sqlx::query_as(
+        "SELECT r.motif, r.rejete_par, p.niveau, p.tiers_id FROM rejet_proposition r \
+           JOIN proposition_ia p ON p.cabinet_id = r.cabinet_id AND p.dossier_id = r.dossier_id \
+            AND p.piece_id = r.piece_id AND p.tentative = r.tentative \
+          WHERE r.brouillon_id = $1",
+    )
+    .bind(x)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        (m.as_str(), par, niveau.as_str(), tiers),
+        (motif, b.c.collaborateur.uuid(), "eleve", b.f.tiers)
+    );
+    // L'audit porte la suppression, le rejet et la transition ; jamais le motif de l'humain.
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT contenu FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap();
+    assert!(audit.iter().any(|c| c.contains("rejet_proposition")));
+    assert!(audit.iter().any(|c| c.contains("manuelle:rejetee")));
+    assert!(audit.iter().all(|c| !c.contains("illisible")));
+    // La pièce se retraite (nouvelle tentative) : `manuelle -> recue`, tâche d'analyse planifiée.
+    let mut tx = api::base::ouvrir_transaction(
+        &b.env.application,
+        api::base::ContexteTenant::dossier(b.c.cabinet, b.c.dossier, b.c.administrateur),
+    )
+    .await
+    .unwrap();
+    assert!(
+        api::base::traitement::recevoir_piece(&mut tx, piece, time::OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+    );
+    tx.confirmer().await.unwrap();
+    assert_eq!(traitement(&b, piece).await, ("recue".to_owned(), None, 2));
+}
+
+#[tokio::test]
+async fn un_rejeu_rend_le_resultat_initial_et_un_autre_motif_est_un_conflit() {
+    let b = banc().await;
+    let (x, piece) = proposer(&b, &Proposition::default()).await;
+    let premier = rejeter(&b, b.valideur, x, 1, "Doublon d'une facture déjà saisie").await;
+    assert_eq!(premier.statut, StatusCode::OK, "{}", premier.texte());
+    let r = rejeter(&b, b.valideur, x, 1, "Doublon d'une facture déjà saisie").await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["deja_rejetee"], true);
+    // Le rejeu rend le résultat initial : le brouillon et la pièce libérée.
+    assert_eq!(r.json()["piece"], piece.to_string());
+    assert_eq!(r.json()["piece"], premier.json()["piece"]);
+    assert_eq!(r.json()["brouillon"], premier.json()["brouillon"]);
+    let r = rejeter(&b, b.valideur, x, 1, "Autre motif").await;
+    assert_eq!(r.statut, StatusCode::CONFLICT);
+    assert_eq!(r.json()["erreur"], "proposition_deja_rejetee");
+    assert_eq!(rejets(&b, x).await, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM traitement_piece WHERE piece_id = $1")
+            .bind(piece)
+            .fetch_one(&b.env.admin)
+            .await
+            .unwrap(),
+        6
+    );
+}
+
+#[tokio::test]
+async fn le_rejet_refuse_sans_rien_ecrire_ce_qui_n_est_pas_une_proposition_rejetable() {
+    let b = banc().await;
+    let (x, piece) = proposer(&b, &Proposition::default()).await;
+    let humain =
+        commun::brouillard::doter(&b.env.admin, b.c.cabinet, b.c.dossier, b.c.administrateur).await;
+    let (hors_etat, piece_hors_etat) = proposer(
+        &b,
+        &Proposition {
+            etats: &["recue", "analysee", "classee", "extraite"],
+            ..Proposition::default()
+        },
+    )
+    .await;
+    let motif_ok = "Mauvais fournisseur";
+    // Auditeur : refusé ; version périmée : 409 ; brouillon saisi par un humain, inconnu : 404 ;
+    // pièce qui n'est plus `proposee` : 409.
+    let r = rejeter(&b, b.auditeur, x, 1, motif_ok).await;
+    assert_eq!(r.statut, StatusCode::FORBIDDEN, "{}", r.texte());
+    let r = rejeter(&b, b.valideur, x, 7, motif_ok).await;
+    assert_eq!(r.statut, StatusCode::CONFLICT);
+    assert_eq!(r.json()["erreur"], "brouillon_perime");
+    for id in [humain, Uuid::new_v4()] {
+        let r = rejeter(&b, b.valideur, id, 1, motif_ok).await;
+        assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    }
+    let r = rejeter(&b, b.valideur, hors_etat, 1, motif_ok).await;
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    assert_eq!(r.json()["erreur"], "proposition_non_rejetable");
+    // Motif absent, vide, blanc, trop long, à caractère de contrôle, champ inconnu : 400.
+    let long = "a".repeat(1001);
+    for corps in [
+        serde_json::json!({"version": 1}),
+        serde_json::json!({"version": 1, "motif": ""}),
+        serde_json::json!({"version": 1, "motif": "  \t "}),
+        serde_json::json!({"version": 1, "motif": long}),
+        serde_json::json!({"version": 1, "motif": "a\u{0007}b"}),
+        serde_json::json!({"version": 1, "motif": "x", "piece": piece}),
+        serde_json::json!({"motif": "x"}),
+    ] {
+        let r = envoyer(
+            &b.routeur,
+            &chemin_rejet(&b, x),
+            Some(b.valideur),
+            &corps.to_string(),
+            None,
+        )
+        .await;
+        assert_eq!(r.statut, StatusCode::BAD_REQUEST, "{corps} : {}", r.texte());
+    }
+    // Rien n'a changé : brouillons intacts, pièces à leur état, aucun rejet.
+    assert_eq!(brouillons(&b, x).await, 1);
+    assert_eq!(brouillons(&b, humain).await, 1);
+    assert_eq!(brouillons(&b, hors_etat).await, 1);
+    assert_eq!(traitement(&b, piece).await.0, "proposee");
+    assert_eq!(traitement(&b, piece_hors_etat).await.0, "extraite");
+    assert_eq!(rejets(&b, x).await + rejets(&b, hors_etat).await, 0);
+}
+
+/// Ajoute un état de traitement sous le rôle `pool`, dans le contexte du dossier du banc.
+async fn ajouter_etat_sous(
+    pool: &sqlx::PgPool,
+    b: &Banc,
+    piece: Uuid,
+    (rang, tentative): (i32, i32),
+    (etat, code): (&str, Option<&str>),
+) -> Result<(), sqlx::Error> {
+    let mut tx = tx_contexte(pool, &b.c.cabinet.to_string(), &b.c.dossier.to_string()).await;
+    sqlx::query(
+        "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, etat, \
+         code, cree_le) VALUES ($1, $2, $3, $4, $5, $6, $7, now())",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(piece)
+    .bind(rang)
+    .bind(tentative)
+    .bind(etat)
+    .bind(code)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+fn code_de(e: &sqlx::Error) -> String {
+    commun::code_sql(e).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn la_base_garde_la_seule_sortie_de_proposee_et_la_reserve_a_l_humain() {
+    let b = banc().await;
+    let (x, piece) = proposer(&b, &Proposition::default()).await;
+    let app = &b.env.application;
+    let ia = commun::pool_sous_role(commun::ROLE_IA).await;
+    // Depuis `proposee` (rang 5) : ni reprise, ni autre code, ni autre tentative ; le code
+    // `rejetee` sans rejet inscrit est refusé même au rôle applicatif (23514).
+    for (etat, code, tentative) in [
+        ("recue", None, 2),
+        ("manuelle", Some("schema"), 1),
+        ("manuelle", Some("rejetee"), 2),
+        ("analysee", None, 1),
+        ("manuelle", Some("rejetee"), 1),
+    ] {
+        let e = ajouter_etat_sous(app, &b, piece, (6, tentative), (etat, code))
+            .await
+            .expect_err(etat);
+        assert_eq!(code_de(&e), "23514", "{etat} {code:?} : {e}");
+    }
+    // Règle absolue 6 : ni l'IA ni le superutilisateur (tout rôle autre que `sigma_application`)
+    // ne posent `rejetee` : 42501, même avec le rejet inscrit.
+    for avec_rejet in [false, true] {
+        if avec_rejet {
+            sqlx::query(
+                "INSERT INTO rejet_proposition (cabinet_id, dossier_id, brouillon_id, piece_id, \
+                 tentative, motif, rejete_par, rejete_le) \
+                 VALUES ($1, $2, $3, $4, 1, 'Rejet', $5, now())",
+            )
+            .bind(b.c.cabinet.uuid())
+            .bind(b.c.dossier.uuid())
+            .bind(x)
+            .bind(piece)
+            .bind(b.c.administrateur.uuid())
+            .execute(&b.env.admin)
+            .await
+            .unwrap();
+        }
+        let e = ajouter_etat_sous(&ia, &b, piece, (6, 1), ("manuelle", Some("rejetee")))
+            .await
+            .expect_err("sigma_ia");
+        assert_eq!(code_de(&e), "42501", "{e}");
+        let e = sqlx::query(
+            "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, \
+             etat, code, cree_le) VALUES ($1, $2, $3, 6, 1, 'manuelle', 'rejetee', now())",
+        )
+        .bind(b.c.cabinet.uuid())
+        .bind(b.c.dossier.uuid())
+        .bind(piece)
+        .execute(&b.env.admin)
+        .await
+        .expect_err("superutilisateur");
+        assert_eq!(code_de(&e), "42501", "{e}");
+    }
+    // Le seul passage admis : rôle applicatif, rejet inscrit, `proposee -> manuelle:rejetee`.
+    ajouter_etat_sous(app, &b, piece, (6, 1), ("manuelle", Some("rejetee")))
+        .await
+        .unwrap();
+    // Le code `rejetee` n'est admis que depuis `proposee`.
+    let (_, autre) = proposer(
+        &b,
+        &Proposition {
+            etats: &["recue", "analysee", "classee", "extraite"],
+            ..Proposition::default()
+        },
+    )
+    .await;
+    let e = ajouter_etat_sous(app, &b, autre, (5, 1), ("manuelle", Some("rejetee")))
+        .await
+        .expect_err("rejetee hors de proposee");
+    assert_eq!(code_de(&e), "23514", "{e}");
+    // Même trou fermé pour la libération de la quarantaine (`0690`) : l'IA ne libère pas.
+    let (_, en_quarantaine) = proposer(
+        &b,
+        &Proposition {
+            etats: &["recue", "quarantaine"],
+            ..Proposition::default()
+        },
+    )
+    .await;
+    let e = ajouter_etat_sous(
+        &ia,
+        &b,
+        en_quarantaine,
+        (3, 1),
+        ("manuelle", Some("liberee")),
+    )
+    .await
+    .expect_err("liberee par sigma_ia");
+    assert_eq!(code_de(&e), "42501", "{e}");
+    let e = sqlx::query(
+        "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, etat, \
+         code, cree_le) VALUES ($1, $2, $3, 3, 1, 'manuelle', 'liberee', now())",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(en_quarantaine)
+    .execute(&b.env.admin)
+    .await
+    .expect_err("liberee par le superutilisateur");
+    assert_eq!(code_de(&e), "42501", "{e}");
+    ajouter_etat_sous(
+        app,
+        &b,
+        en_quarantaine,
+        (3, 1),
+        ("manuelle", Some("liberee")),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn la_table_des_rejets_est_en_ajout_seul_fermee_a_l_ia_et_bornee_par_ses_contraintes() {
+    let b = banc().await;
+    let (x, piece) = proposer(&b, &Proposition::default()).await;
+    let (cabinet, dossier) = (b.c.cabinet.to_string(), b.c.dossier.to_string());
+    let inserer = |motif: String| {
+        let admin = b.env.admin.clone();
+        let (cabinet, dossier, par) = (cabinet.clone(), dossier.clone(), b.c.administrateur.uuid());
+        async move {
+            sqlx::query(
+                "INSERT INTO rejet_proposition (cabinet_id, dossier_id, brouillon_id, piece_id, \
+                 tentative, motif, rejete_par, rejete_le) \
+                 VALUES ($1::uuid, $2::uuid, $3, $4, 1, $5, $6, now())",
+            )
+            .bind(cabinet)
+            .bind(dossier)
+            .bind(x)
+            .bind(piece)
+            .bind(motif)
+            .bind(par)
+            .execute(&admin)
+            .await
+        }
+    };
+    // Motif vide, blanc, trop long, à caractère de contrôle (y compris `\n` et `\t`) : la
+    // contrainte `CHECK` du motif refuse (23514), avant toute clé étrangère.
+    for motif in [
+        String::new(),
+        "  ".to_owned(),
+        "a".repeat(1001),
+        "a\u{0007}b".to_owned(),
+        "a\nb".to_owned(),
+        "a\tb".to_owned(),
+    ] {
+        let e = inserer(motif.clone()).await.expect_err("motif invalide");
+        assert_eq!(code_de(&e), "23514", "{motif:?} : {e}");
+        assert_eq!(
+            e.as_database_error().and_then(|d| d.constraint()),
+            Some("rejet_proposition_motif_check"),
+            "{motif:?} : {e}"
+        );
+    }
+    inserer("a".repeat(1000)).await.unwrap();
+    // Ajout seul pour le rôle applicatif ; rien du tout pour l'IA.
+    for (pool, sql) in [
+        (
+            &b.env.application,
+            "UPDATE rejet_proposition SET motif = 'autre'",
+        ),
+        (&b.env.application, "DELETE FROM rejet_proposition"),
+    ] {
+        let mut tx = tx_contexte(pool, &cabinet, &dossier).await;
+        let e = sqlx::query(sql).execute(&mut *tx).await.expect_err(sql);
+        assert_eq!(code_de(&e), "42501", "{sql} : {e}");
+    }
+    let ia = commun::pool_sous_role(commun::ROLE_IA).await;
+    for sql in [
+        "SELECT count(*) FROM rejet_proposition",
+        "DELETE FROM rejet_proposition",
+    ] {
+        let mut tx = tx_contexte(&ia, &cabinet, &dossier).await;
+        let e = sqlx::query(sql).execute(&mut *tx).await.expect_err(sql);
+        assert_eq!(code_de(&e), "42501", "{sql} : {e}");
+    }
+}
+
+async fn tx_contexte(
+    pool: &sqlx::PgPool,
+    cabinet: &str,
+    dossier: &str,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true)",
+    )
+    .bind(cabinet)
+    .bind(dossier)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx
+}
+
+async fn entrees_d_audit(b: &Banc, contient: &str) -> usize {
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT contenu FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap();
+    audit.iter().filter(|c| c.contains(contient)).count()
+}
+
+#[tokio::test]
+async fn deux_rejets_simultanes_n_en_inscrivent_qu_un_et_aucun_ne_donne_500() {
+    for brouillon_present in [true, false] {
+        let b = banc().await;
+        let (x, piece) = proposer(&b, &Proposition::default()).await;
+        if !brouillon_present {
+            // Brouillon supprimé avant le rejet : la pièce reste `proposee` (récupération).
+            let r = envoyer(
+                &b.routeur,
+                &format!(
+                    "/api/cabinets/{}/dossiers/{}/brouillard/{x}/suppression",
+                    b.c.cabinet, b.c.dossier
+                ),
+                Some(b.c.administrateur),
+                r#"{"version":1}"#,
+                None,
+            )
+            .await;
+            assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+        }
+        // Deux rejets de deux utilisateurs, motifs différents : un seul s'inscrit ; l'autre voit le
+        // rejet du premier (409), jamais un 500, jamais deux traces.
+        let (r1, r2) = tokio::join!(
+            rejeter(&b, b.valideur, x, 1, "Premier motif"),
+            rejeter(&b, b.c.administrateur, x, 1, "Second motif"),
+        );
+        let mut statuts = [r1.statut, r2.statut];
+        statuts.sort();
+        assert_eq!(
+            statuts,
+            [StatusCode::OK, StatusCode::CONFLICT],
+            "{} / {}",
+            r1.texte(),
+            r2.texte()
+        );
+        assert_eq!(rejets(&b, x).await, 1);
+        assert_eq!(entrees_d_audit(&b, "rejet_proposition").await, 1);
+        assert_eq!(traitement(&b, piece).await.1.as_deref(), Some("rejetee"));
+        // Deux rejets simultanés du même motif : un seul s'inscrit, l'autre rejoue (200).
+        let (y, piece_y) = proposer(&b, &Proposition::default()).await;
+        let (r1, r2) = tokio::join!(
+            rejeter(&b, b.valideur, y, 1, "Même motif"),
+            rejeter(&b, b.c.administrateur, y, 1, "Même motif"),
+        );
+        assert_eq!(
+            (r1.statut, r2.statut),
+            (StatusCode::OK, StatusCode::OK),
+            "{} / {}",
+            r1.texte(),
+            r2.texte()
+        );
+        let rejoues = [r1.json(), r2.json()]
+            .iter()
+            .filter(|j| j["deja_rejetee"] == true)
+            .count();
+        assert_eq!(rejoues, 1);
+        assert_eq!(rejets(&b, y).await, 1);
+        assert_eq!(traitement(&b, piece_y).await.1.as_deref(), Some("rejetee"));
+    }
+}
+
+#[tokio::test]
+async fn un_rejet_et_une_validation_simultanes_n_ont_qu_un_gagnant() {
+    for _ in 0..3 {
+        let b = banc().await;
+        let (y, piece_y) = proposer(&b, &Proposition::default()).await;
+        let lot = [(y, 1)];
+        let (rejet, validation) = tokio::join!(
+            rejeter(&b, b.valideur, y, 1, "Rejet concurrent"),
+            lot_eleves(&b, b.c.administrateur, None, &lot),
+        );
+        for r in [&rejet, &validation] {
+            assert_ne!(r.statut, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.texte());
+            assert_ne!(r.statut, StatusCode::TOO_MANY_REQUESTS, "{}", r.texte());
+        }
+        let ecritures = nombre_d_ecritures(&b).await;
+        let rejetes = rejets(&b, y).await;
+        // Jamais une écriture et un rejet à la fois ; le perdant est refusé (404, 409).
+        assert_eq!(
+            ecritures + rejetes,
+            1,
+            "{} / {}",
+            rejet.texte(),
+            validation.texte()
+        );
+        assert_eq!(
+            (
+                rejet.statut == StatusCode::OK,
+                validation.statut == StatusCode::OK
+            ),
+            (rejetes == 1, ecritures == 1)
+        );
+        assert_eq!(brouillons(&b, y).await, 0);
+        assert_eq!(traitement(&b, piece_y).await.0 == "manuelle", rejetes == 1);
+    }
+}
+
+#[tokio::test]
+async fn le_rejet_vaut_aussi_pour_un_dossier_d_un_autre_pays() {
+    let annee = time::OffsetDateTime::now_utc().year();
+    let b = commun::banc::banc_avec_registre(registre_factice_zz(annee)).await;
+    let mut tx = tx_contexte(
+        &b.env.admin,
+        &b.c.cabinet.to_string(),
+        &b.c.dossier.to_string(),
+    )
+    .await;
+    sqlx::query("UPDATE dossier SET pays = 'ZZ' WHERE cabinet_id = $1 AND id = $2")
+        .bind(b.c.cabinet.uuid())
+        .bind(b.c.dossier.uuid())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (x, piece) = proposer(&b, &Proposition::default()).await;
+    let r = rejeter(&b, b.valideur, x, 1, "Pays ZZ").await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(traitement(&b, piece).await.1.as_deref(), Some("rejetee"));
+}
+
+#[tokio::test]
+async fn un_brouillon_d_un_autre_dossier_ou_cabinet_ne_se_rejette_pas() {
+    let b = banc().await;
+    let autre_cabinet = creer_cabinet(&b.env.admin, "Autre cabinet").await;
+    let (x, piece) = proposer(&b, &Proposition::default()).await;
+    let (cabinet, dossier) = (b.c.cabinet, autre_cabinet.dossier);
+    // Dossier d'un autre cabinet : 404 uniforme, la proposition reste intacte.
+    let chemin = format!("/api/cabinets/{cabinet}/dossiers/{dossier}/file-validation/{x}/rejet");
+    let r = envoyer(
+        &b.routeur,
+        &chemin,
+        Some(b.valideur),
+        r#"{"version":1,"motif":"Intrus"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    let chemin = format!(
+        "/api/cabinets/{}/dossiers/{}/file-validation/{x}/rejet",
+        autre_cabinet.cabinet, autre_cabinet.dossier
+    );
+    let r = envoyer(
+        &b.routeur,
+        &chemin,
+        Some(autre_cabinet.administrateur),
+        r#"{"version":1,"motif":"Intrus"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    assert_eq!(brouillons(&b, x).await, 1);
+    assert_eq!(traitement(&b, piece).await.0, "proposee");
+}
+
+/// Rejette `brouillon` sans passer par le brouillard : supprime (route `DELETE`-équivalente de
+/// suppression) le brouillon, qui laisse la pièce `proposee`.
+async fn supprimer_le_brouillon(b: &Banc, brouillon: Uuid) {
+    let r = envoyer(
+        &b.routeur,
+        &format!(
+            "/api/cabinets/{}/dossiers/{}/brouillard/{brouillon}/suppression",
+            b.c.cabinet, b.c.dossier
+        ),
+        Some(b.c.administrateur),
+        r#"{"version":1}"#,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+}
+
+#[tokio::test]
+async fn une_piece_bloquee_proposee_sans_brouillon_se_libere_par_le_rejet_et_se_rejoue() {
+    let b = banc().await;
+    let (x, piece) = proposer(&b, &Proposition::default()).await;
+    supprimer_le_brouillon(&b, x).await;
+    // Le brouillon n'existe plus ; la pièce est restée `proposee` pour toujours.
+    assert_eq!(brouillons(&b, x).await, 0);
+    assert_eq!(traitement(&b, piece).await.0, "proposee");
+    let r = rejeter(&b, b.valideur, x, 99, "Brouillon supprimé à tort").await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["piece"], piece.to_string());
+    assert_eq!(r.json()["deja_rejetee"], false);
+    assert_eq!(
+        traitement(&b, piece).await,
+        ("manuelle".to_owned(), Some("rejetee".to_owned()), 1)
+    );
+    assert_eq!(rejets(&b, x).await, 1);
+    assert_eq!(entrees_d_audit(&b, "brouillon_deja_supprime").await, 1);
+    // Rejeu : même résultat (la pièce), même motif : 200 ; autre motif : 409 ; rien d'écrit.
+    let r2 = rejeter(&b, b.valideur, x, 99, "Brouillon supprimé à tort").await;
+    assert_eq!(r2.statut, StatusCode::OK, "{}", r2.texte());
+    assert_eq!(r2.json()["piece"], r.json()["piece"]);
+    assert_eq!(r2.json()["deja_rejetee"], true);
+    let r3 = rejeter(&b, b.valideur, x, 99, "Autre motif").await;
+    assert_eq!(r3.statut, StatusCode::CONFLICT, "{}", r3.texte());
+    assert_eq!(rejets(&b, x).await, 1);
+    assert_eq!(traitement(&b, piece).await.2, 1);
+}
+
+#[tokio::test]
+async fn le_rejet_sans_brouillon_refuse_ce_qui_n_est_pas_une_proposition_bloquee() {
+    let b = banc().await;
+    // Brouillon validé (devenu écriture) : une écriture validée est définitive (règle 5), la pièce
+    // reste justifiée : 404 uniforme, aucun rejet.
+    let (v, piece_v) = proposer(&b, &Proposition::default()).await;
+    let r = lot_eleves(&b, b.valideur, None, &[(v, 1)]).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(nombre_d_ecritures(&b).await, 1);
+    let r = rejeter(&b, b.valideur, v, 1, "Trop tard").await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    assert_eq!(rejets(&b, v).await, 0);
+    assert_eq!(nombre_d_ecritures(&b).await, 1);
+    assert_eq!(traitement(&b, piece_v).await.1, None);
+    // Une pièce `proposee` ne se libère que par le rejet : sans rejet inscrit, la base refuse.
+    let (s, piece_s) = proposer(&b, &Proposition::default()).await;
+    supprimer_le_brouillon(&b, s).await;
+    ajouter_etat_sous(
+        &b.env.application,
+        &b,
+        piece_s,
+        (6, 1),
+        ("manuelle", Some("rejetee")),
+    )
+    .await
+    .expect_err("sans rejet");
+    // Aucune proposition pour cet identifiant : 404.
+    let r = rejeter(&b, b.valideur, Uuid::new_v4(), 1, "Inconnu").await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    // Proposition dont la pièce n'est pas `proposee` et dont le brouillon est absent : 404.
+    let (f, piece_f) = proposer(
+        &b,
+        &Proposition {
+            etats: &["recue", "analysee", "classee", "extraite"],
+            ..Proposition::default()
+        },
+    )
+    .await;
+    supprimer_le_brouillon(&b, f).await;
+    let r = rejeter(&b, b.valideur, f, 1, "Pas proposee").await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    assert_eq!(traitement(&b, piece_f).await.0, "extraite");
+    assert_eq!(rejets(&b, f).await, 0);
+}
+
+#[tokio::test]
+async fn une_proposition_forgee_vers_un_brouillon_humain_ne_le_rend_pas_rejetable() {
+    let b = banc().await;
+    let humain =
+        commun::brouillard::doter(&b.env.admin, b.c.cabinet, b.c.dossier, b.c.administrateur).await;
+    // `sigma_ia` écrit `proposition_ia` et `brouillon_id` n'y a pas de clé étrangère (`0625`) : une
+    // proposition forgée peut désigner le brouillon d'un humain, pièce `proposee` comprise.
+    let (forge, piece) = proposer(
+        &b,
+        &Proposition {
+            forge_vers: Some(humain),
+            ..Proposition::default()
+        },
+    )
+    .await;
+    assert_eq!(forge, humain);
+    assert_eq!(traitement(&b, piece).await.0, "proposee");
+    let r = rejeter(&b, b.valideur, humain, 1, "Brouillon humain").await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    assert_eq!(brouillons(&b, humain).await, 1);
+    assert_eq!(traitement(&b, piece).await.0, "proposee");
+    assert_eq!(rejets(&b, humain).await, 0);
+}
+
+/// Justifie les pièces par une écriture validée minimale (insertion en superutilisateur ; rang 1 :
+/// une seule écriture par dossier de test).
+async fn justifier_par_une_ecriture(b: &Banc, pieces: &[Uuid]) {
+    let ecriture = commun::brouillard::doter_validee(
+        &b.env.admin,
+        b.c.cabinet,
+        b.c.dossier,
+        b.c.administrateur,
+    )
+    .await;
+    for (position, piece) in (150i16..).zip(pieces) {
+        sqlx::query(
+            "INSERT INTO ecriture_validee_piece (cabinet_id, dossier_id, ecriture_id, piece_id, \
+             position, role) VALUES ($1, $2, $3, $4, $5, 'complementaire')",
+        )
+        .bind(b.c.cabinet.uuid())
+        .bind(b.c.dossier.uuid())
+        .bind(ecriture)
+        .bind(piece)
+        .bind(position)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn une_piece_deja_justifiee_par_une_ecriture_validee_ne_se_libere_jamais() {
+    let b = banc().await;
+    let (x, piece) = proposer(&b, &Proposition::default()).await;
+    supprimer_le_brouillon(&b, x).await;
+    let (y, piece_y) = proposer(&b, &Proposition::default()).await;
+    // Les deux pièces sont justifiées par une AUTRE écriture validée.
+    justifier_par_une_ecriture(&b, &[piece, piece_y]).await;
+    // Brouillon supprimé : 404 uniforme.
+    let r = rejeter(&b, b.valideur, x, 1, "Déjà comptabilisée").await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    // Brouillon présent : 409, rien n'est supprimé.
+    let r = rejeter(&b, b.valideur, y, 1, "Déjà comptabilisée").await;
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    assert_eq!(r.json()["erreur"], "proposition_non_rejetable");
+    assert_eq!(brouillons(&b, y).await, 1);
+    for (id, p) in [(x, piece), (y, piece_y)] {
+        assert_eq!(traitement(&b, p).await.0, "proposee");
+        assert_eq!(rejets(&b, id).await, 0);
+    }
 }

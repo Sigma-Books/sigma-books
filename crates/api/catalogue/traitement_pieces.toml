@@ -56,6 +56,15 @@ et INSERT seuls, aucun droit pour `sigma_ia` (règle absolue 6). Une décision e
 aucune pièce ; RLS forcée sur cabinet ET dossier. Le motif est un texte saisi par l'humain, hors de l'audit."""
 
 [[ajout_seul]]
+nom = "rejet_proposition"
+justification = """
+Rejet humain d'une proposition de l'IA (ADR 0039, amendement de la PR 16a-4, migration 0699) : une ligne de \
+plus, une seule par proposition (clé primaire du brouillon, clé étrangère composite vers `proposition_ia`), \
+écrite par le rôle applicatif sur ordre d'un humain autorisé (`RejeterProposition`) ; SELECT et INSERT seuls, \
+aucun droit pour `sigma_ia` (règle absolue 6) ; RLS forcée sur cabinet ET dossier. Le motif est un texte saisi \
+par l'humain, hors de l'audit."""
+
+[[ajout_seul]]
 nom = "avis_virement"
 justification = """
 Avis de virement lu par IA et issue décidée par le code (ADR 0040 point 1, couche 3) : INSERT et SELECT \

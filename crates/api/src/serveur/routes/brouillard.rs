@@ -54,6 +54,7 @@ mod contre_passation;
 mod file;
 mod lot;
 mod lot_eleves;
+mod rejet;
 pub use lot::LOT_MAX;
 mod saisie;
 pub mod validation;
@@ -94,6 +95,9 @@ pub enum Cas {
     ValiderLotEleves,
     /// Contre-passer une écriture validée (PR 13c).
     ContrePasser,
+    /// Rejeter une proposition de l'IA : brouillon supprimé, pièce renvoyée au traitement manuel,
+    /// rejet gardé en ajout seul (L4, PR 16a-4).
+    RejeterProposition,
     /// File de validation : propositions de l'IA au brouillard, avec niveau, raisons et
     /// éligibilité à la validation par lot (L4, PR 16a).
     FileValidation,
@@ -213,6 +217,13 @@ pub const ROUTES: &[Route] = &[
         Cas::ValiderLotEleves,
     ),
     route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/file-validation/{brouillon}/rejet",
+        Action::RejeterProposition,
+        Portee::Dossier,
+        Cas::RejeterProposition,
+    ),
+    route(
         Methode::Get,
         "/api/cabinets/{cabinet}/dossiers/{dossier}/file-validation",
         Action::AccederDossier,
@@ -262,6 +273,10 @@ pub(crate) async fn executer(
         Cas::Valider => validation::valider(tx, garde, &dossier, requete).await,
         Cas::ValiderParLot => lot::valider_par_lot(tx, garde, &dossier, requete).await,
         Cas::ValiderLotEleves => lot_eleves::valider(tx, garde, &dossier, requete).await,
+        Cas::RejeterProposition => {
+            exiger_saisisseur(tx).await?;
+            rejet::rejeter(tx, &dossier, requete).await
+        }
         Cas::ContrePasser => contre_passation::contre_passer(tx, garde, &dossier, requete).await,
         Cas::Creer => {
             exiger_saisisseur(tx).await?;
@@ -1065,19 +1080,7 @@ async fn supprimer(
     sans_parametres(requete)?;
     let CorpsVersion { version } = corps(requete.corps)?;
     verrouiller_a_la_version(tx, id, version).await?;
-    let avant = relire(tx, id).await?;
-    let releve = releve_du_brouillon(tx, id).await?;
-    brouillard::supprimer(tx, id).await?;
-    let mut traces = traces_contenu(dossier, id, "suppression", Some(&avant), None, &releve);
-    // « Avant » complet : aussi les pièces liées et les contributeurs, cités par identifiant.
-    let pieces: Vec<String> = avant.pieces.iter().map(|l| l.piece.to_string()).collect();
-    let contributeurs: Vec<String> = avant
-        .contributeurs
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    donnees_liste(&mut traces[0], &NOMS_PIECES, &pieces);
-    donnees_liste(&mut traces[0], &NOMS_CONTRIBUTEURS, &contributeurs);
+    let traces = supprimer_et_tracer(tx, dossier, id).await?;
     Ok(Resultat {
         reponse: (
             StatusCode::OK,
@@ -1089,6 +1092,28 @@ async fn supprimer(
             .into_response(),
         traces,
     })
+}
+
+/// Supprime le brouillon `id`, **déjà verrouillé** par l'appelant, et rend ses traces d'audit
+/// (contenu « avant » complet, pièces liées et contributeurs cités par identifiant).
+async fn supprimer_et_tracer(
+    tx: &mut TransactionTenant,
+    dossier: &DossierAutorise,
+    id: Uuid,
+) -> Result<Vec<Trace>, ErreurApi> {
+    let avant = relire(tx, id).await?;
+    let releve = releve_du_brouillon(tx, id).await?;
+    brouillard::supprimer(tx, id).await?;
+    let mut traces = traces_contenu(dossier, id, "suppression", Some(&avant), None, &releve);
+    let pieces: Vec<String> = avant.pieces.iter().map(|l| l.piece.to_string()).collect();
+    let contributeurs: Vec<String> = avant
+        .contributeurs
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    donnees_liste(&mut traces[0], &NOMS_PIECES, &pieces);
+    donnees_liste(&mut traces[0], &NOMS_CONTRIBUTEURS, &contributeurs);
+    Ok(traces)
 }
 
 #[derive(Debug, Serialize)]

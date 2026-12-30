@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO rejet_proposition (cabinet_id, dossier_id, brouillon_id, piece_id, tentative, motif, rejete_par, rejete_le) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Text",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "328443e92d7fca266a7198f9309bfcf465c1e53ab874345ccc94d5940932794d"
+}
