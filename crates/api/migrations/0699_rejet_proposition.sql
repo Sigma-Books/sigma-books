@@ -30,9 +30,9 @@
 -- le déclencheur n'accepte donc `rejetee` que du rôle `sigma_application` (liste blanche, refus par
 -- défaut) **et** si la ligne de `rejet_proposition` de cette pièce et de cette tentative existe déjà
 -- (rejet inscrit avant la transition, même transaction) : l'IA ne peut ni rejeter ni libérer une
--- pièce. Le même trou existait pour le code `liberee` (`0690`) : il est fermé ici par la liste noire
--- de ces trois rôles (la libération n'est que l'acte du rôle applicatif ; une liste blanche aurait
--- cassé les amorces de test faites en superutilisateur). Fonction ordinaire, sans `SECURITY
+-- pièce. Le même trou existait pour le code `liberee` (`0690`) : il est fermé ici de la même façon
+-- (liste blanche `sigma_application` : en production, seule la route de libération écrit `liberee`,
+-- sous le rôle applicatif). Fonction ordinaire, sans `SECURITY
 -- DEFINER`, chemin de recherche fixé ; droits d'exécution conservés.
 CREATE OR REPLACE FUNCTION traitement_piece_transition() RETURNS trigger
     LANGUAGE plpgsql
@@ -66,7 +66,7 @@ BEGIN
     IF precedent.etat = 'quarantaine' OR NEW.code = 'liberee' THEN
         IF precedent.etat = 'quarantaine' AND NEW.etat = 'manuelle'
            AND NEW.code = 'liberee' AND NEW.tentative = precedent.tentative THEN
-            IF current_user IN ('sigma_ia', 'sigma_portail', 'sigma_courriel') THEN
+            IF current_user <> 'sigma_application' THEN
                 RAISE EXCEPTION 'traitement de pièce : la libération est un acte humain'
                     USING ERRCODE = 'insufficient_privilege';
             END IF;

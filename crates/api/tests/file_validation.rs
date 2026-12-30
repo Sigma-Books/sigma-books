@@ -1422,6 +1422,17 @@ async fn la_base_garde_la_seule_sortie_de_proposee_et_la_reserve_a_l_humain() {
     .await
     .expect_err("liberee par sigma_ia");
     assert_eq!(code_de(&e), "42501", "{e}");
+    let e = sqlx::query(
+        "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, etat, \
+         code, cree_le) VALUES ($1, $2, $3, 3, 1, 'manuelle', 'liberee', now())",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(en_quarantaine)
+    .execute(&b.env.admin)
+    .await
+    .expect_err("liberee par le superutilisateur");
+    assert_eq!(code_de(&e), "42501", "{e}");
     ajouter_etat_sous(
         app,
         &b,
@@ -1795,4 +1806,52 @@ async fn une_proposition_forgee_vers_un_brouillon_humain_ne_le_rend_pas_rejetabl
     assert_eq!(brouillons(&b, humain).await, 1);
     assert_eq!(traitement(&b, piece).await.0, "proposee");
     assert_eq!(rejets(&b, humain).await, 0);
+}
+
+/// Justifie les pièces par une écriture validée minimale (insertion en superutilisateur ; rang 1 :
+/// une seule écriture par dossier de test).
+async fn justifier_par_une_ecriture(b: &Banc, pieces: &[Uuid]) {
+    let ecriture = commun::brouillard::doter_validee(
+        &b.env.admin,
+        b.c.cabinet,
+        b.c.dossier,
+        b.c.administrateur,
+    )
+    .await;
+    for (position, piece) in (150i16..).zip(pieces) {
+        sqlx::query(
+            "INSERT INTO ecriture_validee_piece (cabinet_id, dossier_id, ecriture_id, piece_id, \
+             position, role) VALUES ($1, $2, $3, $4, $5, 'complementaire')",
+        )
+        .bind(b.c.cabinet.uuid())
+        .bind(b.c.dossier.uuid())
+        .bind(ecriture)
+        .bind(piece)
+        .bind(position)
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn une_piece_deja_justifiee_par_une_ecriture_validee_ne_se_libere_jamais() {
+    let b = banc().await;
+    let (x, piece) = proposer(&b, &Proposition::default()).await;
+    supprimer_le_brouillon(&b, x).await;
+    let (y, piece_y) = proposer(&b, &Proposition::default()).await;
+    // Les deux pièces sont justifiées par une AUTRE écriture validée.
+    justifier_par_une_ecriture(&b, &[piece, piece_y]).await;
+    // Brouillon supprimé : 404 uniforme.
+    let r = rejeter(&b, b.valideur, x, 1, "Déjà comptabilisée").await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    // Brouillon présent : 409, rien n'est supprimé.
+    let r = rejeter(&b, b.valideur, y, 1, "Déjà comptabilisée").await;
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    assert_eq!(r.json()["erreur"], "proposition_non_rejetable");
+    assert_eq!(brouillons(&b, y).await, 1);
+    for (id, p) in [(x, piece), (y, piece_y)] {
+        assert_eq!(traitement(&b, p).await.0, "proposee");
+        assert_eq!(rejets(&b, id).await, 0);
+    }
 }

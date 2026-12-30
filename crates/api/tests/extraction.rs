@@ -1427,14 +1427,18 @@ async fn un_octet_nul_dans_la_sortie_est_refuse_avant_l_inscription() {
 use axum::http::StatusCode;
 use commun::serveur::{application_base_analyse_active, envoyer, lire, routeur_de};
 
+/// Pièce dotée puis amenée à l'état voulu par insertions directes. Le code `liberee` (acte humain,
+/// réservé au rôle applicatif par le déclencheur de `0699`) s'écrit sous `sigma_application`, dans
+/// le contexte du dossier ; le reste, en superutilisateur.
 async fn piece_en_manuel(
     admin: &PgPool,
+    application: &PgPool,
     c: &commun::CabinetTest,
     etats: &[(&str, Option<&str>)],
 ) -> Uuid {
     let piece = commun::pieces::doter(admin, c.cabinet, c.dossier, c.administrateur).await;
     for (i, (e, code)) in etats.iter().enumerate() {
-        sqlx::query(
+        let requete = sqlx::query(
             "INSERT INTO traitement_piece (cabinet_id, dossier_id, piece_id, rang, tentative, \
              etat, code, cree_le) VALUES ($1, $2, $3, $4, 1, $5, $6, now())",
         )
@@ -1443,10 +1447,22 @@ async fn piece_en_manuel(
         .bind(piece)
         .bind(i32::try_from(i + 1).unwrap())
         .bind(e)
-        .bind(code)
-        .execute(admin)
-        .await
-        .unwrap();
+        .bind(code);
+        if *code == Some("liberee") {
+            let mut tx = application.begin().await.unwrap();
+            sqlx::query(
+                "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true)",
+            )
+            .bind(c.cabinet.to_string())
+            .bind(c.dossier.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            requete.execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+        } else {
+            requete.execute(admin).await.unwrap();
+        }
     }
     piece
 }
@@ -1475,7 +1491,7 @@ async fn le_retraitement_ouvre_une_tentative_motivee_et_refuse_le_reste() {
     let auditeur = commun::ajouter_affecte(&env.admin, &c, "auditeur").await;
 
     // Un auditeur ne retraite pas ; sans motif, 4xx ; sans effet.
-    let p = piece_en_manuel(&env.admin, &c, manuelle).await;
+    let p = piece_en_manuel(&env.admin, &env.application, &c, manuelle).await;
     let r = envoyer(
         &routeur,
         &chemin(p, "retraitement"),
@@ -1536,6 +1552,7 @@ async fn le_retraitement_ouvre_une_tentative_motivee_et_refuse_le_reste() {
     // Une pièce libérée de la quarantaine n'entre jamais dans le pipeline d'IA.
     let liberee = piece_en_manuel(
         &env.admin,
+        &env.application,
         &c,
         &[
             ("recue", None),
@@ -1554,7 +1571,7 @@ async fn le_retraitement_ouvre_une_tentative_motivee_et_refuse_le_reste() {
     .await;
     assert_eq!(r.statut, StatusCode::CONFLICT);
     // Une pièce sans traitement : 409 aussi.
-    let sans = piece_en_manuel(&env.admin, &c, &[]).await;
+    let sans = piece_en_manuel(&env.admin, &env.application, &c, &[]).await;
     let r = envoyer(
         &routeur,
         &chemin(sans, "retraitement"),
@@ -1590,6 +1607,7 @@ async fn sans_pipeline_d_analyse_actif_le_retraitement_est_refuse() {
     ));
     let p = piece_en_manuel(
         &env.admin,
+        &env.application,
         &c,
         &[
             ("recue", None),

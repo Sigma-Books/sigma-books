@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT p.piece_id, p.tentative, p.niveau, p.tiers_id, p.origine_imputation FROM proposition_ia p WHERE p.cabinet_id = $1 AND p.dossier_id = $2 AND p.brouillon_id = $3 AND NOT EXISTS (SELECT 1 FROM brouillon b WHERE b.cabinet_id = p.cabinet_id AND b.dossier_id = p.dossier_id AND b.id = p.brouillon_id) AND NOT EXISTS (SELECT 1 FROM ecriture_validee e WHERE e.cabinet_id = p.cabinet_id AND e.dossier_id = p.dossier_id AND e.id = p.brouillon_id)",
+  "query": "SELECT p.piece_id, p.tentative, p.niveau, p.tiers_id, p.origine_imputation FROM proposition_ia p WHERE p.cabinet_id = $1 AND p.dossier_id = $2 AND p.brouillon_id = $3 AND NOT EXISTS (SELECT 1 FROM brouillon b WHERE b.cabinet_id = p.cabinet_id AND b.dossier_id = p.dossier_id AND b.id = p.brouillon_id) AND NOT EXISTS (SELECT 1 FROM ecriture_validee e WHERE e.cabinet_id = p.cabinet_id AND e.dossier_id = p.dossier_id AND e.id = p.brouillon_id) AND NOT EXISTS (SELECT 1 FROM ecriture_validee_piece v WHERE v.cabinet_id = p.cabinet_id AND v.dossier_id = p.dossier_id AND v.piece_id = p.piece_id)",
   "describe": {
     "columns": [
       {
@@ -74,5 +74,5 @@
       false
     ]
   },
-  "hash": "51f6fca740f67ea7076bafcc86ab737a1996bfae75e7aa57f41eb98b29b9dd94"
+  "hash": "e157030772ba4c6fa6a1f7bf949806c9cce9080e6bbe35858541d27302057054"
 }

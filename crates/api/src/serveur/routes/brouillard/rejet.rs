@@ -30,8 +30,8 @@ use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
 use crate::base::brouillard as base_brouillard;
 use crate::base::rejet_proposition::{
-    PropositionDuBrouillon, inscrire_rejet, proposition_du_brouillon, proposition_sans_brouillon,
-    rejet_du_brouillon,
+    PropositionDuBrouillon, inscrire_rejet, piece_justifiee, proposition_du_brouillon,
+    proposition_sans_brouillon, rejet_du_brouillon,
 };
 use crate::base::traitement::{
     CODE_REJETEE, EtatCourant, EtatTraitement, ajouter_etat, etat_courant, verrouiller_piece,
@@ -161,6 +161,10 @@ async fn verrouiller_proposee(
 ) -> Result<EtatCourant, ErreurApi> {
     let non_rejetable = || conflit(MotifConflit::PropositionNonRejetable);
     if !verrouiller_piece(tx, proposition.piece).await? {
+        return Err(non_rejetable());
+    }
+    // Une pièce déjà justifiée par une écriture validée ne se libère jamais (règle absolue 5).
+    if piece_justifiee(tx, proposition.piece).await? {
         return Err(non_rejetable());
     }
     etat_courant(tx, proposition.piece)

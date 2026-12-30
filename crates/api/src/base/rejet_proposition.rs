@@ -74,8 +74,8 @@ pub async fn proposition_du_brouillon(
 /// La proposition dont le brouillon **n'existe plus** (supprimé par la route de suppression, qui ne
 /// change pas l'état de la pièce) **sans être devenu une écriture validée** : la pièce reste
 /// `proposee` et ne se libère que par le rejet. `None` : aucune proposition de ce dossier pour cet
-/// identifiant, brouillon encore présent, ou brouillon validé (une écriture validée est définitive,
-/// règle absolue 5 : sa pièce reste justifiée, rien à rejeter).
+/// identifiant, brouillon encore présent, ou brouillon validé, **ou pièce déjà justifiée par une écriture validée** (même une autre) : une
+/// écriture validée est définitive (règle absolue 5), sa pièce reste justifiée, rien à rejeter.
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
@@ -91,7 +91,9 @@ pub async fn proposition_sans_brouillon(
             AND NOT EXISTS (SELECT 1 FROM brouillon b WHERE b.cabinet_id = p.cabinet_id \
                               AND b.dossier_id = p.dossier_id AND b.id = p.brouillon_id) \
             AND NOT EXISTS (SELECT 1 FROM ecriture_validee e WHERE e.cabinet_id = p.cabinet_id \
-                              AND e.dossier_id = p.dossier_id AND e.id = p.brouillon_id)",
+                              AND e.dossier_id = p.dossier_id AND e.id = p.brouillon_id) \
+            AND NOT EXISTS (SELECT 1 FROM ecriture_validee_piece v WHERE v.cabinet_id = p.cabinet_id \
+                              AND v.dossier_id = p.dossier_id AND v.piece_id = p.piece_id)",
         cabinet.uuid(),
         dossier.uuid(),
         brouillon,
@@ -105,6 +107,24 @@ pub async fn proposition_sans_brouillon(
         tiers: l.tiers_id,
         origine_imputation: l.origine_imputation,
     }))
+}
+
+/// La pièce justifie-t-elle déjà une écriture validée ? Alors le rejet ne la libère pas (règle
+/// absolue 5 : la pièce d'une écriture validée reste justifiée, jamais retraitée).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn piece_justifiee(tx: &mut TransactionTenant, piece: Uuid) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM ecriture_validee_piece
+                           WHERE cabinet_id = $1 AND dossier_id = $2 AND piece_id = $3) AS "oui!""#,
+        cabinet.uuid(),
+        dossier.uuid(),
+        piece,
+    )
+    .fetch_one(tx.connexion())
+    .await?)
 }
 
 /// Rejet déjà inscrit pour ce brouillon : la pièce libérée et le motif (rejeu).
