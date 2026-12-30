@@ -1,6 +1,6 @@
 -- Rejet d'une proposition de l'IA par un humain (L4, PR 16a-4 ; ADR 0039 point 2 et amendement de
 -- la PR 16a-4 ; ADR 0037 point 3 (« rejeter une proposition »), spec §20, plan L4 C14). Dernière
--- migration libre de la plage réservée `0690`–`0699`.
+-- migration de la plage réservée `0690`–`0699` (la plage est pleine : la suite prend `0700`+).
 --
 -- Jusqu'ici `proposee` était **terminal** (`0607`, `0690`) et aucune route ne rejetait : le seul
 -- recours, la suppression du brouillon, ne gardait ni motif ni trace et laissait la pièce `proposee`,
@@ -15,13 +15,25 @@
 --      étage d'imputation et écriture type restent lisibles par jointure (matière de l'apprentissage
 --      de la PR 17, qui n'est pas implémenté ici : aucune règle n'est modifiée ni suspendue).
 -- Modèles : Tryton `document_incoming/document.py:93-103` (`processing -> draft`, `cancelled ->
--- draft` : un document se reprend, `done` ne revient pas) ; Odoo `button_cancel` (`account_move.py
--- :6440-6451`, un brouillon seulement) et `button_draft` (`:6325-6329`) ; suppression d'un brouillon
--- non numéroté admise par les deux (`account_invoice/invoice.py:1633-1641`, `unlink` `:4100`).
+-- draft` : un document se reprend, `done` ne revient pas ; l'état `cancelled` est conservé, `:96`) et
+-- `account_invoice/invoice.py:476-484` (`cancelled` conservé, repris en `draft`) ; Odoo `button_cancel`
+-- (`account_move.py:6440-6451` : une écriture comptabilisée est d'abord remise en brouillon,
+-- `:6442-6445`, puis annulée et **conservée**, `:6451`) et `button_draft` (`:6325-6329`). Les deux
+-- moteurs gardent l'objet annulé. Écart assumé (**choix Sigma**) : le brouillon de l'IA est supprimé
+-- comme par la suppression existante (`:4100` Odoo `unlink`, Tryton `invoice.py:1633-1641`, la
+-- suppression d'un brouillon non numéroté est admise), mais l'objet rejeté reste : la proposition
+-- (`proposition_ia`, instantané d'imputation de `0641`) et le rejet (cette table) ne s'effacent pas.
 --
 -- Le code `rejetee` n'est admis que pour cette transition, et `proposee` ne se quitte que par lui
--- (seconde barrière derrière `api::base::traitement`, comme `0690`). Fonction ordinaire, sans
--- `SECURITY DEFINER`, chemin de recherche fixé ; droits d'exécution conservés.
+-- (seconde barrière derrière `api::base::traitement`, comme `0690`). **Règle absolue 6** : `sigma_ia`,
+-- `sigma_portail` et `sigma_courriel` ont `INSERT` sur `traitement_piece` (`0691`, `0664`, `0684`) ;
+-- le déclencheur n'accepte donc `rejetee` que du rôle `sigma_application` (liste blanche, refus par
+-- défaut) **et** si la ligne de `rejet_proposition` de cette pièce et de cette tentative existe déjà
+-- (rejet inscrit avant la transition, même transaction) : l'IA ne peut ni rejeter ni libérer une
+-- pièce. Le même trou existait pour le code `liberee` (`0690`) : il est fermé ici par la liste noire
+-- de ces trois rôles (la libération n'est que l'acte du rôle applicatif ; une liste blanche aurait
+-- cassé les amorces de test faites en superutilisateur). Fonction ordinaire, sans `SECURITY
+-- DEFINER`, chemin de recherche fixé ; droits d'exécution conservés.
 CREATE OR REPLACE FUNCTION traitement_piece_transition() RETURNS trigger
     LANGUAGE plpgsql
     SET search_path = pg_catalog, pg_temp
@@ -54,6 +66,10 @@ BEGIN
     IF precedent.etat = 'quarantaine' OR NEW.code = 'liberee' THEN
         IF precedent.etat = 'quarantaine' AND NEW.etat = 'manuelle'
            AND NEW.code = 'liberee' AND NEW.tentative = precedent.tentative THEN
+            IF current_user IN ('sigma_ia', 'sigma_portail', 'sigma_courriel') THEN
+                RAISE EXCEPTION 'traitement de pièce : la libération est un acte humain'
+                    USING ERRCODE = 'insufficient_privilege';
+            END IF;
             RETURN NEW;
         END IF;
         RAISE EXCEPTION 'traitement de pièce : la quarantaine ne se quitte que par une libération'
@@ -63,6 +79,16 @@ BEGIN
     IF precedent.etat = 'proposee' OR NEW.code = 'rejetee' THEN
         IF precedent.etat = 'proposee' AND NEW.etat = 'manuelle'
            AND NEW.code = 'rejetee' AND NEW.tentative = precedent.tentative THEN
+            IF current_user <> 'sigma_application' THEN
+                RAISE EXCEPTION 'traitement de pièce : le rejet est un acte humain'
+                    USING ERRCODE = 'insufficient_privilege';
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM public.rejet_proposition r
+                            WHERE r.cabinet_id = NEW.cabinet_id AND r.dossier_id = NEW.dossier_id
+                              AND r.piece_id = NEW.piece_id AND r.tentative = NEW.tentative) THEN
+                RAISE EXCEPTION 'traitement de pièce : aucun rejet inscrit pour cette proposition'
+                    USING ERRCODE = 'check_violation';
+            END IF;
             RETURN NEW;
         END IF;
         RAISE EXCEPTION 'traitement de pièce : une proposition ne se quitte que par un rejet'

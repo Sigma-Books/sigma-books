@@ -36,8 +36,11 @@ pub struct PropositionDuBrouillon {
     pub origine_imputation: String,
 }
 
-/// La proposition dont `brouillon` est le brouillon d'origine `ia` ; `None` si le brouillon n'est
-/// pas une proposition de ce dossier (inconnu, d'un autre dossier, saisi par un humain).
+/// La proposition dont `brouillon` est le brouillon d'origine `ia` **encore au brouillard** ; `None`
+/// si le brouillon n'est pas une proposition de ce dossier (inconnu, d'un autre dossier, **saisi
+/// par un humain**). `brouillon_id` de `proposition_ia` n'a pas de clé étrangère (écrit par
+/// `sigma_ia`, `0625`) : une proposition qui désignerait un brouillon humain ne le rend jamais
+/// rejetable, d'où la jointure sur `brouillon.origine = 'ia'`.
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
@@ -47,8 +50,12 @@ pub async fn proposition_du_brouillon(
 ) -> Result<Option<PropositionDuBrouillon>, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
     Ok(sqlx::query!(
-        "SELECT piece_id, tentative, niveau, tiers_id, origine_imputation FROM proposition_ia \
-          WHERE cabinet_id = $1 AND dossier_id = $2 AND brouillon_id = $3",
+        "SELECT p.piece_id, p.tentative, p.niveau, p.tiers_id, p.origine_imputation \
+           FROM proposition_ia p \
+           JOIN brouillon b ON b.cabinet_id = p.cabinet_id AND b.dossier_id = p.dossier_id \
+                           AND b.id = p.brouillon_id \
+          WHERE p.cabinet_id = $1 AND p.dossier_id = $2 AND p.brouillon_id = $3 \
+            AND b.origine = 'ia'",
         cabinet.uuid(),
         dossier.uuid(),
         brouillon,
@@ -64,29 +71,79 @@ pub async fn proposition_du_brouillon(
     }))
 }
 
-/// Rejet déjà inscrit pour ce brouillon : son motif (rejeu d'une demande identique).
+/// La proposition dont le brouillon **n'existe plus** (supprimé par la route de suppression, qui ne
+/// change pas l'état de la pièce) **sans être devenu une écriture validée** : la pièce reste
+/// `proposee` et ne se libère que par le rejet. `None` : aucune proposition de ce dossier pour cet
+/// identifiant, brouillon encore présent, ou brouillon validé (une écriture validée est définitive,
+/// règle absolue 5 : sa pièce reste justifiée, rien à rejeter).
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
-pub async fn motif_du_rejet(
+pub async fn proposition_sans_brouillon(
     tx: &mut TransactionTenant,
     brouillon: Uuid,
-) -> Result<Option<String>, ErreurBase> {
+) -> Result<Option<PropositionDuBrouillon>, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
-    Ok(sqlx::query_scalar!(
-        "SELECT motif FROM rejet_proposition \
+    Ok(sqlx::query!(
+        "SELECT p.piece_id, p.tentative, p.niveau, p.tiers_id, p.origine_imputation \
+           FROM proposition_ia p \
+          WHERE p.cabinet_id = $1 AND p.dossier_id = $2 AND p.brouillon_id = $3 \
+            AND NOT EXISTS (SELECT 1 FROM brouillon b WHERE b.cabinet_id = p.cabinet_id \
+                              AND b.dossier_id = p.dossier_id AND b.id = p.brouillon_id) \
+            AND NOT EXISTS (SELECT 1 FROM ecriture_validee e WHERE e.cabinet_id = p.cabinet_id \
+                              AND e.dossier_id = p.dossier_id AND e.id = p.brouillon_id)",
+        cabinet.uuid(),
+        dossier.uuid(),
+        brouillon,
+    )
+    .fetch_optional(tx.connexion())
+    .await?
+    .map(|l| PropositionDuBrouillon {
+        piece: l.piece_id,
+        tentative: l.tentative,
+        niveau: l.niveau,
+        tiers: l.tiers_id,
+        origine_imputation: l.origine_imputation,
+    }))
+}
+
+/// Rejet déjà inscrit pour ce brouillon : la pièce libérée et le motif (rejeu).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejetInscrit {
+    /// Pièce libérée par le rejet.
+    pub piece: Uuid,
+    /// Motif saisi par l'humain.
+    pub motif: String,
+}
+
+/// Rejet déjà inscrit pour ce brouillon (rejeu d'une demande).
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn rejet_du_brouillon(
+    tx: &mut TransactionTenant,
+    brouillon: Uuid,
+) -> Result<Option<RejetInscrit>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query!(
+        "SELECT piece_id, motif FROM rejet_proposition \
           WHERE cabinet_id = $1 AND dossier_id = $2 AND brouillon_id = $3",
         cabinet.uuid(),
         dossier.uuid(),
         brouillon,
     )
     .fetch_optional(tx.connexion())
-    .await?)
+    .await?
+    .map(|l| RejetInscrit {
+        piece: l.piece_id,
+        motif: l.motif,
+    }))
 }
 
 /// Inscrit le rejet de la proposition `proposition` (brouillon `brouillon`), au nom de
 /// l'utilisateur du contexte. La clé étrangère composite refuse un brouillon qui n'est pas celui de
-/// cette proposition ; la clé primaire, un second rejet.
+/// cette proposition ; la clé primaire, un second rejet. **À inscrire avant** la transition de la
+/// pièce : le déclencheur de `traitement_piece` exige ce rejet pour le code `rejetee` (`0699`).
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, contrainte refusée, erreur de PostgreSQL.

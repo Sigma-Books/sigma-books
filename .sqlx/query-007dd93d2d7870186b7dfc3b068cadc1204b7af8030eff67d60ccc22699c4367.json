@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.piece_id, p.tentative, p.niveau, p.tiers_id, p.origine_imputation FROM proposition_ia p JOIN brouillon b ON b.cabinet_id = p.cabinet_id AND b.dossier_id = p.dossier_id AND b.id = p.brouillon_id WHERE p.cabinet_id = $1 AND p.dossier_id = $2 AND p.brouillon_id = $3 AND b.origine = 'ia'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "piece_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "piece_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tentative",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "tentative"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "niveau",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "niveau"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "tiers_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "tiers_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "origine_imputation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "proposition_ia",
+            "name": "origine_imputation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "007dd93d2d7870186b7dfc3b068cadc1204b7af8030eff67d60ccc22699c4367"
+}

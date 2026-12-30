@@ -249,6 +249,9 @@ pub struct Proposition<'a> {
     pub alertes: &'a [&'a str],
     /// États de traitement de la pièce, dans l'ordre (la dernière ligne est l'état courant).
     pub etats: &'a [&'a str],
+    /// Proposition **forgée** : au lieu de créer un brouillon d'origine `ia`, la ligne de
+    /// `proposition_ia` désigne ce brouillon existant (sans clé étrangère, `0625`).
+    pub forge_vers: Option<Uuid>,
 }
 
 impl Default for Proposition<'_> {
@@ -257,6 +260,7 @@ impl Default for Proposition<'_> {
             niveau: "eleve",
             alertes: &[],
             etats: &["recue", "analysee", "classee", "extraite", "proposee"],
+            forge_vers: None,
         }
     }
 }
@@ -319,10 +323,11 @@ pub async fn proposer_ia(
     .execute(admin)
     .await
     .unwrap();
-    let id = Uuid::new_v4();
-    let pool_ia = super::pool_sous_role(super::ROLE_IA).await;
-    let mut tx = tx_ia(&pool_ia, cabinet, dossier).await;
-    sqlx::query(
+    let id = p.forge_vers.unwrap_or_else(Uuid::new_v4);
+    if p.forge_vers.is_none() {
+        let pool_ia = super::pool_sous_role(super::ROLE_IA).await;
+        let mut tx = tx_ia(&pool_ia, cabinet, dossier).await;
+        sqlx::query(
         "INSERT INTO brouillon (cabinet_id, dossier_id, id, journal_id, date_comptable, libelle, \
          cree_par, cree_le, modifie_par, modifie_le, devise_tenue, decimales_tenue, origine, \
          confiance, confiance_raisons, alertes) \
@@ -345,25 +350,25 @@ pub async fn proposer_ia(
     .execute(&mut *tx)
     .await
     .unwrap();
-    for (position, compte, sens) in [
-        (1i16, super::referentiel::comptes().caisse.as_str(), "debit"),
-        (2, super::referentiel::comptes().banque.as_str(), "credit"),
-    ] {
-        sqlx::query(
-            "INSERT INTO brouillon_ligne (cabinet_id, dossier_id, brouillon_id, position, \
+        for (position, compte, sens) in [
+            (1i16, super::referentiel::comptes().caisse.as_str(), "debit"),
+            (2, super::referentiel::comptes().banque.as_str(), "credit"),
+        ] {
+            sqlx::query(
+                "INSERT INTO brouillon_ligne (cabinet_id, dossier_id, brouillon_id, position, \
              compte_numero, sens, montant) VALUES ($1, $2, $3, $4, $5, $6, 1000)",
-        )
-        .bind(cabinet)
-        .bind(dossier)
-        .bind(id)
-        .bind(position)
-        .bind(compte)
-        .bind(sens)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    }
-    sqlx::query(
+            )
+            .bind(cabinet)
+            .bind(dossier)
+            .bind(id)
+            .bind(position)
+            .bind(compte)
+            .bind(sens)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
         "INSERT INTO brouillon_contributeur (cabinet_id, dossier_id, brouillon_id, utilisateur_id) \
          VALUES ($1, $2, $3, $4)",
     )
@@ -374,19 +379,20 @@ pub async fn proposer_ia(
     .execute(&mut *tx)
     .await
     .unwrap();
-    sqlx::query(
-        "INSERT INTO brouillon_piece (cabinet_id, dossier_id, brouillon_id, piece_id, role, \
+        sqlx::query(
+            "INSERT INTO brouillon_piece (cabinet_id, dossier_id, brouillon_id, piece_id, role, \
          lie_par) VALUES ($1, $2, $3, $4, 'principale', $5)",
-    )
-    .bind(cabinet)
-    .bind(dossier)
-    .bind(id)
-    .bind(piece)
-    .bind(ia)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
+        )
+        .bind(cabinet)
+        .bind(dossier)
+        .bind(id)
+        .bind(piece)
+        .bind(ia)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
     sqlx::query(
         "INSERT INTO proposition_ia (cabinet_id, dossier_id, piece_id, tentative, brouillon_id, \
          tiers_id, niveau, raisons, alertes, origine_imputation, ecriture_type, cree_le, \
