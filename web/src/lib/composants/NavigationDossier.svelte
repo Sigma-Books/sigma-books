@@ -10,6 +10,7 @@
 		actif:
 			| 'saisie'
 			| 'brouillard'
+			| 'file-validation'
 			| 'ecritures'
 			| 'editions'
 			| 'editions-tiers'
@@ -46,6 +47,14 @@
 				aria-current={actif === 'brouillard' ? 'page' : undefined}
 			>
 				Brouillard
+			</a>
+		</li>
+		<li>
+			<a
+				href={resolve(`file-validation/?cabinet=${cabinet}&dossier=${dossier}`)}
+				aria-current={actif === 'file-validation' ? 'page' : undefined}
+			>
+				À valider
 			</a>
 		</li>
 		<li>
