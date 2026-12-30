@@ -75,6 +75,14 @@ export const fr = {
 		'Le drapeau doit être levé par une autre personne que celle qui l’a posé.',
 	'saisie.motif.piece_ecartee': 'Cette pièce a été écartée : elle ne peut plus être jointe.',
 	'saisie.motif.piece_deja_liee': 'Cette pièce est déjà jointe à ce brouillon.',
+	'saisie.motif.doublon_deja_decide':
+		'Une décision a déjà été prise sur ce doublon : rechargez la file.',
+	'saisie.motif.piece_deja_absorbee':
+		'La pièce à conserver a déjà été absorbée par une autre fusion.',
+	'saisie.motif.doublon_fusion_sans_effet':
+		'La fusion n’a rien à joindre : la pièce conservée n’a ni brouillon ni écriture validée.',
+	'saisie.motif.piece_en_quarantaine':
+		'Cette pièce est en quarantaine : elle ne peut pas être affichée ni traitée.',
 	'saisie.motif.piece_principale_existante': 'Ce brouillon a déjà une pièce principale.',
 	'saisie.motif.piece_liee':
 		'Cette pièce est jointe à un brouillon : elle ne peut pas être écartée.',
@@ -912,6 +920,11 @@ export const fr = {
 	'fv.motif.piece_absorbee': 'La pièce a été absorbée par une fusion.',
 	'fv.doublon.motif.logique_probable': 'Mêmes éléments logiques (tiers, date, montant).',
 	'fv.doublon.motif.recu_facture_achat': 'Reçu et facture d’achat du même achat.',
+	'fv.doublon.motif.logique_possible':
+		'Éléments logiques proches (tiers, date, montant) : doublon possible.',
+	'fv.doublon.motif.avis_reference': 'Avis de virement : même référence que le mouvement.',
+	'fv.doublon.motif.avis_montant_date':
+		'Avis de virement : même montant, même sens et date proche.',
 	'fv.doublon.proposition.fusion': 'Fusion proposée',
 	'fv.doublon.proposition.lien': 'Lien proposé',
 	'fv.doublon.decision.fusion': 'Fusion confirmée',

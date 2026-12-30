@@ -71,6 +71,8 @@ export interface EvenementFile {
 	altKey: boolean;
 	shiftKey: boolean;
 	isComposing?: boolean;
+	/** Touche maintenue enfoncée (répétition automatique du clavier). */
+	repeat?: boolean;
 	/** Le focus est dans un champ de saisie, une liste de choix ou une zone de texte. */
 	surChamp: boolean;
 }
@@ -78,11 +80,16 @@ export interface EvenementFile {
 /**
  * Action du clavier, ou `null` (la touche garde son effet). Navigation : `j` ou ↓ et `k` ou ↑ ;
  * pages de l'image : `]` et `[` ; `c` ouvre la correction ; **Ctrl+Entrée valide** (comme il enregistre
- * à la saisie, spec §7.1) : une écriture validée est définitive, jamais une simple lettre.
+ * à la saisie, spec §7.1) : une écriture validée est définitive, jamais une simple lettre, jamais
+ * depuis un champ de saisie ni par répétition de touche.
  */
 export function actionFile(e: EvenementFile): ActionFile | null {
 	if (e.isComposing === true || e.altKey || e.metaKey) return null;
-	if (e.key === 'Enter') return e.ctrlKey && !e.shiftKey ? 'valider' : null;
+	// Une validation est définitive : jamais depuis un champ de saisie, jamais par répétition d'une
+	// touche maintenue (un nouvel appui est exigé pour chaque validation).
+	if (e.key === 'Enter') {
+		return e.ctrlKey && !e.shiftKey && !e.surChamp && e.repeat !== true ? 'valider' : null;
+	}
 	if (e.surChamp || e.ctrlKey || e.shiftKey) return null;
 	switch (e.key) {
 		case 'j':
@@ -124,4 +131,19 @@ export function voisine(
 	const i = liste.findIndex((p) => p.brouillon === courante);
 	if (i < 0) return delta === 1 ? 0 : liste.length - 1;
 	return Math.min(liste.length - 1, Math.max(0, i + delta));
+}
+
+/**
+ * Rôles pour lesquels l'écran propose « Valider » : administrateur et valideur (comme
+ * `ROLES_VALIDATION_LOT`). Un collaborateur ne valide que par délégation : la décision reste celle du
+ * serveur, l'écran masque seulement l'action.
+ */
+export const ROLES_VALIDER: readonly string[] = ['administrateur', 'valideur'];
+
+export const peutValider = (role: string): boolean => ROLES_VALIDER.includes(role);
+
+/** Élément à focaliser après le retrait d'une proposition : la voisine, sinon la liste (jamais `body`). */
+export function cibleFocus(restantes: readonly Proposition[], index: number): string {
+	const p = restantes[Math.min(Math.max(index, 0), restantes.length - 1)];
+	return p === undefined ? 'liste-propositions' : `proposition-${p.brouillon}`;
 }

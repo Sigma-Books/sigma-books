@@ -9,9 +9,12 @@ import {
 	grouperParPiece,
 	libelleAlerte,
 	libelleMotifIneligibilite,
+	libelleMotifDoublon,
 	libelleNiveau,
 	libelleRaison,
+	cibleFocus,
 	motifDecisionAdmis,
+	peutValider,
 	voisine
 } from './file-validation.ts';
 import { fr } from './i18n/fr.ts';
@@ -142,8 +145,8 @@ test('raccourcis : sans effet dans un champ, avec Alt ou Méta, ou pendant une c
 	assert.equal(touche('j', { altKey: true }), null);
 	assert.equal(touche('j', { metaKey: true }), null);
 	assert.equal(touche('Enter', { ctrlKey: true, isComposing: true }), null);
-	// Ctrl+Entrée valide même depuis le champ du motif : c'est un geste délibéré.
-	assert.equal(touche('Enter', { ctrlKey: true, surChamp: true }), 'valider');
+	// Une validation définitive ne part jamais d'un champ de saisie (ni le motif d'une décision).
+	assert.equal(touche('Enter', { ctrlKey: true, surChamp: true }), null);
 });
 
 test('proposition voisine : bornée à la liste', () => {
@@ -168,6 +171,7 @@ test('les écrans de la file n’injectent jamais de HTML ni ne servent une adre
 	const { readFile } = await import('node:fs/promises');
 	const sources = [
 		'src/lib/composants/file-validation/FileValidation.svelte',
+		'src/lib/composants/file-validation/DetailProposition.svelte',
 		'src/routes/(app)/file-validation/+page.svelte'
 	];
 	for (const chemin of sources) {
@@ -180,5 +184,67 @@ test('les écrans de la file n’injectent jamais de HTML ni ne servent une adre
 			chemin
 		);
 		assert.equal(/https?:\/\/|blob:|data:/.test(texte), false, chemin);
+	}
+});
+
+test('une touche maintenue ne valide jamais deux fois ; un nouvel appui valide', () => {
+	assert.equal(touche('Enter', { ctrlKey: true, repeat: true }), null);
+	assert.equal(touche('Enter', { ctrlKey: true, repeat: false }), 'valider');
+	assert.equal(touche('Enter', { ctrlKey: true }), 'valider');
+});
+
+test('« Valider » seulement pour administrateur et valideur', () => {
+	assert.equal(peutValider('administrateur'), true);
+	assert.equal(peutValider('valideur'), true);
+	assert.equal(peutValider('collaborateur'), false);
+	assert.equal(peutValider('auditeur'), false);
+	assert.equal(peutValider('client'), false);
+});
+
+test('le focus revient à la proposition voisine, sinon à la liste, jamais nulle part', () => {
+	const l = [prop('a', null), prop('b', null)];
+	assert.equal(cibleFocus(l, 0), `proposition-${id('a')}`);
+	assert.equal(cibleFocus(l, 5), `proposition-${id('b')}`);
+	assert.equal(cibleFocus(l, -1), `proposition-${id('a')}`);
+	assert.equal(cibleFocus([], 0), 'liste-propositions');
+});
+
+test('chaque motif de doublon émis par le serveur a un libellé', async () => {
+	const { readFile } = await import('node:fs/promises');
+	const lire = (chemin: string) => readFile(new URL(`../../../${chemin}`, import.meta.url), 'utf8');
+	// Sources de vérité : les codes écrits dans `doublon_piece.motif` (couches 2 à 4).
+	const [doublon, avis, migration] = await Promise.all([
+		lire('crates/api/src/doublon.rs'),
+		lire('crates/api/src/avis.rs'),
+		lire('crates/api/migrations/0630_doublon_piece.sql')
+	]);
+	const codes = new Set<string>([
+		...[...doublon.matchAll(/"((?:logique|recu)_[a-z_]+)"/g)].map((m) => m[1]),
+		...[...avis.matchAll(/=> "(avis_[a-z_]+)"/g)].map((m) => m[1]),
+		...[...migration.matchAll(/`(logique_[a-z]+)`/g)].map((m) => m[1])
+	]);
+	for (const attendu of [
+		'logique_probable',
+		'logique_possible',
+		'recu_facture_achat',
+		'avis_reference',
+		'avis_montant_date'
+	]) {
+		assert.ok(codes.has(attendu), `la source ne cite plus ${attendu}`);
+	}
+	for (const code of codes) {
+		assert.ok(`fv.doublon.motif.${code}` in fr, `libellé manquant : ${code}`);
+		assert.equal(libelleMotifDoublon(code).includes('non reconnu'), false, code);
+	}
+});
+
+test('les refus 409 des décisions de doublon ont un message', () => {
+	for (const code of [
+		'doublon_deja_decide',
+		'piece_deja_absorbee',
+		'doublon_fusion_sans_effet',
+		'piece_en_quarantaine'
+	]) {
+		assert.ok(`saisie.motif.${code}` in fr, code);
 	}
 });

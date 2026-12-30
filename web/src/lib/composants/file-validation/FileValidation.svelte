@@ -11,16 +11,13 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { ErreurApi } from '#lib/api/erreurs.ts';
-	import { lireBrouillon, validerBrouillon, type Brouillon } from '#lib/api/brouillard.ts';
+	import { lireBrouillon, type Brouillon } from '#lib/api/brouillard.ts';
 	import {
-		adresseImage,
-		deciderDoublon,
 		listerDoublons,
 		listerFile,
 		listerPages,
-		MOTIF_DECISION_MAX,
 		type DecisionPaire,
 		type Doublon,
 		type PageFile,
@@ -34,24 +31,25 @@
 	import {
 		actionFile,
 		aPlat,
+		cibleFocus,
 		classeNiveau,
 		grouperParPiece,
-		libelleAlerte,
-		libelleDecision,
-		libelleEtatPiece,
-		libelleMotifDoublon,
-		libelleMotifIneligibilite,
 		libelleNiveau,
-		libelleOrigine,
-		libelleProposition,
-		libelleRaison,
-		motifDecisionAdmis,
+		peutValider,
 		voisine
 	} from '#lib/file-validation.ts';
+	import {
+		decisionDoublon,
+		motifApres,
+		proposerRechargement,
+		validerEcriture,
+		type Verrou
+	} from '#lib/file-validation-actions.ts';
 	import { formaterMontant } from '#lib/montants.ts';
 	import type { Regional } from '#lib/regional.ts';
 	import MessageErreur from '../MessageErreur.svelte';
 	import MessageMetier from '../MessageMetier.svelte';
+	import DetailProposition from './DetailProposition.svelte';
 
 	interface Props {
 		cabinet: Uuid;
@@ -80,22 +78,21 @@
 	let erreurDoublons = $state<ErreurApi | null>(null);
 	let chargement = $state(false);
 	let numeroPage = $state(1);
-	let imageEnErreur = $state(false);
 	/** Compte les chargements : une réponse d'une sélection périmée est ignorée. */
 	let generation = 0;
 
+	/** Un seul envoi à la fois (double clic, touche répétée) ; `enCours` n'en est que le reflet. */
+	const verrou: Verrou = { pris: false };
 	let enCours = $state(false);
 	let erreurAction = $state<ErreurApi | null>(null);
 	let info = $state<{ numero: string; id: string } | null>(null);
 	let motif = $state('');
 
 	const peutAgir = $derived(ROLES_SAISIE.includes(role));
+	const valideur = $derived(peutValider(role));
 	const groupes = $derived(grouperParPiece(propositions));
 	const plat = $derived(aPlat(groupes));
 	const courante = $derived(propositions.find((p) => p.brouillon === choisie) ?? null);
-	const pageCourante = $derived(pages?.find((p) => p.page === numeroPage) ?? null);
-	const enAttente = $derived((doublons ?? []).filter((d) => d.decision === null));
-	const motifOk = $derived(motifDecisionAdmis(motif));
 
 	async function choisir(id: string | null): Promise<void> {
 		choisie = id;
@@ -107,7 +104,6 @@
 		doublons = null;
 		erreurDoublons = null;
 		numeroPage = 1;
-		imageEnErreur = false;
 		erreurAction = null;
 		motif = '';
 		const p = propositions.find((x) => x.brouillon === id);
@@ -181,66 +177,69 @@
 		}
 	}
 
-	async function agir(travail: () => Promise<void>): Promise<void> {
-		enCours = true;
+	/** Valide l'écriture **affichée** (sa version : celle de l'écriture lue, pas celle de la liste). */
+	async function valider(): Promise<void> {
+		const b = brouillon;
+		if (b === null || chargement || !valideur) return;
 		erreurAction = null;
 		info = null;
-		try {
-			await travail();
-		} catch (e) {
-			if (!(e instanceof ErreurApi)) throw e;
-			erreurAction = e;
-		} finally {
-			enCours = false;
-		}
+		enCours = true;
+		const issue = await validerEcriture(api, cabinet, dossier, b, verrou);
+		enCours = false;
+		if (issue.statut === 'refusee') erreurAction = issue.erreur;
+		if (issue.statut !== 'fait') return;
+		const i = plat.findIndex((p) => p.brouillon === b.id);
+		propositions = propositions.filter((p) => p.brouillon !== b.id);
+		const reste = aPlat(grouperParPiece(propositions));
+		info = { numero: issue.valeur.numero, id: issue.valeur.id };
+		void choisir(reste[Math.min(i, reste.length - 1)]?.brouillon ?? null);
+		// Le bouton qui avait le focus disparaît : le focus passe à la proposition suivante.
+		await tick();
+		document.getElementById(cibleFocus(reste, i))?.focus();
 	}
 
-	/** Valide l'écriture **affichée** (sa version : celle de l'écriture lue, pas de la liste). */
-	function valider(): Promise<void> {
-		const b = brouillon;
-		if (b === null || enCours || !peutAgir) return Promise.resolve();
-		return agir(async () => {
-			const v = await validerBrouillon(api, cabinet, dossier, b.id, b.version);
-			const i = plat.findIndex((p) => p.brouillon === b.id);
-			propositions = propositions.filter((p) => p.brouillon !== b.id);
-			const reste = aPlat(grouperParPiece(propositions));
-			const prochain = reste[Math.min(i, reste.length - 1)]?.brouillon ?? null;
-			info = { numero: v.numero, id: v.id };
-			await choisir(prochain);
-		});
-	}
-
-	function decider(d: Doublon, decision: DecisionPaire, conservee?: Uuid): Promise<void> {
+	async function decider(d: Doublon, decision: DecisionPaire, conservee?: Uuid): Promise<void> {
 		const p = courante;
 		const piece = p?.piece == null ? null : lireUuid(p.piece);
 		const idBrouillon = p === null ? null : lireUuid(p.brouillon);
-		if (piece === null || idBrouillon === null || enCours || !motifOk) return Promise.resolve();
-		return agir(async () => {
-			await deciderDoublon(api, cabinet, dossier, piece, {
-				autre: d.autre,
-				couche: d.couche,
-				decision,
-				conservee,
-				motif: motif.trim()
-			});
-			// L'effet (pièce jointe au brouillon, version) est relu, jamais deviné.
-			const [b, liste] = await Promise.all([
-				lireBrouillon(api, cabinet, dossier, idBrouillon),
-				listerDoublons(api, cabinet, dossier, piece)
-			]);
-			brouillon = b;
-			doublons = liste;
-			motif = '';
-			propositions = propositions.map((x) =>
-				x.brouillon === b.id
-					? {
-							...x,
-							version: b.version,
-							doublons_en_attente: liste.filter((y) => y.decision === null).length
-						}
-					: x
-			);
-		});
+		if (piece === null || idBrouillon === null || !peutAgir) return;
+		erreurAction = null;
+		info = null;
+		enCours = true;
+		const issue = await decisionDoublon(
+			api,
+			cabinet,
+			dossier,
+			piece,
+			{ autre: d.autre, couche: d.couche, decision, conservee, motif: motif.trim() },
+			verrou
+		);
+		motif = motifApres(issue, motif);
+		if (issue.statut === 'refusee') erreurAction = issue.erreur;
+		if (issue.statut === 'fait') {
+			try {
+				// L'effet (pièce jointe au brouillon, version) est relu, jamais deviné.
+				const [b, liste] = await Promise.all([
+					lireBrouillon(api, cabinet, dossier, idBrouillon),
+					listerDoublons(api, cabinet, dossier, piece)
+				]);
+				brouillon = b;
+				doublons = liste;
+				propositions = propositions.map((x) =>
+					x.brouillon === b.id
+						? {
+								...x,
+								version: b.version,
+								doublons_en_attente: liste.filter((y) => y.decision === null).length
+							}
+						: x
+				);
+			} catch (e) {
+				if (!(e instanceof ErreurApi)) throw e;
+				erreurAction = e;
+			}
+		}
+		enCours = false;
 	}
 
 	function surClavier(e: KeyboardEvent): void {
@@ -255,6 +254,7 @@
 			altKey: e.altKey,
 			shiftKey: e.shiftKey,
 			isComposing: e.isComposing,
+			repeat: e.repeat,
 			surChamp
 		});
 		if (action === null) return;
@@ -270,13 +270,8 @@
 	}
 
 	function allerPage(n: number): void {
-		if (pages !== null && pages.some((p) => p.page === n)) {
-			numeroPage = n;
-			imageEnErreur = false;
-		}
+		if (pages !== null && pages.some((p) => p.page === n)) numeroPage = n;
 	}
-
-	const sens = (s: string): string => (s === 'debit' ? 'Débit' : 'Crédit');
 </script>
 
 <svelte:window onkeydown={surClavier} />
@@ -285,7 +280,7 @@
 	Raccourcis : <kbd>j</kbd> / <kbd>k</kbd> (ou ↓ / ↑) proposition suivante ou précédente,
 	<kbd>[</kbd> / <kbd>]</kbd> page de l’image, <kbd>c</kbd> corriger, <kbd>Ctrl</kbd>+<kbd>
 		Entrée
-	</kbd> valider l’écriture affichée.
+	</kbd> valider l’écriture affichée (hors d’un champ de saisie).
 </p>
 
 {#if info}
@@ -300,14 +295,15 @@
 {/if}
 {#if erreurAction}
 	<MessageMetier erreur={erreurAction} contexte="L’action a échoué." />
-	{#if erreurAction.statut === 409}
+	{#if proposerRechargement(erreurAction)}
 		<p class="aide">
-			La proposition a peut-être changé : <a
+			<a
 				href={resolve(`file-validation/?cabinet=${cabinet}&dossier=${dossier}`)}
 				data-sveltekit-reload
 			>
-				recharger la file
-			</a>.
+				Recharger la file
+			</a>
+			pour retrouver la version actuelle.
 		</p>
 	{/if}
 {/if}
@@ -316,7 +312,12 @@
 	<p>Aucune proposition de l’IA n’attend de validation.</p>
 {:else}
 	<div class="file">
-		<nav class="liste" aria-label="Propositions de l’IA, groupées par pièce">
+		<nav
+			class="liste"
+			id="liste-propositions"
+			tabindex="-1"
+			aria-label="Propositions de l’IA, groupées par pièce"
+		>
 			{#each groupes as g, n (g.piece ?? 'sans-piece')}
 				<section aria-labelledby={`groupe-${n}`}>
 					<h2 id={`groupe-${n}`}>
@@ -335,7 +336,7 @@
 									aria-current={p.brouillon === choisie ? 'true' : undefined}
 									onclick={() => choisir(p.brouillon)}
 								>
-									<span class="ligne-titre">{p.libelle}</span>
+									<span class="ligne-titre texte-externe" dir="auto">{p.libelle}</span>
 									<span class="detail">
 										{afficherDate(p.date, regional)} · {p.journal} · {formaterMontant(
 											p.total_debit,
@@ -378,262 +379,27 @@
 			{#if courante === null}
 				<p>Choisissez une proposition dans la liste.</p>
 			{:else}
-				<div class="cote-a-cote">
-					<div class="visionneuse">
-						<h2>Pièce</h2>
-						{#if courante.piece === null}
-							<p>Cette proposition n’a pas de pièce.</p>
-						{:else if erreurPages}
-							<MessageErreur
-								erreur={erreurPages}
-								contexte="Les images n’ont pas pu être chargées."
-							/>
-						{:else if pages === null}
-							<p role="status">Chargement des images…</p>
-						{:else if pageCourante === null}
-							<p>
-								Aucune image rasterisée n’est disponible pour cette pièce (document texte, pièce non
-								analysée ou images purgées).
-							</p>
-						{:else}
-							{@const piece = lireUuid(courante.piece)}
-							{#if piece !== null}
-								<div class="pagination" role="group" aria-label="Pages de la pièce">
-									<button
-										type="button"
-										class="bouton bouton-secondaire"
-										onclick={() => allerPage(numeroPage - 1)}
-										disabled={numeroPage <= 1}
-									>
-										Page précédente
-									</button>
-									<span role="status">Page {numeroPage} sur {pages.length}</span>
-									<button
-										type="button"
-										class="bouton bouton-secondaire"
-										onclick={() => allerPage(numeroPage + 1)}
-										disabled={numeroPage >= pages.length}
-									>
-										Page suivante
-									</button>
-								</div>
-								{#if imageEnErreur}
-									<p class="message message-erreur" role="alert">
-										Cette image n’a pas pu être affichée (absente, altérée ou accès refusé).
-									</p>
-								{:else}
-									<img
-										class="page"
-										src={adresseImage(cabinet, dossier, piece, numeroPage)}
-										alt={`Page ${numeroPage} de la pièce de la proposition « ${courante.libelle} »`}
-										width={pageCourante.largeur}
-										height={pageCourante.hauteur}
-										onerror={() => (imageEnErreur = true)}
-									/>
-								{/if}
-							{/if}
-						{/if}
-					</div>
-
-					<div class="ecriture">
-						<h2>Écriture proposée</h2>
-						{#if erreurBrouillon}
-							<MessageMetier
-								erreur={erreurBrouillon}
-								contexte="L’écriture n’a pas pu être chargée."
-							/>
-						{:else if brouillon === null}
-							<p role="status">Chargement de l’écriture…</p>
-						{:else}
-							<p>
-								<strong>{brouillon.libelle}</strong><br />
-								<span class="detail">
-									{afficherDate(brouillon.date, regional)} · journal {brouillon.journal}
-								</span>
-							</p>
-							<table>
-								<caption class="visuellement-cache">Lignes de l’écriture proposée</caption>
-								<thead>
-									<tr>
-										<th scope="col">Compte</th>
-										<th scope="col">Sens</th>
-										<th scope="col" class="num">Montant</th>
-									</tr>
-								</thead>
-								<tbody>
-									{#each brouillon.lignes as l (l.position)}
-										<tr>
-											<td class="mono">{l.compte}</td>
-											<td>{sens(l.sens)}</td>
-											<td class="num">{formaterMontant(l.montant, regional)}</td>
-										</tr>
-									{/each}
-								</tbody>
-							</table>
-						{/if}
-
-						<h2>Confiance</h2>
-						<p>
-							Niveau :
-							<span class={`badge niveau-${classeNiveau(courante.niveau)}`}>
-								{libelleNiveau(courante.niveau)}
-							</span>
-							{#if courante.origine_imputation !== null}
-								<span class="detail">
-									· imputation d’après : {libelleOrigine(courante.origine_imputation)}
-								</span>
-							{/if}
-						</p>
-						{#if courante.raisons.length > 0}
-							<p class="titre-liste" id="titre-raisons">Raisons</p>
-							<ul aria-labelledby="titre-raisons">
-								{#each courante.raisons as r (r)}<li>{libelleRaison(r)}</li>{/each}
-							</ul>
-						{/if}
-						{#if courante.alertes.length > 0}
-							<p class="titre-liste" id="titre-alertes">Alertes</p>
-							<ul aria-labelledby="titre-alertes" class="alertes">
-								{#each courante.alertes as a (a)}<li>{libelleAlerte(a)}</li>{/each}
-							</ul>
-						{/if}
-						{#if courante.etat_piece !== null}
-							<p class="detail">Pièce : {libelleEtatPiece(courante.etat_piece)}</p>
-						{/if}
-						{#if !courante.eligible_lot && courante.motifs_ineligibilite.length > 0}
-							<details>
-								<summary>Pourquoi pas dans le lot des « élevés » ?</summary>
-								<ul>
-									{#each courante.motifs_ineligibilite as m (m)}
-										<li>{libelleMotifIneligibilite(m)}</li>
-									{/each}
-								</ul>
-							</details>
-						{/if}
-
-						<h2>Doublons proposés</h2>
-						{#if courante.piece === null}
-							<p>Aucun.</p>
-						{:else if erreurDoublons}
-							<MessageErreur
-								erreur={erreurDoublons}
-								contexte="Les doublons n’ont pas pu être chargés."
-							/>
-						{:else if doublons === null}
-							<p role="status">Chargement…</p>
-						{:else if doublons.length === 0}
-							<p>Aucun.</p>
-						{:else}
-							<ul class="doublons">
-								{#each doublons as d (`${d.autre}-${d.couche}`)}
-									<li>
-										<p>
-											{libelleProposition(d.proposition)} avec une autre pièce du dossier
-											<span class="detail">
-												(couche {d.couche} : {libelleMotifDoublon(d.motif)})
-											</span>
-										</p>
-										{#if d.decision !== null}
-											<p><strong>{libelleDecision(d.decision.decision)}</strong></p>
-										{:else if peutAgir}
-											{@const autre = d.autre}
-											{@const ici = courante.piece === null ? null : lireUuid(courante.piece)}
-											<div class="actions" role="group" aria-label="Décision sur ce doublon">
-												{#if d.proposition === 'fusion' && ici !== null}
-													<button
-														type="button"
-														class="bouton"
-														disabled={!motifOk || enCours}
-														onclick={() => decider(d, 'fusion', ici)}
-													>
-														Confirmer la fusion (garder cette pièce)
-													</button>
-													<button
-														type="button"
-														class="bouton"
-														disabled={!motifOk || enCours}
-														onclick={() => decider(d, 'fusion', autre)}
-													>
-														Confirmer la fusion (garder l’autre pièce)
-													</button>
-												{:else if d.proposition === 'lien'}
-													<button
-														type="button"
-														class="bouton"
-														disabled={!motifOk || enCours}
-														onclick={() => decider(d, 'lien')}
-													>
-														Confirmer le lien
-													</button>
-												{/if}
-												<button
-													type="button"
-													class="bouton bouton-secondaire"
-													disabled={!motifOk || enCours}
-													onclick={() => decider(d, 'distinct')}
-												>
-													Refuser : documents distincts
-												</button>
-											</div>
-										{/if}
-									</li>
-								{/each}
-							</ul>
-							{#if peutAgir && enAttente.length > 0}
-								<div class="champ">
-									<label for="motif-doublon">Motif de la décision (obligatoire)</label>
-									<input
-										id="motif-doublon"
-										type="text"
-										autocomplete="off"
-										maxlength={MOTIF_DECISION_MAX}
-										bind:value={motif}
-									/>
-								</div>
-							{/if}
-						{/if}
-
-						<div class="actions" role="group" aria-label="Actions sur la proposition">
-							{#if peutAgir}
-								<button
-									type="button"
-									class="bouton"
-									disabled={brouillon === null || enCours}
-									onclick={valider}
-								>
-									Valider l’écriture
-								</button>
-								<a
-									class="bouton bouton-secondaire"
-									href={resolve(
-										`saisie/?cabinet=${cabinet}&dossier=${dossier}&brouillon=${courante.brouillon}`
-									)}
-								>
-									Corriger
-								</a>
-								<!--
-									« Rejeter » et « Retraiter » n'ont pas encore de route (PR 16a-4) : emplacements
-									désactivés, sans appel d'API. À brancher quand la 16a-4 sera fusionnée.
-								-->
-								<button
-									type="button"
-									class="bouton bouton-secondaire"
-									disabled
-									title="Pas encore disponible"
-								>
-									Rejeter
-								</button>
-								<button
-									type="button"
-									class="bouton bouton-secondaire"
-									disabled
-									title="Pas encore disponible"
-								>
-									Retraiter
-								</button>
-							{/if}
-						</div>
-					</div>
-				</div>
+				<DetailProposition
+					{cabinet}
+					{dossier}
+					{regional}
+					{courante}
+					{brouillon}
+					{erreurBrouillon}
+					{pages}
+					{erreurPages}
+					{doublons}
+					{erreurDoublons}
+					{numeroPage}
+					{peutAgir}
+					peutValider={valideur}
+					{enCours}
+					{motif}
+					surPage={allerPage}
+					surValider={valider}
+					surDecision={decider}
+					surMotif={(texte) => (motif = texte)}
+				/>
 			{/if}
 		</section>
 	</div>
@@ -687,36 +453,11 @@
 
 	.ligne-titre {
 		font-weight: 600;
+	}
+
+	.texte-externe {
+		unicode-bidi: isolate;
 		overflow-wrap: anywhere;
-	}
-
-	.cote-a-cote {
-		display: grid;
-		gap: var(--espace-4);
-		grid-template-columns: 1fr;
-	}
-
-	@media (min-width: 80rem) {
-		.cote-a-cote {
-			grid-template-columns: 1fr 1fr;
-			align-items: start;
-		}
-	}
-
-	.page {
-		max-width: 100%;
-		height: auto;
-		border: 1px solid var(--couleur-separateur);
-		background: #fff;
-	}
-
-	.pagination,
-	.actions {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: var(--espace-2);
-		margin-bottom: var(--espace-2);
 	}
 
 	.badges {
@@ -737,29 +478,10 @@
 		color: var(--couleur-erreur);
 	}
 
-	.num {
-		text-align: right;
-		font-variant-numeric: tabular-nums;
-	}
-
-	.titre-liste {
-		margin-bottom: 0;
-		font-weight: 600;
-	}
-
-	.alertes li {
-		overflow-wrap: anywhere;
-	}
-
 	kbd {
 		border: 1px solid var(--couleur-separateur);
 		border-radius: var(--rayon);
 		padding: 0 var(--espace-1);
 		font-family: inherit;
-	}
-
-	.doublons {
-		list-style: none;
-		padding: 0;
 	}
 </style>
