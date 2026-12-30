@@ -59,6 +59,8 @@ use crate::base::reponses_client::{
     ReponseArchivee, essayer_verrou_reponses, lier_piece, lister_reponses, nombre_reponses,
     pieces_des_reponses, reponse_de_la_demande, reponses_sans_piece,
 };
+use crate::base::traitement::etat_courant;
+use crate::pieces::base::lire_piece;
 use crate::pieces::interne;
 use crate::pieces::reponse_client::{Contenu, ReponseClient};
 use crate::serveur::audit::Trace;
@@ -526,7 +528,15 @@ struct VueMouvement {
 struct VuePieceJointe {
     rang: u16,
     piece: String,
+    /// SHA-256 citée par l'archive (celle de la pièce, liée par clé étrangère en base).
     empreinte: String,
+    /// Verdict courant du traitement de la pièce (`quarantaine` : infectée ou sans verdict fiable,
+    /// jamais servie) ; absent si la pièce n'a pas été reçue par le traitement.
+    etat: Option<&'static str>,
+    /// Le cabinet a écarté ce justificatif depuis (la citation et l'empreinte restent archivées).
+    ecartee: bool,
+    /// Fin de rétention de la pièce, calculée **depuis son dépôt** (pas depuis la réponse).
+    retenue_jusqu_au: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -579,14 +589,18 @@ async fn reponses(
                 justifications,
                 pieces: citees,
             } => {
-                jointes = citees
-                    .iter()
-                    .map(|p| VuePieceJointe {
+                for p in citees {
+                    let piece = lire_piece(tx, p.piece).await?.ok_or_else(donnee)?;
+                    let etat = etat_courant(tx, p.piece).await?;
+                    jointes.push(VuePieceJointe {
                         rang: p.rang,
                         piece: p.piece.to_string(),
                         empreinte: p.empreinte.to_string(),
-                    })
-                    .collect();
+                        etat: etat.map(|e| e.etat.nom()),
+                        ecartee: piece.ecart.is_some(),
+                        retenue_jusqu_au: interne::instant(piece.retenue_jusqu_au),
+                    });
+                }
                 (
                     mouvements
                         .iter()

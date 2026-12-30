@@ -24,6 +24,13 @@
 ALTER TABLE reponse_client
     ADD CONSTRAINT reponse_client_id_client UNIQUE (cabinet_id, dossier_id, id, utilisateur_id);
 
+-- L'empreinte du lien est **celle de la pièce** : clé étrangère composite vers `piece` (vérifiée par
+-- le propriétaire de la table, donc sans droit nouveau). Sans elle, le déclencheur comparerait
+-- l'archive à `depot_portail.empreinte`, écrite par `sigma_portail`, sans lien avec le fichier réel.
+-- `piece.empreinte` est immuable (`piece_ecart_definitif`, `0300`) et aucun rôle n'a `DELETE`.
+ALTER TABLE piece
+    ADD CONSTRAINT piece_id_empreinte UNIQUE (cabinet_id, dossier_id, id, empreinte);
+
 CREATE TABLE reponse_client_jointe (
     cabinet_id uuid NOT NULL,
     dossier_id uuid NOT NULL,
@@ -35,8 +42,8 @@ CREATE TABLE reponse_client_jointe (
     PRIMARY KEY (cabinet_id, dossier_id, reponse_id, rang, piece_id),
     FOREIGN KEY (cabinet_id, dossier_id, reponse_id, utilisateur_id)
         REFERENCES reponse_client (cabinet_id, dossier_id, id, utilisateur_id),
-    FOREIGN KEY (cabinet_id, dossier_id, piece_id)
-        REFERENCES piece (cabinet_id, dossier_id, id)
+    FOREIGN KEY (cabinet_id, dossier_id, piece_id, empreinte)
+        REFERENCES piece (cabinet_id, dossier_id, id, empreinte)
 );
 CREATE INDEX reponse_client_jointe_piece
     ON reponse_client_jointe (cabinet_id, dossier_id, piece_id);
@@ -62,7 +69,8 @@ BEGIN
         RAISE EXCEPTION 'pièce jointe : la réponse archivée ne cite pas cette pièce'
             USING ERRCODE = 'check_violation';
     END IF;
-    -- Un dépôt du même client, de la même empreinte, que le cabinet n'a pas refusé.
+    -- Un dépôt du même client, de la même empreinte (la clé étrangère la lie à `piece`), que le
+    -- cabinet n'a pas **refusé** (`suivi_piece_portail`, seule trace d'un écart de pièce du portail).
     IF NOT EXISTS (SELECT 1 FROM public.depot_portail d
                     WHERE d.cabinet_id = NEW.cabinet_id AND d.dossier_id = NEW.dossier_id
                       AND d.piece_id = NEW.piece_id AND d.utilisateur_id = NEW.utilisateur_id
@@ -70,8 +78,10 @@ BEGIN
        OR EXISTS (SELECT 1 FROM public.suivi_piece_portail s
                    WHERE s.cabinet_id = NEW.cabinet_id AND s.dossier_id = NEW.dossier_id
                      AND s.piece_id = NEW.piece_id AND s.statut = 'refusee') THEN
+        -- Nom de contrainte stable : `api` le reconnaît (écart du cabinet survenu entre la lecture
+        -- et l'insertion) pour répondre 400 comme pour toute pièce citée non admise.
         RAISE EXCEPTION 'pièce jointe : ce n''est pas un dépôt admis de ce client'
-            USING ERRCODE = 'check_violation';
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'reponse_client_jointe_depot_admis';
     END IF;
     RETURN NEW;
 END

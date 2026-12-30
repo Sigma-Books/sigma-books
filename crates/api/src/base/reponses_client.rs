@@ -290,22 +290,26 @@ pub async fn pieces_citables(
 /// La base vérifie que l'archive cite chaque pièce, que c'est un dépôt admis du même client, et (à
 /// la fin de la transaction) que toutes les pièces citées par l'archive sont liées.
 ///
+/// Rend `false` quand la base refuse **une pièce citée** (écart du cabinet survenu depuis la lecture :
+/// contrainte `reponse_client_jointe_depot_admis`) : l'appelant répond comme pour une pièce non
+/// admise et annule la transaction. Tout autre refus (dont `42501`) reste une erreur.
+///
 /// # Errors
-/// Contexte sans dossier, erreur de PostgreSQL (dont le refus des déclencheurs).
+/// Contexte sans dossier, erreur de PostgreSQL (dont le refus des autres déclencheurs).
 pub async fn lier_pieces_jointes(
     tx: &mut TransactionTenant,
     reponse: Uuid,
     jointes: &[PieceJointe],
-) -> Result<(), ErreurBase> {
+) -> Result<bool, ErreurBase> {
     if jointes.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let (cabinet, dossier) = tenant(tx)?;
     let client = tx.contexte().id_utilisateur().uuid();
     let rangs: Vec<i32> = jointes.iter().map(|j| i32::from(j.0)).collect();
     let pieces: Vec<Uuid> = jointes.iter().map(|j| j.1).collect();
     let empreintes: Vec<Vec<u8>> = jointes.iter().map(|j| j.2.to_vec()).collect();
-    sqlx::query!(
+    let resultat = sqlx::query!(
         "INSERT INTO reponse_client_jointe (cabinet_id, dossier_id, reponse_id, utilisateur_id, \
                                             rang, piece_id, empreinte) \
          SELECT $1, $2, $3, $4, j.rang, j.piece, j.empreinte \
@@ -319,8 +323,17 @@ pub async fn lier_pieces_jointes(
         &empreintes,
     )
     .execute(tx.connexion())
-    .await?;
-    Ok(())
+    .await;
+    match resultat {
+        Ok(_) => Ok(true),
+        Err(sqlx::Error::Database(e))
+            if e.code().as_deref() == Some("23514")
+                && e.constraint() == Some("reponse_client_jointe_depot_admis") =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Réponses de la demande `demande` du dossier du contexte, plus anciennes d'abord (le nombre est

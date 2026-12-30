@@ -1082,7 +1082,11 @@ async fn repondre(
         },
     )
     .await?;
-    lier_pieces_jointes(tx, id, &jointes).await?;
+    if !lier_pieces_jointes(tx, id, &jointes).await? {
+        // Le cabinet a écarté une pièce citée entre la lecture et l'insertion : même 400 que pour
+        // une pièce non admise (la transaction est annulée, rien n'est archivé).
+        return Err(ErreurApi::RequeteInvalide);
+    }
     let vue = ReponseArchivee {
         id,
         demande: demande_id,
