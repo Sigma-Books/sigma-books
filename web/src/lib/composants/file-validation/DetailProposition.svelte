@@ -4,7 +4,7 @@
 	actions. Composant de **présentation** : l'état et les appels sont dans `FileValidation.svelte`.
 
 	Tout ce qui vient d'un document ou du modèle (libellé, codes inconnus) est du **texte** : aucun
-	`{@html}`, et `dir="auto"` + `texte-externe` (isolation bidirectionnelle) sur chaque champ de texte
+	injection de HTML, et `dir="auto"` + `texte-externe` (isolation bidirectionnelle) sur chaque champ de texte
 	venu de l'extérieur, pour qu'un texte de droite à gauche ne réordonne pas le reste de la page.
 -->
 <script lang="ts">

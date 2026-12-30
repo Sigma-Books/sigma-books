@@ -5,7 +5,7 @@
 	(écran de saisie du brouillon), décider d'un doublon. Le lot des « élevés » est la PR 16c.
 
 	Le serveur décide de tout (niveau, éligibilité, droits). **Tout ce qui vient d'un document ou du
-	modèle (libellé, raisons, alertes) est du texte** : aucun `{@html}`. L'image est un `<img>` de la
+	modèle (libellé, raisons, alertes) est du texte** : aucune injection de HTML. L'image est un `<img>` de la
 	route de l'API (même origine), jamais le PDF d'origine ni une adresse de stockage.
 -->
 <script lang="ts">

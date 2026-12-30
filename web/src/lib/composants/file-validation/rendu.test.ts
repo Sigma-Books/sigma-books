@@ -23,6 +23,18 @@ const [CAB, DOS, PIECE, AUTRE, BROUILLON] = [u(1), u(2), u(3), u(4), u(5)];
 
 const regional = { langue: 'fr', devise: 'XOF', decimales: 0, fuseau: 'UTC', pays: 'ZZ' } as never;
 
+/** Texte tel que Svelte l'écrit dans un contenu d'élément : `&` et `<` échappés. */
+const echappe = (texte: string): string => texte.replaceAll('&', '&amp;').replaceAll('<', '&lt;');
+
+/** Gestionnaires d'événements portés par les balises du HTML rendu : (attribut, valeur). */
+function gestionnaires(html: string): [string, string][] {
+	const trouves: [string, string][] = [];
+	for (const balise of html.matchAll(/<[a-z][^>]*>/g)) {
+		for (const a of balise[0].matchAll(/\s(on[a-z]+)="([^"]*)"/g)) trouves.push([a[1], a[2]]);
+	}
+	return trouves;
+}
+
 const HOSTILES = [
 	'<script>alert(1)</script>',
 	'<img src=x onerror=alert(1)>',
@@ -40,7 +52,7 @@ const proposition = (libelle: string): Proposition => ({
 	total_debit: '1000',
 	a_revoir: false,
 	niveau: 'eleve',
-	raisons: ['regle_validee', 'code_inconnu_<x>'.replace(/[^a-z0-9_]/g, '_')],
+	raisons: ['regle_validee', 'code_inconnu_x'],
 	alertes: ['tiers_nouveau'],
 	origine_imputation: 'regle',
 	piece: PIECE,
@@ -106,13 +118,15 @@ for (const texte of HOSTILES) {
 	test(`détail : « ${texte.slice(0, 20)} » est rendu comme du texte, isolé`, () => {
 		const html = rendreDetail(texte, { agir: true, valider: true });
 		// Aucun élément injecté : le balisage du texte est échappé.
-		assert.equal(/<script/i.test(html), false);
-		assert.equal(/<svg/i.test(html), false);
+		// Le texte hostile est présent, échappé : `<` devient `&lt;`.
+		assert.equal(html.includes(echappe(texte)), true);
+		// Aucun élément injecté (comparaison à des sous-chaînes littérales, sans rien « nettoyer »).
+		for (const balise of ['<script', '<SCRIPT', '<svg', '<b>']) {
+			assert.equal(html.includes(balise), false, balise);
+		}
 		// Seul l'attribut de relecture d'événement de Svelte (`this.__e=event`, rendu côté serveur
-		// seulement : l'application est en `ssr = false`) est admis ; aucun gestionnaire en ligne.
-		const sansRelecture = html.replaceAll(/ on(?:error|load)="this\.__e=event"/g, '');
-		assert.equal(/<[a-z][^>]*\son[a-z]+=/i.test(sansRelecture), false);
-		assert.equal(/<b>gras/.test(html), false);
+		// seulement : l'application est en `ssr = false`) est admis ; aucun autre gestionnaire.
+		for (const [, valeur] of gestionnaires(html)) assert.equal(valeur, 'this.__e=event');
 		// La seule image est celle de la route de l'API (même origine).
 		const images = [...html.matchAll(/<img[^>]*>/g)].map((m) => m[0]);
 		assert.equal(images.length, 1);
@@ -162,9 +176,10 @@ test('liste : le libellé hostile est du texte isolé, sans balisage injecté', 
 				initiale: { propositions: [proposition(texte)], suivant: null }
 			}
 		}).body;
-		assert.equal(/<script/i.test(html), false);
-		assert.equal(/<img/i.test(html), false);
-		assert.equal(/<svg/i.test(html), false);
+		assert.equal(html.includes(echappe(texte)), true);
+		for (const balise of ['<script', '<img', '<svg', '<b>']) {
+			assert.equal(html.includes(balise), false, balise);
+		}
 		assert.match(html, /<span class="[^"]*ligne-titre[^"]*texte-externe[^"]*" dir="auto">/);
 	}
 });

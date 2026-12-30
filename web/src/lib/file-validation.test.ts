@@ -175,9 +175,7 @@ test('les écrans de la file n’injectent jamais de HTML ni ne servent une adre
 		'src/routes/(app)/file-validation/+page.svelte'
 	];
 	for (const chemin of sources) {
-		const brut = await readFile(new URL(`../../${chemin}`, import.meta.url), 'utf8');
-		// Les commentaires peuvent nommer ce qui est interdit.
-		const texte = brut.replace(/<!--[\s\S]*?-->/g, '');
+		const texte = await readFile(new URL(`../../${chemin}`, import.meta.url), 'utf8');
 		assert.equal(
 			/\{@html|innerHTML|outerHTML|insertAdjacentHTML|srcdoc/.test(texte),
 			false,
