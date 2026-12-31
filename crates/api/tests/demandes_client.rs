@@ -3806,8 +3806,8 @@ async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
     let d3 = b.demande_sur(client, &[l3]).await;
     let (piece, _) = b.deposer_pdf(&sc, "justificatif").await;
     for corps in [
-        json!({"justifications": [{"rang": 1, "texte": "SECRET-REPONSE"}], "pieces": [citer(1, piece)]}),
-        json!({"justifications": [{"rang": 1, "texte": "SECRET-REPONSE bis"}]}),
+        json!({"justifications": [{"rang": 1, "texte": "TEXTE-DE-REPONSE"}], "pieces": [citer(1, piece)]}),
+        json!({"justifications": [{"rang": 1, "texte": "TEXTE-DE-REPONSE bis"}]}),
     ] {
         let r = b.repondre(&sc, &d3, &corps).await;
         assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
@@ -3852,8 +3852,16 @@ async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
     assert_eq!(r.json()["groupes"][0]["periode"]["id"], p1.to_string());
     assert_eq!(r.json()["groupes"][0]["periode"]["debut"], j1);
     // Ni le texte des réponses, ni le message du cabinet, ni un libellé de relevé.
-    for secret in ["SECRET-REPONSE", "Merci de justifier", "Mouvement de test"] {
-        assert!(!r.texte().contains(secret), "{secret}");
+    let corps = r.texte();
+    for absent in [
+        "TEXTE-DE-REPONSE",
+        "Merci de justifier",
+        "Mouvement de test",
+    ] {
+        assert!(
+            !corps.contains(absent),
+            "le tableau ne montre pas un texte libre"
+        );
     }
     let r = b.tableau(&admin, &format!("periode={p2}")).await;
     assert_eq!(
