@@ -75,10 +75,20 @@ fn vue(f: FaitsProposition) -> VueProposition {
     }
 }
 
+/// Limites d'instance que l'interface doit connaître pour ne pas proposer ce que le serveur refuse
+/// (L4 PR 16a-5). **Seulement** des plafonds de la file elle-même : aucun réglage d'IA, de coût ni
+/// de secret n'y figure ; objet extensible, un champ par plafond.
+#[derive(Debug, Serialize)]
+struct VueLimites {
+    /// Plafond d'un lot des « élevés » (`SIGMA_LOT_ELEVES_MAX`, 1 à 100) : au-delà, `400 lot_trop_grand`.
+    lot_eleves_max: usize,
+}
+
 #[derive(Debug, Serialize)]
 struct VuePage {
     propositions: Vec<VueProposition>,
     suivant: Option<String>,
+    limites: VueLimites,
 }
 
 /// Paramètres : `apres` (curseur `AAAA-MM-JJ_<uuid>`) et `limite` (1 à 100), chacun une fois.
@@ -124,6 +134,9 @@ pub(super) async fn lister(
     let page = VuePage {
         propositions: faits.into_iter().map(vue).collect(),
         suivant,
+        limites: VueLimites {
+            lot_eleves_max: requete.lot_eleves_max,
+        },
     };
     Ok(Resultat::lecture(Json(page).into_response()))
 }
