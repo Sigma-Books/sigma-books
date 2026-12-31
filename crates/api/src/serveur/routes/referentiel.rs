@@ -776,7 +776,8 @@ async fn parametrer(
         ErreurMutation::Refus(_) => ErreurApi::RequeteInvalide,
         ErreurMutation::Base(e) => ErreurApi::from(e),
     })?;
-    rendre(dossier, statut, &mutation)
+    let attentes = crate::base::lettrage::comptes_designes_attente(tx).await?;
+    rendre(dossier, statut, &mutation, &attentes)
 }
 
 /// Mutation pure de la création d'un journal.
@@ -806,6 +807,7 @@ fn rendre(
     dossier: IdDossier,
     statut: StatusCode,
     mutation: &Mutation<Rendu>,
+    attentes: &BTreeSet<Uuid>,
 ) -> Result<Resultat, ErreurApi> {
     let traces = mutation
         .changements
@@ -832,12 +834,7 @@ fn rendre(
             let compte = etat.plan.compte(n).ok_or(interne)?;
             (
                 statut,
-                Json(vue_compte(
-                    id_de("compte")?,
-                    compte,
-                    etat,
-                    &BTreeSet::new(),
-                )?),
+                Json(vue_compte(id_de("compte")?, compte, etat, attentes)?),
             )
                 .into_response()
         }

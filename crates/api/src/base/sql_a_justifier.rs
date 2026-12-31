@@ -24,17 +24,22 @@
 //!   (Odoo somme des résiduels signés, `account_bank_statement_line.py:297`) ; 0 sans écriture
 //!   validée ;
 //! - `a_justifier` : `p.nature = 'attente'` et (le brouillon existe encore **ou** le résiduel
-//!   d'attente est strictement positif) ;
+//!   d'attente signé est **différent de zéro** : Odoo `account_bank_statement_line.py:306-308`
+//!   exige un résiduel nul, `is_zero`) ;
 //! - `montant_a_justifier` : le montant de la ligne de relevé, ou, si l'écriture d'attente est
-//!   validée, le **résiduel** d'attente avec le signe de la ligne, **borné** au montant du relevé
-//!   (un débit d'attente supérieur à la ligne ne fait pas dépasser le montant du relevé : L3 ne
-//!   contrôle pas ce rapport à la validation, `validation.rs` étant hors périmètre).
+//!   validée et son résiduel non nul, ce **résiduel signé dans le sens de la ligne de relevé** :
+//!   **même signe que la ligne** (sortie < 0, entrée > 0) quand l'attente reste à reclasser dans le
+//!   sens attendu ; **signe opposé** quand un reclassement ou un crédit d'attente excède le
+//!   débit (le contre-sens reste ouvert et doit être justifié). La valeur est **bornée** au
+//!   montant du relevé : un débit d'attente supérieur à la ligne **masque l'excédent** (D 700 pour
+//!   500, 200 lettrés : toujours 500 affiché) ; L3 ne contrôle pas ce rapport à la validation
+//!   (`validation.rs` est hors périmètre), l'affichage et la demande sont seuls touchés.
 //!
 //! **Prédicat B** (PR 13b-5 ; Odoo `account_bank_statement_line.py:293-300` et `:306-308` : le
 //! résiduel de la ligne est celui des lignes du compte d'attente lettrable, `is_reconciled` =
 //! résiduel nul). La ligne est « à justifier » quand sa **dernière** proposition a pour contrepartie
 //! le compte d'attente du dossier **et** soit son brouillon existe encore, soit l'écriture validée
-//! laisse un résiduel d'attente non lettré : une attente reclassée en totalité (lettrage de la
+//! laisse un résiduel d'attente signé non nul : une attente reclassée en totalité (lettrage de la
 //! ligne d'attente avec la ligne de reclassement) n'est plus à justifier ; un reclassement partiel
 //! laisse la ligne à justifier pour le résiduel ; une rupture du lettrage la rend de nouveau à
 //! justifier.
@@ -123,7 +128,8 @@ macro_rules! requete {
         $crate::base::sql_a_justifier::requete!(
             @lit [$($macro)+] [$($tete)*] [$($sql)+]
             "(CASE WHEN p.nature = 'attente' AND " residuel_attente
-            " > 0 THEN sign(l.montant) * LEAST(" residuel_attente ", abs(l.montant))
+            " <> 0 THEN sign(l.montant)
+                           * GREATEST(-abs(l.montant), LEAST(" residuel_attente ", abs(l.montant)))
               ELSE l.montant END)" $($reste)*
         )
     };
@@ -137,7 +143,7 @@ macro_rules! requete {
     (@lit [$($macro:tt)+] [$($tete:tt)*] [$($sql:tt)+] a_justifier $($reste:tt)*) => {
         $crate::base::sql_a_justifier::requete!(
             @lit [$($macro)+] [$($tete)*] [$($sql)+]
-            "(p.nature = 'attente' AND (" brouillon_existant " OR " residuel_attente " > 0))"
+            "(p.nature = 'attente' AND (" brouillon_existant " OR " residuel_attente " <> 0))"
             $($reste)*
         )
     };

@@ -470,8 +470,11 @@ impl Applicateur {
         };
         let tenue = lu.contexte.tenue()?;
         let mut comptes = Vec::new();
+        // Le compte d'attente désigné n'est jamais lettré automatiquement (ADR 0042).
+        let attentes = crate::base::lettrage::comptes_designes_attente(&mut tx).await?;
         for (id, numero) in comptes_du_dossier(&mut tx).await? {
-            if compte_lettrable(&numero)?
+            if !attentes.contains(&id)
+                && compte_lettrable(&numero)?
                 && let Ok(n) = NumeroCompte::parse(&numero)
             {
                 comptes.push((id, n));
