@@ -62,6 +62,8 @@ namespace Sigma {
   action ConsulterReglesImputation appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   action CreerRegleImputation appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   action DesactiverRegleImputation appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  // Rejeter une règle apprise proposée (PR 17-1, ADR 0041) : acte humain, l'acteur IA n'en a aucune.
+  action RejeterRegleApprise appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // §20 « Activer une règle apprise » (PR 11b, ADR 0041 point 3) : sur la règle elle-même, pour
   // que la séparation des tâches puisse s'appuyer sur ses corrections d'origine.
   action ActiverRegleApprise appliesTo { principal: Appartenance, resource: RegleImputation, context: Contexte };

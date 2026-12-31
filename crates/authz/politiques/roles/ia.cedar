@@ -50,6 +50,15 @@ when {
   [Sigma::Role::"administrateur", Sigma::Role::"valideur"].contains(principal.role)
 };
 
+// Rejeter une règle apprise proposée (PR 17-1, ADR 0041) : comme « Activer une règle apprise »
+// (administrateur, valideur) ; la spec §20 est muette (écart au C14, rôles proposés). La séparation
+// des tâches ne vaut pas : rejeter ne donne aucun effet à la règle.
+@id("s20-rejeter-regle-apprise")
+permit (principal, action == Sigma::Action::"RejeterRegleApprise", resource)
+when {
+  [Sigma::Role::"administrateur", Sigma::Role::"valideur"].contains(principal.role)
+};
+
 // Règles d'imputation (PR 11a, ADR 0041) : les lire, comme « Saisir, corriger dans le brouillard » ;
 // les saisir et les désactiver, comme « Activer une règle apprise » (administrateur, valideur : la
 // règle saisie naît active, c'est l'acte de validation). L'acteur IA n'a aucune de ces actions.

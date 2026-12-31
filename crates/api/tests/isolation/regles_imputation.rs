@@ -9,7 +9,7 @@
 //! placée sous un dossier de A, est absente (404 identique à un identifiant inexistant) ; la liste
 //! d'un dossier ne contient jamais la règle d'un autre dossier ni d'un autre cabinet. La
 //! désactivation est la dernière route du module : la première la fait aboutir (200), les suivantes
-//! rendent 409 (déjà archivée). L'activation la précède : la règle est déjà active, donc 409.
+//! rendent 409 (déjà archivée). L'activation et le rejet la précèdent : la règle est déjà active, donc 409.
 
 use api::serveur::routes::regles_imputation::Cas;
 use api::serveur::routes::{CasUsage, Route};
@@ -110,9 +110,10 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
             attendu(m.multi, b.cabinet, b.dossier, interdit()),
             attendu(m.multi, b.cabinet, b.autre_dossier, absent()),
         ],
-        // Les règles du monde sont des règles saisies déjà actives (la route précède la
-        // désactivation) : un administrateur ou un valideur autorisé reçoit 409 (état), jamais 200.
-        Cas::Activer => vec![
+        // Les règles du monde sont des règles saisies déjà actives (ces routes précèdent la
+        // désactivation) : l'activation et le rejet (d'une règle apprise proposée, qu'aucune règle du
+        // monde n'est) rendent 409 (état) à un administrateur ou un valideur autorisé, jamais 200.
+        Cas::Activer | Cas::Rejeter => vec![
             attendu(
                 a.administrateur,
                 a.cabinet,

@@ -1,0 +1,66 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT version, motif, rejete_par, rejete_le FROM regle_imputation_rejet WHERE cabinet_id = $1 AND dossier_id = $2 AND regle_id = $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "regle_imputation_rejet",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "motif",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "regle_imputation_rejet",
+            "name": "motif"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "rejete_par",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "regle_imputation_rejet",
+            "name": "rejete_par"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "rejete_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "regle_imputation_rejet",
+            "name": "rejete_le"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c7f0677c8aadb7401ce5d9be357cbc59821968d4bc71b487af25b18c7f595d7f"
+}
