@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (($3::uuid IS NULL OR EXISTS (SELECT 1 FROM exercice e\n                       WHERE e.cabinet_id = $1 AND e.dossier_id = $2 AND e.id = $3))\n               AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM periode p\n                       WHERE p.cabinet_id = $1 AND p.dossier_id = $2 AND p.id = $4))) AS \"connu!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "connu!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7988d871904d82fc7ad5677fd93f8383e7f50709f73884c5f375be2c8b0c86fa"
+}

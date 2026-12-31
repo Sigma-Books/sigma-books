@@ -16,6 +16,7 @@ use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
 use super::brouillard::decimal_canonique;
+use super::sql_a_justifier::requete;
 use super::{ErreurBase, TransactionTenant};
 
 /// Longueur maximale (en caractères) du libellé copié pour le client (celle de la table).
@@ -110,35 +111,14 @@ pub async fn lignes_candidates(
     ids: &[Uuid],
 ) -> Result<Vec<LigneCandidate>, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
-    let lues = sqlx::query!(
+    let lues = requete!(
+        [sqlx::query!] []
         r#"SELECT l.id, l.date, l.libelle, l.montant::text AS "montant!", l.devise,
-                  (p.nature = 'attente'
-                   AND (EXISTS (SELECT 1 FROM ecriture_validee e
-                                 WHERE e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id
-                                   AND e.id = p.brouillon_id)
-                        OR EXISTS (SELECT 1 FROM brouillon b
-                                    WHERE b.cabinet_id = l.cabinet_id
-                                      AND b.dossier_id = l.dossier_id
-                                      AND b.id = p.brouillon_id))) AS "a_justifier"
-             FROM ligne_releve l
-             LEFT JOIN LATERAL (
-                 SELECT u.brouillon_id, u.nature FROM (
-                     SELECT q.brouillon_id, q.nature, q.cree_le, q.id FROM proposition_releve q
-                      WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id
-                        AND q.ligne_releve_id = l.id
-                     UNION ALL
-                     SELECT r.brouillon_id, 'prelevement', r.cree_le, r.id
-                       FROM proposition_prelevement_ligne s
-                       JOIN proposition_prelevement r
-                         ON r.cabinet_id = s.cabinet_id AND r.dossier_id = s.dossier_id
-                        AND r.id = s.proposition_id
-                      WHERE s.cabinet_id = l.cabinet_id AND s.dossier_id = l.dossier_id
-                        AND s.ligne_releve_id = l.id
-                 ) u
-                 ORDER BY u.cree_le DESC, u.id DESC LIMIT 1
-             ) p ON true
+                  "# a_justifier r#" AS "a_justifier"
+             FROM ligne_releve l "# derniere_proposition r#"
             WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.id = ANY($3::uuid[])
-            ORDER BY l.date, l.id"#,
+            ORDER BY l.date, l.id"#
+        ;
         cabinet,
         dossier,
         ids,

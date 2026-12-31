@@ -23,7 +23,7 @@
 //! plafonds d'instance (lignes par demande, demandes non closes par dossier, menace F3.4).
 //! Création **idempotente** : la clé `cle` (UUID tiré par l'appelant) rejoue la demande déjà créée
 //! (même motif que le dépôt du portail, `0662`). Le choix des lignes est celui du comptable ; le
-//! tableau des mouvements à justifier par période de la spec §9.6 est la PR 13b-4 (`L4.md`).
+//! tableau des mouvements à justifier de la spec §9.6 est la PR 13b-4 (`L4.md`).
 //!
 //! # Audit
 //! Création et annulation sont inscrites à l'audit du dossier : identifiant, nature, destinataire
@@ -46,7 +46,6 @@ use uuid::Uuid;
 
 use super::pieces::{parametres, valeur};
 use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, Route};
-use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
 use crate::base::demandes_client::{
     DemandeLue, NouvelleDemande, NouvelleLigne, client_affecte, cloturer_demande, demande_existe,
@@ -54,11 +53,15 @@ use crate::base::demandes_client::{
     lignes_candidates, lignes_deja_demandees, lire_demande, lister_demandes,
     nombre_demandes_ouvertes,
 };
+use crate::base::mouvements_justifier::{
+    ETATS, Filtres, Groupe, LigneTableau, Tableau, filtre_connu, tableau,
+};
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
 use crate::base::reponses_client::{
     ReponseArchivee, essayer_verrou_reponses, lier_piece, lister_reponses, nombre_reponses,
     pieces_citees_vues, pieces_des_reponses, reponse_de_la_demande, reponses_sans_piece,
 };
+use crate::base::{TransactionTenant, ouvrir_transaction_lecture};
 use crate::pieces::interne;
 use crate::pieces::reponse_client::{Contenu, ReponseClient};
 use crate::serveur::audit::Trace;
@@ -88,6 +91,9 @@ pub enum Cas {
     Materialiser,
     /// Clôture « traitée » d'une demande répondue (PR 13b-2).
     Clore,
+    /// Tableau des mouvements à justifier, ligne par ligne et par période, en lecture seule
+    /// (PR 13b-4).
+    Mouvements,
 }
 
 /// Tranche du module (aucun champ de journal propre).
@@ -143,6 +149,11 @@ pub const ROUTES: &[Route] = &[
         Methode::Post,
         "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}/cloture",
         Cas::Clore,
+    ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/mouvements-a-justifier",
+        Cas::Mouvements,
     ),
 ];
 
@@ -253,6 +264,7 @@ pub(crate) async fn executer(
         Cas::Reponses => reponses(tx, requete).await,
         Cas::Materialiser => materialiser(tx, &dossier, requete).await,
         Cas::Clore => clore(tx, &dossier, requete).await,
+        Cas::Mouvements => mouvements(tx, requete).await,
     }
 }
 
@@ -308,6 +320,237 @@ async fn lister(tx: &mut TransactionTenant, requete: &Requete<'_>) -> Result<Res
         Json(VuePage {
             demandes: demandes.iter().map(vue).collect(),
             suivant,
+        })
+        .into_response(),
+    ))
+}
+
+#[derive(Debug, Serialize)]
+struct VuePeriode {
+    id: String,
+    debut: String,
+    fin: String,
+    exercice: String,
+}
+
+#[derive(Debug, Serialize)]
+struct VueGroupe {
+    /// Période comptable du dossier ; absente : mouvements datés hors de toute période.
+    periode: Option<VuePeriode>,
+    /// Trois lettres : celle du fichier, ou la devise du dossier si le fichier n'en dit pas ;
+    /// absente seulement si la devise du fichier est illisible.
+    devise: Option<String>,
+    /// `aucune`, `ouverte`, `repondue`, `traitee` ou `annulee` (dernière demande des lignes).
+    etat: String,
+    lignes: i64,
+    /// Somme des entrées (montants positifs).
+    entrees: String,
+    /// Somme des sorties (montants négatifs).
+    sorties: String,
+    demandes: i64,
+    /// Comptes seulement : jamais le texte des réponses du client.
+    reponses: i64,
+    pieces: i64,
+}
+
+fn vue_groupe(g: &Groupe) -> VueGroupe {
+    VueGroupe {
+        periode: g.periode.as_ref().map(|p| VuePeriode {
+            id: p.id.to_string(),
+            debut: interne::date(p.debut),
+            fin: interne::date(p.fin),
+            exercice: p.exercice.clone(),
+        }),
+        devise: g.devise.clone(),
+        etat: g.etat.clone(),
+        lignes: g.lignes,
+        entrees: g.entrees.clone(),
+        sorties: g.sorties.clone(),
+        demandes: g.demandes,
+        reponses: g.reponses,
+        pieces: g.pieces,
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct VueCompteTresorerie {
+    id: String,
+    nom: String,
+    /// Numéro du compte comptable du compte de trésorerie.
+    compte: String,
+    /// Code du journal du compte de trésorerie.
+    journal: String,
+}
+
+#[derive(Debug, Serialize)]
+struct VueAlerte {
+    champ: String,
+    code: String,
+}
+
+/// Une ligne à justifier. Le libellé est un texte du fichier de relevé : **réservé au cabinet**,
+/// toujours accompagné de ses alertes, jamais rendu sans elles (F7.6).
+#[derive(Debug, Serialize)]
+struct VueLigneTableau {
+    id: String,
+    date: String,
+    /// Décimal signé : positif pour une entrée, négatif pour une sortie.
+    montant: String,
+    /// Trois lettres : celle du fichier, ou la devise du dossier si le fichier n'en dit pas ;
+    /// absente seulement si la devise du fichier est illisible.
+    devise: Option<String>,
+    libelle: String,
+    alertes: Vec<VueAlerte>,
+    compte_tresorerie: Option<VueCompteTresorerie>,
+    /// Période comptable du dossier, absente : date hors de toute période.
+    periode: Option<String>,
+    /// `aucune`, `ouverte`, `repondue`, `traitee` ou `annulee` (dernière demande de la ligne).
+    etat: String,
+    /// Dernière demande qui cite la ligne.
+    demande: Option<String>,
+}
+
+fn vue_ligne_tableau(l: &LigneTableau) -> VueLigneTableau {
+    VueLigneTableau {
+        id: l.id.to_string(),
+        date: interne::date(l.date),
+        montant: l.montant.clone(),
+        devise: l.devise.clone(),
+        libelle: l.libelle.clone(),
+        alertes: l
+            .alertes
+            .split(',')
+            .filter_map(|a| a.split_once(':'))
+            .map(|(champ, code)| VueAlerte {
+                champ: champ.to_owned(),
+                code: code.to_owned(),
+            })
+            .collect(),
+        compte_tresorerie: l.compte_tresorerie.as_ref().map(|c| VueCompteTresorerie {
+            id: c.id.to_string(),
+            nom: c.nom.clone(),
+            compte: c.numero.clone(),
+            journal: c.journal.clone(),
+        }),
+        periode: l.periode.map(|p| p.to_string()),
+        etat: l.etat.clone(),
+        demande: l.demande.map(|d| d.to_string()),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct VueTableau {
+    /// Synthèse par période, devise et état : mêmes filtres que les lignes.
+    synthese: Vec<VueGroupe>,
+    /// Faux si la synthèse a été tronquée (plus de groupes que le plafond).
+    synthese_complete: bool,
+    /// Une page de lignes, par date puis identifiant.
+    lignes: Vec<VueLigneTableau>,
+    /// Nombre de lignes qui répondent aux filtres.
+    total: i64,
+    /// Curseur `apres` de la page suivante, absent à la dernière.
+    suivant: Option<String>,
+}
+
+/// Curseur de page : `AAAA-MM-JJ_<identifiant de la ligne>`.
+fn lire_curseur(texte: &str) -> Result<(time::Date, Uuid), ErreurApi> {
+    let (date, id) = texte.split_once('_').ok_or(ErreurApi::RequeteInvalide)?;
+    Ok((
+        interne::lire_date(date).map_err(|_| ErreurApi::RequeteInvalide)?,
+        Uuid::try_parse(id).map_err(|_| ErreurApi::RequeteInvalide)?,
+    ))
+}
+
+/// Lectures du tableau dans la transaction `tx` (un seul instantané) ; `None` si l'exercice ou la
+/// période n'est pas de ce dossier.
+async fn lire_tableau(
+    tx: &mut TransactionTenant,
+    exercice: Option<Uuid>,
+    periode: Option<Uuid>,
+    filtres: Filtres<'_>,
+    limite: i64,
+    apres: Option<(time::Date, Uuid)>,
+) -> Result<Option<Tableau>, ErreurApi> {
+    if !filtre_connu(tx, exercice, periode).await? {
+        return Ok(None);
+    }
+    Ok(Some(tableau(tx, filtres, limite, apres).await?))
+}
+
+/// Tableau des mouvements à justifier (spec §9.6 ; PR 13b-4) : lecture seule, **ligne par ligne**
+/// (page bornée par `limite`, curseur `apres`, ordre `date, id`) et synthèse par période, devise et
+/// état ; filtres `exercice`, `periode`, `etat` et `devise`.
+async fn mouvements(
+    tx: &mut TransactionTenant,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    let lus = parametres(
+        requete.parametres,
+        &["exercice", "periode", "etat", "devise", "limite", "apres"],
+    )?;
+    let uuid = |nom| {
+        valeur(&lus, nom)
+            .map(|v| Uuid::try_parse(v).map_err(|_| ErreurApi::RequeteInvalide))
+            .transpose()
+    };
+    let (exercice, periode) = (uuid("exercice")?, uuid("periode")?);
+    let etat = valeur(&lus, "etat")
+        .map(|v| {
+            ETATS
+                .iter()
+                .copied()
+                .find(|e| *e == v)
+                .ok_or(ErreurApi::RequeteInvalide)
+        })
+        .transpose()?;
+    // Même lecture de la devise que les propositions : espaces et casse tolérées, trois lettres.
+    let devise = valeur(&lus, "devise")
+        .map(|v| {
+            let d = v.trim().to_ascii_uppercase();
+            (d.len() == 3 && d.bytes().all(|c| c.is_ascii_uppercase()))
+                .then_some(d)
+                .ok_or(ErreurApi::RequeteInvalide)
+        })
+        .transpose()?;
+    let limite = match valeur(&lus, "limite") {
+        None => PAGE_PAR_DEFAUT,
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (1..=PAGE_MAX).contains(n))
+            .and_then(|n| i64::try_from(n).ok())
+            .ok_or(ErreurApi::RequeteInvalide)?,
+    };
+    let apres = valeur(&lus, "apres").map(lire_curseur).transpose()?;
+    // Instantané unique (`REPEATABLE READ`, lecture seule) : la synthèse, le total et la page
+    // viennent du même état, même si une écriture est validée entre les trois lectures.
+    let mut instantane = ouvrir_transaction_lecture(requete.pool, *tx.contexte()).await?;
+    let lu = lire_tableau(
+        &mut instantane,
+        exercice,
+        periode,
+        Filtres {
+            exercice,
+            periode,
+            etat,
+            devise: devise.as_deref(),
+        },
+        limite,
+        apres,
+    )
+    .await;
+    instantane.annuler().await?;
+    // Un exercice ou une période qui n'est pas de ce dossier : 404 uniforme.
+    let t = lu?.ok_or(ErreurApi::Introuvable)?;
+    Ok(Resultat::lecture(
+        Json(VueTableau {
+            synthese: t.groupes.iter().map(vue_groupe).collect(),
+            synthese_complete: t.complete,
+            lignes: t.lignes.iter().map(vue_ligne_tableau).collect(),
+            total: t.total,
+            suivant: t
+                .suivant
+                .map(|(date, id)| format!("{}_{id}", interne::date(date))),
         })
         .into_response(),
     ))
