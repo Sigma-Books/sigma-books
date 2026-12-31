@@ -2036,16 +2036,191 @@ async fn une_regle_rejetee_ne_compte_pas_dans_le_plafond_de_regles() {
         1,
         "une place au plafond hors rejetées"
     );
-    corrections(&b.env, &c, &f, 4, 3).await;
+    // Au plafond (500 comptées) : trois corrections d'une AUTRE clé (autre compte d'imputation que la
+    // règle ouverte, donc éligibles) ne proposent rien : seule la limite de 500 explique le refus.
+    corrections_vers_la_cible(&b.env, &c, &f, 4, 3).await;
     surveiller(&b.env, &c).await;
     assert_eq!(
         comptees_au_plafond(&b.env, &c).await,
         api::base::regles::REGLES_MAX
     );
+    assert_eq!(proposees(&b.env, &c).await, 1, "refusée au plafond");
     assert_eq!(
         compter(&b.env, &c, "regle_imputation").await,
         api::base::regles::REGLES_MAX + 1
     );
+    // Preuve : une place libérée (la règle proposée est rejetée), le même groupe de corrections,
+    // inchangé, est proposé au passage suivant.
+    let ouverte: Uuid = sqlx::query_scalar(
+        "SELECT id FROM regle_imputation WHERE dossier_id = $1 AND etat = 'proposee'",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    rejeter_en_sql(&b.env, &c, ouverte).await;
+    assert_eq!(
+        comptees_au_plafond(&b.env, &c).await,
+        api::base::regles::REGLES_MAX - 1
+    );
+    surveiller(&b.env, &c).await;
+    assert_eq!(
+        proposees(&b.env, &c).await,
+        1,
+        "proposée une fois la place libérée"
+    );
+    assert_eq!(
+        comptees_au_plafond(&b.env, &c).await,
+        api::base::regles::REGLES_MAX
+    );
+}
+
+/// Second tiers du dossier de test (même collectif que le tiers fixe).
+async fn second_tiers(env: &Env, c: &CabinetTest) -> Uuid {
+    let id = Uuid::new_v4();
+    let mut tx = ouvrir_transaction(
+        &env.application,
+        ContexteTenant::dossier(c.cabinet, c.dossier, c.administrateur),
+    )
+    .await
+    .unwrap();
+    api::base::tiers::creer(
+        &mut tx,
+        &api::base::tiers::NouveauTiers {
+            id,
+            code: None,
+            nom: compta_core::TexteCourt::parse("Second tiers").unwrap(),
+            genre: api::base::referentiel::TypeTiers::Client,
+            compte_collectif: comptes().collectif.clone(),
+            devise: None,
+            assujetti_tva: false,
+            soumis_retenue: false,
+        },
+    )
+    .await
+    .unwrap();
+    tx.confirmer().await.unwrap();
+    id
+}
+
+/// Règles `proposee` du dossier de même effet que celles des tests (sous-compte fixe).
+async fn liees_a(env: &Env, regle: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM regle_imputation_correction WHERE regle_id = $1")
+        .bind(regle)
+        .fetch_one(&env.admin)
+        .await
+        .unwrap()
+}
+
+async fn proposee_unique(env: &Env, c: &CabinetTest) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT id FROM regle_imputation WHERE dossier_id = $1 AND etat = 'proposee'",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap()
+}
+
+/// Pause plus longue que la résolution des horloges comparées (base et application).
+async fn pause() {
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn une_correction_validee_avant_le_rejet_mais_observee_apres_ne_compte_pas() {
+    let b = banc().await;
+    let regle = regle_proposee(&b.env, &b.c, &b.f).await;
+    // Trois écritures validées (et corrigées) AVANT le rejet, que la surveillance n'observe qu'APRÈS :
+    // leur observation (`correction.cree_le`) est postérieure au rejet, leur validation non.
+    corrections_vers_la_cible(&b.env, &b.c, &b.f, 4, 3).await;
+    pause().await;
+    let r = rejeter(
+        &b,
+        regle,
+        b.valideur,
+        &json!({"version": 1, "motif": "Imputation de ce tiers à revoir"}).to_string(),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    pause().await;
+    surveiller(&b.env, &b.c).await;
+    assert_eq!(compter(&b.env, &b.c, "correction").await, 6, "observées");
+    assert_eq!(
+        proposees(&b.env, &b.c).await,
+        0,
+        "validées avant le rejet : exclues, bien qu'observées après"
+    );
+    // Trois écritures validées et observées après le rejet : elles comptent seules.
+    corrections_vers_la_cible(&b.env, &b.c, &b.f, 7, 3).await;
+    surveiller(&b.env, &b.c).await;
+    assert_eq!(proposees(&b.env, &b.c).await, 1);
+    assert_eq!(
+        liees_a(&b.env, proposee_unique(&b.env, &b.c).await).await,
+        3
+    );
+}
+
+#[tokio::test]
+async fn un_second_rejet_est_compare_au_dernier_rejet_et_non_au_premier() {
+    let b = banc().await;
+    let regle = regle_proposee(&b.env, &b.c, &b.f).await;
+    let motif = json!({"version": 1, "motif": "À revoir"}).to_string();
+    let r = rejeter(&b, regle, b.valideur, &motif).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    pause().await;
+    // Seconde proposition, fondée sur trois corrections postérieures au premier rejet.
+    corrections_vers_la_cible(&b.env, &b.c, &b.f, 4, 3).await;
+    surveiller(&b.env, &b.c).await;
+    let seconde = proposee_unique(&b.env, &b.c).await;
+    assert_ne!(seconde, regle);
+    // Entre la seconde proposition et le second rejet : trois corrections de même clé, observées et
+    // validées APRÈS le premier rejet mais AVANT le second (elles n'en fondent pas : règle ouverte).
+    pause().await;
+    corrections_vers_la_cible(&b.env, &b.c, &b.f, 7, 3).await;
+    surveiller(&b.env, &b.c).await;
+    assert_eq!(proposees(&b.env, &b.c).await, 1);
+    pause().await;
+    let r = rejeter(&b, seconde, b.valideur, &motif).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    pause().await;
+    // Comparées au premier rejet elles suffiraient à proposer une troisième règle ; comparées au
+    // dernier, aucune : le dernier rejet prime.
+    surveiller(&b.env, &b.c).await;
+    assert_eq!(proposees(&b.env, &b.c).await, 0);
+    corrections_vers_la_cible(&b.env, &b.c, &b.f, 10, 3).await;
+    surveiller(&b.env, &b.c).await;
+    assert_eq!(proposees(&b.env, &b.c).await, 1);
+    assert_eq!(
+        liees_a(&b.env, proposee_unique(&b.env, &b.c).await).await,
+        3
+    );
+}
+
+#[tokio::test]
+async fn un_rejet_ne_bloque_que_sa_cle_et_son_effet() {
+    let b = banc().await;
+    // Règle rejetée : tiers X, compte A (le sous-compte fixe).
+    let regle = regle_proposee(&b.env, &b.c, &b.f).await;
+    let y = second_tiers(&b.env, &b.c).await;
+    let fy = Fixtures { tiers: y, ..b.f };
+    // Avant le rejet, sans observation : (X, B) et (Y, A), trois corrections chacune.
+    corrections(&b.env, &b.c, &b.f, 4, 3).await;
+    corrections_vers_la_cible(&b.env, &b.c, &fy, 7, 3).await;
+    pause().await;
+    let r = rejeter(
+        &b,
+        regle,
+        b.valideur,
+        &json!({"version": 1, "motif": "Imputation de ce tiers à revoir"}).to_string(),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    pause().await;
+    // Observées après le rejet, validées avant : une autre clé (autre compte, autre tiers) n'est pas
+    // concernée par le rejet de (X, A) ; les deux groupes sont proposés.
+    surveiller(&b.env, &b.c).await;
+    assert_eq!(proposees(&b.env, &b.c).await, 2);
 }
 
 /// Rejette `regle` comme le fait la route : rôle applicatif, utilisateur authentifié, trace puis état.
