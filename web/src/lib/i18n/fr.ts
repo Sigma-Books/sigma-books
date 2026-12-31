@@ -81,6 +81,12 @@ export const fr = {
 		'La pièce à conserver a déjà été absorbée par une autre fusion.',
 	'saisie.motif.doublon_fusion_sans_effet':
 		'La fusion n’a rien à joindre : la pièce conservée n’a ni brouillon ni écriture validée.',
+	'saisie.motif.proposition_non_rejetable':
+		'Cette proposition ne peut plus être rejetée : la pièce n’est plus en attente de validation. Rechargez la file.',
+	'saisie.motif.proposition_deja_rejetee':
+		'Cette proposition a déjà été rejetée avec un autre motif : rechargez la file.',
+	'saisie.motif.piece_non_retraitable':
+		'Cette pièce n’est pas (ou plus) en traitement manuel : elle ne peut pas être retraitée.',
 	'saisie.motif.piece_en_quarantaine':
 		'Cette pièce est en quarantaine : elle ne peut pas être affichée ni traitée.',
 	'saisie.motif.piece_principale_existante': 'Ce brouillon a déjà une pièce principale.',

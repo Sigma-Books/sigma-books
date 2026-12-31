@@ -2,7 +2,7 @@
 	File de validation (L4, PR 16b ; L4-32) : les propositions de l'IA au brouillard, groupées par
 	pièce, avec l'image rasterisée de la pièce à côté de l'écriture proposée, le niveau de confiance
 	et ses raisons, les alertes et les doublons proposés. Actions : valider (une écriture), corriger
-	(écran de saisie du brouillon), décider d'un doublon. Le lot des « élevés » est la PR 16c.
+	(écran de saisie du brouillon), décider d'un doublon, rejeter (motif obligatoire) puis retraiter la pièce. Le lot des « élevés » est la PR 16c.
 
 	Le serveur décide de tout (niveau, éligibilité, droits). **Tout ce qui vient d'un document ou du
 	modèle (libellé, raisons, alertes) est du texte** : aucune injection de HTML. L'image est un `<img>` de la
@@ -42,6 +42,8 @@
 		decisionDoublon,
 		motifApres,
 		proposerRechargement,
+		rejetProposition,
+		retraitementPiece,
 		validerEcriture,
 		type Verrou
 	} from '#lib/file-validation-actions.ts';
@@ -50,6 +52,7 @@
 	import MessageErreur from '../MessageErreur.svelte';
 	import MessageMetier from '../MessageMetier.svelte';
 	import DetailProposition from './DetailProposition.svelte';
+	import PieceRejetee from './PieceRejetee.svelte';
 
 	interface Props {
 		cabinet: Uuid;
@@ -87,6 +90,10 @@
 	let erreurAction = $state<ErreurApi | null>(null);
 	let info = $state<{ numero: string; id: string } | null>(null);
 	let motif = $state('');
+	/** Pièce renvoyée au traitement manuel par un rejet : proposée au retraitement (motif propre). */
+	let rejetee = $state<{ piece: Uuid; rejeu: boolean } | null>(null);
+	let motifRetraitement = $state('');
+	let retraitee = $state(false);
 
 	const peutAgir = $derived(ROLES_SAISIE.includes(role));
 	const valideur = $derived(peutValider(role));
@@ -183,6 +190,7 @@
 		if (b === null || chargement || !valideur) return;
 		erreurAction = null;
 		info = null;
+		retraitee = false;
 		enCours = true;
 		const issue = await validerEcriture(api, cabinet, dossier, b, verrou);
 		enCours = false;
@@ -198,6 +206,60 @@
 		document.getElementById(cibleFocus(reste, i))?.focus();
 	}
 
+	/** Rejette la proposition **affichée** (sa version) ; la saisie du motif est gardée si le serveur refuse. */
+	async function rejeter(motifRejet: string): Promise<void> {
+		const b = brouillon;
+		const p = courante;
+		const piece = p?.piece == null ? null : lireUuid(p.piece);
+		if (b === null || p === null || chargement || !peutAgir) return;
+		erreurAction = null;
+		info = null;
+		retraitee = false;
+		enCours = true;
+		const issue = await rejetProposition(api, cabinet, dossier, b, motifRejet, verrou);
+		enCours = false;
+		if (issue.statut === 'refusee') erreurAction = issue.erreur;
+		if (issue.statut !== 'fait') return;
+		const i = plat.findIndex((x) => x.brouillon === b.id);
+		propositions = propositions.filter((x) => x.brouillon !== b.id);
+		const reste = aPlat(grouperParPiece(propositions));
+		const retraitable = issue.valeur.piece ?? piece;
+		rejetee =
+			retraitable === null ? null : { piece: retraitable, rejeu: issue.valeur.deja_rejetee };
+		motifRetraitement = '';
+		void choisir(reste[Math.min(i, reste.length - 1)]?.brouillon ?? null);
+		// Le bouton qui avait le focus disparaît : voisine si elle existe, sinon l'invitation à retraiter.
+		await tick();
+		const cible = reste.length === 0 && rejetee !== null ? 'piece-rejetee' : cibleFocus(reste, i);
+		document.getElementById(cible)?.focus();
+	}
+
+	/** Relance le traitement de la pièce rejetée ; le motif reste saisi si le serveur refuse. */
+	async function retraiter(): Promise<void> {
+		const r = rejetee;
+		if (r === null || !peutAgir) return;
+		erreurAction = null;
+		info = null;
+		retraitee = false;
+		enCours = true;
+		const issue = await retraitementPiece(
+			api,
+			cabinet,
+			dossier,
+			r.piece,
+			motifRetraitement.trim(),
+			verrou
+		);
+		enCours = false;
+		motifRetraitement = motifApres(issue, motifRetraitement);
+		if (issue.statut === 'refusee') erreurAction = issue.erreur;
+		if (issue.statut !== 'fait') return;
+		rejetee = null;
+		retraitee = true;
+		await tick();
+		document.getElementById('resultat-retraitement')?.focus();
+	}
+
 	async function decider(d: Doublon, decision: DecisionPaire, conservee?: Uuid): Promise<void> {
 		const p = courante;
 		const piece = p?.piece == null ? null : lireUuid(p.piece);
@@ -205,6 +267,7 @@
 		if (piece === null || idBrouillon === null || !peutAgir) return;
 		erreurAction = null;
 		info = null;
+		retraitee = false;
 		enCours = true;
 		const issue = await decisionDoublon(
 			api,
@@ -293,6 +356,31 @@
 		</p>
 	</div>
 {/if}
+{#if retraitee}
+	<div class="message message-succes" role="status" id="resultat-retraitement" tabindex="-1">
+		<p>
+			Retraitement demandé. Si l’analyse produit une nouvelle proposition, elle apparaîtra dans la
+			file :
+			<a
+				href={resolve(`file-validation/?cabinet=${cabinet}&dossier=${dossier}`)}
+				data-sveltekit-reload
+			>
+				recharger la file
+			</a>.
+		</p>
+	</div>
+{/if}
+{#if rejetee !== null}
+	<PieceRejetee
+		rejeu={rejetee.rejeu}
+		peutRetraiter={peutAgir}
+		{enCours}
+		motif={motifRetraitement}
+		surMotif={(texte) => (motifRetraitement = texte)}
+		surRetraiter={retraiter}
+		surFermer={() => (rejetee = null)}
+	/>
+{/if}
 {#if erreurAction}
 	<MessageMetier erreur={erreurAction} contexte="L’action a échoué." />
 	{#if proposerRechargement(erreurAction)}
@@ -379,27 +467,30 @@
 			{#if courante === null}
 				<p>Choisissez une proposition dans la liste.</p>
 			{:else}
-				<DetailProposition
-					{cabinet}
-					{dossier}
-					{regional}
-					{courante}
-					{brouillon}
-					{erreurBrouillon}
-					{pages}
-					{erreurPages}
-					{doublons}
-					{erreurDoublons}
-					{numeroPage}
-					{peutAgir}
-					peutValider={valideur}
-					{enCours}
-					{motif}
-					surPage={allerPage}
-					surValider={valider}
-					surDecision={decider}
-					surMotif={(texte) => (motif = texte)}
-				/>
+				{#key courante.brouillon}
+					<DetailProposition
+						{cabinet}
+						{dossier}
+						{regional}
+						{courante}
+						{brouillon}
+						{erreurBrouillon}
+						{pages}
+						{erreurPages}
+						{doublons}
+						{erreurDoublons}
+						{numeroPage}
+						{peutAgir}
+						peutValider={valideur}
+						{enCours}
+						{motif}
+						surPage={allerPage}
+						surValider={valider}
+						surDecision={decider}
+						surMotif={(texte) => (motif = texte)}
+						surRejeter={rejeter}
+					/>
+				{/key}
 			{/if}
 		</section>
 	</div>

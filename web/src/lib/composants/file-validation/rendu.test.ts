@@ -13,6 +13,7 @@ register('../../../test-support/svelte-hooks.ts', import.meta.url);
 const { render } = await import('svelte/server');
 const { default: Detail } = await import('./DetailProposition.svelte');
 const { default: File } = await import('./FileValidation.svelte');
+const { default: PieceRejetee } = await import('./PieceRejetee.svelte');
 
 const u = (n: number): Uuid => {
 	const v = lireUuid(`00000000-0000-4000-8000-${String(n).padStart(12, '0')}`);
@@ -109,7 +110,8 @@ function rendreDetail(libelle: string, role: { agir: boolean; valider: boolean }
 			surPage: () => {},
 			surValider: () => {},
 			surDecision: () => {},
-			surMotif: () => {}
+			surMotif: () => {},
+			surRejeter: () => {}
 		}
 	}).body;
 }
@@ -158,11 +160,55 @@ test('détail : le collaborateur ne voit pas « Valider » mais la mention d’u
 	assert.equal(auditeur.includes('Corriger'), false);
 });
 
-test('détail : « Rejeter » et « Retraiter » sont inactifs', () => {
+test('détail : « Rejeter » n’est offert qu’aux rôles qui agissent, fermé tant qu’on ne l’ouvre pas', () => {
 	const html = rendreDetail('Facture', { agir: true, valider: true });
-	for (const nom of ['Rejeter', 'Retraiter']) {
-		assert.match(html, new RegExp(`<button[^>]*disabled[^>]*>\\s*${nom}\\s*</button>`));
+	assert.match(html, /<button[^>]*id="bouton-rejeter"[^>]*aria-expanded="false"[^>]*>\s*Rejeter…/);
+	// La confirmation (motif obligatoire) n'existe pas avant l'ouverture, et rien n'est « Retraiter » ici :
+	// une proposition n'est pas retraitable avant son rejet (409 `piece_non_retraitable`).
+	assert.equal(html.includes('id="confirmation-rejet"'), false);
+	assert.equal(html.includes('Confirmer le rejet'), false);
+	assert.equal(html.includes('>Retraiter<'), false);
+	assert.match(html, /rejetez d’abord la proposition/);
+	const auditeur = rendreDetail('Facture', { agir: false, valider: false });
+	assert.equal(auditeur.includes('Rejeter'), false);
+	assert.equal(auditeur.includes('rejetez'), false);
+});
+
+function rendrePieceRejetee(motif: string, agir: boolean, rejeu = false): string {
+	return render(PieceRejetee, {
+		props: {
+			rejeu,
+			peutRetraiter: agir,
+			enCours: false,
+			motif,
+			surMotif: () => {},
+			surRetraiter: () => {},
+			surFermer: () => {}
+		}
+	}).body;
+}
+
+test('pièce rejetée : « Retraiter la pièce » exige un motif admis', () => {
+	const vide = rendrePieceRejetee('', true);
+	assert.match(vide, /<button[^>]*id="bouton-retraiter"[^>]*disabled[^>]*>/);
+	const rempli = rendrePieceRejetee('Pièce mal cadrée', true);
+	assert.equal(/<button[^>]*id="bouton-retraiter"[^>]*disabled/.test(rempli), false);
+	assert.match(rempli, /id="bouton-retraiter"/);
+	assert.match(rempli, /maxlength="1000"/);
+	assert.match(rendrePieceRejetee('x', true, true), /déjà rejetée/);
+});
+
+test('pièce rejetée : le motif saisi reste du texte, et un rôle sans droit n’a pas de bouton', () => {
+	for (const texte of HOSTILES) {
+		const html = rendrePieceRejetee(texte, true);
+		for (const balise of ['<script', '<SCRIPT', '<svg', '<img', '<b>']) {
+			assert.equal(html.includes(balise), false, balise);
+		}
+		for (const [, valeur] of gestionnaires(html)) assert.equal(valeur, 'this.__e=event');
 	}
+	const sansDroit = rendrePieceRejetee('', false);
+	assert.equal(sansDroit.includes('bouton-retraiter'), false);
+	assert.equal(sansDroit.includes('motif-retraitement'), false);
 });
 
 test('liste : le libellé hostile est du texte isolé, sans balisage injecté', () => {

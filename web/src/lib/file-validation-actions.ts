@@ -6,9 +6,13 @@ import { validerBrouillon, type Validation } from './api/brouillard.ts';
 import { ErreurApi } from './api/erreurs.ts';
 import {
 	deciderDoublon,
+	rejeterProposition,
+	retraiterPiece,
 	type DecisionPaire,
-	type ResultatDecision
+	type ResultatDecision,
+	type ResultatRejet
 } from './api/file-validation.ts';
+import type { Piece } from './api/pieces.ts';
 import type { Uuid } from './api/types.ts';
 
 /** Verrou d'envoi : tant qu'une action est en cours, la suivante est ignorée (double clic, touche répétée). */
@@ -61,6 +65,35 @@ export function decisionDoublon(
 	verrou: Verrou
 ): Promise<Issue<ResultatDecision>> {
 	return sousVerrou(verrou, () => deciderDoublon(api, cabinet, dossier, piece, decision));
+}
+
+/**
+ * Rejet d'une proposition (acte humain explicite, motif obligatoire). Avec la version du brouillon
+ * **affiché** ; un seul envoi à la fois.
+ */
+export function rejetProposition(
+	api: ClientApi,
+	cabinet: Uuid,
+	dossier: Uuid,
+	ecriture: { id: Uuid; version: number },
+	motif: string,
+	verrou: Verrou
+): Promise<Issue<ResultatRejet>> {
+	return sousVerrou(verrou, () =>
+		rejeterProposition(api, cabinet, dossier, ecriture.id, ecriture.version, motif)
+	);
+}
+
+/** Retraitement d'une pièce rendue au traitement manuel (motif obligatoire, un seul envoi à la fois). */
+export function retraitementPiece(
+	api: ClientApi,
+	cabinet: Uuid,
+	dossier: Uuid,
+	piece: Uuid,
+	motif: string,
+	verrou: Verrou
+): Promise<Issue<Piece>> {
+	return sousVerrou(verrou, () => retraiterPiece(api, cabinet, dossier, piece, motif));
 }
 
 /** Motif à garder après une issue : effacé seulement si la décision a été prise. */

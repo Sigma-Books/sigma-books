@@ -139,6 +139,36 @@ test('raccourcis : navigation, pages, correction ; valider seulement par Ctrl+En
 	assert.equal(touche('Enter', { ctrlKey: true, shiftKey: true }), null);
 });
 
+test('raccourcis : aucune touche ne rejette ni ne retraite (actions explicites, avec motif)', () => {
+	const connues = [
+		'suivante',
+		'precedente',
+		'page-suivante',
+		'page-precedente',
+		'corriger',
+		'valider'
+	];
+	const touches = [
+		...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_=+/\\*.,;:!?',
+		'Delete',
+		'Backspace',
+		'Escape',
+		'Enter',
+		' '
+	];
+	for (const key of touches) {
+		for (const plus of [
+			{},
+			{ ctrlKey: true },
+			{ shiftKey: true },
+			{ ctrlKey: true, shiftKey: true }
+		]) {
+			const action = touche(key, plus);
+			assert.ok(action === null || connues.includes(action), `${key} ${JSON.stringify(plus)}`);
+		}
+	}
+});
+
 test('raccourcis : sans effet dans un champ, avec Alt ou Méta, ou pendant une composition', () => {
 	assert.equal(touche('j', { surChamp: true }), null);
 	assert.equal(touche('c', { ctrlKey: true }), null);

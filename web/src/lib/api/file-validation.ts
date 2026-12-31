@@ -8,6 +8,7 @@
 
 import type { ClientApi } from './client.ts';
 import { chaines, curseurOuNul, entier, estId, estObjet, tableauDe } from './gardes.ts';
+import { estPiece, type Piece } from './pieces.ts';
 import type { Garde, Uuid } from './types.ts';
 
 /** Une proposition de l'IA au brouillard, avec son niveau de confiance et son éligibilité au lot. */
@@ -213,4 +214,64 @@ export function deciderDoublon(
 		estResultatDecision,
 		corps
 	);
+}
+
+/** Réponse du rejet : la pièce, renvoyée au traitement manuel, est de nouveau retraitable. */
+export interface ResultatRejet {
+	brouillon: Uuid;
+	piece: Uuid;
+	rejetee: boolean;
+	/** `true` : rejet déjà inscrit (rejeu), rien n'a été écrit de plus. */
+	deja_rejetee: boolean;
+}
+
+export const estResultatRejet: Garde<ResultatRejet> = (v): v is ResultatRejet =>
+	estObjet(v) &&
+	estId(v.brouillon) &&
+	estId(v.piece) &&
+	typeof v.rejetee === 'boolean' &&
+	typeof v.deja_rejetee === 'boolean';
+
+/**
+ * Motif d'un rejet ou d'un retraitement : texte non vide, 1000 octets au plus, sans caractère de
+ * contrôle (mêmes bornes que la décision d'un doublon ; `routes/brouillard/rejet.rs`, `routes/pieces.rs`).
+ */
+export const MOTIF_ACTION_MAX = MOTIF_DECISION_MAX;
+
+/**
+ * Rejette la proposition : acte humain explicite (`RejeterProposition`). Le brouillon est supprimé,
+ * la pièce est renvoyée au traitement manuel (code `rejetee`), le rejet est gardé avec son motif.
+ * `version` : celle du brouillon **affiché** (verrou optimiste ; 409 `brouillon_perime` sinon).
+ */
+export function rejeterProposition(
+	api: ClientApi,
+	cabinet: Uuid,
+	dossier: Uuid,
+	brouillon: Uuid,
+	version: number,
+	motif: string
+): Promise<ResultatRejet> {
+	return api.muter(
+		'POST',
+		`${base(cabinet, dossier)}/file-validation/${brouillon}/rejet`,
+		estResultatRejet,
+		{ version, motif }
+	);
+}
+
+/**
+ * Relance le traitement d'une pièce en traitement manuel (`RetraiterPiece`). Le corps ne porte que le
+ * motif : `motif_client` est réservé aux pièces déposées par le portail, hors de cet écran.
+ * 409 `piece_non_retraitable` si la pièce n'est pas (ou plus) en traitement manuel.
+ */
+export function retraiterPiece(
+	api: ClientApi,
+	cabinet: Uuid,
+	dossier: Uuid,
+	piece: Uuid,
+	motif: string
+): Promise<Piece> {
+	return api.muter('POST', `${base(cabinet, dossier)}/pieces/${piece}/retraitement`, estPiece, {
+		motif
+	});
 }
