@@ -1420,6 +1420,15 @@ async fn chaque_mutation_produit_des_traces_sur_sa_portee() {
             .await
             .unwrap();
             appeler_route(&routeur, route, &chemin, Some(c.administrateur)).await
+        } else if route.cas_usage
+            == CasUsage::ReglesImputation(api::serveur::routes::regles_imputation::Cas::Rejeter)
+        {
+            // Rejet (PR 17-1) : une règle apprise proposée neuve (la règle saisie de la route de
+            // création est active, donc non rejetable).
+            let proposee =
+                commun::regles_imputation::proposee(&env.admin, c.cabinet, c.dossier).await;
+            let chemin = chemin.replace(&regle_imputation.to_string(), &proposee.to_string());
+            appeler_route(&routeur, route, &chemin, Some(c.administrateur)).await
         } else if route.cas_usage == CasUsage::Pieces(api::serveur::routes::pieces::Cas::Liberer) {
             // Libération (PR 4c) : la pièce doit être en quarantaine (reçue puis mise en
             // quarantaine par le superviseur, ici en ajout direct sous le rôle d'administration).

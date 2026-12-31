@@ -66,7 +66,7 @@ pub async fn doter(
 
 /// Corps d'exemple des mutations du module (`commun::serveur::corps_de`) : une règle de mot-clé
 /// vers [`compte_imputation`] (la création ajoute une règle à chaque appel) ; la désactivation et
-/// l'activation n'ont pas de corps.
+/// l'activation n'ont pas de corps ; le rejet cite la version 1 et un motif.
 pub fn corps(cas: api::serveur::routes::regles_imputation::Cas) -> &'static str {
     use api::serveur::routes::regles_imputation::Cas;
     use std::sync::OnceLock;
@@ -78,6 +78,39 @@ pub fn corps(cas: api::serveur::routes::regles_imputation::Cas) -> &'static str 
                 compte_imputation()
             )
         }),
+        Cas::Rejeter => r#"{"version":1,"motif":"Critère trop large pour ce dossier"}"#,
         Cas::Lister | Cas::Lire | Cas::Desactiver | Cas::Activer => "",
     }
+}
+
+/// Inscrit, par le super-utilisateur, une règle **apprise proposée** (version 1, mot-clé « loyer »
+/// vers [`compte_imputation`], sans corrections d'origine : elle se rejette, ne s'active pas).
+/// Rend son identifiant.
+pub async fn proposee(admin: &PgPool, cabinet: IdCabinet, dossier: IdDossier) -> Uuid {
+    let id = Uuid::new_v4();
+    let maintenant = time::OffsetDateTime::now_utc();
+    sqlx::query(
+        "INSERT INTO regle_imputation (cabinet_id, dossier_id, id, origine, etat, rang, cree_le, \
+         modifie_le) VALUES ($1, $2, $3, 'apprise', 'proposee', 1, $4, $4)",
+    )
+    .bind(cabinet.uuid())
+    .bind(dossier.uuid())
+    .bind(id)
+    .bind(maintenant)
+    .execute(admin)
+    .await
+    .expect("règle apprise de test");
+    sqlx::query(
+        "INSERT INTO regle_imputation_version (cabinet_id, dossier_id, regle_id, version, mot_cle, \
+         mode_mot_cle, compte_numero, cree_le) VALUES ($1, $2, $3, 1, 'loyer', 'contient', $4, $5)",
+    )
+    .bind(cabinet.uuid())
+    .bind(dossier.uuid())
+    .bind(id)
+    .bind(compte_imputation())
+    .bind(maintenant)
+    .execute(admin)
+    .await
+    .expect("version de la règle apprise de test");
+    id
 }

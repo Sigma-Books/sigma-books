@@ -362,6 +362,92 @@ pub async fn activer_regle(
         == 1)
 }
 
+/// Rejet humain d'une règle, tel qu'inscrit (ajout seul, `0700`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejetLu {
+    /// Version du critère que l'humain a vue.
+    pub version: i32,
+    /// Motif saisi par l'humain (jamais dans l'audit).
+    pub motif: String,
+    /// Auteur du rejet.
+    pub par: Uuid,
+    /// Instant du rejet.
+    pub le: OffsetDateTime,
+}
+
+/// Rejet inscrit de la règle `id`, s'il existe.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
+pub async fn rejet_de_la_regle(
+    tx: &mut TransactionTenant,
+    id: Uuid,
+) -> Result<Option<RejetLu>, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    Ok(sqlx::query!(
+        "SELECT version, motif, rejete_par, rejete_le FROM regle_imputation_rejet \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND regle_id = $3",
+        cabinet.uuid(),
+        dossier.uuid(),
+        id,
+    )
+    .fetch_optional(tx.connexion())
+    .await?
+    .map(|l| RejetLu {
+        version: l.version,
+        motif: l.motif,
+        par: l.rejete_par,
+        le: l.rejete_le,
+    }))
+}
+
+/// Rejette une règle **apprise proposée** (acte humain : `par` est l'utilisateur qui rejette ; L4
+/// PR 17-1, ADR 0041) : inscrit le rejet (ajout seul), **puis** passe la règle à `rejetee` ; rend faux
+/// si elle n'est pas `proposee`. Les déclencheurs de `0700` n'admettent l'état `rejetee` que du rôle
+/// applicatif, avec ce rejet déjà inscrit (même auteur et même instant) ; `sigma_ia` n'a aucun
+/// droit sur ces tables.
+///
+/// # Errors
+/// Hors du contexte d'un dossier, ou erreur de PostgreSQL (dont `23514` d'un déclencheur, `42501`
+/// d'un autre rôle que le rôle applicatif : jamais absorbé).
+pub async fn rejeter_regle(
+    tx: &mut TransactionTenant,
+    id: Uuid,
+    version: i32,
+    motif: &str,
+    par: Uuid,
+    instant: OffsetDateTime,
+) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    sqlx::query!(
+        "INSERT INTO regle_imputation_rejet (cabinet_id, dossier_id, regle_id, version, motif, \
+                                             rejete_par, rejete_le) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        cabinet.uuid(),
+        dossier.uuid(),
+        id,
+        version,
+        motif,
+        par,
+        instant,
+    )
+    .execute(tx.connexion())
+    .await?;
+    Ok(sqlx::query!(
+        "UPDATE regle_imputation SET etat = 'rejetee', modifie_par = $4, modifie_le = $5 \
+         WHERE cabinet_id = $1 AND dossier_id = $2 AND id = $3 AND etat = 'proposee'",
+        cabinet.uuid(),
+        dossier.uuid(),
+        id,
+        par,
+        instant,
+    )
+    .execute(tx.connexion())
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 /// Auteurs (valideurs des écritures corrigées) des corrections d'origine d'une règle, triés et sans
 /// doublon ; vide pour une règle saisie. `None` si la règle n'existe pas dans le dossier. Sert à la
 /// séparation des tâches de l'activation (Cedar, puis relu sous le verrou de la règle).

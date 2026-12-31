@@ -273,6 +273,10 @@ actions! {
     CreerRegleImputation => Dossier,
     /// Désactiver une règle d'imputation (administrateur, valideur).
     DesactiverRegleImputation => Dossier,
+    /// Rejeter une règle apprise proposée (administrateur, valideur ; L4 PR 17-1, ADR 0041) : sur le
+    /// dossier, car le rejet ne donne aucun effet à la règle (la séparation des tâches ne vaut que pour
+    /// l'activation).
+    RejeterRegleApprise => Dossier,
 
     // ---------------------------------------------------------------------
     // Domaine « portail » (`schema/portail.cedarschema`, lot L4 ; ADR 0037 point 6, ADR 0042) :

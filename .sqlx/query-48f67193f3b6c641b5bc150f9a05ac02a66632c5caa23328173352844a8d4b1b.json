@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO regle_imputation_rejet (cabinet_id, dossier_id, regle_id, version, motif, rejete_par, rejete_le) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Text",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "48f67193f3b6c641b5bc150f9a05ac02a66632c5caa23328173352844a8d4b1b"
+}

@@ -1632,3 +1632,556 @@ async fn apres_une_reactivation_les_anciennes_corrections_ne_comptent_plus() {
     surveiller(&env, &c).await;
     assert_eq!(etat_de(&env, regle).await, "active", "repart à zéro");
 }
+
+// --- Rejet d'une règle apprise proposée (L4, PR 17-1 ; ADR 0041, amendement de la PR 17-1) -------
+
+async fn rejeter(
+    b: &Banc,
+    regle: Uuid,
+    utilisateur: api::base::IdUtilisateur,
+    corps: &str,
+) -> Reponse {
+    envoyer(
+        &b.routeur,
+        &format!("{}/{regle}/rejet", racine(b)),
+        Some(utilisateur),
+        corps,
+        None,
+    )
+    .await
+}
+
+/// `n` propositions corrigées vers le compte d'imputation des règles de test (le même effet que
+/// [`regle_proposee`]) à partir du rang `depuis`.
+async fn corrections_vers_la_cible(env: &Env, c: &CabinetTest, f: &Fixtures, depuis: i32, n: i32) {
+    let cible = commun::regles_imputation::compte_imputation();
+    for k in depuis..depuis + n {
+        let e = ecriture_validee_sur(env, c, f, k, &cible).await;
+        proposition(env, c, f, e, comptes().banque.as_str()).await;
+    }
+}
+
+async fn rejets(env: &Env, regle: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM regle_imputation_rejet WHERE regle_id = $1")
+        .bind(regle)
+        .fetch_one(&env.admin)
+        .await
+        .unwrap()
+}
+
+/// Le scénario complet du rejet, pour un banc (pays) donné.
+async fn scenario_du_rejet(b: &Banc) {
+    let regle = regle_proposee(&b.env, &b.c, &b.f).await;
+    let motif = "Mot-clé trop large pour ce fournisseur";
+    let corps = json!({"version": 1, "motif": motif}).to_string();
+    let avant = (
+        compter(&b.env, &b.c, "proposition_ia").await,
+        compter(&b.env, &b.c, "correction").await,
+        compter(&b.env, &b.c, "regle_imputation_correction").await,
+    );
+    // Cedar : le collaborateur et l'auditeur n'ont pas l'action (403) ; rien ne change.
+    for u in [b.c.collaborateur, b.auditeur] {
+        let r = rejeter(b, regle, u, &corps).await;
+        assert_eq!(r.statut, StatusCode::FORBIDDEN, "{}", r.texte());
+    }
+    // Règle inconnue, ou d'un autre cabinet : le même 404, avant toute lecture du corps.
+    let autre = creer_cabinet(&b.env.admin, "Cabinet du rejet voisin").await;
+    commun::referentiel::doter(
+        &b.env.application,
+        autre.cabinet,
+        autre.dossier,
+        autre.administrateur,
+    )
+    .await;
+    let voisine =
+        commun::regles_imputation::proposee(&b.env.admin, autre.cabinet, autre.dossier).await;
+    for inconnue in [Uuid::new_v4(), voisine] {
+        for c in [corps.as_str(), "pas du json"] {
+            let r = rejeter(b, inconnue, b.valideur, c).await;
+            assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+        }
+    }
+    assert_eq!(etat_de(&b.env, voisine).await, "proposee");
+    // Corps invalides : 400, rien n'est écrit (motif absent, vide, blanc, de contrôle ou de format,
+    // trop long ; version absente ; champ superflu ; paramètre superflu).
+    let trop_long = "é".repeat(501);
+    for invalide in [
+        String::new(),
+        "{}".to_owned(),
+        json!({"version": 1}).to_string(),
+        json!({"motif": "x"}).to_string(),
+        json!({"version": 1, "motif": ""}).to_string(),
+        json!({"version": 1, "motif": "   "}).to_string(),
+        json!({"version": 1, "motif": "a\nb"}).to_string(),
+        json!({"version": 1, "motif": "a\u{202e}b"}).to_string(),
+        json!({"version": 1, "motif": trop_long}).to_string(),
+        json!({"version": "1", "motif": "x"}).to_string(),
+        json!({"version": 1, "motif": "x", "etat": "active"}).to_string(),
+    ] {
+        let r = rejeter(b, regle, b.valideur, &invalide).await;
+        assert_eq!(
+            r.statut,
+            StatusCode::BAD_REQUEST,
+            "{invalide} : {}",
+            r.texte()
+        );
+    }
+    let r = envoyer(
+        &b.routeur,
+        &format!("{}/{regle}/rejet?x=1", racine(b)),
+        Some(b.valideur),
+        &corps,
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::BAD_REQUEST);
+    assert_eq!(etat_de(&b.env, regle).await, "proposee");
+    assert_eq!(rejets(&b.env, regle).await, 0);
+    // Verrou optimiste : la version vue n'est plus la courante.
+    let r = rejeter(
+        b,
+        regle,
+        b.valideur,
+        &json!({"version": 2, "motif": motif}).to_string(),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CONFLICT);
+    assert_eq!(code(&r), "regle_imputation_perimee");
+    assert_eq!(etat_de(&b.env, regle).await, "proposee");
+
+    // L'administrateur, auteur des corrections d'origine, peut rejeter (la séparation des tâches ne
+    // vaut que pour l'activation : rejeter ne donne aucun effet à la règle).
+    let r = rejeter(b, regle, b.c.administrateur, &corps).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let v = r.json();
+    assert_eq!(
+        (
+            v["etat"].as_str(),
+            v["origine"].as_str(),
+            v["deja_rejetee"].as_bool()
+        ),
+        (Some("rejetee"), Some("apprise"), Some(false))
+    );
+    assert_eq!(v["motif"], motif);
+    assert_eq!(v["corrections"], 3);
+    let (etat, par): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT etat, modifie_par FROM regle_imputation WHERE id = $1")
+            .bind(regle)
+            .fetch_one(&b.env.admin)
+            .await
+            .unwrap();
+    assert_eq!(
+        (etat.as_str(), par),
+        ("rejetee", Some(b.c.administrateur.uuid()))
+    );
+    let (version, texte, auteur): (i32, String, Uuid) = sqlx::query_as(
+        "SELECT version, motif, rejete_par FROM regle_imputation_rejet WHERE regle_id = $1",
+    )
+    .bind(regle)
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        (version, texte.as_str(), auteur),
+        (1, motif, b.c.administrateur.uuid())
+    );
+    // Ajout seul : ni la proposition de l'IA, ni les corrections, ni leurs liens ne sont touchés.
+    assert_eq!(
+        avant,
+        (
+            compter(&b.env, &b.c, "proposition_ia").await,
+            compter(&b.env, &b.c, "correction").await,
+            compter(&b.env, &b.c, "regle_imputation_correction").await,
+        )
+    );
+    // Audit chaîné : l'action, l'acteur humain, l'état ; jamais le motif ni le critère.
+    let entrees: Vec<String> = sqlx::query_scalar(
+        "SELECT contenu FROM audit_dossier WHERE cabinet_id = $1 AND dossier_id = $2 \
+         AND contenu LIKE $3 ORDER BY rang",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(format!("%{regle}%rejetee%"))
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap();
+    assert_eq!(entrees.len(), 1, "{entrees:?}");
+    assert!(entrees[0].contains("RejeterRegleApprise"), "{}", entrees[0]);
+    assert!(
+        entrees[0].contains(&b.c.administrateur.uuid().to_string()),
+        "{}",
+        entrees[0]
+    );
+    commun::audit_valeurs::verifier_sans_valeur_metier(&entrees[0], &[motif, "loyer"], &[]);
+
+    // Idempotence : même motif, la réponse initiale (rien d'écrit, une trace de rejeu) ; autre
+    // motif ou autre acteur autorisé avec le même motif : voir ci-dessous.
+    let r = rejeter(b, regle, b.valideur, &corps).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["deja_rejetee"], true);
+    assert_eq!(
+        r.json()["rejete_par"],
+        b.c.administrateur.uuid().to_string()
+    );
+    assert_eq!(rejets(&b.env, regle).await, 1);
+    let r = rejeter(
+        b,
+        regle,
+        b.valideur,
+        &json!({"version": 1, "motif": "Autre"}).to_string(),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::CONFLICT);
+    assert_eq!(code(&r), "regle_imputation_etat");
+    // Une règle rejetée est définitive : ni activation ni désactivation (409).
+    for chemin in ["activation", "desactivation"] {
+        let r = poster(b, &format!("/{regle}/{chemin}"), &json!({})).await;
+        assert_eq!(r.statut, StatusCode::CONFLICT, "{chemin}");
+        assert_eq!(code(&r), "regle_imputation_etat");
+    }
+    assert_eq!(etat_de(&b.env, regle).await, "rejetee");
+    // Une règle qui n'est pas proposée (active, saisie) ne se rejette pas : 409.
+    let active = regle_active(&b.env, &b.c).await;
+    let r = rejeter(b, active, b.valideur, &corps).await;
+    assert_eq!(r.statut, StatusCode::CONFLICT);
+    assert_eq!(code(&r), "regle_imputation_etat");
+}
+
+#[tokio::test]
+async fn le_rejet_d_une_regle_proposee_est_humain_trace_et_idempotent_au_senegal() {
+    scenario_du_rejet(&banc().await).await;
+}
+
+#[tokio::test]
+async fn le_rejet_d_une_regle_proposee_est_humain_trace_et_idempotent_dans_un_autre_pays() {
+    use commun::paquets_de_test::registre_cm;
+    let annee = time::OffsetDateTime::now_utc().year();
+    let registre = registre_cm(&[(
+        "2024.1",
+        time::Date::from_calendar_date(annee - 1, time::Month::January, 1).unwrap(),
+        "15",
+    )]);
+    scenario_du_rejet(&commun::banc::banc_avec_registre(registre).await).await;
+}
+
+#[tokio::test]
+async fn une_regle_rejetee_ne_bloque_plus_sa_re_proposition_mais_compte_dans_le_plafond() {
+    let b = banc().await;
+    let regle = regle_proposee(&b.env, &b.c, &b.f).await;
+    // Tant qu'elle est proposée, la même clé n'est pas re-proposée, même avec de nouvelles
+    // corrections identiques (règle ouvrante de même effet : décision de la PR 11b).
+    corrections_vers_la_cible(&b.env, &b.c, &b.f, 4, 3).await;
+    surveiller(&b.env, &b.c).await;
+    assert_eq!(compter(&b.env, &b.c, "regle_imputation").await, 1);
+    let r = rejeter(
+        &b,
+        regle,
+        b.valideur,
+        &json!({"version": 1, "motif": "Imputation de ce tiers à revoir"}).to_string(),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    // Rejetée : elle n'est plus ouvrante. Ses trois corrections d'origine restent liées à elle (une
+    // correction ne fonde qu'une règle) ; **de nouvelles** corrections identiques en proposent une
+    // autre, et seulement à partir du seuil.
+    surveiller(&b.env, &b.c).await;
+    let ouvertes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM regle_imputation WHERE dossier_id = $1 AND etat = 'proposee'",
+    )
+    .bind(b.c.dossier.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    // Les trois corrections 4 à 6 étaient déjà observées : leur groupe fonde la nouvelle règle.
+    assert_eq!(ouvertes, 1);
+    let nouvelle: Uuid = sqlx::query_scalar(
+        "SELECT id FROM regle_imputation WHERE dossier_id = $1 AND etat = 'proposee'",
+    )
+    .bind(b.c.dossier.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    assert_ne!(nouvelle, regle);
+    let liees: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM regle_imputation_correction WHERE regle_id = $1")
+            .bind(regle)
+            .fetch_one(&b.env.admin)
+            .await
+            .unwrap();
+    assert_eq!(
+        liees, 3,
+        "les corrections d'origine restent liées à la règle rejetée"
+    );
+    // Le plafond compte tous les états : la règle rejetée occupe sa place, comme une archivée.
+    assert_eq!(compter(&b.env, &b.c, "regle_imputation").await, 2);
+}
+
+#[tokio::test]
+async fn deux_rejets_simultanes_et_un_rejet_contre_une_activation_se_serialisent() {
+    let b = banc().await;
+    // Deux rejets de même motif : un seul écrit, le second rejoue.
+    let regle = regle_proposee(&b.env, &b.c, &b.f).await;
+    let corps = json!({"version": 1, "motif": "Doublon d'une règle saisie"}).to_string();
+    let (x, y) = tokio::join!(
+        rejeter(&b, regle, b.valideur, &corps),
+        rejeter(&b, regle, b.c.administrateur, &corps)
+    );
+    assert_eq!((x.statut, y.statut), (StatusCode::OK, StatusCode::OK));
+    let rejeux = [x.json(), y.json()]
+        .iter()
+        .filter(|v| v["deja_rejetee"] == true)
+        .count();
+    assert_eq!(rejeux, 1);
+    assert_eq!(rejets(&b.env, regle).await, 1);
+    assert_eq!(etat_de(&b.env, regle).await, "rejetee");
+
+    // Rejet contre activation (le valideur, qui n'est l'auteur d'aucune correction) : la première
+    // règle est rejetée, de nouvelles corrections en proposent une autre. Une seule transition
+    // aboutit, l'autre reçoit 409 ; jamais une règle à la fois active et rejetée.
+    corrections_vers_la_cible(&b.env, &b.c, &b.f, 4, 3).await;
+    surveiller(&b.env, &b.c).await;
+    let regle = sqlx::query_scalar(
+        "SELECT id FROM regle_imputation WHERE dossier_id = $1 AND etat = 'proposee'",
+    )
+    .bind(b.c.dossier.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    let corps = json!({"version": 1, "motif": "Concurrent"}).to_string();
+    let chemin = format!("/{regle}/activation");
+    let vide = json!({});
+    let (rejet, activation) = tokio::join!(
+        rejeter(&b, regle, b.valideur, &corps),
+        poster(&b, &chemin, &vide)
+    );
+    match etat_de(&b.env, regle).await.as_str() {
+        "rejetee" => {
+            assert_eq!(rejet.statut, StatusCode::OK, "{}", rejet.texte());
+            assert_eq!(
+                activation.statut,
+                StatusCode::CONFLICT,
+                "{}",
+                activation.texte()
+            );
+            assert_eq!(rejets(&b.env, regle).await, 1);
+        }
+        "active" => {
+            assert_eq!(activation.statut, StatusCode::OK, "{}", activation.texte());
+            assert_eq!(rejet.statut, StatusCode::CONFLICT, "{}", rejet.texte());
+            assert_eq!(rejets(&b.env, regle).await, 0);
+        }
+        autre => panic!("état inattendu : {autre}"),
+    }
+}
+
+/// Transaction du rôle applicatif au contexte du cabinet, du dossier **et de l'utilisateur
+/// authentifié** (ce que pose le pipeline).
+async fn tx_utilisateur(
+    env: &Env,
+    c: &CabinetTest,
+    utilisateur: Uuid,
+) -> Transaction<'static, Postgres> {
+    let mut tx = tx_tenant(env, c).await;
+    sqlx::query("SELECT set_config('sigma.utilisateur', $1, true)")
+        .bind(utilisateur.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
+}
+
+async fn inserer_rejet(
+    tx: &mut Transaction<'static, Postgres>,
+    c: &CabinetTest,
+    regle: Uuid,
+    motif: &str,
+    par: Uuid,
+) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO regle_imputation_rejet (cabinet_id, dossier_id, regle_id, version, motif, \
+         rejete_par, rejete_le) VALUES ($1, $2, $3, 1, $4, $5, '2026-01-01T00:00:00Z')",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .bind(regle)
+    .bind(motif)
+    .bind(par)
+    .execute(&mut **tx)
+    .await
+}
+
+const PASSER_A_REJETEE: &str = "UPDATE regle_imputation SET etat = 'rejetee', modifie_par = $2, \
+     modifie_le = '2026-01-01T00:00:00Z' WHERE id = $1";
+
+#[tokio::test]
+async fn la_base_reserve_l_etat_rejetee_au_role_applicatif_avec_sa_trace() {
+    let env = env().await;
+    let c = creer_cabinet(&env.admin, "Cabinet garde du rejet").await;
+    commun::referentiel::doter(&env.application, c.cabinet, c.dossier, c.administrateur).await;
+    let regle = commun::regles_imputation::proposee(&env.admin, c.cabinet, c.dossier).await;
+    let humain = c.administrateur.uuid();
+
+    // Règle absolue 6 : ni l'IA ni le superutilisateur (tout rôle autre que `sigma_application`)
+    // ne passent une règle à `rejetee` ni n'écrivent un rejet : 42501, jamais absorbé.
+    let ia = pool_sous_role(ROLE_IA).await;
+    let e = sqlx::query(PASSER_A_REJETEE)
+        .bind(regle)
+        .bind(humain)
+        .execute(&ia)
+        .await
+        .unwrap_err();
+    assert_eq!(code_sql(&e).as_deref(), Some(ACCES_REFUSE), "{e}");
+    let e = sqlx::query("SELECT count(*) FROM regle_imputation_rejet")
+        .fetch_one(&ia)
+        .await
+        .unwrap_err();
+    assert_eq!(code_sql(&e).as_deref(), Some(ACCES_REFUSE), "{e}");
+    let e = sqlx::query(PASSER_A_REJETEE)
+        .bind(regle)
+        .bind(humain)
+        .execute(&env.admin)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        code_sql(&e).as_deref(),
+        Some(ACCES_REFUSE),
+        "superutilisateur : {e}"
+    );
+    let e = sqlx::query(
+        "INSERT INTO regle_imputation_rejet (cabinet_id, dossier_id, regle_id, version, motif, \
+         rejete_par, rejete_le) VALUES ($1, $2, $3, 1, 'Rejet', $4, now())",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .bind(regle)
+    .bind(humain)
+    .execute(&env.admin)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        code_sql(&e).as_deref(),
+        Some(ACCES_REFUSE),
+        "superutilisateur : {e}"
+    );
+    assert_eq!(etat_de(&env, regle).await, "proposee");
+
+    // Rôle applicatif sans trace : refusé (23514).
+    let mut tx = tx_utilisateur(&env, &c, humain).await;
+    let e = sqlx::query(PASSER_A_REJETEE)
+        .bind(regle)
+        .bind(humain)
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(code_sql(&e).as_deref(), Some(CONTRAINTE), "{e}");
+    let _ = tx.rollback().await;
+    // Trace d'un autre auteur que l'utilisateur authentifié, ou sans utilisateur : refusée.
+    let mut tx = tx_utilisateur(&env, &c, humain).await;
+    let e = inserer_rejet(&mut tx, &c, regle, "Rejet", c.collaborateur.uuid())
+        .await
+        .unwrap_err();
+    assert_eq!(code_sql(&e).as_deref(), Some(CONTRAINTE), "{e}");
+    let _ = tx.rollback().await;
+    let mut tx = tx_tenant(&env, &c).await;
+    let e = inserer_rejet(&mut tx, &c, regle, "Rejet", humain)
+        .await
+        .unwrap_err();
+    assert_eq!(code_sql(&e).as_deref(), Some(CONTRAINTE), "{e}");
+    let _ = tx.rollback().await;
+    // Motifs hors bornes : la contrainte du motif refuse (vide, blanc, contrôle, trop long).
+    for motif in [
+        String::new(),
+        "  ".to_owned(),
+        "a\nb".to_owned(),
+        "a".repeat(1001),
+    ] {
+        let mut tx = tx_utilisateur(&env, &c, humain).await;
+        let e = inserer_rejet(&mut tx, &c, regle, &motif, humain)
+            .await
+            .unwrap_err();
+        assert_eq!(code_sql(&e).as_deref(), Some(CONTRAINTE), "{motif:?} : {e}");
+        assert_eq!(
+            e.as_database_error().and_then(|d| d.constraint()),
+            Some("regle_imputation_rejet_motif_check")
+        );
+        let _ = tx.rollback().await;
+    }
+    // Trace sans passage à `rejetee` : la transaction ne se valide pas (déclencheur différé), pas de
+    // trace orpheline qui interdirait le vrai rejet.
+    let mut tx = tx_utilisateur(&env, &c, humain).await;
+    inserer_rejet(&mut tx, &c, regle, "Rejet", humain)
+        .await
+        .unwrap();
+    let e = tx.commit().await.unwrap_err();
+    assert_eq!(code_sql(&e).as_deref(), Some(CONTRAINTE), "{e}");
+    assert_eq!(rejets(&env, regle).await, 0);
+    // Trace puis état d'un autre auteur ou d'un autre instant : refusé.
+    let mut tx = tx_utilisateur(&env, &c, humain).await;
+    inserer_rejet(&mut tx, &c, regle, "Rejet", humain)
+        .await
+        .unwrap();
+    let e = sqlx::query(PASSER_A_REJETEE)
+        .bind(regle)
+        .bind(c.collaborateur.uuid())
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(code_sql(&e).as_deref(), Some(CONTRAINTE), "{e}");
+    let _ = tx.rollback().await;
+
+    // Le seul passage admis : rôle applicatif, trace puis état, même auteur et même instant.
+    let mut tx = tx_utilisateur(&env, &c, humain).await;
+    inserer_rejet(&mut tx, &c, regle, "Rejet", humain)
+        .await
+        .unwrap();
+    sqlx::query(PASSER_A_REJETEE)
+        .bind(regle)
+        .bind(humain)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(etat_de(&env, regle).await, "rejetee");
+    // Définitif : plus aucune mise à jour de la règle, ni nouvelle trace ; ajout seul de la trace.
+    for sql in [
+        "UPDATE regle_imputation SET etat = 'active', modifie_par = $2, modifie_le = now() WHERE id = $1",
+        "UPDATE regle_imputation SET etat = 'archivee', modifie_par = $2, modifie_le = now() WHERE id = $1",
+        "UPDATE regle_imputation SET modifie_par = $2, modifie_le = now() WHERE id = $1",
+    ] {
+        let mut tx = tx_utilisateur(&env, &c, humain).await;
+        let e = sqlx::query(sql)
+            .bind(regle)
+            .bind(c.collaborateur.uuid())
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        assert_eq!(code_sql(&e).as_deref(), Some(CONTRAINTE), "{sql} : {e}");
+        let _ = tx.rollback().await;
+    }
+    for sql in [
+        "UPDATE regle_imputation_rejet SET motif = 'autre'",
+        "DELETE FROM regle_imputation_rejet",
+    ] {
+        let mut tx = tx_utilisateur(&env, &c, humain).await;
+        let e = sqlx::query(sql).execute(&mut *tx).await.unwrap_err();
+        assert_eq!(code_sql(&e).as_deref(), Some(ACCES_REFUSE), "{sql} : {e}");
+        let _ = tx.rollback().await;
+    }
+    // Une règle saisie ou active ne se rejette pas, même avec une trace : refusé (23514).
+    let active = regle_active(&env, &c).await;
+    let mut tx = tx_utilisateur(&env, &c, humain).await;
+    let e = inserer_rejet(&mut tx, &c, active, "Rejet", humain)
+        .await
+        .unwrap_err();
+    assert_eq!(code_sql(&e).as_deref(), Some(CONTRAINTE), "{e}");
+    let _ = tx.rollback().await;
+    // RLS : le rejet d'un cabinet est invisible d'un autre.
+    let autre = creer_cabinet(&env.admin, "Cabinet voisin du rejet").await;
+    let mut tx = tx_utilisateur(&env, &autre, autre.administrateur.uuid()).await;
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM regle_imputation_rejet")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    let _ = tx.rollback().await;
+}

@@ -37,8 +37,24 @@
 //! collectif) refuse l'activation (422, mêmes codes qu'à la saisie). Pas de ré-authentification :
 //! ni la spec §21 ni l'ADR 0012 ne la prévoient pour cette action (ADR 0041 point 3, à confirmer).
 //!
+//! # Rejet (`RejeterRegleApprise`, administrateur et valideur ; L4 PR 17-1)
+//! Acte humain explicite sur une règle **apprise `proposee`** : jamais déclenché par l'IA ni par une
+//! tâche (règle absolue 6). Le corps porte la **version** du critère que l'humain a vue (verrou
+//! optimiste : 409 `regle_imputation_perimee` si elle a changé) et un **motif** obligatoire (texte
+//! libre non fiable, 1 000 octets au plus, sans caractère de contrôle ni de format, `texte_sur`).
+//! Dans **une** transaction, sous le verrou de la règle (`FOR UPDATE`, avant la chaîne d'audit du
+//! pipeline : même ordre que l'activation et la désactivation) : le rejet s'inscrit en ajout seul
+//! (`regle_imputation_rejet`, `0700`), **puis** la règle passe à `rejetee` ; deux déclencheurs de
+//! `0700` n'admettent cet état que du rôle applicatif et avec cette trace. **Idempotent** : une règle
+//! déjà rejetée rend 200 (`deja_rejetee`) si le motif est le même, 409 `regle_imputation_etat`
+//! sinon ; une règle d'un autre état : 409 `regle_imputation_etat` ; une règle inconnue, d'un autre
+//! dossier ou d'un autre cabinet : 404 uniforme (avant la lecture du corps). Effets : la règle
+//! rejetée ne bloque plus sa re-proposition (de **nouvelles** corrections identiques sont
+//! nécessaires : les anciennes restent liées à elle) et compte toujours dans le plafond de règles,
+//! comme une règle archivée. La proposition de l'IA liée n'est pas touchée (ajout seul).
+//!
 //! # Audit
-//! Création, désactivation et activation sont inscrites à l'audit chaîné du dossier (identifiant, origine, rang,
+//! Création, désactivation, activation et rejet sont inscrits à l'audit chaîné du dossier (identifiant, origine, rang,
 //! état, compte ; **jamais le mot-clé**, qui peut contenir un nom de tiers).
 
 use std::sync::OnceLock;
@@ -87,6 +103,8 @@ pub enum Cas {
     Desactiver,
     /// Activation (ou réactivation) d'une règle proposée ou suspendue : `ActiverRegleApprise`.
     Activer,
+    /// Rejet d'une règle apprise proposée (L4 PR 17-1) : `RejeterRegleApprise`.
+    Rejeter,
 }
 
 /// Tranche du module.
@@ -108,7 +126,7 @@ const fn route(methode: Methode, chemin: &'static str, action: Action, cas: Cas)
 
 /// Routes du module : lecture `ConsulterReglesImputation` (administrateur, valideur,
 /// collaborateur) ; saisie `CreerRegleImputation`, désactivation `DesactiverRegleImputation` et
-/// activation `ActiverRegleApprise` (administrateur, valideur).
+/// activation `ActiverRegleApprise` et rejet `RejeterRegleApprise` (administrateur, valideur).
 pub const ROUTES: &[Route] = &[
     route(
         Methode::Get,
@@ -135,6 +153,12 @@ pub const ROUTES: &[Route] = &[
         portee: Portee::RegleImputation,
         cas_usage: CasUsage::ReglesImputation(Cas::Activer),
     },
+    route(
+        Methode::Post,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/regles-imputation/{regle_imputation}/rejet",
+        Action::RejeterRegleApprise,
+        Cas::Rejeter,
+    ),
     route(
         Methode::Post,
         "/api/cabinets/{cabinet}/dossiers/{dossier}/regles-imputation/{regle_imputation}/desactivation",
@@ -174,6 +198,26 @@ struct CorpsRegle {
     /// Rang d'application ; à défaut, après toutes les règles du dossier.
     #[serde(default)]
     rang: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpsRejet {
+    /// Version du critère affichée à l'humain : verrou optimiste.
+    version: i32,
+    /// Texte de l'humain, obligatoire, borné ; donnée non fiable, jamais interprétée.
+    motif: String,
+}
+
+#[derive(Debug, Serialize)]
+struct VueRejet {
+    #[serde(flatten)]
+    regle: VueRegle,
+    motif: String,
+    rejete_par: String,
+    rejete_le: String,
+    /// `true` : rejet déjà inscrit (rejeu), rien n'est écrit.
+    deja_rejetee: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -306,6 +350,10 @@ pub(crate) async fn executer(
                 .regle_imputation_du_chemin()
                 .ok_or(ErreurApi::Introuvable)?;
             activer(tx, &dossier, id, requete).await
+        }
+        Cas::Rejeter => {
+            exiger_role(tx, &[Role::Administrateur, Role::Valideur]).await?;
+            rejeter(tx, &dossier, requete).await
         }
     }
 }
@@ -620,4 +668,96 @@ async fn activer(
         reponse: (StatusCode::OK, Json(vue(&lue))).into_response(),
         traces: vec![trace],
     })
+}
+
+/// Motif d'un rejet : non blanc, 1 000 octets au plus, sans caractère de contrôle ni de format
+/// (`pieces::texte_sur`, comme le rejet d'une proposition et la décision d'un doublon).
+fn motif_valide(texte: &str) -> Result<String, ErreurApi> {
+    if !texte.trim().is_empty() && texte.len() <= 1000 && crate::pieces::texte_sur(texte) {
+        Ok(texte.to_owned())
+    } else {
+        Err(ErreurApi::RequeteInvalide)
+    }
+}
+
+fn conflit_etat() -> ErreurApi {
+    ErreurApi::Conflit {
+        motif: MotifConflit::RegleImputationEtat,
+        nombre: None,
+    }
+}
+
+/// Rejette (ou rejoue le rejet de) la règle apprise proposée du chemin.
+async fn rejeter(
+    tx: &mut TransactionTenant,
+    dossier: &crate::serveur::pipeline::DossierAutorise,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    parametres(requete.parametres, &[])?;
+    let id = id_chemin(requete.chemin, "regle_imputation")?;
+    // Verrou de la règle d'abord : une règle absente, d'un autre dossier ou d'un autre cabinet est
+    // un 404 uniforme, avant même la lecture du corps. L'état relu sous verrou ne change pas
+    // pendant la transition ; deux rejets (ou un rejet et une activation) simultanés se
+    // sérialisent ici, le second relit l'état.
+    let avant = base::verrouiller_regle(tx, id)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    let Json(CorpsRejet { version, motif }) =
+        Json::<CorpsRejet>::from_bytes(requete.corps).map_err(|_| ErreurApi::RequeteInvalide)?;
+    let motif = motif_valide(&motif)?;
+    let mut trace = Trace::new(PorteeAudit::Dossier(dossier.id()), "regle_imputation", id);
+    if avant == "rejetee" {
+        // Rejeu : même motif, la réponse initiale, rien d'écrit ; un autre motif est un conflit.
+        let deja = base::rejet_de_la_regle(tx, id).await?.ok_or_else(donnee)?;
+        if deja.motif != motif {
+            return Err(conflit_etat());
+        }
+        let lue = base::lire_regle(tx, id).await?.ok_or_else(donnee)?;
+        // Toute mutation laisse une trace (ADR 0014) : le rejeu aussi, sans rien écrire d'autre.
+        trace.donnees.push(("rejeu", "oui".to_owned()));
+        return Ok(Resultat {
+            reponse: (StatusCode::OK, Json(vue_rejet(&lue, &deja, true))).into_response(),
+            traces: vec![trace],
+        });
+    }
+    if avant != "proposee" {
+        return Err(conflit_etat());
+    }
+    let regle = base::lire_regle(tx, id)
+        .await?
+        .ok_or(ErreurApi::Introuvable)?;
+    if regle.version != version {
+        return Err(ErreurApi::Conflit {
+            motif: MotifConflit::RegleImputationPerimee,
+            nombre: None,
+        });
+    }
+    let par = tx.contexte().id_utilisateur().uuid();
+    if !base::rejeter_regle(tx, id, version, &motif, par, instant(requete)).await? {
+        return Err(conflit_etat());
+    }
+    let lue = base::lire_regle(tx, id).await?.ok_or_else(donnee)?;
+    let rejet = base::rejet_de_la_regle(tx, id).await?.ok_or_else(donnee)?;
+    // Audit : identifiants, origine, nombre de corrections ; jamais le motif ni le critère.
+    trace.donnees.push(("origine", lue.origine.clone()));
+    trace
+        .donnees
+        .push(("corrections", lue.corrections.to_string()));
+    trace
+        .champs
+        .push(("etat", Some(avant), Some("rejetee".to_owned())));
+    Ok(Resultat {
+        reponse: (StatusCode::OK, Json(vue_rejet(&lue, &rejet, false))).into_response(),
+        traces: vec![trace],
+    })
+}
+
+fn vue_rejet(regle: &RegleLue, inscrit: &base::RejetLu, rejeu: bool) -> VueRejet {
+    VueRejet {
+        regle: vue(regle),
+        motif: inscrit.motif.clone(),
+        rejete_par: inscrit.par.to_string(),
+        rejete_le: interne::instant(inscrit.le),
+        deja_rejetee: rejeu,
+    }
 }

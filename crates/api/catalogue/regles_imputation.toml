@@ -1,4 +1,4 @@
-# Catalogue « règles d'imputation » (L4, PR 11a ; migrations `0640` à `0643` ; ADR 0041) : exceptions
+# Catalogue « règles d'imputation » (L4, PR 11a et 17-1 ; migrations `0640` à `0643`, `0700` ; ADR 0041) : exceptions
 # du test de catalogue (ADR 0011 ; crates/api/tests/catalogue.rs). Un fichier par module ; chaque
 # entrée est justifiée ; toute modification passe par la revue de l'équipe core.
 #
@@ -48,3 +48,14 @@ justification = """
 Correction qui ne peut fonder une règle (donnée invalide constatée à la proposition, ADR 0041 point 8, \
 migration 0642) : notée une fois avec un motif constant, pour n'être ni relue ni réauditée à chaque \
 passage. Ni UPDATE ni DELETE."""
+
+[[ajout_seul]]
+nom = "regle_imputation_rejet"
+justification = """
+Rejet humain d'une règle apprise proposée (ADR 0041, amendement de la PR 17-1, migration 0700) : une ligne \
+de plus, une seule par règle (clé primaire, clé étrangère composite vers `regle_imputation` et sa version), \
+écrite par le rôle applicatif sur ordre d'un humain autorisé (`RejeterRegleApprise`) ; SELECT et INSERT seuls, \
+aucun droit pour `sigma_ia` (règle absolue 6). Les déclencheurs `regle_imputation_rejet_garde`, \
+`regle_imputation_rejet_etat` et `regle_imputation_rejet_complet` (fonctions ordinaires, sans SECURITY \
+DEFINER, EXECUTE retiré à PUBLIC) réservent l'état `rejetee` au rôle `sigma_application` avec cette trace. \
+RLS forcée sur cabinet ET dossier. Le motif est un texte saisi par l'humain, hors de l'audit."""

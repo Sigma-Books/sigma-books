@@ -198,6 +198,8 @@ const MATRICE_L4: &[(Action, [bool; 5])] = &[
     (Action::ConsulterReglesImputation, [OUI, OUI, OUI, NON, NON]),
     (Action::CreerRegleImputation, [OUI, OUI, NON, NON, NON]),
     (Action::DesactiverRegleImputation, [OUI, OUI, NON, NON, NON]),
+    // PR 17-1 : rejeter une règle apprise proposée, comme l'activer (écart au C14 du plan L4).
+    (Action::RejeterRegleApprise, [OUI, OUI, NON, NON, NON]),
     // Portail : le client seul (spec §20 amendée).
     (Action::DeposerFichierDonnees, [NON, NON, NON, NON, OUI]),
     (Action::ConsulterSesPieces, [NON, NON, NON, NON, OUI]),
