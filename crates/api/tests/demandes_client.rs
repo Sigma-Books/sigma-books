@@ -22,7 +22,7 @@ use commun::serveur::{
     HorlogeTest, Reponse, appeler_session_corps, application_sessions_avec,
     brancher_pieces_memoire, cookie_de, ouvrir, reglages_de_test,
 };
-use commun::{CabinetTest, ROLE_PORTAIL, code_sql, creer_cabinet, env, pool_sous_role};
+use commun::{CabinetTest, ROLE_IA, ROLE_PORTAIL, code_sql, creer_cabinet, env, pool_sous_role};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -3607,4 +3607,435 @@ async fn la_lecture_du_cabinet_relit_les_pieces_de_plusieurs_reponses_en_une_req
         }
     }
     assert_eq!(vus, 4);
+}
+
+// --- Tableau des mouvements à justifier par période (L4, PR 13b-4) --------------------------------
+
+impl Banc {
+    fn chemin_tableau(&self) -> String {
+        format!(
+            "/api/cabinets/{}/dossiers/{}/mouvements-a-justifier",
+            self.a.cabinet, self.a.dossier
+        )
+    }
+
+    /// Périodes du premier dossier de A, par date : (identifiant, exercice).
+    async fn periodes(&self) -> Vec<(Uuid, Uuid)> {
+        sqlx::query_as(
+            "SELECT id, exercice_id FROM periode WHERE cabinet_id = $1 AND dossier_id = $2 \
+             ORDER BY debut",
+        )
+        .bind(self.a.cabinet.uuid())
+        .bind(self.a.dossier.uuid())
+        .fetch_all(&self.env.admin)
+        .await
+        .unwrap()
+    }
+
+    /// Premier jour d'une période du dossier.
+    async fn debut_de(&self, periode: Uuid) -> String {
+        sqlx::query_scalar("SELECT debut::text FROM periode WHERE id = $1")
+            .bind(periode)
+            .fetch_one(&self.env.admin)
+            .await
+            .unwrap()
+    }
+
+    /// Ligne de relevé de plus au jour, montant et devise donnés, avec la proposition `p`.
+    async fn ligne_datee(
+        &self,
+        jour: &str,
+        montant: &str,
+        devise: Option<&str>,
+        p: &Proposition,
+    ) -> Uuid {
+        // Copie de la première ligne, au jour, montant et devise donnés (insertion : la table des
+        // lignes brutes est en ajout seul).
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO ligne_releve (cabinet_id, dossier_id, id, import_id, compte_tresorerie_id, \
+                 ligne, date, libelle, montant, devise, brut, empreinte, rang, confirmee) \
+             SELECT cabinet_id, dossier_id, $2, import_id, compte_tresorerie_id, \
+                    (SELECT max(ligne) + 1 FROM ligne_releve WHERE import_id = l.import_id), \
+                    $3::date, 'Mouvement de test', $4::numeric, $5, 'brut', \
+                    decode(md5(random()::text) || md5(random()::text), 'hex'), 1, false \
+               FROM ligne_releve l WHERE id = $1",
+        )
+        .bind(self.lignes[0])
+        .bind(id)
+        .bind(jour)
+        .bind(montant)
+        .bind(devise)
+        .execute(&self.env.admin)
+        .await
+        .unwrap();
+        proposer(
+            &self.env.admin,
+            self.a.cabinet,
+            self.a.dossier,
+            self.a.administrateur,
+            id,
+            p,
+        )
+        .await;
+        id
+    }
+
+    /// Demande de mouvements sur les lignes `ids`, créée par l'administrateur de A.
+    async fn demande_sur(&self, client: IdUtilisateur, ids: &[Uuid]) -> String {
+        let admin = self.session(self.a.administrateur).await;
+        let r = self
+            .demander(
+                &admin,
+                &json!({"client": client.uuid(), "nature": "mouvements", "lignes": ids,
+                        "message": "Merci de justifier."}),
+            )
+            .await;
+        assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+        r.json()["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn tableau(&self, s: &Session, parametres: &str) -> Reponse {
+        let chemin = if parametres.is_empty() {
+            self.chemin_tableau()
+        } else {
+            format!("{}?{parametres}", self.chemin_tableau())
+        };
+        self.appel("GET", &chemin, s, "").await
+    }
+}
+
+/// Groupes du tableau sous une forme comparable : (devise, état, lignes, entrées, sorties,
+/// demandes, réponses, pièces).
+type Resume = (Option<String>, String, i64, String, String, i64, i64, i64);
+
+fn resume(r: &Reponse) -> Vec<Resume> {
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    r.json()["groupes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            (
+                g["devise"].as_str().map(str::to_owned),
+                g["etat"].as_str().unwrap().to_owned(),
+                g["lignes"].as_i64().unwrap(),
+                g["entrees"].as_str().unwrap().to_owned(),
+                g["sorties"].as_str().unwrap().to_owned(),
+                g["demandes"].as_i64().unwrap(),
+                g["reponses"].as_i64().unwrap(),
+                g["pieces"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn groupe(
+    devise: Option<&str>,
+    etat: &str,
+    lignes: i64,
+    (entrees, sorties): (&str, &str),
+    (demandes, reponses, pieces): (i64, i64, i64),
+) -> Resume {
+    (
+        devise.map(str::to_owned),
+        etat.to_owned(),
+        lignes,
+        entrees.to_owned(),
+        sorties.to_owned(),
+        demandes,
+        reponses,
+        pieces,
+    )
+}
+
+/// Le scénario du tableau, rejoué pour le Sénégal et pour un pays factice : rien ne dépend du pays.
+#[allow(clippy::too_many_lines)] // Un scénario linéaire : mise en place, lecture, filtres, pages.
+async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
+    let periodes = b.periodes().await;
+    assert!(periodes.len() >= 2, "le dossier de test a ses périodes");
+    let ((p1, exercice), (p2, _)) = (periodes[0], periodes[1]);
+    let (j1, j2) = (b.debut_de(p1).await, b.debut_de(p2).await);
+    let client = b.client(&b.a, b.a.dossier).await;
+    let admin = b.session(b.a.administrateur).await;
+    let sc = b.session(client).await;
+    let attente = Proposition::AttenteBrouillon;
+    let validee = commun::brouillard::doter_validee(
+        &b.env.admin,
+        b.a.cabinet,
+        b.a.dossier,
+        b.a.administrateur,
+    )
+    .await;
+    let l1 = b.ligne_datee(&j1, "1000", None, &attente).await;
+    let l2 = b.ligne_datee(&j1, "-250", None, &attente).await;
+    let l3 = b.ligne_datee(&j1, "400", None, &attente).await;
+    let _validee = b
+        .ligne_datee(&j1, "30", None, &Proposition::AttenteValidee(validee))
+        .await;
+    // Jamais « à justifier » : règle du dossier, proposition d'attente abandonnée.
+    b.ligne_datee(&j1, "10", None, &Proposition::Regle(b.regle))
+        .await;
+    b.ligne_datee(&j1, "20", None, &Proposition::AttenteAbandonnee)
+        .await;
+    let l4 = b.ligne_datee(&j2, "-100", None, &attente).await;
+    let l5 = b
+        .ligne_datee("1999-06-15", "50", Some("EUR"), &attente)
+        .await;
+    let annuler = |demande: String| {
+        let (b, admin) = (b, &admin);
+        async move {
+            let r = b
+                .appel(
+                    "POST",
+                    &format!(
+                        "{}/{demande}/annulation",
+                        Banc::chemin_cabinet(&b.a, b.a.dossier)
+                    ),
+                    admin,
+                    "",
+                )
+                .await;
+            assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+        }
+    };
+    // Une demande annulée puis une demande ouverte sur les mêmes lignes : la dernière l'emporte.
+    annuler(b.demande_sur(client, &[l1]).await).await;
+    b.demande_sur(client, &[l1, l2]).await;
+    // Deux réponses dont une avec une pièce jointe ; le texte ne sort jamais du tableau.
+    let d3 = b.demande_sur(client, &[l3]).await;
+    let (piece, _) = b.deposer_pdf(&sc, "justificatif").await;
+    for corps in [
+        json!({"justifications": [{"rang": 1, "texte": "SECRET-REPONSE"}], "pieces": [citer(1, piece)]}),
+        json!({"justifications": [{"rang": 1, "texte": "SECRET-REPONSE bis"}]}),
+    ] {
+        let r = b.repondre(&sc, &d3, &corps).await;
+        assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    }
+    annuler(b.demande_sur(client, &[l4]).await).await;
+    let d5 = b.demande_sur(client, &[l5]).await;
+    let r = b
+        .repondre(
+            &sc,
+            &d5,
+            &json!({"justifications": [{"rang": 1, "texte": "ok"}]}),
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert_eq!(b.tout_materialiser(&admin, &d5).await, 1);
+    let r = b
+        .appel(
+            "POST",
+            &format!("{}/{d5}/cloture", Banc::chemin_cabinet(&b.a, b.a.dossier)),
+            &admin,
+            "",
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+
+    let avant = (
+        b.compter("demande_client").await,
+        b.compter("reponse_client").await,
+        b.compter("brouillon").await,
+        b.compter("audit_dossier").await,
+    );
+    // Période 1 : une ligne sans demande, deux lignes d'une demande ouverte, une répondue deux fois.
+    let r = b.tableau(&admin, &format!("periode={p1}")).await;
+    assert_eq!(
+        resume(&r),
+        [
+            groupe(None, "aucune", 1, ("30", "0"), (0, 0, 0)),
+            groupe(None, "ouverte", 2, ("1000", "-250"), (1, 0, 0)),
+            groupe(None, "repondue", 1, ("400", "0"), (1, 2, 1)),
+        ]
+    );
+    assert_eq!(r.json()["groupes"][0]["periode"]["id"], p1.to_string());
+    assert_eq!(r.json()["groupes"][0]["periode"]["debut"], j1);
+    // Ni le texte des réponses, ni le message du cabinet, ni un libellé de relevé.
+    for secret in ["SECRET-REPONSE", "Merci de justifier", "Mouvement de test"] {
+        assert!(!r.texte().contains(secret), "{secret}");
+    }
+    let r = b.tableau(&admin, &format!("periode={p2}")).await;
+    assert_eq!(
+        resume(&r),
+        [groupe(None, "annulee", 1, ("0", "-100"), (1, 0, 0))]
+    );
+    // Sans filtre : le mouvement hors de toute période est en dernier, en EUR, « traitée ».
+    let r = b.tableau(&admin, "").await;
+    let tout = resume(&r);
+    let derniere = &r.json()["groupes"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert!(derniere["periode"].is_null());
+    assert_eq!(
+        tout.last().unwrap(),
+        &groupe(Some("EUR"), "traitee", 1, ("50", "0"), (1, 1, 0))
+    );
+    // L'exercice écarte ce qui est hors période ; l'état filtre.
+    let r = b.tableau(&admin, &format!("exercice={exercice}")).await;
+    assert!(resume(&r).iter().all(|g| g.0 != Some("EUR".to_owned())));
+    let r = b
+        .tableau(&admin, &format!("periode={p1}&etat=repondue"))
+        .await;
+    assert_eq!(resume(&r).len(), 1);
+    // Une seule définition de « à justifier » : le tableau compte exactement ce que L3 compte.
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM ligne_releve WHERE cabinet_id = $1 AND dossier_id = $2")
+            .bind(b.a.cabinet.uuid())
+            .bind(b.a.dossier.uuid())
+            .fetch_all(&b.env.admin)
+            .await
+            .unwrap();
+    let mut tx = api::base::ouvrir_transaction(
+        &b.env.application,
+        api::base::ContexteTenant::dossier(b.a.cabinet, b.a.dossier, b.a.administrateur),
+    )
+    .await
+    .unwrap();
+    let candidates = api::base::demandes_client::lignes_candidates(&mut tx, &ids)
+        .await
+        .unwrap();
+    tx.annuler().await.unwrap();
+    let attendu = i64::try_from(candidates.iter().filter(|l| l.a_justifier).count()).unwrap();
+    // Les lignes du banc (sur le compte d'attente) et les six du scénario.
+    assert_eq!(attendu, i64::try_from(b.lignes.len()).unwrap() + 6);
+    assert_eq!(tout.iter().map(|g| g.2).sum::<i64>(), attendu);
+    // Pages : une par groupe, mêmes groupes, même ordre ; la dernière n'a pas de suivante.
+    let mut pages = Vec::new();
+    let mut decalage = 0;
+    loop {
+        let r = b
+            .tableau(&admin, &format!("limite=1&decalage={decalage}"))
+            .await;
+        pages.extend(resume(&r));
+        match r.json()["suivant"].as_i64() {
+            Some(n) => decalage = n,
+            None => break,
+        }
+    }
+    assert_eq!(pages, tout);
+    // Paramètres invalides : 400 ; période ou exercice d'un autre dossier ou inconnu : 404.
+    for p in [
+        "etat=perdue",
+        "limite=0",
+        "limite=101",
+        "decalage=10001",
+        "decalage=-1",
+        "exercice=x",
+        "periode=x",
+        "inconnu=1",
+    ] {
+        let r = b.tableau(&admin, p).await;
+        assert_eq!(r.statut, StatusCode::BAD_REQUEST, "{p} : {}", r.texte());
+    }
+    let (autre_periode, autre_exercice): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT id, exercice_id FROM periode WHERE cabinet_id = $1 AND dossier_id = $2 LIMIT 1",
+    )
+    .bind(b.a.cabinet.uuid())
+    .bind(b.a.autre_dossier.uuid())
+    .fetch_one(&b.env.admin)
+    .await
+    .unwrap();
+    for p in [
+        format!("periode={}", Uuid::new_v4()),
+        format!("periode={autre_periode}"),
+        format!("exercice={autre_exercice}"),
+    ] {
+        let r = b.tableau(&admin, &p).await;
+        assert_eq!(r.statut, StatusCode::NOT_FOUND, "{p} : {}", r.texte());
+    }
+    // Lecture seule : rien n'est écrit, pas même une entrée d'audit.
+    let apres = (
+        b.compter("demande_client").await,
+        b.compter("reponse_client").await,
+        b.compter("brouillon").await,
+        b.compter("audit_dossier").await,
+    );
+    assert_eq!(avant, apres);
+}
+
+#[tokio::test]
+async fn le_tableau_regroupe_par_periode_devise_et_etat_au_senegal() {
+    le_tableau_regroupe_par_periode_devise_et_etat(&banc().await).await;
+}
+
+#[tokio::test]
+async fn le_tableau_vaut_pour_un_dossier_d_un_autre_pays() {
+    use commun::paquets_de_test::registre_cm;
+    let annee = time::OffsetDateTime::now_utc().year();
+    let registre = registre_cm(&[(
+        "2024.1",
+        time::Date::from_calendar_date(annee - 1, time::Month::January, 1).unwrap(),
+        "15",
+    )]);
+    let b = banc_avec_registre(reglages(), Some(registre), Some(("CM", "Africa/Douala"))).await;
+    le_tableau_regroupe_par_periode_devise_et_etat(&b).await;
+}
+
+#[tokio::test]
+async fn le_tableau_est_reserve_au_cabinet_et_isole_par_dossier_et_cabinet() {
+    let b = banc().await;
+    let client = b.client(&b.a, b.a.dossier).await;
+    let auditeur = commun::ajouter_affecte(&b.env.admin, &b.a, "auditeur").await;
+    let valideur = commun::ajouter_affecte(&b.env.admin, &b.a, "valideur").await;
+    // Administrateur, valideur et collaborateur lisent ; l'auditeur et le client sont refusés.
+    for u in [b.a.administrateur, valideur, b.a.collaborateur] {
+        let r = b.tableau(&b.session(u).await, "").await;
+        assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    }
+    let r = b.tableau(&b.session(auditeur).await, "").await;
+    assert_eq!(r.statut, StatusCode::FORBIDDEN, "{}", r.texte());
+    // Le client du portail n'a aucune route du cabinet : même 404 qu'une ressource inconnue.
+    let r = b.tableau(&b.session(client).await, "").await;
+    assert_eq!(r.statut, StatusCode::NOT_FOUND, "{}", r.texte());
+    // Le cabinet B ne lit rien du dossier de A, sous aucun chemin : 404 uniforme.
+    let sb = b.session(b.b.administrateur).await;
+    for chemin in [
+        b.chemin_tableau(),
+        format!(
+            "/api/cabinets/{}/dossiers/{}/mouvements-a-justifier",
+            b.b.cabinet, b.a.dossier
+        ),
+        format!(
+            "/api/cabinets/{}/dossiers/{}/mouvements-a-justifier",
+            b.a.cabinet,
+            Uuid::new_v4()
+        ),
+    ] {
+        let r = b.appel("GET", &chemin, &sb, "").await;
+        assert_eq!(r.statut, StatusCode::NOT_FOUND, "{chemin} : {}", r.texte());
+    }
+    // Le second dossier de A ne montre rien du premier (ses lignes ne sont pas les siennes).
+    let admin = b.session(b.a.administrateur).await;
+    let r = b
+        .appel(
+            "GET",
+            &format!(
+                "/api/cabinets/{}/dossiers/{}/mouvements-a-justifier",
+                b.a.cabinet, b.a.autre_dossier
+            ),
+            &admin,
+            "",
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["groupes"].as_array().unwrap().len(), 0);
+    // `sigma_ia` ne lit ni les demandes ni leurs réponses : refus de la base, jamais absorbé.
+    let ia = pool_sous_role(ROLE_IA).await;
+    for table in [
+        "demande_client_ligne",
+        "demande_client_cloture",
+        "reponse_client",
+    ] {
+        let e = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM {table} LIMIT 1"
+        )))
+        .execute(&ia)
+        .await
+        .expect_err(table);
+        assert_eq!(code_sql(&e).as_deref(), Some("42501"), "{table} : {e}");
+    }
 }

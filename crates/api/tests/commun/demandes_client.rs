@@ -16,9 +16,13 @@ pub fn corps(cas: api::serveur::routes::demandes_client::Cas) -> &'static str {
         Cas::Creer => {
             r#"{"client":"00000000-0000-4000-8000-000000000001","nature":"mouvements","lignes":[],"cle":"00000000-0000-4000-8000-000000000002"}"#
         }
-        Cas::Lister | Cas::Lire | Cas::Annuler | Cas::Reponses | Cas::Materialiser | Cas::Clore => {
-            ""
-        }
+        Cas::Lister
+        | Cas::Lire
+        | Cas::Annuler
+        | Cas::Reponses
+        | Cas::Materialiser
+        | Cas::Clore
+        | Cas::Mouvements => "",
     }
 }
 
