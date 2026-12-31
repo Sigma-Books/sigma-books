@@ -161,14 +161,18 @@ fn lue(l: &sqlx::postgres::PgRow) -> Result<RegleLue, sqlx::Error> {
     })
 }
 
-/// Nombre de règles du dossier (tous états).
+/// Nombre de règles du dossier **comptées dans le plafond** [`REGLES_MAX`] : tous les états **sauf
+/// `rejetee`** (état terminal : aucune transition ne le rouvre, PR 17-1). Les règles archivées
+/// restent comptées (décision de la PR 11a, inchangée ; leur cas est une question ouverte, ADR 0041,
+/// amendement de la PR 17-1).
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, ou erreur de PostgreSQL.
 pub async fn nombre_de_regles(tx: &mut TransactionTenant) -> Result<i64, ErreurBase> {
     let (cabinet, dossier) = tenant(tx)?;
     Ok(sqlx::query_scalar!(
-        r#"SELECT count(*) AS "n!" FROM regle_imputation WHERE cabinet_id = $1 AND dossier_id = $2"#,
+        r#"SELECT count(*) AS "n!" FROM regle_imputation
+           WHERE cabinet_id = $1 AND dossier_id = $2 AND etat <> 'rejetee'"#,
         cabinet.uuid(),
         dossier.uuid(),
     )
@@ -565,7 +569,10 @@ async fn lignes_validees(
 }
 
 /// Corrections enregistrées **éligibles** à une règle, des plus anciennes aux plus récentes, au
-/// plus `limite` : pas encore rattachées à une règle ni écartées, à un seul compte d'imputation (une
+/// plus `limite` : postérieures au rejet d'une règle rejetée de même clé et de même effet (PR 17-1 :
+/// une règle rejetée n'est reproposée qu'avec au moins le seuil de corrections **nouvelles** : une
+/// correction compte si elle a été observée **et** son écriture validée après le rejet),
+/// pas encore rattachées à une règle ni écartées, à un seul compte d'imputation (une
 /// règle n'en a qu'un) et à huit comptes de TVA au plus (borne d'une version de règle), dont la clé (tiers, journal, compte, TVA finaux) atteint `seuil` corrections et
 /// n'a pas déjà de règle ouverte. Le filtre est fait par la requête : des corrections qui
 /// n'atteignent pas le seuil, ou dont la règle existe déjà, ne peuvent pas occuper la fenêtre de
@@ -597,6 +604,30 @@ async fn corrections_eligibles(
                      SELECT 1 FROM regle_imputation_correction l
                      WHERE l.cabinet_id = c.cabinet_id AND l.dossier_id = c.dossier_id
                        AND l.correction_id = c.id)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM regle_imputation r
+                     JOIN regle_imputation_rejet j
+                       ON j.cabinet_id = r.cabinet_id AND j.dossier_id = r.dossier_id
+                      AND j.regle_id = r.id
+                     JOIN regle_imputation_version v
+                       ON v.cabinet_id = r.cabinet_id AND v.dossier_id = r.dossier_id
+                      AND v.regle_id = r.id
+                     WHERE r.cabinet_id = c.cabinet_id AND r.dossier_id = c.dossier_id
+                       AND r.etat = 'rejetee'
+                       AND v.tiers_id = c.tiers_id AND v.mot_cle IS NULL
+                       AND v.compte_numero = c.comptes_finaux[1]
+                       AND v.journal_code IS NOT DISTINCT FROM c.journal_final
+                       AND COALESCE(v.tva_comptes, '{}') = c.tva_finale
+                       AND v.version = (SELECT max(w.version) FROM regle_imputation_version w
+                                         WHERE w.cabinet_id = r.cabinet_id
+                                           AND w.dossier_id = r.dossier_id
+                                           AND w.regle_id = r.id)
+                       -- Correction antérieure au rejet : observée avant, ou écriture corrigée
+                       -- validée avant (la plus stricte des deux dates).
+                       AND LEAST(c.cree_le,
+                                 (SELECT e.valide_le FROM ecriture_validee e
+                                   WHERE e.cabinet_id = c.cabinet_id AND e.dossier_id = c.dossier_id
+                                     AND e.id = c.ecriture_id)) <= j.rejete_le)
                  AND NOT EXISTS (
                      SELECT 1 FROM regle_imputation r
                      JOIN regle_imputation_version v
@@ -797,8 +828,11 @@ pub struct BilanObservation {
     pub regles_suspendues: usize,
 }
 
-/// Nombre maximal de règles (tous états) d'un dossier : choix Sigma, borne la lecture des règles
-/// par l'imputation (PR 11b) ; appliqué à la saisie **et** à l'observation.
+/// Nombre maximal de règles d'un dossier, hors règles rejetées ([`nombre_de_regles`]) : choix Sigma,
+/// appliqué à la saisie **et** à l'observation. Il borne la lecture des règles par l'imputation
+/// (PR 11b : `regles_actives` filtre `etat = 'active'` et lit au plus ce nombre) : le décompte
+/// majore les règles actives, donc le `LIMIT` ne tronque jamais ; une règle rejetée n'y compte pas,
+/// aucune transition ne rouvre cet état terminal.
 pub const REGLES_MAX: i64 = 500;
 
 /// Bornes d'un passage (réglage d'instance : ne pas tenir une transaction trop longtemps).

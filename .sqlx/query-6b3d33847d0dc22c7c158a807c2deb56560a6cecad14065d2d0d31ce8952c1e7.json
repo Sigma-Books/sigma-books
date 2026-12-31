@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT count(*) AS \"n!\" FROM regle_imputation WHERE cabinet_id = $1 AND dossier_id = $2",
+  "query": "SELECT count(*) AS \"n!\" FROM regle_imputation\n           WHERE cabinet_id = $1 AND dossier_id = $2 AND etat <> 'rejetee'",
   "describe": {
     "columns": [
       {
@@ -20,5 +20,5 @@
       null
     ]
   },
-  "hash": "641da11ecddfa91b654a80cfcd598a83ddc3a8a7fe959874287be22d7c5603ae"
+  "hash": "6b3d33847d0dc22c7c158a807c2deb56560a6cecad14065d2d0d31ce8952c1e7"
 }

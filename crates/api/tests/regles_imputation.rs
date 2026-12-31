@@ -1864,8 +1864,31 @@ async fn le_rejet_d_une_regle_proposee_est_humain_trace_et_idempotent_dans_un_au
     scenario_du_rejet(&commun::banc::banc_avec_registre(registre).await).await;
 }
 
+/// Règles du dossier comptées dans le plafond, par la vraie fonction de l'application.
+async fn comptees_au_plafond(env: &Env, c: &CabinetTest) -> i64 {
+    let mut tx = ouvrir_transaction(
+        &env.application,
+        ContexteTenant::dossier(c.cabinet, c.dossier, c.administrateur),
+    )
+    .await
+    .unwrap();
+    let n = api::base::regles::nombre_de_regles(&mut tx).await.unwrap();
+    tx.annuler().await.unwrap();
+    n
+}
+
+async fn proposees(env: &Env, c: &CabinetTest) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM regle_imputation WHERE dossier_id = $1 AND etat = 'proposee'",
+    )
+    .bind(c.dossier.uuid())
+    .fetch_one(&env.admin)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
-async fn une_regle_rejetee_ne_bloque_plus_sa_re_proposition_mais_compte_dans_le_plafond() {
+async fn une_regle_rejetee_n_est_reproposee_qu_avec_de_nouvelles_corrections() {
     let b = banc().await;
     let regle = regle_proposee(&b.env, &b.c, &b.f).await;
     // Tant qu'elle est proposée, la même clé n'est pas re-proposée, même avec de nouvelles
@@ -1881,19 +1904,21 @@ async fn une_regle_rejetee_ne_bloque_plus_sa_re_proposition_mais_compte_dans_le_
     )
     .await;
     assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
-    // Rejetée : elle n'est plus ouvrante. Ses trois corrections d'origine restent liées à elle (une
-    // correction ne fonde qu'une règle) ; **de nouvelles** corrections identiques en proposent une
-    // autre, et seulement à partir du seuil.
+    // Les corrections accumulées pendant que la règle était proposée (4 à 6), comme celles d'origine
+    // (1 à 3, liées à la règle rejetée), sont antérieures au rejet : **aucune** re-proposition.
     surveiller(&b.env, &b.c).await;
-    let ouvertes: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM regle_imputation WHERE dossier_id = $1 AND etat = 'proposee'",
-    )
-    .bind(b.c.dossier.uuid())
-    .fetch_one(&b.env.admin)
-    .await
-    .unwrap();
-    // Les trois corrections 4 à 6 étaient déjà observées : leur groupe fonde la nouvelle règle.
-    assert_eq!(ouvertes, 1);
+    assert_eq!(proposees(&b.env, &b.c).await, 0);
+    assert_eq!(compter(&b.env, &b.c, "regle_imputation").await, 1);
+    // Après le rejet : moins que le seuil (3) de corrections nouvelles ne propose rien…
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    corrections_vers_la_cible(&b.env, &b.c, &b.f, 7, 2).await;
+    surveiller(&b.env, &b.c).await;
+    assert_eq!(proposees(&b.env, &b.c).await, 0);
+    // … et le seuil atteint par des corrections **postérieures au rejet** propose une nouvelle règle
+    // (une règle rejetée n'est pas rebloquée à vie : le contexte change).
+    corrections_vers_la_cible(&b.env, &b.c, &b.f, 9, 1).await;
+    surveiller(&b.env, &b.c).await;
+    assert_eq!(proposees(&b.env, &b.c).await, 1);
     let nouvelle: Uuid = sqlx::query_scalar(
         "SELECT id FROM regle_imputation WHERE dossier_id = $1 AND etat = 'proposee'",
     )
@@ -1902,18 +1927,141 @@ async fn une_regle_rejetee_ne_bloque_plus_sa_re_proposition_mais_compte_dans_le_
     .await
     .unwrap();
     assert_ne!(nouvelle, regle);
-    let liees: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM regle_imputation_correction WHERE regle_id = $1")
-            .bind(regle)
-            .fetch_one(&b.env.admin)
+    let liees = |r: Uuid| {
+        let admin = b.env.admin.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM regle_imputation_correction WHERE regle_id = $1",
+            )
+            .bind(r)
+            .fetch_one(&admin)
             .await
-            .unwrap();
+            .unwrap()
+        }
+    };
     assert_eq!(
-        liees, 3,
-        "les corrections d'origine restent liées à la règle rejetée"
+        liees(regle).await,
+        3,
+        "les corrections d'origine restent liées à la rejetée"
     );
-    // Le plafond compte tous les états : la règle rejetée occupe sa place, comme une archivée.
-    assert_eq!(compter(&b.env, &b.c, "regle_imputation").await, 2);
+    assert_eq!(
+        liees(nouvelle).await,
+        3,
+        "la nouvelle règle n'a que des corrections postérieures"
+    );
+    // Une seconde fois : rejetée, elle n'est de nouveau reproposée qu'avec de nouvelles corrections.
+    let r = rejeter(
+        &b,
+        nouvelle,
+        b.valideur,
+        &json!({"version": 1, "motif": "Toujours à revoir"}).to_string(),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    surveiller(&b.env, &b.c).await;
+    assert_eq!(proposees(&b.env, &b.c).await, 0);
+}
+
+#[tokio::test]
+async fn une_regle_rejetee_ne_compte_pas_dans_le_plafond_de_regles() {
+    let b = banc().await;
+    // 499 règles saisies actives + une règle rejetée = 500 lignes, 499 comptées.
+    for _ in 1..api::base::regles::REGLES_MAX {
+        commun::regles_imputation::doter(
+            &b.env.admin,
+            b.c.cabinet,
+            b.c.dossier,
+            b.c.administrateur,
+            b.f.tiers,
+        )
+        .await;
+    }
+    let rejetee = commun::regles_imputation::proposee(&b.env.admin, b.c.cabinet, b.c.dossier).await;
+    let r = rejeter(
+        &b,
+        rejetee,
+        b.valideur,
+        &json!({"version": 1, "motif": "Rejetée pour le plafond"}).to_string(),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(
+        compter(&b.env, &b.c, "regle_imputation").await,
+        api::base::regles::REGLES_MAX
+    );
+    assert_eq!(
+        comptees_au_plafond(&b.env, &b.c).await,
+        api::base::regles::REGLES_MAX - 1
+    );
+    // 499 comptées : la saisie suivante est acceptée ; au plafond (500 comptées) : refus.
+    let corps: Value = serde_json::from_str(commun::regles_imputation::corps(
+        api::serveur::routes::regles_imputation::Cas::Creer,
+    ))
+    .unwrap();
+    let r = poster(&b, "", &corps).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert_eq!(
+        comptees_au_plafond(&b.env, &b.c).await,
+        api::base::regles::REGLES_MAX
+    );
+    let r = poster(&b, "", &corps).await;
+    assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
+    assert_eq!(code(&r), "regles_imputation_max");
+
+    // L'observation obéit au même décompte : 499 comptées + une rejetée, elle propose une règle ;
+    // au plafond elle n'en propose plus.
+    let c = creer_cabinet(&b.env.admin, "Cabinet plafond hors rejetées").await;
+    let f = commun::referentiel::doter(&b.env.application, c.cabinet, c.dossier, c.administrateur)
+        .await;
+    for _ in 1..api::base::regles::REGLES_MAX {
+        commun::regles_imputation::doter(
+            &b.env.admin,
+            c.cabinet,
+            c.dossier,
+            c.administrateur,
+            f.tiers,
+        )
+        .await;
+    }
+    let vieille = commun::regles_imputation::proposee(&b.env.admin, c.cabinet, c.dossier).await;
+    rejeter_en_sql(&b.env, &c, vieille).await;
+    assert_eq!(
+        comptees_au_plafond(&b.env, &c).await,
+        api::base::regles::REGLES_MAX - 1
+    );
+    corrections(&b.env, &c, &f, 1, 3).await;
+    surveiller(&b.env, &c).await;
+    assert_eq!(
+        proposees(&b.env, &c).await,
+        1,
+        "une place au plafond hors rejetées"
+    );
+    corrections(&b.env, &c, &f, 4, 3).await;
+    surveiller(&b.env, &c).await;
+    assert_eq!(
+        comptees_au_plafond(&b.env, &c).await,
+        api::base::regles::REGLES_MAX
+    );
+    assert_eq!(
+        compter(&b.env, &c, "regle_imputation").await,
+        api::base::regles::REGLES_MAX + 1
+    );
+}
+
+/// Rejette `regle` comme le fait la route : rôle applicatif, utilisateur authentifié, trace puis état.
+async fn rejeter_en_sql(env: &Env, c: &CabinetTest, regle: Uuid) {
+    let humain = c.administrateur.uuid();
+    let mut tx = tx_utilisateur(env, c, humain).await;
+    inserer_rejet(&mut tx, c, regle, "Rejet de test", humain)
+        .await
+        .unwrap();
+    sqlx::query(PASSER_A_REJETEE)
+        .bind(regle)
+        .bind(humain)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
 }
 
 #[tokio::test]
@@ -2031,6 +2179,22 @@ async fn la_base_reserve_l_etat_rejetee_au_role_applicatif_avec_sa_trace() {
         .await
         .unwrap_err();
     assert_eq!(code_sql(&e).as_deref(), Some(ACCES_REFUSE), "{e}");
+    let e = sqlx::query(
+        "INSERT INTO regle_imputation_rejet (cabinet_id, dossier_id, regle_id, version, motif, \
+         rejete_par, rejete_le) VALUES ($1, $2, $3, 1, 'Rejet', $4, now())",
+    )
+    .bind(c.cabinet.uuid())
+    .bind(c.dossier.uuid())
+    .bind(regle)
+    .bind(humain)
+    .execute(&ia)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        code_sql(&e).as_deref(),
+        Some(ACCES_REFUSE),
+        "INSERT de sigma_ia : {e}"
+    );
     let e = sqlx::query("SELECT count(*) FROM regle_imputation_rejet")
         .fetch_one(&ia)
         .await

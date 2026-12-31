@@ -23,12 +23,12 @@
 -- `0640` (UPDATE des seules colonnes d'état) sont inchangés. Fonctions ordinaires, sans SECURITY
 -- DEFINER, chemin de recherche fixé, EXECUTE retiré à PUBLIC (comme `0699`).
 --
--- Effets voulus (plan, choix Sigma) : une règle `rejetee` **n'est plus ouvrante** : elle ne bloque
--- plus la re-proposition (`regle_ouverte_identique` et `corrections_eligibles` ne retiennent que
--- `proposee`, `active`, `suspendue`) ; ses corrections d'origine restent liées à elle
--- (`regle_imputation_correction`, une correction ne fonde qu'une règle) : une nouvelle proposition
--- exige donc de **nouvelles** corrections identiques (seuil du dossier). Elle **compte** toujours dans
--- le plafond de règles du dossier, comme `archivee` (le plafond compte tous les états : `nombre_de_regles`).
+-- Effets voulus (choix Sigma) : une règle `rejetee` **n'est plus ouvrante** (`regle_ouverte_identique`
+-- et `corrections_eligibles` ne retiennent que `proposee`, `active`, `suspendue`) mais n'est **pas
+-- rebloquée à vie** (le contexte change) : elle ne peut être reproposée qu'avec au moins le seuil
+-- `corrections_avant_regle` de corrections **postérieures au rejet** (`corrections_eligibles` écarte
+-- celles observées, ou dont l'écriture a été validée, au plus tard à `rejete_le`). Elle **ne compte
+-- pas** dans le plafond de 500 règles (`nombre_de_regles` exclut `rejetee` ; `archivee` reste comptée).
 CREATE TABLE regle_imputation_rejet (
     cabinet_id uuid NOT NULL,
     dossier_id uuid NOT NULL,

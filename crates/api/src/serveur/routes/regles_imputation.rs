@@ -48,10 +48,10 @@
 //! `0700` n'admettent cet état que du rôle applicatif et avec cette trace. **Idempotent** : une règle
 //! déjà rejetée rend 200 (`deja_rejetee`) si le motif est le même, 409 `regle_imputation_etat`
 //! sinon ; une règle d'un autre état : 409 `regle_imputation_etat` ; une règle inconnue, d'un autre
-//! dossier ou d'un autre cabinet : 404 uniforme (avant la lecture du corps). Effets : la règle
-//! rejetée ne bloque plus sa re-proposition (de **nouvelles** corrections identiques sont
-//! nécessaires : les anciennes restent liées à elle) et compte toujours dans le plafond de règles,
-//! comme une règle archivée. La proposition de l'IA liée n'est pas touchée (ajout seul).
+//! dossier ou d'un autre cabinet : 404 uniforme (avant la lecture du corps). Effets (choix Sigma) :
+//! la règle rejetée n'est pas rebloquée à vie mais n'est reproposée qu'avec au moins le seuil de
+//! corrections **postérieures au rejet** (`corrections_eligibles`), et ne compte pas dans le plafond
+//! de règles (les archivées comptent toujours). La proposition de l'IA liée n'est pas touchée.
 //!
 //! # Audit
 //! Création, désactivation, activation et rejet sont inscrits à l'audit chaîné du dossier (identifiant, origine, rang,
