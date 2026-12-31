@@ -54,6 +54,7 @@ use crate::base::demandes_client::{
     lignes_candidates, lignes_deja_demandees, lire_demande, lister_demandes,
     nombre_demandes_ouvertes,
 };
+use crate::base::mouvements_justifier::{ETATS, Filtres, Groupe, filtre_connu, tableau};
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
 use crate::base::reponses_client::{
     ReponseArchivee, essayer_verrou_reponses, lier_piece, lister_reponses, nombre_reponses,
@@ -88,6 +89,8 @@ pub enum Cas {
     Materialiser,
     /// Clôture « traitée » d'une demande répondue (PR 13b-2).
     Clore,
+    /// Tableau des mouvements à justifier par période, en lecture seule (PR 13b-4).
+    Mouvements,
 }
 
 /// Tranche du module (aucun champ de journal propre).
@@ -143,6 +146,11 @@ pub const ROUTES: &[Route] = &[
         Methode::Post,
         "/api/cabinets/{cabinet}/dossiers/{dossier}/demandes-client/{demande_client}/cloture",
         Cas::Clore,
+    ),
+    route(
+        Methode::Get,
+        "/api/cabinets/{cabinet}/dossiers/{dossier}/mouvements-a-justifier",
+        Cas::Mouvements,
     ),
 ];
 
@@ -253,6 +261,7 @@ pub(crate) async fn executer(
         Cas::Reponses => reponses(tx, requete).await,
         Cas::Materialiser => materialiser(tx, &dossier, requete).await,
         Cas::Clore => clore(tx, &dossier, requete).await,
+        Cas::Mouvements => mouvements(tx, requete).await,
     }
 }
 
@@ -307,6 +316,125 @@ async fn lister(tx: &mut TransactionTenant, requete: &Requete<'_>) -> Result<Res
     Ok(Resultat::lecture(
         Json(VuePage {
             demandes: demandes.iter().map(vue).collect(),
+            suivant,
+        })
+        .into_response(),
+    ))
+}
+
+#[derive(Debug, Serialize)]
+struct VuePeriode {
+    id: String,
+    debut: String,
+    fin: String,
+    exercice: String,
+}
+
+#[derive(Debug, Serialize)]
+struct VueGroupe {
+    /// Période comptable du dossier ; absente : mouvements datés hors de toute période.
+    periode: Option<VuePeriode>,
+    /// Trois lettres, absente : la devise du dossier.
+    devise: Option<String>,
+    /// `aucune`, `ouverte`, `repondue`, `traitee` ou `annulee` (dernière demande des lignes).
+    etat: String,
+    lignes: i64,
+    /// Somme des entrées (montants positifs).
+    entrees: String,
+    /// Somme des sorties (montants négatifs).
+    sorties: String,
+    demandes: i64,
+    /// Comptes seulement : jamais le texte des réponses du client.
+    reponses: i64,
+    pieces: i64,
+}
+
+fn vue_groupe(g: &Groupe) -> VueGroupe {
+    VueGroupe {
+        periode: g.periode.as_ref().map(|p| VuePeriode {
+            id: p.id.to_string(),
+            debut: interne::date(p.debut),
+            fin: interne::date(p.fin),
+            exercice: p.exercice.clone(),
+        }),
+        devise: g.devise.clone(),
+        etat: g.etat.clone(),
+        lignes: g.lignes,
+        entrees: g.entrees.clone(),
+        sorties: g.sorties.clone(),
+        demandes: g.demandes,
+        reponses: g.reponses,
+        pieces: g.pieces,
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct VueTableau {
+    groupes: Vec<VueGroupe>,
+    /// Décalage de la page suivante, absent à la dernière.
+    suivant: Option<i64>,
+}
+
+/// Décalage maximal d'une page (le tableau d'un dossier tient en quelques centaines de groupes :
+/// périodes, devises et cinq états).
+const DECALAGE_MAX: u64 = 10_000;
+
+/// Tableau par période des mouvements à justifier (spec §9.6 ; PR 13b-4) : lecture seule, groupes
+/// bornés par `limite` et `decalage`, filtres `exercice`, `periode` et `etat`.
+async fn mouvements(
+    tx: &mut TransactionTenant,
+    requete: &Requete<'_>,
+) -> Result<Resultat, ErreurApi> {
+    let lus = parametres(
+        requete.parametres,
+        &["exercice", "periode", "etat", "limite", "decalage"],
+    )?;
+    let uuid = |nom| {
+        valeur(&lus, nom)
+            .map(|v| Uuid::try_parse(v).map_err(|_| ErreurApi::RequeteInvalide))
+            .transpose()
+    };
+    let (exercice, periode) = (uuid("exercice")?, uuid("periode")?);
+    let etat = valeur(&lus, "etat")
+        .map(|v| {
+            ETATS
+                .iter()
+                .copied()
+                .find(|e| *e == v)
+                .ok_or(ErreurApi::RequeteInvalide)
+        })
+        .transpose()?;
+    let borne = |nom, defaut: i64, min: u64, max: u64| match valeur(&lus, nom) {
+        None => Ok(defaut),
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (min..=max).contains(n))
+            .and_then(|n| i64::try_from(n).ok())
+            .ok_or(ErreurApi::RequeteInvalide),
+    };
+    let limite = borne("limite", PAGE_PAR_DEFAUT, 1, PAGE_MAX)?;
+    let decalage = borne("decalage", 0, 0, DECALAGE_MAX)?;
+    // Un exercice ou une période qui n'est pas de ce dossier : 404 uniforme.
+    if !filtre_connu(tx, exercice, periode).await? {
+        return Err(ErreurApi::Introuvable);
+    }
+    let groupes = tableau(
+        tx,
+        Filtres {
+            exercice,
+            periode,
+            etat,
+        },
+        limite,
+        decalage,
+    )
+    .await?;
+    let suivant = (i64::try_from(groupes.len()).is_ok_and(|n| n == limite))
+        .then(|| decalage.saturating_add(limite));
+    Ok(Resultat::lecture(
+        Json(VueTableau {
+            groupes: groupes.iter().map(vue_groupe).collect(),
             suivant,
         })
         .into_response(),

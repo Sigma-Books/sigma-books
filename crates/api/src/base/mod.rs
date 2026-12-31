@@ -61,6 +61,7 @@ pub mod integrite;
 pub mod jetons;
 pub mod lettrage;
 pub mod liens;
+pub mod mouvements_justifier;
 pub mod organisation;
 pub mod parametres_fiscaux;
 pub mod passkeys;
