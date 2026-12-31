@@ -3,8 +3,9 @@
 //! par période, devise et état de la demande, calculées à partir de la même requête de base.
 //!
 //! Une ligne de relevé est « à justifier » au sens de L3 (`docs/lots/L3.md:56`) : sa **dernière**
-//! proposition a pour contrepartie le compte d'attente du dossier et son brouillon existe ou a été
-//! validé. Le prédicat est écrit **une seule fois** ([`super::sql_a_justifier`]) et repris par la
+//! proposition a pour contrepartie le compte d'attente du dossier et son brouillon existe, ou son
+//! écriture validée laisse un **résiduel de lettrage** sur le compte d'attente (PR 13b-5) ; le
+//! montant porté est alors le **restant à justifier**. Le prédicat est écrit **une seule fois** ([`super::sql_a_justifier`]) et repris par la
 //! liste des lignes d'un import (L3), le choix des lignes d'une demande (13b-1) et ce tableau ; un
 //! test compare en plus le tableau au statut `a_justifier` de L3 sur un jeu varié. Chaque ligne est
 //! rangée dans la **période comptable** du dossier qui contient sa date (`periode`,
@@ -97,8 +98,12 @@ pub struct LigneTableau {
     pub libelle: String,
     /// Alertes du fichier, forme stockée `champ:code,…`.
     pub alertes: String,
-    /// Montant signé (entrée positive, sortie négative), décimal canonique.
+    /// Montant **restant à justifier**, signé (entrée positive, sortie négative), décimal
+    /// canonique : celui de la ligne, ou le résiduel de lettrage de l'attente d'une écriture
+    /// validée partiellement reclassée.
     pub montant: String,
+    /// Montant de la ligne de relevé, signé, décimal canonique.
+    pub montant_releve: String,
     /// Devise normalisée (trois lettres) ; celle du dossier si le fichier n'en dit pas ; absente
     /// si la devise du fichier est illisible.
     pub devise: Option<String>,
@@ -185,7 +190,8 @@ macro_rules! requete_tableau {
              WHERE q.cabinet_id = $1 AND q.dossier_id = $2
                AND ($3::uuid IS NULL OR q.exercice_id = $3) AND ($4::uuid IS NULL OR q.id = $4)
         ), j AS (
-            SELECT l.id, l.date, l.libelle, l.alertes, l.montant, l.compte_tresorerie_id,
+            SELECT l.id, l.date, l.libelle, l.alertes, "# montant_a_justifier r#" AS montant,
+                   l.montant AS montant_releve, l.compte_tresorerie_id,
                    dv.code AS devise, pe.id AS periode_id, pe.debut, pe.fin, pe.exercice_id,
                    dm.demande_id, et.etat
               FROM ligne_releve l
@@ -354,7 +360,8 @@ pub async fn tableau(
     let mut lignes = requete_tableau!(
         [sqlx::query!] []
             r#"
-        SELECT j.id, j.date, j.libelle, j.alertes, j.montant::text AS "montant!", j.devise,
+        SELECT j.id, j.date, j.libelle, j.alertes, j.montant::text AS "montant!",
+               j.montant_releve::text AS "montant_releve!", j.devise,
                j.periode_id AS "periode_id?", j.etat AS "etat!", j.demande_id AS "demande_id?",
                ct.id AS "compte_id?", ct.nom AS "compte_nom?", c.numero AS "compte_numero?",
                jo.code AS "journal_code?"
@@ -390,6 +397,7 @@ pub async fn tableau(
         libelle: l.libelle,
         alertes: l.alertes,
         montant: decimal_canonique(&l.montant),
+        montant_releve: decimal_canonique(&l.montant_releve),
         devise: l.devise,
         compte_tresorerie: l
             .compte_id

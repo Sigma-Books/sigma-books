@@ -15,11 +15,13 @@
 //! # Contrôles de création
 //! Client **affecté** au dossier (affectation vivante) ; lignes **du dossier** et « **à justifier** »
 //! au sens de L3 (`docs/lots/L3.md:56`, spec §9.6 : la dernière proposition de la ligne a pour
-//! contrepartie le **compte d'attente** désigné par le dossier, statut `a_justifier` de
-//! `routes/releves/import.rs`) ; le pointage bancaire de la ligne n'y change rien. Le montant
-//! copié pour le client est celui de la **ligne entière** : c'est tout le montant qui est sur le
-//! compte d'attente (la proposition d'attente reprend le montant complet), même si la ligne est
-//! pointée en tout ou partie. Une ligne n'est dans qu'**une** demande non close à la fois ;
+//! contrepartie le **compte d'attente** désigné par le dossier et il en reste un **résiduel de
+//! lettrage** ou un brouillon : statut `a_justifier` de `routes/releves/import.rs`, prédicat
+//! partagé, PR 13b-5) ; le pointage bancaire de la ligne n'y change rien. Le montant copié pour le
+//! client est celui **restant à justifier** : le montant de la ligne tant que l'attente n'est pas
+//! reclassée, le **résiduel d'attente** si elle l'est en partie (jamais le résiduel du pointage,
+//! même si la ligne est
+//! pointée en tout ou partie). Une ligne n'est dans qu'**une** demande non close à la fois ;
 //! plafonds d'instance (lignes par demande, demandes non closes par dossier, menace F3.4).
 //! Création **idempotente** : la clé `cle` (UUID tiré par l'appelant) rejoue la demande déjà créée
 //! (même motif que le dépôt du portail, `0662`). Le choix des lignes est celui du comptable ; le
@@ -394,8 +396,11 @@ struct VueAlerte {
 struct VueLigneTableau {
     id: String,
     date: String,
-    /// Décimal signé : positif pour une entrée, négatif pour une sortie.
+    /// Montant **restant à justifier**, décimal signé (positif pour une entrée, négatif pour une
+    /// sortie) : celui de la ligne, ou le résiduel d'attente après un reclassement partiel.
     montant: String,
+    /// Montant de la ligne de relevé (différent de `montant` après un reclassement partiel).
+    montant_releve: String,
     /// Trois lettres : celle du fichier, ou la devise du dossier si le fichier n'en dit pas ;
     /// absente seulement si la devise du fichier est illisible.
     devise: Option<String>,
@@ -415,6 +420,7 @@ fn vue_ligne_tableau(l: &LigneTableau) -> VueLigneTableau {
         id: l.id.to_string(),
         date: interne::date(l.date),
         montant: l.montant.clone(),
+        montant_releve: l.montant_releve.clone(),
         devise: l.devise.clone(),
         libelle: l.libelle.clone(),
         alertes: l

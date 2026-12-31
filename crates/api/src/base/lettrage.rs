@@ -41,6 +41,31 @@ pub fn compte_lettrable(numero: &str) -> Result<bool, ErreurBase> {
     Ok(compta_core::NumeroCompte::parse(numero).is_ok_and(|n| referentiel.est_lettrable(&n)))
 }
 
+/// Le compte `compte_id` est-il désigné par le dossier (une version quelconque de la désignation)
+/// comme **compte d'attente des lignes de relevé** (rôle `attente_releve`) ? Un tel compte est
+/// **lettrable par sa désignation** (`roles-comptes.toml`, `lettrable = true` ; ADR 0034 point 8 :
+/// « déclaré lettrable »), même sans la marque `lettrable` du plan officiel : le résiduel de
+/// lettrage de l'attente dit si une ligne de relevé reste « à justifier » (PR 13b-5).
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn compte_designe_attente(
+    tx: &mut TransactionTenant,
+    compte_id: Uuid,
+) -> Result<bool, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM compte_role_dossier r
+                           WHERE r.cabinet_id = $1 AND r.dossier_id = $2
+                             AND r.role = 'attente_releve' AND r.compte_id = $3) AS "designe!""#,
+        cabinet,
+        dossier,
+        compte_id,
+    )
+    .fetch_one(tx.connexion())
+    .await?)
+}
+
 /// Référence d'une ligne d'écriture validée : (écriture, position à partir de 1).
 pub type RefLigne = (Uuid, i16);
 

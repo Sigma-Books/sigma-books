@@ -545,6 +545,14 @@ pub struct LigneLue {
     pub nature: Option<String>,
     /// État du brouillon de la dernière proposition : `brouillon`, `validee` ou `abandonnee`.
     pub etat: Option<String>,
+    /// Vrai si la ligne est « à justifier » (prédicat partagé, `sql_a_justifier` : proposition
+    /// d'attente dont le brouillon existe ou dont l'écriture validée laisse un résiduel d'attente
+    /// non lettré, PR 13b-5).
+    pub a_justifier: bool,
+    /// Montant restant à justifier (décimal signé), seulement si la ligne est « à justifier » :
+    /// le montant de la ligne, ou le résiduel d'attente d'une écriture validée partiellement
+    /// reclassée.
+    pub montant_a_justifier: Option<String>,
 }
 
 macro_rules! lignes {
@@ -558,7 +566,10 @@ macro_rules! lignes {
                    (CASE WHEN p.brouillon_id IS NULL THEN NULL
                          WHEN "# brouillon_valide r#" THEN 'validee'
                          WHEN "# brouillon_existant r#" THEN 'brouillon'
-                         ELSE 'abandonnee' END) AS "etat?"
+                         ELSE 'abandonnee' END) AS "etat?",
+                   COALESCE("# a_justifier r#", false) AS "a_justifier!",
+                   (CASE WHEN "# a_justifier r#" THEN "# montant_a_justifier r#"::text END)
+                       AS montant_a_justifier
             FROM ligne_releve l "# derniere_proposition r#"
             WHERE l.cabinet_id = $1 AND l.dossier_id = $2 "#
             $($filtre)* ;

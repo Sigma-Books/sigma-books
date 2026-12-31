@@ -869,17 +869,15 @@ async fn seules_les_lignes_a_justifier_au_sens_de_l3_sont_demandables() {
     assert_eq!(b.compter("demande_client").await, 0);
     assert_eq!(b.compter("demande_client_ligne").await, 0);
 
-    // Une ligne dont l'écriture sur le compte d'attente est validée reste « à justifier » (L3 :
-    // `a_justifier` pour un brouillon ou une écriture validée), et une ligne **pointée** aussi :
+    // Une ligne dont l'écriture sur le compte d'attente est validée et non lettrée reste « à
+    // justifier » (résiduel d'attente = montant de la ligne), et une ligne **pointée** aussi :
     // le pointage apparie la ligne à une écriture de trésorerie, pas à une justification.
-    let ecriture = commun::rapprochement::ecriture_de_caisse(
+    let ecriture = commun::demandes_client::ecriture_attente_de(
         &b.env.admin,
         b.a.cabinet,
         b.a.dossier,
         b.a.administrateur,
-        2000,
-        commun::brouillard::aujourd_hui(),
-        "Écriture sur le compte d'attente",
+        modele,
     )
     .await;
     let validee = b
@@ -920,7 +918,7 @@ async fn seules_les_lignes_a_justifier_au_sens_de_l3_sont_demandables() {
         )
         .await;
     assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
-    // Le client voit le montant de la ligne entière (tout le montant est sur le compte d'attente),
+    // Le client voit le montant restant à justifier (ici toute la ligne : rien n'est lettré),
     // pas le résiduel du pointage.
     let lue = b.lues_par(&sc).await;
     let corps = lue.json();
@@ -3767,11 +3765,13 @@ async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
     let admin = b.session(b.a.administrateur).await;
     let sc = b.session(client).await;
     let attente = Proposition::AttenteBrouillon;
-    let validee = commun::brouillard::doter_validee(
+    let validee = commun::demandes_client::ecriture_sur_attente(
         &b.env.admin,
         b.a.cabinet,
         b.a.dossier,
         b.a.administrateur,
+        "30",
+        "credit",
     )
     .await;
     let l1 = b.ligne_datee(&j1, "1000", None, &attente).await;
@@ -4219,4 +4219,261 @@ async fn le_tableau_est_reserve_au_cabinet_et_isole_par_dossier_et_cabinet() {
         .expect_err(table);
         assert_eq!(code_sql(&e).as_deref(), Some("42501"), "{table} : {e}");
     }
+}
+
+// --- Prédicat B : résiduel de lettrage de l'attente (L4, PR 13b-5) --------------------------------
+
+impl Banc {
+    fn chemin_lettrage(&self) -> String {
+        format!(
+            "/api/cabinets/{}/dossiers/{}/lettrage/lettrages",
+            self.a.cabinet, self.a.dossier
+        )
+    }
+
+    /// Lettre les lignes de reclassement `(écriture, position)` de `a` et de `b` (même compte
+    /// d'attente), par la route du lettrage manuel ; rend l'identifiant du lettrage.
+    async fn lettrer(&self, a: (Uuid, u16), b: (Uuid, u16)) -> String {
+        let admin = self.session(self.a.administrateur).await;
+        let corps = json!({"lignes": [
+            {"ecriture": a.0, "position": a.1}, {"ecriture": b.0, "position": b.1}]});
+        let r = self
+            .appel("POST", &self.chemin_lettrage(), &admin, &corps.to_string())
+            .await;
+        assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+        r.json()["id"].as_str().unwrap().to_owned()
+    }
+
+    /// Rompt un lettrage (dé-lettrage : ligne de rupture en ajout seul).
+    async fn rompre(&self, lettrage: &str) {
+        let admin = self.session(self.a.administrateur).await;
+        let r = self
+            .appel(
+                "POST",
+                &format!("{}/{lettrage}/rupture", self.chemin_lettrage()),
+                &admin,
+                r#"{"motif":"Reclassement erroné"}"#,
+            )
+            .await;
+        assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    }
+
+    /// Reclassement de `montant` hors du compte d'attente : débit d'un compte de charge de test,
+    /// crédit de l'attente (le pendant d'une sortie en attente). Rend l'écriture ; la ligne
+    /// d'attente est la position 2.
+    async fn reclassement(&self, montant: &str) -> Uuid {
+        commun::lettrage::ecriture_validee_de(
+            &self.env.admin,
+            self.a.cabinet,
+            self.a.dossier,
+            self.a.administrateur,
+            commun::brouillard::aujourd_hui(),
+            &[
+                (
+                    commun::referentiel::comptes().base.to_string(),
+                    "debit",
+                    montant,
+                    None,
+                ),
+                (
+                    commun::releves::compte_contrepartie(),
+                    "credit",
+                    montant,
+                    None,
+                ),
+            ],
+        )
+        .await
+    }
+
+    /// Ligne `id` du tableau : (montant, montant du relevé), ou `None` si elle n'y est pas.
+    async fn au_tableau(&self, id: Uuid) -> Option<(String, String)> {
+        let admin = self.session(self.a.administrateur).await;
+        let r = self.tableau(&admin, "limite=100").await;
+        assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+        let corps = r.json();
+        let ligne = corps["lignes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == id.to_string())
+            .map(|l| {
+                (
+                    l["montant"].as_str().unwrap().to_owned(),
+                    l["montant_releve"].as_str().unwrap().to_owned(),
+                )
+            });
+        // Invariant : 0 <= |restant à justifier| <= |montant du relevé|, même signe.
+        for l in corps["lignes"].as_array().unwrap() {
+            let (m, r): (f64, f64) = (
+                l["montant"].as_str().unwrap().parse().unwrap(),
+                l["montant_releve"].as_str().unwrap().parse().unwrap(),
+            );
+            assert!(m.abs() <= r.abs() && m * r >= 0.0, "{l}");
+        }
+        ligne
+    }
+
+    /// Statut de L3 de la ligne `id` et son montant à justifier (route des lignes d'un import).
+    async fn statut_l3(&self, id: Uuid) -> (String, Option<String>) {
+        let admin = self.session(self.a.administrateur).await;
+        let import: Uuid = sqlx::query_scalar("SELECT import_id FROM ligne_releve WHERE id = $1")
+            .bind(id)
+            .fetch_one(&self.env.admin)
+            .await
+            .unwrap();
+        let r = self
+            .appel(
+                "GET",
+                &format!(
+                    "/api/cabinets/{}/dossiers/{}/releves/imports/{import}/lignes?limite=500",
+                    self.a.cabinet, self.a.dossier
+                ),
+                &admin,
+                "",
+            )
+            .await;
+        assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+        let corps = r.json();
+        let l = corps["lignes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == id.to_string())
+            .expect("ligne de l'import");
+        (
+            l["statut"].as_str().unwrap().to_owned(),
+            l["montant_a_justifier"].as_str().map(str::to_owned),
+        )
+    }
+}
+
+/// Exemple cible : sortie de 500 000 imputée en attente (E1 : D attente / C caisse, validée) puis
+/// reclassée par E2 (D charge / C attente) lettrée avec la ligne d'attente de E1.
+#[allow(clippy::too_many_lines)] // Un scénario linéaire : total, rupture, partiel, demande figée.
+async fn le_residuel_de_lettrage_de_l_attente_decide_si_une_ligne_est_a_justifier(b: &Banc) {
+    let (p1, _) = b.periodes().await[0];
+    let jour = b.debut_de(p1).await;
+    let client = b.client(&b.a, b.a.dossier).await;
+    let admin = b.session(b.a.administrateur).await;
+    let sc = b.session(client).await;
+    let e1 = commun::demandes_client::ecriture_sur_attente(
+        &b.env.admin,
+        b.a.cabinet,
+        b.a.dossier,
+        b.a.administrateur,
+        "500000",
+        "debit",
+    )
+    .await;
+    let ligne = b
+        .ligne_datee(&jour, "-500000", None, &Proposition::AttenteValidee(e1))
+        .await;
+    // Une ligne dont le brouillon d'attente existe : à justifier « à l'ancienne », jamais lettrable.
+    let brouillon = b
+        .ligne_datee(&jour, "-70", None, &Proposition::AttenteBrouillon)
+        .await;
+    let demandable = |id: Uuid, client: IdUtilisateur| {
+        let (b, admin) = (b, &admin);
+        async move {
+            b.demander(
+                admin,
+                &json!({"client": client.uuid(), "nature": "mouvements", "lignes": [id]}),
+            )
+            .await
+        }
+    };
+
+    // Attente validée, rien de lettré : tout le montant reste à justifier.
+    let attendu = |m: &str, r: &str| Some((m.to_owned(), r.to_owned()));
+    assert_eq!(b.au_tableau(ligne).await, attendu("-500000", "-500000"));
+    assert_eq!(
+        b.statut_l3(ligne).await,
+        ("a_justifier".to_owned(), Some("-500000".to_owned()))
+    );
+    assert_eq!(b.au_tableau(brouillon).await, attendu("-70", "-70"));
+
+    // Reclassement TOTAL (E2 lettrée avec la ligne d'attente de E1) : plus à justifier.
+    let e2 = b.reclassement("500000").await;
+    let lettrage = b.lettrer((e1, 1), (e2, 2)).await;
+    assert_eq!(b.au_tableau(ligne).await, None);
+    assert_eq!(b.statut_l3(ligne).await, ("comptabilisee".to_owned(), None));
+    let r = demandable(ligne, client).await;
+    assert_eq!(
+        r.statut,
+        StatusCode::BAD_REQUEST,
+        "plus demandable : {}",
+        r.texte()
+    );
+    assert_eq!(b.au_tableau(brouillon).await, attendu("-70", "-70"));
+
+    // Rupture du lettrage (contre-passation du reclassement) : redevient à justifier en entier.
+    b.rompre(&lettrage).await;
+    assert_eq!(b.au_tableau(ligne).await, attendu("-500000", "-500000"));
+    assert_eq!(b.statut_l3(ligne).await.0, "a_justifier");
+
+    // Reclassement PARTIEL de 200 000 : le restant (300 000) est à justifier, pour ce montant.
+    let e3 = b.reclassement("200000").await;
+    b.lettrer((e1, 1), (e3, 2)).await;
+    assert_eq!(b.au_tableau(ligne).await, attendu("-300000", "-500000"));
+    assert_eq!(
+        b.statut_l3(ligne).await,
+        ("a_justifier".to_owned(), Some("-300000".to_owned()))
+    );
+    let corps = b.tableau(&admin, "limite=100").await.json();
+    let somme = |valeurs: Vec<&Value>, cle: &str| -> f64 {
+        valeurs
+            .iter()
+            .map(|v| v[cle].as_str().unwrap().parse::<f64>().unwrap())
+            .filter(|m| *m < 0.0)
+            .sum()
+    };
+    let lignes: Vec<&Value> = corps["lignes"].as_array().unwrap().iter().collect();
+    let groupes: Vec<&Value> = corps["synthese"].as_array().unwrap().iter().collect();
+    assert!(
+        (somme(lignes, "montant") - somme(groupes, "sorties")).abs() < 1e-6,
+        "la synthèse porte les mêmes restants que les lignes"
+    );
+    // La demande au client copie le RESTANT, pas le montant du relevé.
+    let r = demandable(ligne, client).await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    let demande = r.json()["id"].as_str().unwrap().to_owned();
+    let lue = b.lues_par(&sc).await;
+    assert_eq!(lue.json()["demandes"][0]["lignes"][0]["montant"], "-300000");
+
+    // Le solde restant est reclassé à son tour : la ligne n'est plus à justifier, mais la demande
+    // déjà créée reste telle quelle (figée) et la réponse du client reste possible et archivée.
+    let e4 = b.reclassement("300000").await;
+    b.lettrer((e1, 1), (e4, 2)).await;
+    assert_eq!(b.au_tableau(ligne).await, None);
+    assert_eq!(b.statut_l3(ligne).await.0, "comptabilisee");
+    let lue = b.lues_par(&sc).await;
+    assert_eq!(lue.json()["demandes"][0]["lignes"][0]["montant"], "-300000");
+    let r = b
+        .repondre(
+            &sc,
+            &demande,
+            &json!({"justifications": [{"rang": 1, "texte": "Justifié par le client"}]}),
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::CREATED, "{}", r.texte());
+    assert_eq!(b.compter("reponse_client").await, 1);
+}
+
+#[tokio::test]
+async fn le_residuel_de_lettrage_de_l_attente_au_senegal() {
+    le_residuel_de_lettrage_de_l_attente_decide_si_une_ligne_est_a_justifier(&banc().await).await;
+}
+
+#[tokio::test]
+async fn le_residuel_de_lettrage_de_l_attente_dans_un_autre_pays() {
+    use commun::paquets_de_test::registre_cm;
+    let annee = time::OffsetDateTime::now_utc().year();
+    let registre = registre_cm(&[(
+        "2024.1",
+        time::Date::from_calendar_date(annee - 1, time::Month::January, 1).unwrap(),
+        "15",
+    )]);
+    let b = banc_avec_registre(reglages(), Some(registre), Some(("CM", "Africa/Douala"))).await;
+    le_residuel_de_lettrage_de_l_attente_decide_si_une_ligne_est_a_justifier(&b).await;
 }
