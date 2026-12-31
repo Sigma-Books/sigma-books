@@ -10,6 +10,7 @@ import { traduire, type Cle } from '../i18n/index.ts';
 /** Codes émis par le serveur (`ErreurApi::code`). */
 export const CODES_SERVEUR = [
 	'requete_invalide',
+	'lot_trop_grand',
 	'non_authentifie',
 	'interdit',
 	'introuvable',

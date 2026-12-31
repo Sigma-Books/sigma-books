@@ -5,6 +5,13 @@ import { lireUuid, type Uuid } from './api/types.ts';
 import {
 	actionFile,
 	aPlat,
+	basculer,
+	choisirLot,
+	libelleRefusLot,
+	propositionsDuLot,
+	refusLisibles,
+	selectionnable,
+	totalDuLot,
 	classeNiveau,
 	grouperParPiece,
 	libelleAlerte,
@@ -217,6 +224,8 @@ test('motif : refuse chaque caractère invisible ou de format que le serveur ref
 test('un 400 d’une action à motif est présenté comme un motif refusé', () => {
 	assert.equal(refusDeMotif({ statut: 400 }), true);
 	assert.equal(refusDeMotif({ statut: 409 }), false);
+	// Le dépassement du plafond du lot a son propre message, pas celui d'un motif.
+	assert.equal(refusDeMotif({ statut: 400, code: 'lot_trop_grand' }), false);
 });
 
 test('raccourcis : aucun ne s’applique pendant la confirmation d’un rejet', () => {
@@ -248,6 +257,8 @@ test('les écrans de la file n’injectent jamais de HTML ni ne servent une adre
 		'src/lib/composants/file-validation/FileValidation.svelte',
 		'src/lib/composants/file-validation/DetailProposition.svelte',
 		'src/lib/composants/file-validation/PieceRejetee.svelte',
+		'src/lib/composants/file-validation/BarreLot.svelte',
+		'src/lib/composants/file-validation/ResultatLot.svelte',
 		'src/routes/(app)/file-validation/+page.svelte'
 	];
 	for (const chemin of sources) {
@@ -321,4 +332,133 @@ test('les refus 409 des décisions de doublon ont un message', () => {
 	]) {
 		assert.ok(`saisie.motif.${code}` in fr, code);
 	}
+});
+
+const avec = (nom: string, plus: Partial<Proposition>): Proposition => ({
+	...prop(nom, null),
+	...plus
+});
+
+test('lot : seules les propositions « élevé » éligibles sont sélectionnables', () => {
+	assert.equal(selectionnable(prop('a', null)), true);
+	assert.equal(selectionnable(avec('b', { niveau: 'moyen' })), false);
+	assert.equal(selectionnable(avec('c', { niveau: 'faible' })), false);
+	assert.equal(selectionnable(avec('d', { niveau: null })), false);
+	assert.equal(selectionnable(avec('e', { eligible_lot: false })), false);
+});
+
+test('lot : « tout sélectionner » est borné au plafond de l’API, jamais à une valeur fixe', () => {
+	const liste = [
+		prop('a', null),
+		avec('m', { niveau: 'moyen' }),
+		prop('b', null),
+		prop('c', null),
+		avec('x', { eligible_lot: false })
+	];
+	assert.deepEqual(choisirLot(liste, 50), { ids: [id('a'), id('b'), id('c')], laissees: 0 });
+	assert.deepEqual(choisirLot(liste, 2), { ids: [id('a'), id('b')], laissees: 1 });
+	assert.deepEqual(choisirLot(liste, 1), { ids: [id('a')], laissees: 2 });
+	assert.deepEqual(choisirLot(liste, 0), { ids: [], laissees: 3 });
+	// Aucun autre niveau, quelle que soit la limite.
+	assert.equal(choisirLot(liste, 100).ids.includes(id('m')), false);
+});
+
+test('lot : la bascule respecte le plafond et refuse un autre niveau', () => {
+	const a = prop('a', null);
+	const b = prop('b', null);
+	const m = avec('m', { niveau: 'moyen' });
+	assert.deepEqual(basculer([], a, 2), [id('a')]);
+	assert.deepEqual(basculer([id('a')], a, 2), []);
+	assert.deepEqual(basculer([id('a')], b, 2), [id('a'), id('b')]);
+	assert.deepEqual(basculer([id('a'), id('b')], prop('c', null), 2), [id('a'), id('b')]);
+	assert.deepEqual(basculer([], m, 2), []);
+	// On peut toujours désélectionner, même au plafond.
+	assert.deepEqual(basculer([id('a'), id('b')], b, 2), [id('a')]);
+});
+
+test('lot : ce qui part est la sélection encore présente et éligible', () => {
+	const liste = [prop('a', null), avec('b', { eligible_lot: false }), prop('c', null)];
+	const sel = [id('a'), id('b'), id('absent')];
+	assert.deepEqual(
+		propositionsDuLot(liste, sel).map((p) => p.brouillon),
+		[id('a')]
+	);
+});
+
+test('lot : nombre et montant exacts, un total par devise, jamais d’approximation', () => {
+	const liste = [
+		avec('a', { total_debit: '0.1' }),
+		avec('b', { total_debit: '0.2' }),
+		avec('c', { total_debit: '1000000000000.000001' })
+	];
+	assert.deepEqual(totalDuLot(liste, 'ZZD'), {
+		nombre: 3,
+		montants: [{ devise: 'ZZD', total: '1000000000000.300001' }]
+	});
+	assert.deepEqual(totalDuLot([], 'ZZD'), { nombre: 0, montants: [] });
+	// Un montant illisible n'est jamais ignoré : le total ne serait pas fiable.
+	assert.equal(totalDuLot([prop('a', null), avec('x', { total_debit: 'abc' })], 'ZZD'), null);
+	assert.equal(totalDuLot([avec('x', { total_debit: '1e3' })], 'ZZD'), null);
+});
+
+test('lot : chaque code de refus de la route a un libellé', () => {
+	// Éligibilité (`base/file_validation.rs::motifs_ineligibilite` + `lot.rs` : `origine_non_ia`),
+	// versions et identifiants (`lot_eleves.rs`), contrôles de la validation (`lot.rs`,
+	// `validation.rs`: pièces, forme, période, comptes, tiers, devise).
+	const codes = [
+		'brouillon_perime',
+		'brouillon_absent',
+		'origine_non_ia',
+		'niveau_non_eleve',
+		'alertes_presentes',
+		'a_revoir',
+		'retouche_humaine',
+		'proposition_absente',
+		'niveau_incoherent',
+		'tiers_inutilisable',
+		'piece_absente',
+		'piece_ecartee',
+		'piece_non_proposee',
+		'doublon_en_attente',
+		'piece_absorbee',
+		'piece_en_quarantaine',
+		'contexte_dossier_modifie',
+		'periode_verrouillee',
+		'periode_cloturee',
+		'exercice_cloture',
+		'ecriture_desequilibree',
+		'ecriture_une_seule_ligne',
+		'ecriture_vide',
+		'validation_compte_inconnu',
+		'validation_compte_inactif',
+		'validation_compte_de_regroupement',
+		'tiers_manquant',
+		'justification_manquante',
+		'validation_date_hors_exercice',
+		'etiquette_invalide',
+		'sequence_epuisee'
+	];
+	for (const code of codes) {
+		assert.equal(libelleRefusLot(code).includes('non reconnu'), false, code);
+	}
+	assert.match(libelleRefusLot('code_futur_inconnu'), /non reconnu/);
+});
+
+test('lot : lot_trop_grand a un message, un 400 de motif n’est pas confondu avec lui', () => {
+	assert.ok('erreur.lot_trop_grand' in fr);
+});
+
+test('lot refusé : les refus sont regroupés par proposition, libellés par l’interface', () => {
+	const liste = [prop('a', null), prop('b', null)];
+	const lisibles = refusLisibles(liste, [
+		{ ecriture: id('a'), code: 'niveau_non_eleve' },
+		{ ecriture: id('a'), code: 'alertes_presentes' },
+		{ ecriture: id('inconnue'), code: 'brouillon_absent' },
+		{ ecriture: id('b'), code: 'code_futur' }
+	]);
+	assert.equal(lisibles.length, 3);
+	assert.equal(lisibles[0].libelle, 'a');
+	assert.equal(lisibles[0].motifs.length, 2);
+	assert.equal(lisibles[1].libelle, null);
+	assert.match(lisibles[2].motifs[0], /non reconnu/);
 });

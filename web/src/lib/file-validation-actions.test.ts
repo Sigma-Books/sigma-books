@@ -9,7 +9,9 @@ import {
 	proposerRechargement,
 	rejetProposition,
 	retraitementPiece,
+	validationLotEleves,
 	validerEcriture,
+	type Sensible,
 	type Verrou
 } from './file-validation-actions.ts';
 
@@ -220,4 +222,80 @@ test('retraitement : 403, 404 et 409 rendus, motif gardé ; un seul envoi à la 
 	]);
 	assert.deepEqual([a.statut, b.statut].sort(), ['fait', 'ignoree']);
 	assert.equal(appels.length, 1);
+});
+
+const lotValide = {
+	elements: [{ brouillon: B, resultat: 'valide', numero: 'AC-1', rang: 1 }],
+	valides: 1,
+	deja_valides: 0
+};
+const direct: Sensible = async (travail) => ({ fait: true, valeur: await travail() });
+const elementsLot = [{ brouillon: B, version: 4 }];
+
+test('lot : la version de chaque proposition affichée part dans le corps, après la ré-authentification', async () => {
+	const { api, appels } = client(() => json(lotValide));
+	let reauth = 0;
+	const sensible: Sensible = async (travail) => {
+		reauth += 1;
+		return { fait: true, valeur: await travail() };
+	};
+	const issue = await validationLotEleves(api, C, D, elementsLot, { pris: false }, sensible);
+	assert.equal(issue.statut, 'fait');
+	assert.equal(reauth, 1);
+	assert.equal(
+		appels[0].chemin,
+		`/api/cabinets/${C}/dossiers/${D}/file-validation/validation-par-lot`
+	);
+	assert.deepEqual(appels[0].corps, { brouillons: [{ brouillon: B, version: 4 }] });
+});
+
+test('lot : ré-authentification annulée = aucun envoi, verrou relâché', async () => {
+	const { api, appels } = client(() => json(lotValide));
+	const verrou: Verrou = { pris: false };
+	const annule: Sensible = async () => ({ fait: false });
+	const issue = await validationLotEleves(api, C, D, elementsLot, verrou, annule);
+	assert.equal(issue.statut, 'reauthentification_annulee');
+	assert.equal(appels.length, 0);
+	assert.equal(verrou.pris, false);
+});
+
+test('lot : double envoi bloqué, y compris pendant la ré-authentification', async () => {
+	const { api, appels } = client(() => json(lotValide));
+	const verrou: Verrou = { pris: false };
+	let finir: () => void = () => {};
+	const attente = new Promise<void>((r) => (finir = r));
+	const lente: Sensible = async (travail) => {
+		await attente; // boîte de ré-authentification ouverte
+		return { fait: true, valeur: await travail() };
+	};
+	const premier = validationLotEleves(api, C, D, elementsLot, verrou, lente);
+	const second = await validationLotEleves(api, C, D, elementsLot, verrou, direct);
+	assert.equal(second.statut, 'ignoree');
+	finir();
+	assert.equal((await premier).statut, 'fait');
+	assert.equal(appels.length, 1);
+	assert.equal(verrou.pris, false);
+});
+
+test('lot refusé : 409 lot_refuse avec la liste (brouillon, code), 400 lot_trop_grand, 403, 404', async () => {
+	const refus = [
+		{ ecriture: B, code: 'niveau_non_eleve' },
+		{ ecriture: P, code: 'brouillon_perime' }
+	];
+	const { api } = client(() => json({ erreur: 'lot_refuse', refus }, 409));
+	const r = await validationLotEleves(api, C, D, elementsLot, { pris: false }, direct);
+	assert.equal(r.statut, 'refusee');
+	if (r.statut === 'refusee') {
+		assert.equal(r.erreur.statut, 409);
+		assert.equal(r.erreur.detail?.motif, 'lot_refuse');
+		assert.deepEqual(r.erreur.detail?.refus, refus);
+	}
+	const trop = client(() => json({ erreur: 'lot_trop_grand' }, 400));
+	const t = await validationLotEleves(trop.api, C, D, elementsLot, { pris: false }, direct);
+	assert.equal(t.statut === 'refusee' && t.erreur.code, 'lot_trop_grand');
+	for (const statut of [403, 404]) {
+		const c = client(() => json({ erreur: 'x' }, statut));
+		const x = await validationLotEleves(c.api, C, D, elementsLot, { pris: false }, direct);
+		assert.equal(x.statut === 'refusee' && x.erreur.statut, statut);
+	}
 });

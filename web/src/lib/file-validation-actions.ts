@@ -7,6 +7,9 @@ import { ErreurApi } from './api/erreurs.ts';
 import {
 	deciderDoublon,
 	rejeterProposition,
+	validerLotEleves,
+	type ElementLotEleves,
+	type ResultatLotEleves,
 	retraiterPiece,
 	type DecisionPaire,
 	type ResultatDecision,
@@ -14,6 +17,7 @@ import {
 } from './api/file-validation.ts';
 import type { Piece } from './api/pieces.ts';
 import type { Uuid } from './api/types.ts';
+import type { IssueSensible } from './fraicheur.ts';
 
 /** Verrou d'envoi : tant qu'une action est en cours, la suivante est ignorée (double clic, touche répétée). */
 export interface Verrou {
@@ -94,6 +98,35 @@ export function retraitementPiece(
 	verrou: Verrou
 ): Promise<Issue<Piece>> {
 	return sousVerrou(verrou, () => retraiterPiece(api, cabinet, dossier, piece, motif));
+}
+
+/** Exécute une action sensible (session fraîche) : `executerSensible` de la coquille, injecté. */
+export type Sensible = <T>(travail: () => Promise<T>) => Promise<IssueSensible<T>>;
+
+export type IssueLot = Issue<ResultatLotEleves> | { statut: 'reauthentification_annulee' };
+
+/**
+ * Validation du lot des « élevés » : **un seul envoi à la fois**, sous le verrou **pendant** la
+ * ré-authentification aussi (un second clic ne lance rien). Chaque élément porte la version de la
+ * proposition **affichée**. Tout ou rien : une `refusee` (409 `lot_refuse`, 400 `lot_trop_grand`, 403…)
+ * n'a rien validé.
+ */
+export function validationLotEleves(
+	api: ClientApi,
+	cabinet: Uuid,
+	dossier: Uuid,
+	elements: readonly ElementLotEleves[],
+	verrou: Verrou,
+	sensible: Sensible
+): Promise<IssueLot> {
+	return sousVerrou(verrou, () =>
+		sensible(() => validerLotEleves(api, cabinet, dossier, elements))
+	).then((issue): IssueLot => {
+		if (issue.statut !== 'fait') return issue;
+		return issue.valeur.fait
+			? { statut: 'fait', valeur: issue.valeur.valeur }
+			: { statut: 'reauthentification_annulee' };
+	});
 }
 
 /** Motif à garder après une issue : effacé seulement si la décision a été prise. */

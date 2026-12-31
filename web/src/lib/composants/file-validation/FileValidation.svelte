@@ -26,16 +26,23 @@
 	} from '#lib/api/file-validation.ts';
 	import { lireUuid, type Uuid } from '#lib/api/types.ts';
 	import { api } from '#lib/application.ts';
-	import { ROLES_SAISIE } from '#lib/contexte-dossier.ts';
+	import { executerSensible } from '#lib/reauthentification.svelte.ts';
+	import { ROLES_SAISIE, ROLES_VALIDATION_LOT } from '#lib/contexte-dossier.ts';
 	import { afficherDate } from '#lib/dates.ts';
 	import {
 		actionFile,
 		aPlat,
+		basculer,
+		choisirLot,
 		cibleFocus,
 		classeNiveau,
 		grouperParPiece,
 		libelleNiveau,
+		refusLisibles,
 		peutValider,
+		propositionsDuLot,
+		selectionnable,
+		totalDuLot,
 		refusDeMotif,
 		voisine
 	} from '#lib/file-validation.ts';
@@ -45,15 +52,19 @@
 		proposerRechargement,
 		rejetProposition,
 		retraitementPiece,
+		validationLotEleves,
 		validerEcriture,
+		type IssueLot,
 		type Verrou
 	} from '#lib/file-validation-actions.ts';
 	import { formaterMontant } from '#lib/montants.ts';
 	import type { Regional } from '#lib/regional.ts';
 	import MessageErreur from '../MessageErreur.svelte';
 	import MessageMetier from '../MessageMetier.svelte';
+	import BarreLot from './BarreLot.svelte';
 	import DetailProposition from './DetailProposition.svelte';
 	import PieceRejetee from './PieceRejetee.svelte';
+	import ResultatLot from './ResultatLot.svelte';
 
 	interface Props {
 		cabinet: Uuid;
@@ -70,6 +81,8 @@
 	let propositions = $state<Proposition[]>(initiale.propositions);
 	// svelte-ignore state_referenced_locally
 	let suivant = $state<string | null>(initiale.suivant ?? null);
+	// svelte-ignore state_referenced_locally
+	let plafondLot = $state(initiale.limites.lot_eleves_max);
 	let erreurListe = $state<ErreurApi | null>(null);
 	let choisie = $state<string | null>(null);
 
@@ -98,7 +111,18 @@
 	/** Confirmation du rejet ouverte : tous les raccourcis de la file sont suspendus. */
 	let confirmationRejet = $state(false);
 
+	// Lot des « élevés » : sélection (jamais implicite), confirmation explicite, résultat.
+	let selection = $state<string[]>([]);
+	let confirmationLot = $state(false);
+	let laissees = $state(0);
+	let succesLot = $state<{ valides: number; deja_valides: number } | null>(null);
+	let refusLot = $state<{ libelle: string | null; motifs: string[] }[] | null>(null);
+	const duLot = $derived(propositionsDuLot(propositions, selection));
+	const totalLot = $derived(totalDuLot(duLot, regional.devise));
+	const eligibles = $derived(propositions.filter(selectionnable).length);
+
 	const peutAgir = $derived(ROLES_SAISIE.includes(role));
+	const peutLot = $derived(ROLES_VALIDATION_LOT.includes(role));
 	const valideur = $derived(peutValider(role));
 	const groupes = $derived(grouperParPiece(propositions));
 	const plat = $derived(aPlat(groupes));
@@ -182,6 +206,7 @@
 				...page.propositions.filter((p) => !connus.has(p.brouillon))
 			];
 			suivant = page.suivant ?? null;
+			plafondLot = page.limites.lot_eleves_max;
 		} catch (e) {
 			if (!(e instanceof ErreurApi)) throw e;
 			erreurListe = e;
@@ -191,7 +216,7 @@
 	/** Valide l'écriture **affichée** (sa version : celle de l'écriture lue, pas celle de la liste). */
 	async function valider(): Promise<void> {
 		const b = brouillon;
-		if (b === null || chargement || !valideur || confirmationRejet) return;
+		if (b === null || chargement || !valideur || confirmationRejet || confirmationLot) return;
 		erreurAction = null;
 		info = null;
 		retraitee = false;
@@ -264,6 +289,92 @@
 		document.getElementById('resultat-retraitement')?.focus();
 	}
 
+	function basculerLot(p: Proposition): void {
+		laissees = 0;
+		selection = basculer(selection, p, plafondLot);
+	}
+
+	function toutSelectionner(): void {
+		const { ids, laissees: reste } = choisirLot(aPlat(grouperParPiece(propositions)), plafondLot);
+		selection = ids;
+		laissees = reste;
+	}
+
+	function viderSelection(): void {
+		selection = [];
+		laissees = 0;
+	}
+
+	async function demanderLot(): Promise<void> {
+		if (!peutLot || duLot.length === 0 || totalLot === null || enCours) return;
+		erreurAction = null;
+		info = null;
+		succesLot = null;
+		refusLot = null;
+		confirmationLot = true;
+		await tick();
+		document.getElementById('confirmation-lot')?.focus();
+	}
+
+	async function annulerLot(): Promise<void> {
+		confirmationLot = false;
+		await tick();
+		document.getElementById('bouton-lot')?.focus();
+	}
+
+	/** Valide le lot (tout ou rien). La sélection et le motif ne sont jamais perdus sur un refus. */
+	async function confirmerLot(): Promise<void> {
+		// `enCours` : un second clic pendant le premier envoi (ou sa ré-authentification) ne fait rien.
+		if (!peutLot || !confirmationLot || totalLot === null || enCours) return;
+		const elements = duLot.flatMap((p) => {
+			const id = lireUuid(p.brouillon);
+			return id === null ? [] : [{ brouillon: id, version: p.version }];
+		});
+		if (elements.length === 0 || elements.length !== duLot.length) return;
+		erreurAction = null;
+		info = null;
+		enCours = true;
+		const issue: IssueLot = await validationLotEleves(
+			api,
+			cabinet,
+			dossier,
+			elements,
+			verrou,
+			executerSensible
+		);
+		enCours = false;
+		if (issue.statut === 'ignoree') return;
+		confirmationLot = false;
+		if (issue.statut === 'reauthentification_annulee') {
+			info = null;
+			await tick();
+			document.getElementById('bouton-lot')?.focus();
+			return;
+		}
+		if (issue.statut === 'refusee') {
+			const e = issue.erreur;
+			if (e.statut === 409 && e.detail?.motif === 'lot_refuse') {
+				refusLot = refusLisibles(propositions, e.detail.refus);
+			} else {
+				erreurAction = e;
+			}
+			await tick();
+			document.getElementById(refusLot !== null ? 'resultat-lot' : 'bouton-lot')?.focus();
+			return;
+		}
+		// Accepté : validées et déjà validées quittent la file ; la sélection est vidée.
+		const partis = new Set<string>(issue.valeur.elements.map((e) => e.brouillon));
+		const i = plat.findIndex((p) => partis.has(p.brouillon));
+		propositions = propositions.filter((p) => !partis.has(p.brouillon));
+		succesLot = { valides: issue.valeur.valides, deja_valides: issue.valeur.deja_valides };
+		selection = [];
+		laissees = 0;
+		const reste = aPlat(grouperParPiece(propositions));
+		void choisir(reste[Math.min(Math.max(i, 0), reste.length - 1)]?.brouillon ?? null);
+		await tick();
+		document.getElementById('resultat-lot')?.focus();
+	}
+
 	async function decider(d: Doublon, decision: DecisionPaire, conservee?: Uuid): Promise<void> {
 		const p = courante;
 		const piece = p?.piece == null ? null : lireUuid(p.piece);
@@ -322,7 +433,7 @@
 			shiftKey: e.shiftKey,
 			isComposing: e.isComposing,
 			repeat: e.repeat,
-			confirmation: confirmationRejet,
+			confirmation: confirmationRejet || confirmationLot,
 			surChamp
 		});
 		if (action === null) return;
@@ -408,6 +519,36 @@
 	{/if}
 {/if}
 
+{#if succesLot !== null || refusLot !== null}
+	<ResultatLot
+		succes={succesLot}
+		refus={refusLot}
+		{cabinet}
+		{dossier}
+		surFermer={() => {
+			succesLot = null;
+			refusLot = null;
+		}}
+	/>
+{/if}
+{#if peutLot && plat.length > 0}
+	<BarreLot
+		{regional}
+		nombre={duLot.length}
+		plafond={plafondLot}
+		{laissees}
+		{eligibles}
+		{enCours}
+		confirmation={confirmationLot}
+		total={totalLot}
+		surToutSelectionner={toutSelectionner}
+		surToutDeselectionner={viderSelection}
+		surDemander={demanderLot}
+		surConfirmer={confirmerLot}
+		surAnnuler={annulerLot}
+	/>
+{/if}
+
 {#if plat.length === 0}
 	<p>Aucune proposition de l’IA n’attend de validation.</p>
 {:else}
@@ -428,7 +569,20 @@
 					</h2>
 					<ul>
 						{#each g.propositions as p (p.brouillon)}
-							<li>
+							<li class="element">
+								{#if peutLot && selectionnable(p)}
+									<input
+										type="checkbox"
+										class="case-lot"
+										aria-labelledby={`titre-${p.brouillon}`}
+										aria-describedby="etat-lot"
+										checked={selection.includes(p.brouillon)}
+										disabled={enCours ||
+											confirmationLot ||
+											(!selection.includes(p.brouillon) && selection.length >= plafondLot)}
+										onchange={() => basculerLot(p)}
+									/>
+								{/if}
 								<button
 									type="button"
 									id={`proposition-${p.brouillon}`}
@@ -436,7 +590,9 @@
 									aria-current={p.brouillon === choisie ? 'true' : undefined}
 									onclick={() => choisir(p.brouillon)}
 								>
-									<span class="ligne-titre texte-externe" dir="auto">{p.libelle}</span>
+									<span class="ligne-titre texte-externe" id={`titre-${p.brouillon}`} dir="auto">
+										{p.libelle}
+									</span>
 									<span class="detail">
 										{afficherDate(p.date, regional)} · {p.journal} · {formaterMontant(
 											p.total_debit,
@@ -535,11 +691,24 @@
 		padding: 0;
 	}
 
+	.element {
+		display: flex;
+		align-items: flex-start;
+		gap: var(--espace-2);
+	}
+
+	.case-lot {
+		flex: none;
+		margin-top: var(--espace-3);
+		min-width: var(--cible-min);
+		min-height: var(--cible-min);
+	}
+
 	.ligne {
 		display: flex;
+		flex: 1;
 		flex-direction: column;
 		gap: var(--espace-1);
-		width: 100%;
 		min-height: var(--cible-min);
 		padding: var(--espace-2);
 		text-align: left;
