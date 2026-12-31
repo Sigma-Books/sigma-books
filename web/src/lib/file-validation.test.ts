@@ -15,6 +15,7 @@ import {
 	cibleFocus,
 	motifDecisionAdmis,
 	peutValider,
+	refusDeMotif,
 	voisine
 } from './file-validation.ts';
 import { fr } from './i18n/fr.ts';
@@ -139,6 +140,36 @@ test('raccourcis : navigation, pages, correction ; valider seulement par Ctrl+En
 	assert.equal(touche('Enter', { ctrlKey: true, shiftKey: true }), null);
 });
 
+test('raccourcis : aucune touche ne rejette ni ne retraite (actions explicites, avec motif)', () => {
+	const connues = [
+		'suivante',
+		'precedente',
+		'page-suivante',
+		'page-precedente',
+		'corriger',
+		'valider'
+	];
+	const touches = [
+		...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_=+/\\*.,;:!?',
+		'Delete',
+		'Backspace',
+		'Escape',
+		'Enter',
+		' '
+	];
+	for (const key of touches) {
+		for (const plus of [
+			{},
+			{ ctrlKey: true },
+			{ shiftKey: true },
+			{ ctrlKey: true, shiftKey: true }
+		]) {
+			const action = touche(key, plus);
+			assert.ok(action === null || connues.includes(action), `${key} ${JSON.stringify(plus)}`);
+		}
+	}
+});
+
 test('raccourcis : sans effet dans un champ, avec Alt ou Méta, ou pendant une composition', () => {
 	assert.equal(touche('j', { surChamp: true }), null);
 	assert.equal(touche('c', { ctrlKey: true }), null);
@@ -167,11 +198,56 @@ test('motif de décision : non vide, sans contrôle, borné en octets', () => {
 	assert.equal(motifDecisionAdmis('é'.repeat(501)), false);
 });
 
+test('motif : refuse chaque caractère invisible ou de format que le serveur refuse', () => {
+	for (const c of [
+		'\u200B',
+		'\u202E',
+		'\u00AD',
+		'\u2028',
+		'\u2029',
+		'\uFEFF',
+		'\u0085',
+		'\u2066'
+	]) {
+		assert.equal(motifDecisionAdmis(`Même${c}facture`), false, c.codePointAt(0)?.toString(16));
+	}
+	assert.equal(motifDecisionAdmis('Facture n° 1 – règlement é'), true);
+});
+
+test('un 400 d’une action à motif est présenté comme un motif refusé', () => {
+	assert.equal(refusDeMotif({ statut: 400 }), true);
+	assert.equal(refusDeMotif({ statut: 409 }), false);
+});
+
+test('raccourcis : aucun ne s’applique pendant la confirmation d’un rejet', () => {
+	for (const key of ['j', 'k', 'c', '[', ']', 'ArrowDown', 'ArrowUp']) {
+		assert.equal(touche(key, { confirmation: true }), null, key);
+	}
+	// Ctrl+Entrée, focus sur un bouton de la confirmation : ne valide pas la proposition.
+	assert.equal(touche('Enter', { ctrlKey: true, surChamp: false, confirmation: true }), null);
+	assert.equal(touche('Enter', { ctrlKey: true, confirmation: false }), 'valider');
+	assert.equal(touche('j', { confirmation: false }), 'suivante');
+});
+
+test('les refus 409 des rejets et retraitements ont un libellé précis', () => {
+	for (const code of [
+		'brouillon_perime',
+		'proposition_non_rejetable',
+		'proposition_deja_rejetee',
+		'piece_non_retraitable'
+	]) {
+		assert.ok(`saisie.motif.${code}` in fr, code);
+		assert.equal(fr[`saisie.motif.${code}` as keyof typeof fr].includes('non reconnu'), false);
+	}
+	assert.match(fr['saisie.motif.piece_non_retraitable'], /analyse est désactivée/);
+});
+
 test('les écrans de la file n’injectent jamais de HTML ni ne servent une adresse de stockage', async () => {
 	const { readFile } = await import('node:fs/promises');
 	const sources = [
 		'src/lib/composants/file-validation/FileValidation.svelte',
 		'src/lib/composants/file-validation/DetailProposition.svelte',
+		'src/lib/composants/file-validation/PieceRejetee.svelte',
 		'src/routes/(app)/file-validation/+page.svelte'
 	];
 	for (const chemin of sources) {

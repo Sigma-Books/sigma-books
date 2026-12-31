@@ -7,7 +7,7 @@
 import { chercher, traduire } from './i18n/index.ts';
 import type { Proposition } from './api/file-validation.ts';
 import { MOTIF_DECISION_MAX } from './api/file-validation.ts';
-import { longueurOctets } from './api/texte.ts';
+import { longueurOctets, texteSur } from './api/texte.ts';
 
 function libelle(cle: string, code: string): string {
 	return chercher(`${cle}.${code}`) ?? traduire('fv.code_inconnu', { code });
@@ -75,6 +75,8 @@ export interface EvenementFile {
 	repeat?: boolean;
 	/** Le focus est dans un champ de saisie, une liste de choix ou une zone de texte. */
 	surChamp: boolean;
+	/** Une confirmation (rejet) est ouverte : aucun raccourci de la file ne s'applique. */
+	confirmation?: boolean;
 }
 
 /**
@@ -85,6 +87,9 @@ export interface EvenementFile {
  */
 export function actionFile(e: EvenementFile): ActionFile | null {
 	if (e.isComposing === true || e.altKey || e.metaKey) return null;
+	// Pendant une confirmation (rejet), le focus peut être sur un bouton : aucune touche ne valide,
+	// ne change de proposition (la saisie du motif serait perdue) ni ne corrige.
+	if (e.confirmation === true) return null;
 	// Une validation est définitive : jamais depuis un champ de saisie, jamais par répétition d'une
 	// touche maintenue (un nouvel appui est exigé pour chaque validation).
 	if (e.key === 'Enter') {
@@ -109,17 +114,20 @@ export function actionFile(e: EvenementFile): ActionFile | null {
 	}
 }
 
-/** Motif d'une décision de doublon : texte non vide, sans caractère de contrôle, 1000 octets au plus. */
+/**
+ * Motif d'une décision, d'un rejet ou d'un retraitement : mêmes règles que le serveur (texte non vide,
+ * 1000 octets au plus, sans caractère de contrôle ni de format : `texteSur`). Un motif collé avec un
+ * caractère invisible (U+200B, U+202E…) est refusé ici, avant l'envoi.
+ */
 export function motifDecisionAdmis(motif: string): boolean {
-	return (
-		motif.trim() !== '' &&
-		longueurOctets(motif) <= MOTIF_DECISION_MAX &&
-		![...motif].some((c) => {
-			const n = c.codePointAt(0) ?? 0;
-			return n < 0x20 || n === 0x7f;
-		})
-	);
+	return motif.trim() !== '' && longueurOctets(motif) <= MOTIF_DECISION_MAX && texteSur(motif);
 }
+
+/**
+ * Le serveur n'a qu'un seul refus `400` pour un motif (vide, trop long, caractère interdit) : sur
+ * cet écran, tout `400` d'une action à motif est un motif refusé (le corps est construit par l'écran).
+ */
+export const refusDeMotif = (erreur: { statut: number | null }): boolean => erreur.statut === 400;
 
 /** Indice de la proposition voisine (`delta` = ±1), borné à la liste ; `-1` si la liste est vide. */
 export function voisine(

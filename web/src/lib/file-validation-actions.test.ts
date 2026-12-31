@@ -7,6 +7,8 @@ import {
 	decisionDoublon,
 	motifApres,
 	proposerRechargement,
+	rejetProposition,
+	retraitementPiece,
 	validerEcriture,
 	type Verrou
 } from './file-validation-actions.ts';
@@ -90,8 +92,27 @@ test('409 brouillon_perime : le rechargement est proposé, pas pour les autres 4
 	assert.equal(perime.statut === 'refusee' && proposerRechargement(perime.erreur), true);
 	const { api: api2 } = client(() => json({ erreur: 'doublon_deja_decide' }, 409));
 	const autre = await decisionDoublon(api2, C, D, P, decision, { pris: false });
-	assert.equal(autre.statut === 'refusee' && proposerRechargement(autre.erreur), false);
+	assert.equal(autre.statut === 'refusee' && proposerRechargement(autre.erreur), true);
 	assert.equal(autre.statut === 'refusee' && autre.erreur.detail?.motif, 'doublon_deja_decide');
+	// Recharger la file n'y change rien : pas de lien.
+	for (const code of ['piece_en_quarantaine', 'doublon_fusion_sans_effet']) {
+		const { api: a } = client(() => json({ erreur: code }, 409));
+		const refus = await decisionDoublon(a, C, D, P, decision, { pris: false });
+		assert.equal(refus.statut === 'refusee' && proposerRechargement(refus.erreur), false, code);
+	}
+	for (const code of [
+		'proposition_non_rejetable',
+		'proposition_deja_rejetee',
+		'piece_non_retraitable'
+	]) {
+		const { api: a } = client(() => json({ erreur: code }, 409));
+		const refus = await retraitementPiece(a, C, D, P, 'M', { pris: false });
+		assert.equal(refus.statut === 'refusee' && proposerRechargement(refus.erreur), true, code);
+	}
+	// Un 404 ne propose pas le rechargement.
+	const { api: a404 } = client(() => json({ erreur: 'introuvable' }, 404));
+	const r404 = await retraitementPiece(a404, C, D, P, 'M', { pris: false });
+	assert.equal(r404.statut === 'refusee' && proposerRechargement(r404.erreur), false);
 });
 
 test('décision de doublon : 403, 404 et 409 rendus, sans perte du motif saisi', async () => {
@@ -118,6 +139,84 @@ test('décision de doublon : un seul envoi à la fois', async () => {
 	const [a, b] = await Promise.all([
 		decisionDoublon(api, C, D, P, decision, verrou),
 		decisionDoublon(api, C, D, P, decision, verrou)
+	]);
+	assert.deepEqual([a.statut, b.statut].sort(), ['fait', 'ignoree']);
+	assert.equal(appels.length, 1);
+});
+
+const rejet = { brouillon: B, piece: P, rejetee: true, deja_rejetee: false };
+const piece = {
+	id: P,
+	nature: 'facture_achat',
+	type: 'application/pdf',
+	taille: 10,
+	empreinte: 'e',
+	nom: null,
+	deposee_le: '2026-03-15T10:00:00Z',
+	ecartee: false
+};
+
+test('le rejet envoie la version affichée et le motif, vers la route de rejet', async () => {
+	const { api, appels } = client(() => json(rejet));
+	const issue = await rejetProposition(api, C, D, { id: B, version: 4 }, 'Mauvais compte', {
+		pris: false
+	});
+	assert.equal(issue.statut, 'fait');
+	assert.equal(appels[0].methode, 'POST');
+	assert.equal(appels[0].chemin, `/api/cabinets/${C}/dossiers/${D}/file-validation/${B}/rejet`);
+	assert.deepEqual(appels[0].corps, { version: 4, motif: 'Mauvais compte' });
+});
+
+test('rejet : 403, 404 et 409 rendus, motif gardé, rechargement proposé si périmé', async () => {
+	for (const statut of [400, 403, 404, 409]) {
+		const { api } = client(() => json({ erreur: 'x' }, statut));
+		const issue = await rejetProposition(api, C, D, { id: B, version: 1 }, 'M', { pris: false });
+		assert.equal(issue.statut, 'refusee');
+		assert.equal(motifApres(issue, 'Mon motif'), 'Mon motif');
+	}
+	const { api } = client(() => json({ erreur: 'brouillon_perime' }, 409));
+	const issue = await rejetProposition(api, C, D, { id: B, version: 1 }, 'M', { pris: false });
+	assert.equal(issue.statut === 'refusee' && proposerRechargement(issue.erreur), true);
+	// Une réponse hors garde n'est jamais prise pour un rejet.
+	const hors = client(() => json({ rejetee: 'oui' }));
+	assert.equal(
+		(await rejetProposition(hors.api, C, D, { id: B, version: 1 }, 'M', { pris: false })).statut,
+		'refusee'
+	);
+});
+
+test('rejet : un seul envoi à la fois', async () => {
+	const { api, appels } = client(() => json(rejet));
+	const verrou: Verrou = { pris: false };
+	const [a, b] = await Promise.all([
+		rejetProposition(api, C, D, { id: B, version: 1 }, 'M', verrou),
+		rejetProposition(api, C, D, { id: B, version: 1 }, 'M', verrou)
+	]);
+	assert.deepEqual([a.statut, b.statut].sort(), ['fait', 'ignoree']);
+	assert.equal(appels.length, 1);
+	assert.equal(verrou.pris, false);
+});
+
+test('le retraitement ne porte que le motif (jamais de motif client)', async () => {
+	const { api, appels } = client(() => json(piece));
+	const issue = await retraitementPiece(api, C, D, P, 'Reprise après rejet', { pris: false });
+	assert.equal(issue.statut, 'fait');
+	assert.equal(appels[0].chemin, `/api/cabinets/${C}/dossiers/${D}/pieces/${P}/retraitement`);
+	assert.deepEqual(appels[0].corps, { motif: 'Reprise après rejet' });
+});
+
+test('retraitement : 403, 404 et 409 rendus, motif gardé ; un seul envoi à la fois', async () => {
+	for (const statut of [403, 404, 409]) {
+		const { api } = client(() => json({ erreur: 'x' }, statut));
+		const issue = await retraitementPiece(api, C, D, P, 'M', { pris: false });
+		assert.equal(issue.statut, 'refusee');
+		assert.equal(motifApres(issue, 'Mon motif'), 'Mon motif');
+	}
+	const { api, appels } = client(() => json(piece));
+	const verrou: Verrou = { pris: false };
+	const [a, b] = await Promise.all([
+		retraitementPiece(api, C, D, P, 'M', verrou),
+		retraitementPiece(api, C, D, P, 'M', verrou)
 	]);
 	assert.deepEqual([a.statut, b.statut].sort(), ['fait', 'ignoree']);
 	assert.equal(appels.length, 1);

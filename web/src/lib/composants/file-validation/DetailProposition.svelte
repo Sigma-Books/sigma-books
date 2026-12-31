@@ -9,10 +9,12 @@
 -->
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import { tick } from 'svelte';
 	import type { Brouillon } from '#lib/api/brouillard.ts';
 	import type { ErreurApi } from '#lib/api/erreurs.ts';
 	import {
 		adresseImage,
+		MOTIF_ACTION_MAX,
 		MOTIF_DECISION_MAX,
 		type DecisionPaire,
 		type Doublon,
@@ -61,6 +63,11 @@
 		surValider: () => void;
 		surDecision: (d: Doublon, decision: DecisionPaire, conservee?: Uuid) => void;
 		surMotif: (texte: string) => void;
+		/** Confirmation du rejet ouverte : état du parent, qui suspend alors les raccourcis de la file. */
+		rejetOuvert: boolean;
+		surRejetOuvert: (ouvert: boolean) => void;
+		/** Rejet confirmé avec son motif ; la proposition disparaît de la file si le serveur l'accepte. */
+		surRejeter: (motif: string) => void;
 	}
 
 	let {
@@ -82,7 +89,10 @@
 		surPage,
 		surValider,
 		surDecision,
-		surMotif
+		surMotif,
+		rejetOuvert,
+		surRejetOuvert,
+		surRejeter
 	}: Props = $props();
 
 	const pageCourante = $derived(pages?.find((p) => p.page === numeroPage) ?? null);
@@ -101,6 +111,23 @@
 		const f = fusion;
 		fusion = null;
 		if (f !== null) surDecision(f.d, 'fusion', f.conservee);
+	}
+
+	/** Rejet : confirmation explicite avec motif (le brouillon est supprimé). */
+	let motifRejet = $state('');
+	const motifRejetOk = $derived(motifDecisionAdmis(motifRejet));
+
+	async function ouvrirRejet(): Promise<void> {
+		surRejetOuvert(true);
+		await tick();
+		document.getElementById('motif-rejet')?.focus();
+	}
+
+	async function annulerRejet(): Promise<void> {
+		surRejetOuvert(false);
+		motifRejet = '';
+		await tick();
+		document.getElementById('bouton-rejeter')?.focus();
 	}
 
 	const sens = (s: string): string => (s === 'debit' ? 'Débit' : 'Crédit');
@@ -362,28 +389,61 @@
 				>
 					Corriger
 				</a>
-				<!--
-					« Rejeter » et « Retraiter » n'ont pas encore de route (PR 16a-4) : emplacements
-					désactivés, sans appel d'API. À brancher quand la 16a-4 sera fusionnée.
-				-->
 				<button
 					type="button"
+					id="bouton-rejeter"
 					class="bouton bouton-secondaire"
-					disabled
-					title="Pas encore disponible"
+					aria-expanded={rejetOuvert}
+					aria-controls="confirmation-rejet"
+					disabled={enCours || brouillon === null}
+					onclick={ouvrirRejet}
 				>
-					Rejeter
-				</button>
-				<button
-					type="button"
-					class="bouton bouton-secondaire"
-					disabled
-					title="Pas encore disponible"
-				>
-					Retraiter
+					Rejeter…
 				</button>
 			{/if}
 		</div>
+		{#if peutAgir}
+			<p class="detail">
+				Pour retraiter la pièce, rejetez d’abord la proposition : la pièce revient alors au
+				traitement manuel et l’écran propose de la retraiter.
+			</p>
+		{/if}
+		{#if peutAgir && rejetOuvert}
+			<div
+				class="message message-avertissement"
+				role="alertdialog"
+				id="confirmation-rejet"
+				aria-labelledby="titre-rejet"
+			>
+				<p id="titre-rejet">
+					<strong>Rejeter cette proposition ?</strong> Le brouillon proposé est supprimé et la pièce est
+					renvoyée au traitement manuel. Le rejet et son motif sont conservés.
+				</p>
+				<div class="champ">
+					<label for="motif-rejet">Motif du rejet (obligatoire)</label>
+					<input
+						id="motif-rejet"
+						type="text"
+						autocomplete="off"
+						maxlength={MOTIF_ACTION_MAX}
+						bind:value={motifRejet}
+					/>
+				</div>
+				<p class="actions">
+					<button
+						type="button"
+						class="bouton"
+						disabled={!motifRejetOk || enCours || brouillon === null}
+						onclick={() => surRejeter(motifRejet.trim())}
+					>
+						Confirmer le rejet
+					</button>
+					<button type="button" class="bouton bouton-secondaire" onclick={annulerRejet}>
+						Annuler
+					</button>
+				</p>
+			</div>
+		{/if}
 	</div>
 </div>
 
