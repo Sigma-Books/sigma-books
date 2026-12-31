@@ -1364,7 +1364,8 @@ fn limite_sql(p: Page) -> Result<i64, ErreurApi> {
     i64::try_from(p.limite + 1).map_err(|_| donnee())
 }
 
-/// Vues par compte lettrable des lignes lues (les comptes non lettrables sont omis), dans l'ordre
+/// Vues par compte lettrable des lignes lues (les comptes non lettrables sont omis ; le compte
+/// d'attente désigné par le dossier est lettrable par sa désignation), dans l'ordre
 /// des numéros de comptes ; chaque ligne porte le libellé de son écriture et son échéance
 /// effective au jour `jour` du dossier (deux requêtes pour la page, jamais une par écriture).
 async fn vues_par_compte(
@@ -1394,7 +1395,9 @@ async fn vues_par_compte(
     let mut vues = Vec::new();
     for (compte, (compte_id, lignes)) in par_compte {
         let numero = NumeroCompte::parse(&compte).map_err(|_| donnee())?;
-        if !officiel()?.est_lettrable(&numero) {
+        if !officiel()?.est_lettrable(&numero)
+            && !base::compte_designe_attente(tx, compte_id).await?
+        {
             continue;
         }
         let affichees: Vec<RefLigne> = lignes.iter().map(LigneLue::reference).collect();

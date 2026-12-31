@@ -16,14 +16,19 @@
 //! - `brouillon_valide` : le brouillon `p.brouillon_id` est devenu une écriture validée ;
 //! - `brouillon_existant` : il existe encore (ni validé ni abandonné) ;
 //! - `brouillon_en_cours` : l'un ou l'autre ;
-//! - `residuel_attente` : **résiduel de lettrage** de l'écriture validée `p.brouillon_id` sur le
-//!   compte d'attente : pour chaque ligne de l'écriture sur un compte désigné `attente_releve`
+//! - `residuel_attente` : **résiduel de lettrage SIGNÉ** de l'écriture validée `p.brouillon_id` sur
+//!   le compte d'attente : pour chaque ligne de l'écriture sur un compte désigné `attente_releve`
 //!   (toute version de la désignation), le montant moins les liens de lettrage **non rompus** (le
-//!   même calcul que `lettrage.rs`), sommés ; 0 sans écriture validée ;
+//!   même calcul que `lettrage.rs`), compté **positif** dans le sens attendu de la ligne de
+//!   relevé (débit pour une sortie, crédit pour une entrée) et **négatif** dans le sens opposé
+//!   (Odoo somme des résiduels signés, `account_bank_statement_line.py:297`) ; 0 sans écriture
+//!   validée ;
 //! - `a_justifier` : `p.nature = 'attente'` et (le brouillon existe encore **ou** le résiduel
 //!   d'attente est strictement positif) ;
 //! - `montant_a_justifier` : le montant de la ligne de relevé, ou, si l'écriture d'attente est
-//!   validée, le **résiduel** d'attente avec le signe de la ligne.
+//!   validée, le **résiduel** d'attente avec le signe de la ligne, **borné** au montant du relevé
+//!   (un débit d'attente supérieur à la ligne ne fait pas dépasser le montant du relevé : L3 ne
+//!   contrôle pas ce rapport à la validation, `validation.rs` étant hors périmètre).
 //!
 //! **Prédicat B** (PR 13b-5 ; Odoo `account_bank_statement_line.py:293-300` et `:306-308` : le
 //! résiduel de la ligne est celui des lignes du compte d'attente lettrable, `is_reconciled` =
@@ -91,7 +96,7 @@ macro_rules! requete {
     (@lit [$($macro:tt)+] [$($tete:tt)*] [$($sql:tt)+] residuel_attente $($reste:tt)*) => {
         $crate::base::sql_a_justifier::requete!(
             @lit [$($macro)+] [$($tete)*] [$($sql)+ + r#"COALESCE((
-                SELECT sum(v.montant - COALESCE((
+                SELECT sum((v.montant - COALESCE((
                     SELECT sum(k.montant) FROM lettrage_lien k
                      WHERE k.cabinet_id = v.cabinet_id AND k.dossier_id = v.dossier_id
                        AND ((k.debit_ecriture_id = v.ecriture_id AND k.debit_position = v.position)
@@ -101,6 +106,8 @@ macro_rules! requete {
                            SELECT 1 FROM lettrage_rupture x
                             WHERE x.cabinet_id = k.cabinet_id AND x.dossier_id = k.dossier_id
                               AND x.lettrage_id = k.lettrage_id)), 0))
+                       * (CASE WHEN v.sens = (CASE WHEN l.montant < 0 THEN 'debit' ELSE 'credit' END)
+                               THEN 1 ELSE -1 END))
                   FROM ecriture_validee_ligne v
                  WHERE v.cabinet_id = l.cabinet_id AND v.dossier_id = l.dossier_id
                    AND v.ecriture_id = p.brouillon_id
@@ -116,7 +123,8 @@ macro_rules! requete {
         $crate::base::sql_a_justifier::requete!(
             @lit [$($macro)+] [$($tete)*] [$($sql)+]
             "(CASE WHEN p.nature = 'attente' AND " residuel_attente
-            " > 0 THEN sign(l.montant) * " residuel_attente " ELSE l.montant END)" $($reste)*
+            " > 0 THEN sign(l.montant) * LEAST(" residuel_attente ", abs(l.montant))
+              ELSE l.montant END)" $($reste)*
         )
     };
     // Fragments composés : réécrits en fragments plus simples.

@@ -14,6 +14,8 @@
 //! `administrateur` ou `valideur`, lue en base. Une sous-ressource (`{compte}`, `{periode}`) est
 //! cherchée dans le seul dossier du contexte : celle d'un autre dossier est absente (404).
 
+use std::collections::BTreeSet;
+
 use authz::Action;
 use axum::Json;
 use axum::http::StatusCode;
@@ -453,7 +455,12 @@ struct ListeExercices {
     exercices: Vec<VueExercice>,
 }
 
-fn vue_compte(id: Uuid, compte: &Compte, etat: &EtatReferentiel) -> Result<VueCompte, ErreurApi> {
+fn vue_compte(
+    id: Uuid,
+    compte: &Compte,
+    etat: &EtatReferentiel,
+    attentes: &BTreeSet<Uuid>,
+) -> Result<VueCompte, ErreurApi> {
     let plan = &etat.plan;
     let types_tiers = if compte.est_collectif() {
         types_de_tiers_admis(etat, compte.numero())
@@ -471,7 +478,10 @@ fn vue_compte(id: Uuid, compte: &Compte, etat: &EtatReferentiel) -> Result<VueCo
         tresorerie: compte.est_admis_en_journal_de_tresorerie(),
         actif: compte.est_actif(),
         mouvement: !plan.a_des_enfants(compte.numero()),
-        lettrable: super::lettrage::officiel()?.est_lettrable(compte.numero()),
+        // Marque `lettrable` du plan, ou compte d'attente désigné par le dossier (lettrable par sa
+        // désignation, ADR 0034 point 8).
+        lettrable: attentes.contains(&id)
+            || super::lettrage::officiel()?.est_lettrable(compte.numero()),
         types_tiers,
     })
 }
@@ -564,6 +574,7 @@ async fn lire(cas: Cas, tx: &mut TransactionTenant) -> Result<Resultat, ErreurAp
     match cas {
         Cas::ListerComptes => {
             let r = charger(tx).await?.ok_or(ErreurApi::Introuvable)?;
+            let attentes = crate::base::lettrage::comptes_designes_attente(tx).await?;
             let plan = &r.etat().plan;
             let comptes = plan
                 .comptes()
@@ -571,7 +582,7 @@ async fn lire(cas: Cas, tx: &mut TransactionTenant) -> Result<Resultat, ErreurAp
                     let id = r
                         .id_compte(c.numero())
                         .ok_or(ErreurApi::Interne(CategorieErreur::Donnee))?;
-                    vue_compte(id, c, r.etat())
+                    vue_compte(id, c, r.etat(), &attentes)
                 })
                 .collect::<Result<Vec<_>, ErreurApi>>()?;
             Ok(Resultat::lecture(
@@ -819,7 +830,16 @@ fn rendre(
     let reponse: Response = match &mutation.resultat {
         Rendu::Compte(n) => {
             let compte = etat.plan.compte(n).ok_or(interne)?;
-            (statut, Json(vue_compte(id_de("compte")?, compte, etat)?)).into_response()
+            (
+                statut,
+                Json(vue_compte(
+                    id_de("compte")?,
+                    compte,
+                    etat,
+                    &BTreeSet::new(),
+                )?),
+            )
+                .into_response()
         }
         Rendu::Journal(code) => {
             let journal = etat.journaux.journal(code).ok_or(interne)?;

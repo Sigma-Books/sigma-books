@@ -41,11 +41,37 @@ pub fn compte_lettrable(numero: &str) -> Result<bool, ErreurBase> {
     Ok(compta_core::NumeroCompte::parse(numero).is_ok_and(|n| referentiel.est_lettrable(&n)))
 }
 
-/// Le compte `compte_id` est-il désigné par le dossier (une version quelconque de la désignation)
-/// comme **compte d'attente des lignes de relevé** (rôle `attente_releve`) ? Un tel compte est
-/// **lettrable par sa désignation** (`roles-comptes.toml`, `lettrable = true` ; ADR 0034 point 8 :
-/// « déclaré lettrable »), même sans la marque `lettrable` du plan officiel : le résiduel de
-/// lettrage de l'attente dit si une ligne de relevé reste « à justifier » (PR 13b-5).
+/// Codes des rôles de comptes **lettrables à leur désignation** (`DefinitionRole::lettrable()`,
+/// `roles-comptes.toml`, ADR 0032 point 2) : aujourd'hui `attente_releve`. Données de
+/// `syscohada`, chargées une fois.
+///
+/// # Errors
+/// Données des rôles illisibles.
+pub fn roles_lettrables() -> Result<&'static [&'static str], ErreurBase> {
+    static ROLES: std::sync::OnceLock<Option<Vec<&'static str>>> = std::sync::OnceLock::new();
+    ROLES
+        .get_or_init(|| {
+            let roles = syscohada::Referentiel::officiel()
+                .and_then(|r| r.roles_de_comptes())
+                .ok()?;
+            Some(
+                roles
+                    .definitions()
+                    .iter()
+                    .filter(|d| d.lettrable())
+                    .map(|d| d.role().code())
+                    .collect(),
+            )
+        })
+        .as_deref()
+        .ok_or(ErreurBase::Donnee("rôles de comptes illisibles"))
+}
+
+/// Le compte `compte_id` est-il désigné par le dossier (une version quelconque de la désignation,
+/// pour pouvoir solder l'ancien compte après un changement de désignation) pour un rôle
+/// **lettrable à sa désignation** ([`roles_lettrables`] : le compte d'attente des lignes de
+/// relevé) ? Un tel compte est lettrable même sans la marque `lettrable` du plan officiel : le
+/// résiduel de lettrage de l'attente dit si une ligne de relevé reste « à justifier » (PR 13b-5).
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
@@ -54,16 +80,46 @@ pub async fn compte_designe_attente(
     compte_id: Uuid,
 ) -> Result<bool, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
+    let roles: Vec<String> = roles_lettrables()?
+        .iter()
+        .map(|r| (*r).to_owned())
+        .collect();
     Ok(sqlx::query_scalar!(
         r#"SELECT EXISTS (SELECT 1 FROM compte_role_dossier r
                            WHERE r.cabinet_id = $1 AND r.dossier_id = $2
-                             AND r.role = 'attente_releve' AND r.compte_id = $3) AS "designe!""#,
+                             AND r.role = ANY($4::text[]) AND r.compte_id = $3) AS "designe!""#,
         cabinet,
         dossier,
         compte_id,
+        &roles,
     )
     .fetch_one(tx.connexion())
     .await?)
+}
+
+/// Comptes du dossier lettrables par leur désignation (voir [`compte_designe_attente`]).
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+pub async fn comptes_designes_attente(
+    tx: &mut TransactionTenant,
+) -> Result<std::collections::BTreeSet<Uuid>, ErreurBase> {
+    let (cabinet, dossier) = contexte(tx)?;
+    let roles: Vec<String> = roles_lettrables()?
+        .iter()
+        .map(|r| (*r).to_owned())
+        .collect();
+    Ok(sqlx::query_scalar!(
+        "SELECT DISTINCT r.compte_id FROM compte_role_dossier r
+          WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.role = ANY($3::text[])",
+        cabinet,
+        dossier,
+        &roles,
+    )
+    .fetch_all(tx.connexion())
+    .await?
+    .into_iter()
+    .collect())
 }
 
 /// Référence d'une ligne d'écriture validée : (écriture, position à partir de 1).

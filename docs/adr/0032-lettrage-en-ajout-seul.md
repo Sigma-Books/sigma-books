@@ -120,6 +120,9 @@ Chaque référence ci-dessous a été rouverte dans `references/` ; elles corrig
 - **Choix Sigma** décidé par le mainteneur : aucun moteur ne contrôle la période au dé-lettrage. Tryton exclut `reconciliation` du contrôle de modification d'une ligne comptabilisée (`account/move.py:1074-1075`, `_check_modify_exclude`) ; Odoo autorise le dé-lettrage et date l'extourne des écritures de change ou de TVA sur encaissement après la date de verrouillage (`account_partial_reconcile.py:152-162`). La raison de B2 est propre à OHADA : les à-nouveaux de N+1 sont détaillés par tiers et les lettrages ouverts y restent rapprochables (spec §15.3) ; rompre un lettrage de pièces d'un exercice clos désynchroniserait ces à-nouveaux, quelle que soit la date de l'opération.
 - Remplace, au point 5, « si la date du **lettrage à rompre** tombe dans un exercice au statut clos » et le « cas limite » d'un lettrage daté dans un exercice déjà clos. La spec §10.1 n'est pas modifiée.
 
+### Amendement du 2026-12-31 (point 2 : compte d'attente lettrable par sa désignation ; L4 PR 13b-5)
+- Le compte désigné pour un rôle `lettrable` de `roles-comptes.toml` (aujourd'hui `attente_releve`) est lettrable **en plus** des comptes marqués du plan : lettrage manuel, rupture et lecture (décision déjà prise, branchée par la PR 13b-5). **Le lettrage automatique l'exclut** (choix Sigma : les lignes d'attente n'ont pas de tiers). Détail : ADR 0042, amendement de la PR 13b-5.
+
 ## Conséquences
 - `compta-core` porte le lettrage pur (PR 3a) : invariants, résiduels, imputation, propositions ; propriétés `proptest` : un lettrage ne change aucun solde, débits imputés = crédits imputés, le dé-lettrage rétablit les résiduels, lettrer puis rompre puis relettrer redonne les mêmes résiduels, les propositions sont déterministes.
 - Le tiers « résolu » est lu en un seul endroit (ADR 0031) ; la balance âgée et le lettrage s'accordent (ADR 0033).
