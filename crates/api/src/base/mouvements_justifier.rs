@@ -14,7 +14,9 @@
 //! dossier, aucune valeur de pays n'est écrite ici.
 //!
 //! La devise est lue comme le font les propositions (`upper(btrim())`, trois lettres) : `xof` et
-//! ` XOF ` comptent avec `XOF` ; une devise illisible compte comme absente (celle du dossier).
+//! ` XOF ` comptent avec `XOF`. Une devise **absente** du fichier est celle de tenue du dossier
+//! (la seule admise en L3) : elle est groupée et filtrée avec la même devise écrite en toutes
+//! lettres ; une devise **illisible** reste à part (absente de la réponse).
 //!
 //! Le contenu des réponses du client (texte libre) n'est **jamais** lu : seulement des **comptes**
 //! (réponses, pièces jointes). Le libellé du relevé est un texte du fichier, **réservé au cabinet**
@@ -39,7 +41,8 @@ pub const GROUPES_MAX: i64 = 1_000;
 pub struct Groupe {
     /// Période du dossier, absente pour une date hors de toute période.
     pub periode: Option<PeriodeLue>,
-    /// Devise du fichier (trois lettres majuscules), absente : celle du dossier.
+    /// Devise (trois lettres majuscules) : celle du fichier, ou celle du dossier si le fichier
+    /// n'en dit pas ; absente seulement si la devise du fichier est illisible.
     pub devise: Option<String>,
     /// État de la dernière demande des lignes du groupe.
     pub etat: String,
@@ -96,7 +99,8 @@ pub struct LigneTableau {
     pub alertes: String,
     /// Montant signé (entrée positive, sortie négative), décimal canonique.
     pub montant: String,
-    /// Devise normalisée (trois lettres), absente : celle du dossier.
+    /// Devise normalisée (trois lettres) ; celle du dossier si le fichier n'en dit pas ; absente
+    /// si la devise du fichier est illisible.
     pub devise: Option<String>,
     /// Compte de trésorerie du relevé, avec son numéro de compte et son journal.
     pub compte_tresorerie: Option<CompteLu>,
@@ -187,8 +191,10 @@ macro_rules! requete_tableau {
               FROM ligne_releve l
              CROSS JOIN bornes b
              CROSS JOIN LATERAL (
-                 SELECT CASE WHEN upper(btrim(l.devise)) ~ '^[A-Z]{3}$'
+                 SELECT CASE WHEN NULLIF(btrim(l.devise), '') IS NULL THEN d.devise_tenue
+                             WHEN upper(btrim(l.devise)) ~ '^[A-Z]{3}$'
                              THEN upper(btrim(l.devise)) END AS code
+                   FROM dossier d WHERE d.cabinet_id = l.cabinet_id AND d.id = l.dossier_id
              ) dv "# derniere_proposition r#"
               LEFT JOIN LATERAL (
                   SELECT e.id, e.debut, e.fin, e.exercice_id FROM periode e
@@ -234,7 +240,9 @@ macro_rules! requete_tableau {
 
 /// Le tableau : la synthèse (jusqu'à [`GROUPES_MAX`] groupes, par période croissante, hors période
 /// en dernier, devise puis état), une page de `limite` lignes (ordre `date, id`) après le curseur
-/// `apres`, et le total des lignes. Une seule transaction de lecture : un seul instantané.
+/// `apres`, et le total des lignes. **À appeler dans une transaction à instantané unique**
+/// ([`super::ouvrir_transaction_lecture`], `REPEATABLE READ` en lecture seule) : les trois lectures
+/// voient alors le même état.
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.

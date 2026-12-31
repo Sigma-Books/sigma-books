@@ -46,7 +46,6 @@ use uuid::Uuid;
 
 use super::pieces::{parametres, valeur};
 use super::{ActionRoute, CasUsage, Methode, Module, Portee, Requete, Resultat, Route};
-use crate::base::TransactionTenant;
 use crate::base::audit::PorteeAudit;
 use crate::base::demandes_client::{
     DemandeLue, NouvelleDemande, NouvelleLigne, client_affecte, cloturer_demande, demande_existe,
@@ -55,13 +54,14 @@ use crate::base::demandes_client::{
     nombre_demandes_ouvertes,
 };
 use crate::base::mouvements_justifier::{
-    ETATS, Filtres, Groupe, LigneTableau, filtre_connu, tableau,
+    ETATS, Filtres, Groupe, LigneTableau, Tableau, filtre_connu, tableau,
 };
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
 use crate::base::reponses_client::{
     ReponseArchivee, essayer_verrou_reponses, lier_piece, lister_reponses, nombre_reponses,
     pieces_citees_vues, pieces_des_reponses, reponse_de_la_demande, reponses_sans_piece,
 };
+use crate::base::{TransactionTenant, ouvrir_transaction_lecture};
 use crate::pieces::interne;
 use crate::pieces::reponse_client::{Contenu, ReponseClient};
 use crate::serveur::audit::Trace;
@@ -337,7 +337,8 @@ struct VuePeriode {
 struct VueGroupe {
     /// Période comptable du dossier ; absente : mouvements datés hors de toute période.
     periode: Option<VuePeriode>,
-    /// Trois lettres, absente : la devise du dossier.
+    /// Trois lettres : celle du fichier, ou la devise du dossier si le fichier n'en dit pas ;
+    /// absente seulement si la devise du fichier est illisible.
     devise: Option<String>,
     /// `aucune`, `ouverte`, `repondue`, `traitee` ou `annulee` (dernière demande des lignes).
     etat: String,
@@ -395,7 +396,8 @@ struct VueLigneTableau {
     date: String,
     /// Décimal signé : positif pour une entrée, négatif pour une sortie.
     montant: String,
-    /// Trois lettres, absente : la devise du dossier.
+    /// Trois lettres : celle du fichier, ou la devise du dossier si le fichier n'en dit pas ;
+    /// absente seulement si la devise du fichier est illisible.
     devise: Option<String>,
     libelle: String,
     alertes: Vec<VueAlerte>,
@@ -459,6 +461,22 @@ fn lire_curseur(texte: &str) -> Result<(time::Date, Uuid), ErreurApi> {
     ))
 }
 
+/// Lectures du tableau dans la transaction `tx` (un seul instantané) ; `None` si l'exercice ou la
+/// période n'est pas de ce dossier.
+async fn lire_tableau(
+    tx: &mut TransactionTenant,
+    exercice: Option<Uuid>,
+    periode: Option<Uuid>,
+    filtres: Filtres<'_>,
+    limite: i64,
+    apres: Option<(time::Date, Uuid)>,
+) -> Result<Option<Tableau>, ErreurApi> {
+    if !filtre_connu(tx, exercice, periode).await? {
+        return Ok(None);
+    }
+    Ok(Some(tableau(tx, filtres, limite, apres).await?))
+}
+
 /// Tableau des mouvements à justifier (spec §9.6 ; PR 13b-4) : lecture seule, **ligne par ligne**
 /// (page bornée par `limite`, curseur `apres`, ordre `date, id`) et synthèse par période, devise et
 /// état ; filtres `exercice`, `periode`, `etat` et `devise`.
@@ -504,12 +522,13 @@ async fn mouvements(
             .ok_or(ErreurApi::RequeteInvalide)?,
     };
     let apres = valeur(&lus, "apres").map(lire_curseur).transpose()?;
-    // Un exercice ou une période qui n'est pas de ce dossier : 404 uniforme.
-    if !filtre_connu(tx, exercice, periode).await? {
-        return Err(ErreurApi::Introuvable);
-    }
-    let t = tableau(
-        tx,
+    // Instantané unique (`REPEATABLE READ`, lecture seule) : la synthèse, le total et la page
+    // viennent du même état, même si une écriture est validée entre les trois lectures.
+    let mut instantane = ouvrir_transaction_lecture(requete.pool, *tx.contexte()).await?;
+    let lu = lire_tableau(
+        &mut instantane,
+        exercice,
+        periode,
         Filtres {
             exercice,
             periode,
@@ -519,7 +538,10 @@ async fn mouvements(
         limite,
         apres,
     )
-    .await?;
+    .await;
+    instantane.annuler().await?;
+    // Un exercice ou une période qui n'est pas de ce dossier : 404 uniforme.
+    let t = lu?.ok_or(ErreurApi::Introuvable)?;
     Ok(Resultat::lecture(
         Json(VueTableau {
             synthese: t.groupes.iter().map(vue_groupe).collect(),

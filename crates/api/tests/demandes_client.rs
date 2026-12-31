@@ -3756,6 +3756,13 @@ async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
     assert!(periodes.len() >= 2, "le dossier de test a ses périodes");
     let ((p1, exercice), (p2, _)) = (periodes[0], periodes[1]);
     let (j1, j2) = (b.debut_de(p1).await, b.debut_de(p2).await);
+    // Devise de tenue du dossier : celle d'une ligne dont le fichier n'indique aucune devise.
+    let tenue: String = sqlx::query_scalar("SELECT devise_tenue FROM dossier WHERE id = $1")
+        .bind(b.a.dossier.uuid())
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap();
+    assert_ne!(tenue, "EUR");
     let client = b.client(&b.a, b.a.dossier).await;
     let admin = b.session(b.a.administrateur).await;
     let sc = b.session(client).await;
@@ -3780,7 +3787,12 @@ async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
         .await;
     let l4 = b.ligne_datee(&j2, "-100", None, &attente).await;
     // La devise est lue comme celle des propositions : casse et espaces sans effet.
-    for (montant, devise) in [("10", "xof"), ("20", " XOF "), ("30", "XOF")] {
+    let ecritures = [
+        ("10", tenue.to_lowercase()),
+        ("20", format!(" {tenue} ")),
+        ("30", tenue.clone()),
+    ];
+    for (montant, devise) in &ecritures {
         b.ligne_datee(&j2, montant, Some(devise), &attente).await;
     }
     let l5 = b
@@ -3848,9 +3860,9 @@ async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
     assert_eq!(
         resume(&r),
         [
-            groupe(None, "aucune", 1, ("30", "0"), (0, 0, 0)),
-            groupe(None, "ouverte", 2, ("1000", "-250"), (1, 0, 0)),
-            groupe(None, "repondue", 1, ("400", "0"), (1, 2, 1)),
+            groupe(Some(&tenue), "aucune", 1, ("30", "0"), (0, 0, 0)),
+            groupe(Some(&tenue), "ouverte", 2, ("1000", "-250"), (1, 0, 0)),
+            groupe(Some(&tenue), "repondue", 1, ("400", "0"), (1, 2, 1)),
         ]
     );
     assert_eq!(r.json()["synthese"][0]["periode"]["id"], p1.to_string());
@@ -3882,7 +3894,7 @@ async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
             (l["montant"].as_str().unwrap(), l["etat"].as_str().unwrap()),
             (montant, etat)
         );
-        assert!(l["devise"].is_null());
+        assert_eq!(l["devise"], tenue.as_str());
         assert_eq!(l["periode"], p1.to_string());
         assert_eq!(
             l["compte_tresorerie"]["journal"]
@@ -3912,18 +3924,28 @@ async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
     assert_eq!(
         resume(&r),
         [
-            groupe(None, "annulee", 1, ("0", "-100"), (1, 0, 0)),
-            groupe(Some("XOF"), "aucune", 3, ("60", "0"), (0, 0, 0)),
-        ]
+            groupe(Some(&tenue), "aucune", 3, ("60", "0"), (0, 0, 0)),
+            groupe(Some(&tenue), "annulee", 1, ("0", "-100"), (1, 0, 0)),
+        ],
+        "devise absente, écrite en minuscules, avec espaces ou exacte : une seule devise"
     );
-    // Filtre de devise : `xof` ou ` XOF ` désigne la même devise ; trois lettres exigées.
-    for devise in ["xof", "XOF", "%20xof%20"] {
+    // Filtre de devise : casse et espaces tolérées ; une devise absente du fichier est celle du
+    // dossier, donc comprise par le filtre qui la nomme ; trois lettres exigées.
+    let total_global = b.tableau(&admin, "").await.json()["total"]
+        .as_i64()
+        .unwrap();
+    for devise in [
+        tenue.to_lowercase(),
+        tenue.clone(),
+        format!("%20{}%20", tenue.to_lowercase()),
+    ] {
         let r = b.tableau(&admin, &format!("devise={devise}")).await;
-        assert_eq!(r.json()["total"], 3, "{devise}");
-        assert_eq!(resume(&r).len(), 1);
+        assert_eq!(r.json()["total"], total_global - 1, "{devise}");
+        assert!(resume(&r).iter().all(|g| g.0.as_deref() == Some(&tenue)));
     }
     let r = b.tableau(&admin, "devise=EUR").await;
     assert_eq!(r.json()["total"], 1);
+    assert_eq!(r.json()["lignes"][0]["devise"], "EUR");
     // Sans filtre : le mouvement hors de toute période est en dernier, en EUR, « traitée ».
     let r = b.tableau(&admin, "").await;
     let tout = resume(&r);
@@ -4043,6 +4065,33 @@ async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
         .map(|l| l.id.to_string())
         .collect();
     assert_eq!(retenues, de_l3);
+    // Un curseur n'est qu'une position (date, id) : celui d'une ligne de ce dossier lue dans un
+    // autre dossier ne montre aucune ligne ; un identifiant inconnu ou d'un autre dossier ne fait
+    // sortir aucune ligne d'un autre dossier.
+    let (date_l1, id_l1) = &du_tableau[0];
+    let r = b
+        .appel(
+            "GET",
+            &format!(
+                "/api/cabinets/{}/dossiers/{}/mouvements-a-justifier?apres={date_l1}_{id_l1}",
+                b.a.cabinet, b.a.autre_dossier
+            ),
+            &admin,
+            "",
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["lignes"].as_array().unwrap().len(), 0);
+    assert_eq!(r.json()["total"], 0);
+    assert!(r.json()["suivant"].is_null());
+    let r = b
+        .tableau(&admin, &format!("apres={date_l1}_{}", Uuid::new_v4()))
+        .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    for l in r.json()["lignes"].as_array().unwrap() {
+        assert!(de_l3.contains(l["id"].as_str().unwrap()), "{l}");
+        assert!(l["date"].as_str().unwrap() >= date_l1.as_str());
+    }
     // Paramètres invalides : 400 ; période ou exercice d'un autre dossier ou inconnu : 404.
     for p in [
         "etat=perdue",
