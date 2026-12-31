@@ -7,6 +7,10 @@ import {
 	aPlat,
 	basculer,
 	choisirLot,
+	figerLot,
+	lotInchange,
+	messageLotChange,
+	messageSansLot,
 	libelleRefusLot,
 	propositionsDuLot,
 	refusLisibles,
@@ -401,47 +405,75 @@ test('lot : nombre et montant exacts, un total par devise, jamais d’approximat
 	assert.equal(totalDuLot([avec('x', { total_debit: '1e3' })], 'ZZD'), null);
 });
 
-test('lot : chaque code de refus de la route a un libellé', () => {
-	// Éligibilité (`base/file_validation.rs::motifs_ineligibilite` + `lot.rs` : `origine_non_ia`),
-	// versions et identifiants (`lot_eleves.rs`), contrôles de la validation (`lot.rs`,
-	// `validation.rs`: pièces, forme, période, comptes, tiers, devise).
-	const codes = [
+/** Source Rust du dépôt (les tests s'y réfèrent : les codes de la route ne sont jamais recopiés à la main). */
+async function sourceRust(chemin: string): Promise<string> {
+	const { readFile } = await import('node:fs/promises');
+	return readFile(new URL(`../../../crates/api/src/${chemin}`, import.meta.url), 'utf8');
+}
+
+/** Codes (`Self::Variante => "code"`) du bloc `impl <Enum>` de `erreur.rs`, par nom de variante. */
+function codesDe(erreur: string, nom: string): Map<string, string> {
+	const debut = erreur.indexOf(`impl ${nom} {`);
+	assert.ok(debut >= 0, `impl ${nom} absent`);
+	const bloc = erreur.slice(debut, erreur.indexOf('\n}\n', debut));
+	const codes = new Map<string, string>();
+	for (const m of bloc.matchAll(/Self::(\w+)\s*=>\s*"([a-z0-9_]+)"/g)) codes.set(m[1], m[2]);
+	assert.ok(codes.size > 5, `codes de ${nom} non trouvés`);
+	return codes;
+}
+
+test('lot : chaque code de refus de la route a un libellé (codes lus dans la source Rust)', async () => {
+	const erreur = await sourceRust('serveur/erreur.rs');
+	const conflit = codesDe(erreur, 'MotifConflit');
+	const validation = codesDe(erreur, 'MotifValidation');
+	const codes = new Set<string>();
+	const lusDe = async (chemin: string) => {
+		const texte = await sourceRust(chemin);
+		for (const m of texte.matchAll(/MotifConflit::(\w+)/g)) {
+			const code = conflit.get(m[1]);
+			assert.ok(code, `${chemin} : MotifConflit::${m[1]} sans code`);
+			codes.add(code);
+		}
+		for (const m of texte.matchAll(/MotifValidation::(\w+)/g)) {
+			const code = validation.get(m[1]);
+			assert.ok(code, `${chemin} : MotifValidation::${m[1]} sans code`);
+			codes.add(code);
+		}
+		return texte;
+	};
+	// La route (`lot_eleves.rs`), le chemin commun du lot (`lot.rs`) et la validation unitaire
+	// (`validation.rs`) qu'il rejoue : tous les motifs qu'ils peuvent citer dans un refus.
+	const eleves = await lusDe('serveur/routes/brouillard/lot_eleves.rs');
+	const lot = await lusDe('serveur/routes/brouillard/lot.rs');
+	await lusDe('serveur/routes/brouillard/validation.rs');
+	// Codes écrits en clair : identifiant absent (`brouillon_absent`) et brouillon sans proposition
+	// (`origine_non_ia`).
+	for (const m of (eleves + lot).matchAll(/code:\s*"([a-z0-9_]+)"|vec!\["([a-z0-9_]+)"\]/g)) {
+		codes.add(m[1] ?? m[2]);
+	}
+	// Éligibilité (`base/file_validation.rs::motifs_ineligibilite`) : chaque littéral du corps de la fonction.
+	const faits = await sourceRust('base/file_validation.rs');
+	const debut = faits.indexOf('pub fn motifs_ineligibilite');
+	assert.ok(debut >= 0, 'motifs_ineligibilite absent');
+	const corps = faits.slice(debut, faits.indexOf('\n}\n', debut));
+	// Seuls les littéraux **poussés** comme motifs (pas `Some("eleve")`, une comparaison).
+	for (const m of corps.matchAll(/motifs\.push\("([a-z0-9_]+)"\)/g)) codes.add(m[1]);
+	for (const attendu of [
 		'brouillon_perime',
 		'brouillon_absent',
 		'origine_non_ia',
-		'niveau_non_eleve',
-		'alertes_presentes',
-		'a_revoir',
-		'retouche_humaine',
-		'proposition_absente',
-		'niveau_incoherent',
-		'tiers_inutilisable',
-		'piece_absente',
-		'piece_ecartee',
-		'piece_non_proposee',
-		'doublon_en_attente',
-		'piece_absorbee',
-		'piece_en_quarantaine',
-		'contexte_dossier_modifie',
-		'periode_verrouillee',
-		'periode_cloturee',
-		'exercice_cloture',
-		'ecriture_desequilibree',
-		'ecriture_une_seule_ligne',
-		'ecriture_vide',
-		'validation_compte_inconnu',
-		'validation_compte_inactif',
-		'validation_compte_de_regroupement',
-		'tiers_manquant',
-		'justification_manquante',
-		'validation_date_hors_exercice',
-		'etiquette_invalide',
-		'sequence_epuisee'
-	];
-	for (const code of codes) {
-		assert.equal(libelleRefusLot(code).includes('non reconnu'), false, code);
+		'niveau_non_eleve'
+	]) {
+		assert.ok(codes.has(attendu), `la source ne cite plus ${attendu}`);
 	}
-	assert.match(libelleRefusLot('code_futur_inconnu'), /non reconnu/);
+	assert.ok(codes.size > 25, `trop peu de codes lus : ${codes.size}`);
+	for (const code of codes) {
+		assert.equal(
+			libelleRefusLot(code).includes('non reconnu'),
+			false,
+			`libellé manquant : ${code}`
+		);
+	}
 });
 
 test('lot : lot_trop_grand a un message, un 400 de motif n’est pas confondu avec lui', () => {
@@ -461,4 +493,60 @@ test('lot refusé : les refus sont regroupés par proposition, libellés par l�
 	assert.equal(lisibles[0].motifs.length, 2);
 	assert.equal(lisibles[1].libelle, null);
 	assert.match(lisibles[2].motifs[0], /non reconnu/);
+});
+
+test('lot figé : copie du lot affiché, nombre et montants, jamais un lot partiel', () => {
+	const liste = [avec('a', { total_debit: '10.5', version: 3 }), avec('b', { total_debit: '4' })];
+	const r = figerLot(liste, 'ZZD', 50);
+	assert.ok('lot' in r);
+	if ('lot' in r) {
+		assert.deepEqual(r.lot.elements, [
+			{ brouillon: id('a'), version: 3 },
+			{ brouillon: id('b'), version: 1 }
+		]);
+		assert.equal(r.lot.nombre, 2);
+		assert.deepEqual(r.lot.total.montants, [{ devise: 'ZZD', total: '14.5' }]);
+		// Modifier la liste ensuite ne change pas la copie figée.
+		liste[0].version = 99;
+		liste.pop();
+		assert.equal(r.lot.elements[0].version, 3);
+		assert.equal(r.lot.nombre, 2);
+		assert.equal(Object.isFrozen(r.lot), true);
+	}
+	assert.deepEqual(figerLot([], 'ZZD', 50), { raison: 'vide' });
+	assert.deepEqual(figerLot([prop('a', null), prop('b', null)], 'ZZD', 1), {
+		raison: 'trop_grand'
+	});
+	assert.deepEqual(figerLot([avec('x', { total_debit: 'abc' })], 'ZZD', 50), {
+		raison: 'montant_illisible'
+	});
+	assert.deepEqual(figerLot([avec('x', { brouillon: 'pas-un-uuid' as Uuid })], 'ZZD', 50), {
+		raison: 'identifiant_illisible'
+	});
+	for (const raison of [
+		'vide',
+		'trop_grand',
+		'montant_illisible',
+		'identifiant_illisible'
+	] as const) {
+		assert.notEqual(messageSansLot(raison), '');
+		assert.equal(messageSansLot(raison).includes('fv.lot'), false);
+	}
+});
+
+test('lot figé : la confirmation n’est plus valable dès que le lot, une version ou le plafond change', () => {
+	const liste = [prop('a', null), prop('b', null)];
+	const r = figerLot(liste, 'ZZD', 50);
+	assert.ok('lot' in r);
+	if (!('lot' in r)) return;
+	assert.equal(lotInchange(r.lot, liste, 50), true);
+	// Une proposition retirée ou ajoutée.
+	assert.equal(lotInchange(r.lot, [liste[0]], 50), false);
+	assert.equal(lotInchange(r.lot, [...liste, prop('c', null)], 50), false);
+	// Autre ordre, autre version.
+	assert.equal(lotInchange(r.lot, [liste[1], liste[0]], 50), false);
+	assert.equal(lotInchange(r.lot, [liste[0], avec('b', { version: 2 })], 50), false);
+	// Plafond abaissé sous le lot.
+	assert.equal(lotInchange(r.lot, liste, 1), false);
+	assert.match(messageLotChange(), /rien n’a été validé/);
 });

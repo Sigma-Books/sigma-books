@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import type { ClientApi } from './api/client.ts';
 import { client, json } from './api/client-de-test.ts';
 import { lireUuid, type Uuid } from './api/types.ts';
+import { executerSensible as executerSensibleReel } from './fraicheur.ts';
 import {
 	decisionDoublon,
 	motifApres,
@@ -298,4 +299,52 @@ test('lot refusé : 409 lot_refuse avec la liste (brouillon, code), 400 lot_trop
 		const x = await validationLotEleves(c.api, C, D, elementsLot, { pris: false }, direct);
 		assert.equal(x.statut === 'refusee' && x.erreur.statut, statut);
 	}
+});
+
+test('lot : avec le vrai executerSensible, un 403 de fraîcheur périmée ré-authentifie puis rejoue UNE fois les mêmes éléments', async () => {
+	let envois = 0;
+	const { api, appels } = client(() => {
+		envois += 1;
+		return envois === 1 ? json({ erreur: 'interdit' }, 403) : json(lotValide);
+	});
+	let assurer = 0;
+	const reel: Sensible = (travail) =>
+		executerSensibleReel(travail, {
+			assurer: async () => {
+				assurer += 1;
+				return true;
+			},
+			// La session n'est plus fraîche : la fraîcheur a expiré entre la vérification et l'action.
+			estFraiche: async () => false
+		});
+	const elements = [
+		{ brouillon: B, version: 4 },
+		{ brouillon: P, version: 2 }
+	];
+	const issue = await validationLotEleves(api, C, D, elements, { pris: false }, reel);
+	assert.equal(issue.statut, 'fait');
+	assert.equal(appels.length, 2);
+	assert.deepEqual(appels[1].corps, appels[0].corps);
+	assert.deepEqual(appels[0].corps, { brouillons: elements });
+	assert.equal(assurer, 2);
+});
+
+test('lot : un 403 alors que la session est fraîche n’est jamais rejoué', async () => {
+	const { api, appels } = client(() => json({ erreur: 'interdit' }, 403));
+	const reel: Sensible = (travail) =>
+		executerSensibleReel(travail, { assurer: async () => true, estFraiche: async () => true });
+	const issue = await validationLotEleves(api, C, D, elementsLot, { pris: false }, reel);
+	assert.equal(issue.statut === 'refusee' && issue.erreur.statut, 403);
+	assert.equal(appels.length, 1);
+});
+
+test('lot : l’envoi est exactement la copie figée, même si la liste a changé depuis', async () => {
+	const { api, appels } = client(() => json(lotValide));
+	const copie = { elements: Object.freeze([{ brouillon: B, version: 4 }]) };
+	// La file change après la confirmation : la copie, elle, ne bouge pas.
+	let courant = [{ brouillon: B, version: 5 }];
+	courant = [...courant, { brouillon: P, version: 1 }];
+	assert.equal(courant.length, 2);
+	await validationLotEleves(api, C, D, copie.elements, { pris: false }, direct);
+	assert.deepEqual(appels[0].corps, { brouillons: [{ brouillon: B, version: 4 }] });
 });

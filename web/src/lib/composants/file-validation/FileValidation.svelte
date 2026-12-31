@@ -33,6 +33,11 @@
 		actionFile,
 		aPlat,
 		basculer,
+		figerLot,
+		lotInchange,
+		messageLotChange,
+		messageSansLot,
+		type LotFige,
 		choisirLot,
 		cibleFocus,
 		classeNiveau,
@@ -42,7 +47,6 @@
 		peutValider,
 		propositionsDuLot,
 		selectionnable,
-		totalDuLot,
 		refusDeMotif,
 		voisine
 	} from '#lib/file-validation.ts';
@@ -113,12 +117,15 @@
 
 	// Lot des « élevés » : sélection (jamais implicite), confirmation explicite, résultat.
 	let selection = $state<string[]>([]);
-	let confirmationLot = $state(false);
+	/** Lot figé à l'ouverture de la confirmation : ce qui est lu est ce qui part. */
+	let lotFige = $state.raw<LotFige | null>(null);
+	const confirmationLot = $derived(lotFige !== null);
+	let messageLot = $state<string | null>(null);
+	let erreurLot = $state<ErreurApi | null>(null);
 	let laissees = $state(0);
 	let succesLot = $state<{ valides: number; deja_valides: number } | null>(null);
 	let refusLot = $state<{ libelle: string | null; motifs: string[] }[] | null>(null);
 	const duLot = $derived(propositionsDuLot(propositions, selection));
-	const totalLot = $derived(totalDuLot(duLot, regional.devise));
 	const eligibles = $derived(propositions.filter(selectionnable).length);
 
 	const peutAgir = $derived(ROLES_SAISIE.includes(role));
@@ -196,7 +203,7 @@
 	}
 
 	async function chargerSuite(): Promise<void> {
-		if (suivant === null) return;
+		if (suivant === null || confirmationLot) return;
 		erreurListe = null;
 		try {
 			const page = await listerFile(api, cabinet, dossier, suivant);
@@ -240,7 +247,7 @@
 		const b = brouillon;
 		const p = courante;
 		const piece = p?.piece == null ? null : lireUuid(p.piece);
-		if (b === null || p === null || chargement || !peutAgir) return;
+		if (b === null || p === null || chargement || !peutAgir || confirmationLot) return;
 		erreurAction = null;
 		info = null;
 		retraitee = false;
@@ -266,7 +273,7 @@
 	/** Relance le traitement de la pièce rejetée ; le motif reste saisi si le serveur refuse. */
 	async function retraiter(): Promise<void> {
 		const r = rejetee;
-		if (r === null || !peutAgir) return;
+		if (r === null || !peutAgir || confirmationLot) return;
 		erreurAction = null;
 		info = null;
 		retraitee = false;
@@ -290,63 +297,85 @@
 	}
 
 	function basculerLot(p: Proposition): void {
+		messageLot = null;
 		laissees = 0;
 		selection = basculer(selection, p, plafondLot);
 	}
 
 	function toutSelectionner(): void {
+		messageLot = null;
 		const { ids, laissees: reste } = choisirLot(aPlat(grouperParPiece(propositions)), plafondLot);
 		selection = ids;
 		laissees = reste;
 	}
 
 	function viderSelection(): void {
+		messageLot = null;
 		selection = [];
 		laissees = 0;
 	}
 
+	/** Ouvre la confirmation : le lot est **figé** ici (nombre, montants, versions). */
 	async function demanderLot(): Promise<void> {
-		if (!peutLot || duLot.length === 0 || totalLot === null || enCours) return;
+		if (!peutLot || enCours || confirmationLot) return;
 		erreurAction = null;
+		erreurLot = null;
 		info = null;
 		succesLot = null;
 		refusLot = null;
-		confirmationLot = true;
+		messageLot = null;
+		const figer = figerLot(duLot, regional.devise, plafondLot);
+		if ('raison' in figer) {
+			messageLot = messageSansLot(figer.raison);
+			return;
+		}
+		lotFige = figer.lot;
 		await tick();
 		document.getElementById('confirmation-lot')?.focus();
 	}
 
 	async function annulerLot(): Promise<void> {
-		confirmationLot = false;
+		lotFige = null;
 		await tick();
 		document.getElementById('bouton-lot')?.focus();
 	}
 
-	/** Valide le lot (tout ou rien). La sélection et le motif ne sont jamais perdus sur un refus. */
+	// La confirmation ne survit jamais à un changement du lot affiché ou du plafond : elle se ferme,
+	// avec un message, plutôt que de laisser valider autre chose que ce qui a été lu.
+	$effect(() => {
+		const lot = lotFige;
+		if (lot !== null && !lotInchange(lot, duLot, plafondLot)) {
+			lotFige = null;
+			messageLot = messageLotChange();
+		}
+	});
+
+	/** Valide **exactement** le lot figé (tout ou rien). La sélection n'est jamais perdue sur un refus. */
 	async function confirmerLot(): Promise<void> {
+		const lot = lotFige;
 		// `enCours` : un second clic pendant le premier envoi (ou sa ré-authentification) ne fait rien.
-		if (!peutLot || !confirmationLot || totalLot === null || enCours) return;
-		const elements = duLot.flatMap((p) => {
-			const id = lireUuid(p.brouillon);
-			return id === null ? [] : [{ brouillon: id, version: p.version }];
-		});
-		if (elements.length === 0 || elements.length !== duLot.length) return;
+		if (lot === null || !peutLot || enCours) return;
+		if (lot.nombre === 0 || lot.nombre > plafondLot) return;
 		erreurAction = null;
+		erreurLot = null;
 		info = null;
 		enCours = true;
-		const issue: IssueLot = await validationLotEleves(
-			api,
-			cabinet,
-			dossier,
-			elements,
-			verrou,
-			executerSensible
-		);
-		enCours = false;
+		let issue: IssueLot;
+		try {
+			issue = await validationLotEleves(
+				api,
+				cabinet,
+				dossier,
+				lot.elements,
+				verrou,
+				executerSensible
+			);
+		} finally {
+			enCours = false;
+		}
 		if (issue.statut === 'ignoree') return;
-		confirmationLot = false;
+		lotFige = null;
 		if (issue.statut === 'reauthentification_annulee') {
-			info = null;
 			await tick();
 			document.getElementById('bouton-lot')?.focus();
 			return;
@@ -356,7 +385,7 @@
 			if (e.statut === 409 && e.detail?.motif === 'lot_refuse') {
 				refusLot = refusLisibles(propositions, e.detail.refus);
 			} else {
-				erreurAction = e;
+				erreurLot = e;
 			}
 			await tick();
 			document.getElementById(refusLot !== null ? 'resultat-lot' : 'bouton-lot')?.focus();
@@ -379,7 +408,7 @@
 		const p = courante;
 		const piece = p?.piece == null ? null : lireUuid(p.piece);
 		const idBrouillon = p === null ? null : lireUuid(p.brouillon);
-		if (piece === null || idBrouillon === null || !peutAgir) return;
+		if (piece === null || idBrouillon === null || !peutAgir || confirmationLot) return;
 		erreurAction = null;
 		info = null;
 		retraitee = false;
@@ -421,6 +450,12 @@
 	}
 
 	function surClavier(e: KeyboardEvent): void {
+		// Échap ferme la confirmation du lot sans rien valider.
+		if (e.key === 'Escape' && confirmationLot) {
+			e.preventDefault();
+			void annulerLot();
+			return;
+		}
 		const cible = e.target instanceof HTMLElement ? e.target : null;
 		const surChamp =
 			cible !== null &&
@@ -490,12 +525,15 @@
 	<PieceRejetee
 		rejeu={rejetee.rejeu}
 		peutRetraiter={peutAgir}
-		{enCours}
+		enCours={enCours || confirmationLot}
 		motif={motifRetraitement}
 		surMotif={(texte) => (motifRetraitement = texte)}
 		surRetraiter={retraiter}
 		surFermer={() => (rejetee = null)}
 	/>
+{/if}
+{#if erreurLot}
+	<MessageMetier erreur={erreurLot} contexte="Le lot n’a pas pu être validé." />
 {/if}
 {#if erreurAction}
 	<MessageMetier erreur={erreurAction} contexte="L’action a échoué." />
@@ -539,8 +577,8 @@
 		{laissees}
 		{eligibles}
 		{enCours}
-		confirmation={confirmationLot}
-		total={totalLot}
+		fige={lotFige}
+		message={messageLot}
 		surToutSelectionner={toutSelectionner}
 		surToutDeselectionner={viderSelection}
 		surDemander={demanderLot}
@@ -552,7 +590,7 @@
 {#if plat.length === 0}
 	<p>Aucune proposition de l’IA n’attend de validation.</p>
 {:else}
-	<div class="file">
+	<div class="file" inert={confirmationLot}>
 		<nav
 			class="liste"
 			id="liste-propositions"
@@ -624,7 +662,12 @@
 			{/if}
 			{#if suivant !== null}
 				<p>
-					<button type="button" class="bouton bouton-secondaire" onclick={chargerSuite}>
+					<button
+						type="button"
+						class="bouton bouton-secondaire"
+						onclick={chargerSuite}
+						disabled={confirmationLot}
+					>
 						Charger la suite
 					</button>
 				</p>
@@ -650,7 +693,7 @@
 						{numeroPage}
 						{peutAgir}
 						peutValider={valideur}
-						{enCours}
+						enCours={enCours || confirmationLot}
 						{motif}
 						surPage={allerPage}
 						surValider={valider}

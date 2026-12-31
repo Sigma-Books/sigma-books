@@ -8,6 +8,7 @@ import { chercher, traduire } from './i18n/index.ts';
 import type { Proposition } from './api/file-validation.ts';
 import { MOTIF_DECISION_MAX } from './api/file-validation.ts';
 import { longueurOctets, texteSur } from './api/texte.ts';
+import { lireUuid, type Uuid } from './api/types.ts';
 import { depuisUnites, lireCanonique, versUnites } from './montants.ts';
 
 function libelle(cle: string, code: string): string {
@@ -256,3 +257,72 @@ export function refusLisibles(
 	}
 	return [...groupes].map(([id, motifs]) => ({ libelle: libelles.get(id) ?? null, motifs }));
 }
+
+/**
+ * Lot **figé** à l'ouverture de la confirmation : ce que l'utilisateur lit (nombre, montants) est
+ * exactement ce qui part. Une copie : une modification ultérieure de la file ou de la sélection ne
+ * la change jamais.
+ */
+export interface LotFige {
+	/** Brouillons et versions **affichées** au moment de la confirmation, dans l'ordre de la file. */
+	elements: readonly { readonly brouillon: Uuid; readonly version: number }[];
+	nombre: number;
+	total: TotalDuLot;
+}
+
+export type RaisonSansLot = 'vide' | 'trop_grand' | 'montant_illisible' | 'identifiant_illisible';
+
+/** Fige le lot ; sinon la raison pour laquelle il ne peut pas être proposé (jamais un lot partiel). */
+export function figerLot(
+	propositions: readonly Proposition[],
+	devise: string,
+	plafond: number
+): { lot: LotFige } | { raison: RaisonSansLot } {
+	if (propositions.length === 0) return { raison: 'vide' };
+	if (propositions.length > plafond) return { raison: 'trop_grand' };
+	const total = totalDuLot(propositions, devise);
+	if (total === null) return { raison: 'montant_illisible' };
+	const elements: { brouillon: Uuid; version: number }[] = [];
+	for (const p of propositions) {
+		const id = lireUuid(p.brouillon);
+		if (id === null) return { raison: 'identifiant_illisible' };
+		elements.push({ brouillon: id, version: p.version });
+	}
+	return {
+		lot: Object.freeze({ elements: Object.freeze(elements), nombre: elements.length, total })
+	};
+}
+
+/**
+ * Vrai si la confirmation ouverte porte toujours sur le lot affiché : mêmes brouillons, mêmes
+ * versions, même ordre que la sélection courante, et pas plus que le plafond. Sinon l'écran ferme la
+ * confirmation (jamais un lot différent de celui qui a été lu).
+ */
+export function lotInchange(
+	lot: LotFige,
+	courant: readonly Proposition[],
+	plafond: number
+): boolean {
+	return (
+		lot.nombre > 0 &&
+		lot.nombre <= plafond &&
+		lot.elements.length === courant.length &&
+		lot.elements.every(
+			(e, i) => e.brouillon === courant[i].brouillon && e.version === courant[i].version
+		)
+	);
+}
+
+export function messageSansLot(raison: RaisonSansLot): string {
+	switch (raison) {
+		case 'vide':
+			return traduire('fv.lot.sans.vide');
+		case 'trop_grand':
+			return traduire('fv.lot.sans.trop_grand');
+		case 'montant_illisible':
+			return traduire('fv.lot.sans.montant_illisible');
+		case 'identifiant_illisible':
+			return traduire('fv.lot.sans.identifiant_illisible');
+	}
+}
+export const messageLotChange = (): string => traduire('fv.lot.change');

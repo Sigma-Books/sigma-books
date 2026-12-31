@@ -873,6 +873,15 @@ export const fr = {
 		'La fenêtre de temps du seuil (cumul de plusieurs opérations) n’est pas contrôlée.',
 	'prelevement.controle.aide':
 		'Le montant du relevé n’est jamais recalculé : le calcul sert de contrôle, un écart est signalé et n’empêche rien.',
+	'fv.lot.sans.vide': 'Aucune proposition n’est sélectionnée.',
+	'fv.lot.sans.trop_grand':
+		'Le lot dépasse le plafond de l’instance : désélectionnez des propositions.',
+	'fv.lot.sans.montant_illisible':
+		'Le montant total du lot n’a pas pu être calculé : le lot ne peut pas être validé.',
+	'fv.lot.sans.identifiant_illisible':
+		'Une proposition du lot a un identifiant illisible : rechargez la file.',
+	'fv.lot.change':
+		'La file ou la sélection a changé pendant la confirmation : la confirmation est fermée et rien n’a été validé. Relisez le lot, puis rouvrez la confirmation.',
 	'fv.code_inconnu': 'Code « {code} » (non reconnu par cette version de l’interface)',
 	'fv.niveau.faible': 'Faible',
 	'fv.niveau.moyen': 'Moyen',

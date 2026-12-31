@@ -280,8 +280,8 @@ function rendreBarre(plus: Record<string, unknown> = {}): string {
 			laissees: 0,
 			eligibles: 3,
 			enCours: false,
-			confirmation: false,
-			total: { nombre: 3, montants: [{ devise: 'ZZD', total: '1500.5' }] },
+			fige: null,
+			message: null,
 			surToutSelectionner: () => {},
 			surToutDeselectionner: () => {},
 			surDemander: () => {},
@@ -311,40 +311,61 @@ test('lot : la barre affiche la sélection et le plafond de l’instance, sans c
 	);
 });
 
-test('lot : la confirmation rappelle « définitive » et « tout ou rien », avec nombre et montant par devise', () => {
-	const html = rendreBarre({ confirmation: true });
+const U1 = u(31);
+const U2 = u(32);
+const U3 = u(33);
+const figeDe = (nombre: number, montants: { devise: string; total: string }[]) => ({
+	elements: [U1, U2, U3].slice(0, Math.max(nombre, 0)).map((b) => ({ brouillon: b, version: 1 })),
+	nombre,
+	total: { nombre, montants }
+});
+
+test('lot : la confirmation rappelle « définitive » et « tout ou rien », avec nombre et montant du lot figé', () => {
+	const html = rendreBarre({ fige: figeDe(3, [{ devise: 'ZZD', total: '1500.5' }]) });
 	assert.match(html, /role="alertdialog"/);
+	assert.match(html, /aria-modal="true"/);
 	assert.match(html, /Valider définitivement 3 écritures/);
 	assert.match(html, /pour un total de/);
 	assert.match(html, /1\u202f500,5\u00a0ZZD/);
 	assert.match(html, /<strong>définitive<\/strong>/);
 	assert.match(html, /<strong>tout ou rien<\/strong>/);
 	assert.match(html, /Oui, valider définitivement le lot/);
-	// Boutons : la validation n'est pas focalisée d'office (pas d'autofocus).
+	assert.match(html, /Échap ferme cette confirmation\s+sans rien valider/);
+	// Le reste de la barre est inerte pendant la confirmation (boîte modale), sans autofocus.
+	assert.match(html, /<div class="barre-lot[^"]*" inert/);
 	assert.equal(html.includes('autofocus'), false);
-	// Un total illisible : la confirmation ne peut pas être confirmée.
-	const sans = rendreBarre({ confirmation: true, total: null });
-	assert.match(sans, /<button[^>]*id="bouton-confirmer-lot"[^>]*disabled/);
-	assert.match(sans, /n’a pas pu être calculé/);
+	// Le nombre affiché est celui du lot figé, pas celui de la sélection courante (ici 7).
+	const decale = rendreBarre({ nombre: 7, fige: figeDe(2, [{ devise: 'ZZD', total: '10' }]) });
+	assert.match(decale, /Valider définitivement 2 écritures/);
+	assert.equal(decale.includes('Valider définitivement 7'), false);
 	// Envoi en cours : confirmation désactivée (double envoi).
 	assert.match(
-		rendreBarre({ confirmation: true, enCours: true }),
+		rendreBarre({ enCours: true, fige: figeDe(3, [{ devise: 'ZZD', total: '1' }]) }),
 		/<button[^>]*id="bouton-confirmer-lot"[^>]*disabled/
 	);
+	// Lot vide ou au-delà du plafond : le bouton de confirmation est refusé.
+	for (const fige of [figeDe(0, []), figeDe(3, [{ devise: 'ZZD', total: '1' }])]) {
+		const h = rendreBarre({ plafond: fige.nombre === 0 ? 50 : 2, fige });
+		assert.match(h, /<button[^>]*id="bouton-confirmer-lot"[^>]*disabled/);
+	}
+	// Sans confirmation : la barre n'est pas inerte.
+	assert.equal(/<div class="barre-lot[^"]*" inert/.test(rendreBarre()), false);
 	// Plusieurs devises : un total chacune, jamais additionnées.
 	const deux = rendreBarre({
-		confirmation: true,
-		total: {
-			nombre: 3,
-			montants: [
-				{ devise: 'ZZD', total: '10' },
-				{ devise: 'ZZE', total: '20' }
-			]
-		}
+		fige: figeDe(3, [
+			{ devise: 'ZZD', total: '10' },
+			{ devise: 'ZZE', total: '20' }
+		])
 	});
 	assert.match(deux, /10\u00a0ZZD/);
 	assert.match(deux, /20\u00a0ZZE/);
 	assert.equal(deux.includes('30'), false);
+});
+
+test('lot : un message visible dit pourquoi le lot n’est pas proposé ou pourquoi la confirmation est fermée', () => {
+	const html = rendreBarre({ message: 'La file a changé & <b>x</b>' });
+	assert.match(html, /role="alert">La file a changé &amp; &lt;b>x&lt;\/b>/);
+	assert.equal(html.includes('<b>'), false);
 });
 
 test('lot : un libellé hostile dans les refus est du texte isolé, les codes sont libellés par l’interface', () => {

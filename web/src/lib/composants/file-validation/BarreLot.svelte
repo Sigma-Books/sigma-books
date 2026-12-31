@@ -10,7 +10,7 @@
 <script lang="ts">
 	import { formaterMontantDevise } from '#lib/montants.ts';
 	import type { Regional } from '#lib/regional.ts';
-	import type { TotalDuLot } from '#lib/file-validation.ts';
+	import type { LotFige } from '#lib/file-validation.ts';
 
 	interface Props {
 		regional: Regional;
@@ -21,9 +21,13 @@
 		laissees: number;
 		eligibles: number;
 		enCours: boolean;
-		confirmation: boolean;
-		/** Total du lot ; `null` si un montant est illisible : la confirmation n'est pas proposée. */
-		total: TotalDuLot | null;
+		/**
+		 * Lot **figé** à l'ouverture de la confirmation (`null` : pas de confirmation). Le nombre et
+		 * le montant affichés, et ce qui part, sont exactement cette copie.
+		 */
+		fige: LotFige | null;
+		/** Message visible : lot impossible à proposer, ou confirmation fermée parce que la file a changé. */
+		message: string | null;
 		surToutSelectionner: () => void;
 		surToutDeselectionner: () => void;
 		surDemander: () => void;
@@ -38,8 +42,8 @@
 		laissees,
 		eligibles,
 		enCours,
-		confirmation,
-		total,
+		fige,
+		message,
 		surToutSelectionner,
 		surToutDeselectionner,
 		surDemander,
@@ -47,11 +51,13 @@
 		surAnnuler
 	}: Props = $props();
 
+	const confirmation = $derived(fige !== null);
 	const pluriel = (n: number): string => (n > 1 ? 's' : '');
 </script>
 
 <div
 	class="barre-lot"
+	inert={confirmation}
 	role="group"
 	aria-label="Validation par lot des propositions de niveau élevé"
 >
@@ -93,6 +99,9 @@
 			Valider le lot…
 		</button>
 	</p>
+	{#if message !== null}
+		<p class="message message-avertissement" role="alert">{message}</p>
+	{/if}
 	{#if nombre > plafond}
 		<p class="message message-avertissement" role="alert">
 			Un lot compte {plafond} proposition{pluriel(plafond)} au plus : désélectionnez-en.
@@ -100,10 +109,11 @@
 	{/if}
 </div>
 
-{#if confirmation}
+{#if fige !== null}
 	<div
 		class="message message-avertissement"
 		role="alertdialog"
+		aria-modal="true"
 		id="confirmation-lot"
 		tabindex="-1"
 		aria-labelledby="titre-lot"
@@ -111,33 +121,27 @@
 	>
 		<p id="titre-lot">
 			<strong>
-				Valider définitivement {nombre} écriture{pluriel(nombre)}
-				{#if total !== null}
-					{#each total.montants as m, i (m.devise)}{i === 0 ? ' pour un total de ' : ' et '}<span
-							class="num"
-						>
-							{formaterMontantDevise(m.total, { ...regional, devise: m.devise })}
-						</span>{/each}
-				{/if}
+				Valider définitivement {fige.nombre} écriture{pluriel(fige.nombre)}
+				{#each fige.total.montants as m, i (m.devise)}{i === 0 ? ' pour un total de ' : ' et '}<span
+						class="num"
+					>
+						{formaterMontantDevise(m.total, { ...regional, devise: m.devise })}
+					</span>{/each}
 				?
 			</strong>
 		</p>
 		<p id="detail-lot">
 			La validation est <strong>définitive</strong> : une écriture validée ne se corrige que par une
 			contre-passation. Le lot est <strong>tout ou rien</strong> : si une seule proposition est refusée,
-			aucune n’est validée. Une ré-authentification peut vous être demandée.
+			aucune n’est validée. Une ré-authentification peut vous être demandée. Échap ferme cette confirmation
+			sans rien valider.
 		</p>
-		{#if total === null}
-			<p role="alert">
-				Le montant total du lot n’a pas pu être calculé : le lot ne peut pas être validé.
-			</p>
-		{/if}
 		<p class="actions">
 			<button
 				type="button"
 				id="bouton-confirmer-lot"
 				class="bouton"
-				disabled={enCours || total === null}
+				disabled={enCours || fige.nombre === 0 || fige.nombre > plafond}
 				onclick={surConfirmer}
 			>
 				Oui, valider définitivement le lot
