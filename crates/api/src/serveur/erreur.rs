@@ -18,6 +18,9 @@ use crate::base::brouillard::RefusSaisie;
 pub enum ErreurApi {
     /// 400 : requête mal formée (UUID invalide dans le chemin…), sans écho de l'entrée.
     RequeteInvalide,
+    /// 400 : lot de validation des « élevés » au-delà du plafond d'instance (`SIGMA_LOT_ELEVES_MAX`,
+    /// exposé par `GET …/file-validation`, L4 PR 16a-5) ; code propre pour que l'interface l'explique.
+    LotTropGrand,
     /// 401 : aucune authentification valide.
     NonAuthentifie,
     /// 403 : action refusée sur une ressource visible, ou mutation refusée par l'anti-CSRF.
@@ -1174,7 +1177,7 @@ impl ErreurApi {
     #[must_use]
     pub const fn statut(self) -> StatusCode {
         match self {
-            Self::RequeteInvalide => StatusCode::BAD_REQUEST,
+            Self::RequeteInvalide | Self::LotTropGrand => StatusCode::BAD_REQUEST,
             Self::NonAuthentifie => StatusCode::UNAUTHORIZED,
             Self::Interdit => StatusCode::FORBIDDEN,
             Self::Introuvable => StatusCode::NOT_FOUND,
@@ -1197,6 +1200,7 @@ impl ErreurApi {
     pub const fn code(self) -> &'static str {
         match self {
             Self::RequeteInvalide => "requete_invalide",
+            Self::LotTropGrand => "lot_trop_grand",
             Self::NonAuthentifie => "non_authentifie",
             Self::Interdit => "interdit",
             Self::Introuvable => "introuvable",

@@ -719,6 +719,16 @@ async fn refus_par_defaut_reauthentification_et_plafond() {
     let trop: Vec<(Uuid, i32)> = (0..51).map(|_| (Uuid::new_v4(), 1)).collect();
     let r = lot_eleves(&b, b.valideur, None, &trop).await;
     assert_eq!(r.statut, StatusCode::BAD_REQUEST);
+    // Le dépassement a son code (PR 16a-5) ; les autres 400 restent `requete_invalide`.
+    assert_eq!(code(&r), "lot_trop_grand");
+    assert_eq!(
+        code(&lot_eleves(&b, b.valideur, None, &[]).await),
+        "requete_invalide"
+    );
+    assert_eq!(
+        code(&lot_eleves(&b, b.valideur, None, &[(e, 1), (e, 1)]).await),
+        "requete_invalide"
+    );
     assert_eq!(nombre_d_ecritures(&b).await, 0);
     // Le lot L2 (tout ou rien) refuse toujours un brouillon qu'il ne connaît pas : un identifiant
     // inconnu annule le lot, le brouillon valide qui l'accompagne reste au brouillard.
@@ -1854,4 +1864,91 @@ async fn une_piece_deja_justifiee_par_une_ecriture_validee_ne_se_libere_jamais()
         assert_eq!(traitement(&b, p).await.0, "proposee");
         assert_eq!(rejets(&b, id).await, 0);
     }
+}
+
+// --- Plafond du lot exposé à l'interface (PR 16a-5) ----------------------------------------------
+
+/// Clés d'un objet JSON, triées.
+fn cles(v: &Value) -> Vec<&str> {
+    let mut c: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    c.sort_unstable();
+    c
+}
+
+#[tokio::test]
+async fn la_file_expose_le_plafond_du_lot_par_defaut_et_rien_d_autre() {
+    let b = banc().await;
+    // Même sans proposition : le champ est présent dans la réponse à toute page.
+    let vide = file(&b, "").await;
+    assert_eq!(vide["limites"]["lot_eleves_max"], 50);
+    let _ = proposer(&b, &Proposition::default()).await;
+    let page = file(&b, "").await;
+    assert_eq!(page["limites"]["lot_eleves_max"], 50);
+    // Un seul plafond, aucun autre réglage d'instance (ni IA, ni coût, ni secret).
+    assert_eq!(cles(&page["limites"]), ["lot_eleves_max"]);
+    assert_eq!(cles(&page), ["limites", "propositions", "suivant"]);
+    // Page suivante : le champ y est aussi.
+    let (_, _) = proposer(&b, &Proposition::default()).await;
+    let p1 = file(&b, "?limite=1").await;
+    let curseur = p1["suivant"].as_str().unwrap().to_owned();
+    let p2 = file(&b, &format!("?limite=1&apres={curseur}")).await;
+    assert_eq!(p2["limites"]["lot_eleves_max"], 50);
+    // Même autorisation que la file : l'auditeur la lit aussi, le client n'y a pas accès.
+    let r = lire(&b.routeur, &chemin(&b), Some(b.auditeur)).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["limites"]["lot_eleves_max"], 50);
+}
+
+#[tokio::test]
+async fn le_plafond_regle_est_celui_de_la_file_et_du_lot_meme_pour_un_autre_pays() {
+    let b = banc().await;
+    // Dossier du pays factice `ZZ` : le plafond est un réglage d'instance, indépendant du pays.
+    let mut tx = b.env.admin.begin().await.unwrap();
+    sqlx::query(
+        "SELECT set_config('sigma.cabinet', $1, true), set_config('sigma.dossier', $2, true)",
+    )
+    .bind(b.c.cabinet.to_string())
+    .bind(b.c.dossier.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE dossier SET pays = 'ZZ' WHERE cabinet_id = $1 AND id = $2")
+        .bind(b.c.cabinet.uuid())
+        .bind(b.c.dossier.uuid())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (e1, _) = proposer(&b, &Proposition::default()).await;
+    let (e2, _) = proposer(&b, &Proposition::default()).await;
+    let (e3, _) = proposer(&b, &Proposition::default()).await;
+
+    let mut reglages = api::serveur::Reglages::new(commun::serveur::ORIGINE.to_owned());
+    reglages.lot_eleves_max = 2;
+    let etat = commun::serveur::application_base(&b.env, reglages);
+    let routeur = api::serveur::routeur(&etat);
+    let r = lire(&routeur, &chemin(&b), Some(b.c.administrateur)).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(r.json()["limites"]["lot_eleves_max"], 2);
+
+    let envoyer_lot = |elements: &[(Uuid, i32)]| {
+        let liste: Vec<String> = elements
+            .iter()
+            .map(|(id, v)| format!(r#"{{"brouillon":"{id}","version":{v}}}"#))
+            .collect();
+        let corps = format!(r#"{{"brouillons":[{}]}}"#, liste.join(","));
+        let chemin = chemin_lot(&b);
+        let routeur = routeur.clone();
+        let valideur = b.valideur;
+        async move { envoyer(&routeur, &chemin, Some(valideur), &corps, None).await }
+    };
+    // Au-delà du plafond réglé : refusé, code propre, rien n'est écrit.
+    let r = envoyer_lot(&[(e1, 1), (e2, 1), (e3, 1)]).await;
+    assert_eq!(r.statut, StatusCode::BAD_REQUEST);
+    assert_eq!(code(&r), "lot_trop_grand");
+    assert_eq!(nombre_d_ecritures(&b).await, 0);
+    // Au plafond : accepté (la sémantique du lot, tout ou rien, est inchangée).
+    let r = envoyer_lot(&[(e1, 1), (e2, 1)]).await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    assert_eq!(nombre_d_ecritures(&b).await, 2);
 }

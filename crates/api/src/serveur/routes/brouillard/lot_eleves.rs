@@ -88,8 +88,12 @@ struct VueLot {
 /// Liste fermée des identifiants du corps : canoniques, sans doublon, de 1 au plafond d'instance.
 fn elements(requete: &Requete<'_>) -> Result<Vec<(Uuid, i32)>, ErreurApi> {
     let CorpsLot { brouillons } = corps(requete.corps)?;
-    if brouillons.is_empty() || brouillons.len() > requete.lot_eleves_max {
+    if brouillons.is_empty() {
         return Err(ErreurApi::RequeteInvalide);
+    }
+    // Plafond d'instance : code propre (`lot_trop_grand`), le plafond est lu dans `GET …/file-validation`.
+    if brouillons.len() > requete.lot_eleves_max {
+        return Err(ErreurApi::LotTropGrand);
     }
     let mut vus = BTreeSet::new();
     let mut liste = Vec::with_capacity(brouillons.len());

@@ -172,3 +172,11 @@ Constat de l'auteur de la PR 16b : l'action Cedar `RejeterProposition` existait 
 - **Rétention et anonymisation du motif** : texte libre, donc donnée personnelle possible, en ajout seul, conservé comme le dossier (même sort que `decision_doublon.motif`, `0634`). **Aucun mécanisme d'anonymisation ne le couvre aujourd'hui** (l'ADR 0031 vise la fiche tiers) : limite assumée, suivi ouvert (#395) : durée de conservation (paquet de pays) et colonne anonymisable.
 - **Interface** : la PR 16b (#393) affiche « Rejeter » inactif jusqu'à une PR de branchement (ligne 16b-2 du plan L4).
 - **Limites** : une pièce rattachée par une décision de fusion perd son lien à la suppression du brouillon (comme la suppression existante) ; `decision_doublon` est inchangée ; aucun apprentissage.
+
+## Amendement de la PR 16a-5 (2026-12-31) : plafond du lot exposé à l'interface
+
+Constat de l'auteur de la PR 16c : le plafond `SIGMA_LOT_ELEVES_MAX` (1 à 100, 50 par défaut, réglage d'instance) n'était lisible par aucune route, et son dépassement rendait un `400 requete_invalide` indistinct des autres refus de forme ; l'interface ne pouvait ni borner la sélection ni expliquer le refus, et aucune valeur n'est à coder en dur (règle multi-pays et paramétrable).
+
+- **Champ** : `GET …/dossiers/{dossier}/file-validation` rend, dans **toute** page, `limites.lot_eleves_max` (objet extensible, un champ par plafond de la file). Aucun autre réglage d'instance n'y figure (ni IA, ni coût, ni secret). Même autorisation que la file (`AccederDossier`), aucune action Cedar nouvelle ; aucune requête SQL nouvelle.
+- **Code d'erreur** : un lot de plus de `lot_eleves_max` brouillons rend `400 lot_trop_grand` ; un lot vide ou un doublon dans le corps restent `400 requete_invalide`. La sémantique du lot (tout ou rien, `409 lot_refuse`, rejeu) est inchangée.
+
