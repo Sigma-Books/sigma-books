@@ -36,6 +36,7 @@
 		grouperParPiece,
 		libelleNiveau,
 		peutValider,
+		refusDeMotif,
 		voisine
 	} from '#lib/file-validation.ts';
 	import {
@@ -94,6 +95,8 @@
 	let rejetee = $state<{ piece: Uuid; rejeu: boolean } | null>(null);
 	let motifRetraitement = $state('');
 	let retraitee = $state(false);
+	/** Confirmation du rejet ouverte : tous les raccourcis de la file sont suspendus. */
+	let confirmationRejet = $state(false);
 
 	const peutAgir = $derived(ROLES_SAISIE.includes(role));
 	const valideur = $derived(peutValider(role));
@@ -113,6 +116,7 @@
 		numeroPage = 1;
 		erreurAction = null;
 		motif = '';
+		confirmationRejet = false;
 		const p = propositions.find((x) => x.brouillon === id);
 		const idBrouillon = id === null ? null : lireUuid(id);
 		if (p === undefined || idBrouillon === null) return;
@@ -187,7 +191,7 @@
 	/** Valide l'écriture **affichée** (sa version : celle de l'écriture lue, pas celle de la liste). */
 	async function valider(): Promise<void> {
 		const b = brouillon;
-		if (b === null || chargement || !valideur) return;
+		if (b === null || chargement || !valideur || confirmationRejet) return;
 		erreurAction = null;
 		info = null;
 		retraitee = false;
@@ -318,6 +322,7 @@
 			shiftKey: e.shiftKey,
 			isComposing: e.isComposing,
 			repeat: e.repeat,
+			confirmation: confirmationRejet,
 			surChamp
 		});
 		if (action === null) return;
@@ -383,6 +388,13 @@
 {/if}
 {#if erreurAction}
 	<MessageMetier erreur={erreurAction} contexte="L’action a échoué." />
+	{#if refusDeMotif(erreurAction)}
+		<p class="message message-erreur" role="alert">
+			Le motif est refusé : il doit être non vide, de 1 000 octets au plus, sans caractère de
+			contrôle ni caractère invisible (espace de largeur nulle, marque de sens d’écriture…).
+			Retapez-le sans copier-coller.
+		</p>
+	{/if}
 	{#if proposerRechargement(erreurAction)}
 		<p class="aide">
 			<a
@@ -488,6 +500,8 @@
 						surValider={valider}
 						surDecision={decider}
 						surMotif={(texte) => (motif = texte)}
+						rejetOuvert={confirmationRejet}
+						surRejetOuvert={(ouvert) => (confirmationRejet = ouvert)}
 						surRejeter={rejeter}
 					/>
 				{/key}

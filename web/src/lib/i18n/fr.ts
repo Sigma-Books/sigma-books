@@ -86,7 +86,7 @@ export const fr = {
 	'saisie.motif.proposition_deja_rejetee':
 		'Cette proposition a déjà été rejetée avec un autre motif : rechargez la file.',
 	'saisie.motif.piece_non_retraitable':
-		'Cette pièce n’est pas (ou plus) en traitement manuel : elle ne peut pas être retraitée.',
+		'Pièce non retraitable : elle n’est pas en traitement manuel, ou l’analyse est désactivée.',
 	'saisie.motif.piece_en_quarantaine':
 		'Cette pièce est en quarantaine : elle ne peut pas être affichée ni traitée.',
 	'saisie.motif.piece_principale_existante': 'Ce brouillon a déjà une pièce principale.',

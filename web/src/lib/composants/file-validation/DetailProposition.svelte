@@ -63,6 +63,9 @@
 		surValider: () => void;
 		surDecision: (d: Doublon, decision: DecisionPaire, conservee?: Uuid) => void;
 		surMotif: (texte: string) => void;
+		/** Confirmation du rejet ouverte : état du parent, qui suspend alors les raccourcis de la file. */
+		rejetOuvert: boolean;
+		surRejetOuvert: (ouvert: boolean) => void;
 		/** Rejet confirmé avec son motif ; la proposition disparaît de la file si le serveur l'accepte. */
 		surRejeter: (motif: string) => void;
 	}
@@ -87,6 +90,8 @@
 		surValider,
 		surDecision,
 		surMotif,
+		rejetOuvert,
+		surRejetOuvert,
 		surRejeter
 	}: Props = $props();
 
@@ -109,18 +114,17 @@
 	}
 
 	/** Rejet : confirmation explicite avec motif (le brouillon est supprimé). */
-	let rejetOuvert = $state(false);
 	let motifRejet = $state('');
 	const motifRejetOk = $derived(motifDecisionAdmis(motifRejet));
 
 	async function ouvrirRejet(): Promise<void> {
-		rejetOuvert = true;
+		surRejetOuvert(true);
 		await tick();
 		document.getElementById('motif-rejet')?.focus();
 	}
 
 	async function annulerRejet(): Promise<void> {
-		rejetOuvert = false;
+		surRejetOuvert(false);
 		motifRejet = '';
 		await tick();
 		document.getElementById('bouton-rejeter')?.focus();

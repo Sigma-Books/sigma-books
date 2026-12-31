@@ -89,7 +89,11 @@ const doublon: Doublon = {
 	decision: null
 };
 
-function rendreDetail(libelle: string, role: { agir: boolean; valider: boolean }): string {
+function rendreDetail(
+	libelle: string,
+	role: { agir: boolean; valider: boolean },
+	rejetOuvert = false
+): string {
 	return render(Detail, {
 		props: {
 			cabinet: CAB,
@@ -111,6 +115,8 @@ function rendreDetail(libelle: string, role: { agir: boolean; valider: boolean }
 			surValider: () => {},
 			surDecision: () => {},
 			surMotif: () => {},
+			rejetOuvert,
+			surRejetOuvert: () => {},
 			surRejeter: () => {}
 		}
 	}).body;
@@ -172,6 +178,20 @@ test('détail : « Rejeter » n’est offert qu’aux rôles qui agissent, ferm�
 	const auditeur = rendreDetail('Facture', { agir: false, valider: false });
 	assert.equal(auditeur.includes('Rejeter'), false);
 	assert.equal(auditeur.includes('rejetez'), false);
+});
+
+test('détail : la confirmation ouverte est une boîte avec motif obligatoire, sans envoi tant que vide', () => {
+	const html = rendreDetail('Facture', { agir: true, valider: true }, true);
+	assert.match(html, /role="alertdialog"/);
+	assert.match(html, /id="confirmation-rejet"/);
+	assert.match(html, /<button[^>]*id="bouton-rejeter"[^>]*aria-expanded="true"/);
+	assert.match(html, /<input[^>]*id="motif-rejet"[^>]*maxlength="1000"/);
+	// Motif vide : « Confirmer le rejet » est désactivé.
+	assert.match(html, /<button[^>]*disabled[^>]*>\s*Confirmer le rejet/);
+	assert.match(html, /Annuler/);
+	// Un rôle sans droit d'agir ne voit jamais la confirmation, même si l'état la dit ouverte.
+	const auditeur = rendreDetail('Facture', { agir: false, valider: false }, true);
+	assert.equal(auditeur.includes('confirmation-rejet'), false);
 });
 
 function rendrePieceRejetee(motif: string, agir: boolean, rejeu = false): string {

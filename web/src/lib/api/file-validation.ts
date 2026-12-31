@@ -234,7 +234,8 @@ export const estResultatRejet: Garde<ResultatRejet> = (v): v is ResultatRejet =>
 
 /**
  * Motif d'un rejet ou d'un retraitement : texte non vide, 1000 octets au plus, sans caractère de
- * contrôle (mêmes bornes que la décision d'un doublon ; `routes/brouillard/rejet.rs`, `routes/pieces.rs`).
+ * contrôle ni de format (`pieces::texte_sur` : même définition côté écran, `api/texte.ts`) ; mêmes
+ * règles que la décision d'un doublon (`routes/brouillard/rejet.rs`, `routes/pieces.rs`).
  */
 export const MOTIF_ACTION_MAX = MOTIF_DECISION_MAX;
 

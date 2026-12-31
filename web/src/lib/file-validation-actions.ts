@@ -101,7 +101,26 @@ export function motifApres<T>(issue: Issue<T>, motif: string): string {
 	return issue.statut === 'fait' ? '' : motif;
 }
 
-/** « Recharger la file » n'a de sens que si l'écriture a changé depuis son affichage. */
+/**
+ * Refus 409 pour lesquels recharger la file a un sens : l'état a changé depuis l'affichage (écriture
+ * modifiée, proposition déjà rejetée ou plus rejetable, doublon déjà décidé, pièce déjà absorbée ou
+ * qui n'est plus en traitement manuel). Les autres refus (quarantaine, fusion sans effet) ne s'en
+ * trouvent pas changés.
+ */
+const MOTIFS_A_RECHARGER: readonly string[] = [
+	'brouillon_perime',
+	'proposition_non_rejetable',
+	'proposition_deja_rejetee',
+	'doublon_deja_decide',
+	'piece_deja_absorbee',
+	'piece_non_retraitable'
+];
+
+/** « Recharger la file » n'a de sens que si l'état a changé depuis l'affichage. */
 export function proposerRechargement(erreur: ErreurApi): boolean {
-	return erreur.statut === 409 && erreur.detail?.motif === 'brouillon_perime';
+	return (
+		erreur.statut === 409 &&
+		erreur.detail?.motif != null &&
+		MOTIFS_A_RECHARGER.includes(erreur.detail.motif)
+	);
 }

@@ -92,8 +92,27 @@ test('409 brouillon_perime : le rechargement est proposé, pas pour les autres 4
 	assert.equal(perime.statut === 'refusee' && proposerRechargement(perime.erreur), true);
 	const { api: api2 } = client(() => json({ erreur: 'doublon_deja_decide' }, 409));
 	const autre = await decisionDoublon(api2, C, D, P, decision, { pris: false });
-	assert.equal(autre.statut === 'refusee' && proposerRechargement(autre.erreur), false);
+	assert.equal(autre.statut === 'refusee' && proposerRechargement(autre.erreur), true);
 	assert.equal(autre.statut === 'refusee' && autre.erreur.detail?.motif, 'doublon_deja_decide');
+	// Recharger la file n'y change rien : pas de lien.
+	for (const code of ['piece_en_quarantaine', 'doublon_fusion_sans_effet']) {
+		const { api: a } = client(() => json({ erreur: code }, 409));
+		const refus = await decisionDoublon(a, C, D, P, decision, { pris: false });
+		assert.equal(refus.statut === 'refusee' && proposerRechargement(refus.erreur), false, code);
+	}
+	for (const code of [
+		'proposition_non_rejetable',
+		'proposition_deja_rejetee',
+		'piece_non_retraitable'
+	]) {
+		const { api: a } = client(() => json({ erreur: code }, 409));
+		const refus = await retraitementPiece(a, C, D, P, 'M', { pris: false });
+		assert.equal(refus.statut === 'refusee' && proposerRechargement(refus.erreur), true, code);
+	}
+	// Un 404 ne propose pas le rechargement.
+	const { api: a404 } = client(() => json({ erreur: 'introuvable' }, 404));
+	const r404 = await retraitementPiece(a404, C, D, P, 'M', { pris: false });
+	assert.equal(r404.statut === 'refusee' && proposerRechargement(r404.erreur), false);
 });
 
 test('décision de doublon : 403, 404 et 409 rendus, sans perte du motif saisi', async () => {
