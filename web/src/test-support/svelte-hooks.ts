@@ -9,7 +9,9 @@ import { compile } from 'svelte/compiler';
 
 const SUBSTITUTS = new Map<string, string>([
 	['$app/navigation', new URL('./app-navigation.ts', import.meta.url).href],
-	['$app/paths', new URL('./app-paths.ts', import.meta.url).href]
+	['$app/paths', new URL('./app-paths.ts', import.meta.url).href],
+	// Module à runes (état de la boîte de ré-authentification) : substitut sans état pour le rendu.
+	['#lib/reauthentification.svelte.ts', new URL('./reauthentification.ts', import.meta.url).href]
 ]);
 
 export const resolve: ResolveHook = async (specifier, contexte, suite) => {

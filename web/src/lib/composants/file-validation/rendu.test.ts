@@ -14,6 +14,8 @@ const { render } = await import('svelte/server');
 const { default: Detail } = await import('./DetailProposition.svelte');
 const { default: File } = await import('./FileValidation.svelte');
 const { default: PieceRejetee } = await import('./PieceRejetee.svelte');
+const { default: BarreLot } = await import('./BarreLot.svelte');
+const { default: ResultatLot } = await import('./ResultatLot.svelte');
 
 const u = (n: number): Uuid => {
 	const v = lireUuid(`00000000-0000-4000-8000-${String(n).padStart(12, '0')}`);
@@ -239,14 +241,18 @@ test('liste : le libellé hostile est du texte isolé, sans balisage injecté', 
 				dossier: DOS,
 				regional,
 				role: 'valideur',
-				initiale: { propositions: [proposition(texte)], suivant: null }
+				initiale: {
+					propositions: [proposition(texte)],
+					suivant: null,
+					limites: { lot_eleves_max: 50 }
+				}
 			}
 		}).body;
 		assert.equal(html.includes(echappe(texte)), true);
 		for (const balise of ['<script', '<img', '<svg', '<b>']) {
 			assert.equal(html.includes(balise), false, balise);
 		}
-		assert.match(html, /<span class="[^"]*ligne-titre[^"]*texte-externe[^"]*" dir="auto">/);
+		assert.match(html, /<span class="[^"]*ligne-titre[^"]*texte-externe[^"]*"[^>]*dir="auto">/);
 	}
 });
 
@@ -257,8 +263,188 @@ test('liste vide : message, aucune action', () => {
 			dossier: DOS,
 			regional,
 			role: 'valideur',
-			initiale: { propositions: [], suivant: null }
+			initiale: { propositions: [], suivant: null, limites: { lot_eleves_max: 50 } }
 		}
 	}).body;
 	assert.match(html, /Aucune proposition/);
+});
+
+// --- Lot des « élevés » (PR 16c) ----------------------------------------------------------------
+
+function rendreBarre(plus: Record<string, unknown> = {}): string {
+	return render(BarreLot, {
+		props: {
+			regional,
+			nombre: 3,
+			plafond: 50,
+			laissees: 0,
+			eligibles: 3,
+			enCours: false,
+			fige: null,
+			message: null,
+			surToutSelectionner: () => {},
+			surToutDeselectionner: () => {},
+			surDemander: () => {},
+			surConfirmer: () => {},
+			surAnnuler: () => {},
+			...plus
+		}
+	}).body;
+}
+
+test('lot : la barre affiche la sélection et le plafond de l’instance, sans confirmation tant qu’on ne demande pas', () => {
+	const html = rendreBarre({ plafond: 20 });
+	assert.match(html, /3 propositions sélectionnées \(20 au plus par lot/);
+	assert.equal(html.includes('id="confirmation-lot"'), false);
+	assert.equal(html.includes('Oui, valider'), false);
+	assert.match(html, /<button[^>]*id="bouton-lot"[^>]*aria-expanded="false"/);
+	// Sans sélection : « Valider le lot » désactivé.
+	assert.match(rendreBarre({ nombre: 0 }), /<button[^>]*id="bouton-lot"[^>]*disabled/);
+	// Au-delà du plafond : désactivé et message.
+	const trop = rendreBarre({ nombre: 4, plafond: 3 });
+	assert.match(trop, /<button[^>]*id="bouton-lot"[^>]*disabled/);
+	assert.match(trop, /Un lot compte 3 propositions au plus/);
+	// Éligibles laissés de côté : dit.
+	assert.match(
+		rendreBarre({ laissees: 2, plafond: 5 }),
+		/2 éligibles de plus n’ont pas pu être sélectionnées/
+	);
+});
+
+const U1 = u(31);
+const U2 = u(32);
+const U3 = u(33);
+const figeDe = (nombre: number, montants: { devise: string; total: string }[]) => ({
+	elements: [U1, U2, U3].slice(0, Math.max(nombre, 0)).map((b) => ({ brouillon: b, version: 1 })),
+	nombre,
+	total: { nombre, montants }
+});
+
+test('lot : la confirmation rappelle « définitive » et « tout ou rien », avec nombre et montant du lot figé', () => {
+	const html = rendreBarre({ fige: figeDe(3, [{ devise: 'ZZD', total: '1500.5' }]) });
+	assert.match(html, /role="alertdialog"/);
+	assert.match(html, /aria-modal="true"/);
+	assert.match(html, /Valider définitivement 3 écritures/);
+	assert.match(html, /pour un total de/);
+	assert.match(html, /1\u202f500,5\u00a0ZZD/);
+	assert.match(html, /<strong>définitive<\/strong>/);
+	assert.match(html, /<strong>tout ou rien<\/strong>/);
+	assert.match(html, /Oui, valider définitivement le lot/);
+	assert.match(html, /Échap ferme cette confirmation\s+sans rien valider/);
+	// Le reste de la barre est inerte pendant la confirmation (boîte modale), sans autofocus.
+	assert.match(html, /<div class="barre-lot[^"]*" inert/);
+	assert.equal(html.includes('autofocus'), false);
+	// Le nombre affiché est celui du lot figé, pas celui de la sélection courante (ici 7).
+	const decale = rendreBarre({ nombre: 7, fige: figeDe(2, [{ devise: 'ZZD', total: '10' }]) });
+	assert.match(decale, /Valider définitivement 2 écritures/);
+	assert.equal(decale.includes('Valider définitivement 7'), false);
+	// Envoi en cours : confirmation désactivée (double envoi).
+	assert.match(
+		rendreBarre({ enCours: true, fige: figeDe(3, [{ devise: 'ZZD', total: '1' }]) }),
+		/<button[^>]*id="bouton-confirmer-lot"[^>]*disabled/
+	);
+	// Lot vide ou au-delà du plafond : le bouton de confirmation est refusé.
+	for (const fige of [figeDe(0, []), figeDe(3, [{ devise: 'ZZD', total: '1' }])]) {
+		const h = rendreBarre({ plafond: fige.nombre === 0 ? 50 : 2, fige });
+		assert.match(h, /<button[^>]*id="bouton-confirmer-lot"[^>]*disabled/);
+	}
+	// Sans confirmation : la barre n'est pas inerte.
+	assert.equal(/<div class="barre-lot[^"]*" inert/.test(rendreBarre()), false);
+	// Plusieurs devises : un total chacune, jamais additionnées.
+	const deux = rendreBarre({
+		fige: figeDe(3, [
+			{ devise: 'ZZD', total: '10' },
+			{ devise: 'ZZE', total: '20' }
+		])
+	});
+	assert.match(deux, /10\u00a0ZZD/);
+	assert.match(deux, /20\u00a0ZZE/);
+	assert.equal(deux.includes('30'), false);
+});
+
+test('lot : un message visible dit pourquoi le lot n’est pas proposé ou pourquoi la confirmation est fermée', () => {
+	const html = rendreBarre({ message: 'La file a changé & <b>x</b>' });
+	assert.match(html, /role="alert">La file a changé &amp; &lt;b>x&lt;\/b>/);
+	assert.equal(html.includes('<b>'), false);
+});
+
+test('lot : un libellé hostile dans les refus est du texte isolé, les codes sont libellés par l’interface', () => {
+	for (const texte of HOSTILES) {
+		const html = render(ResultatLot, {
+			props: {
+				succes: null,
+				refus: [
+					{ libelle: texte, motifs: ['Le niveau n’est pas « élevé ».'] },
+					{ libelle: null, motifs: ['x'] }
+				],
+				cabinet: CAB,
+				dossier: DOS,
+				surFermer: () => {}
+			}
+		}).body;
+		assert.equal(html.includes(echappe(texte)), true);
+		for (const balise of ['<script', '<SCRIPT', '<svg', '<img', '<b>']) {
+			assert.equal(html.includes(balise), false, balise);
+		}
+		for (const [, valeur] of gestionnaires(html)) assert.equal(valeur, 'this.__e=event');
+		assert.match(html, /<strong class="texte-externe[^"]*" dir="auto">/);
+		assert.match(html, /aucune écriture n’a été validée/);
+		assert.match(html, /Recharger la file/);
+		assert.match(html, /absente de la file affichée/);
+	}
+});
+
+test('lot : le succès dit le nombre validé et les déjà validés', () => {
+	const rendre = (valides: number, deja: number) =>
+		render(ResultatLot, {
+			props: {
+				succes: { valides, deja_valides: deja },
+				refus: null,
+				cabinet: CAB,
+				dossier: DOS,
+				surFermer: () => {}
+			}
+		}).body;
+	assert.match(rendre(3, 0), /3 écritures validées/);
+	assert.match(rendre(1, 2), /1 écriture validée/);
+	assert.match(rendre(1, 2), /2 propositions déjà validées/);
+	assert.match(rendre(0, 2), /Aucune écriture nouvelle/);
+});
+
+function rendreFile(role: string, propositions: Proposition[]): string {
+	return render(File, {
+		props: {
+			cabinet: CAB,
+			dossier: DOS,
+			regional,
+			role,
+			initiale: { propositions, suivant: null, limites: { lot_eleves_max: 2 } }
+		}
+	}).body;
+}
+
+test('lot : cases et barre seulement pour administrateur et valideur, seulement pour les élevés éligibles', () => {
+	const eleve = {
+		...proposition('Facture'),
+		eligible_lot: true,
+		brouillon: u(10),
+		doublons_en_attente: 0
+	};
+	const moyen = { ...eleve, brouillon: u(11), niveau: 'moyen' };
+	const ineligible = { ...eleve, brouillon: u(12), eligible_lot: false };
+	for (const role of ['administrateur', 'valideur']) {
+		const html = rendreFile(role, [eleve, moyen, ineligible]);
+		assert.equal([...html.matchAll(/class="case-lot[^"]*"/g)].length, 1, role);
+		assert.match(html, /id="bouton-lot"/);
+		// Le plafond affiché vient de l'API (2), pas d'une valeur du code.
+		assert.match(html, /\(2 au plus par lot/);
+		// Rien n'est coché au chargement : aucune sélection implicite.
+		assert.equal(/<input[^>]*checked/.test(html), false);
+		assert.equal(html.includes('id="confirmation-lot"'), false);
+	}
+	for (const role of ['collaborateur', 'auditeur']) {
+		const html = rendreFile(role, [eleve]);
+		assert.equal(html.includes('case-lot'), false, role);
+		assert.equal(html.includes('bouton-lot'), false, role);
+	}
 });

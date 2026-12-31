@@ -34,8 +34,15 @@ export interface Proposition {
 	motifs_ineligibilite: string[];
 }
 
+/** Limites d'instance rendues avec la file (L4 PR 16a-5) : jamais de valeur codée en dur ici. */
+export interface Limites {
+	/** Plafond d'un lot des « élevés » (`SIGMA_LOT_ELEVES_MAX`, 1 à 100). */
+	lot_eleves_max: number;
+}
+
 export interface PageFile {
 	propositions: Proposition[];
+	limites: Limites;
 	/** Curseur de la page suivante ; absent ou nul en fin de liste. */
 	suivant?: string | null;
 }
@@ -62,8 +69,14 @@ export const estProposition: Garde<Proposition> = (v): v is Proposition =>
 	typeof v.eligible_lot === 'boolean' &&
 	codes(v.motifs_ineligibilite);
 
+const estLimites = (v: unknown): v is Limites =>
+	estObjet(v) && entier(v.lot_eleves_max) && v.lot_eleves_max >= 1 && v.lot_eleves_max <= 100;
+
 export const estPageFile: Garde<PageFile> = (v): v is PageFile =>
-	estObjet(v) && tableauDe(v.propositions, estProposition) && curseurOuNul(v.suivant);
+	estObjet(v) &&
+	tableauDe(v.propositions, estProposition) &&
+	estLimites(v.limites) &&
+	curseurOuNul(v.suivant);
 
 /** Une page rasterisée d'une pièce (dimensions en pixels, taille en octets). */
 export interface PageImage {
@@ -275,4 +288,58 @@ export function retraiterPiece(
 	return api.muter('POST', `${base(cabinet, dossier)}/pieces/${piece}/retraitement`, estPiece, {
 		motif
 	});
+}
+
+/** Un brouillon du lot, avec la version **affichée** par la file (verrou optimiste). */
+export interface ElementLotEleves {
+	brouillon: Uuid;
+	version: number;
+}
+
+export interface ResultatElementLot {
+	brouillon: Uuid;
+	/** `valide` : écriture créée ; `deja_valide` : rejeu, rien n'a été écrit pour lui. */
+	resultat: 'valide' | 'deja_valide';
+	numero: string | null;
+}
+
+export interface ResultatLotEleves {
+	elements: ResultatElementLot[];
+	valides: number;
+	deja_valides: number;
+}
+
+const estElementLot = (v: unknown): v is ResultatElementLot =>
+	estObjet(v) &&
+	estId(v.brouillon) &&
+	(v.resultat === 'valide' || v.resultat === 'deja_valide') &&
+	(v.numero === undefined || typeof v.numero === 'string');
+
+export const estResultatLotEleves: Garde<ResultatLotEleves> = (v): v is ResultatLotEleves =>
+	estObjet(v) &&
+	tableauDe(v.elements, estElementLot) &&
+	entier(v.valides) &&
+	entier(v.deja_valides);
+
+/**
+ * Validation par lot des « élevés » : acte humain explicite, **session fraîche** exigée (l'appelant
+ * passe par `executerSensible`), **tout ou rien** (`409 lot_refuse` avec les couples
+ * (brouillon, code) des refus ; `400 lot_trop_grand` au-delà de `limites.lot_eleves_max`).
+ */
+export async function validerLotEleves(
+	api: ClientApi,
+	cabinet: Uuid,
+	dossier: Uuid,
+	brouillons: readonly ElementLotEleves[]
+): Promise<ResultatLotEleves> {
+	const r = await api.muter(
+		'POST',
+		`${base(cabinet, dossier)}/file-validation/validation-par-lot`,
+		estResultatLotEleves,
+		{ brouillons }
+	);
+	return {
+		...r,
+		elements: r.elements.map((e) => ({ ...e, numero: e.numero ?? null }))
+	};
 }

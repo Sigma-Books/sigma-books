@@ -8,9 +8,11 @@ import {
 	estPageFile,
 	estPagesImages,
 	estProposition,
+	estResultatLotEleves,
 	listerDoublons,
 	listerFile,
-	listerPages
+	listerPages,
+	validerLotEleves
 } from './file-validation.ts';
 import { ErreurApi } from './erreurs.ts';
 import { lireUuid, type Uuid } from './types.ts';
@@ -56,9 +58,24 @@ test('garde de la proposition : champs fermés, codes de forme sûre', () => {
 	assert.equal(estProposition({ ...proposition, alertes: [1] }), false);
 	assert.equal(estProposition({ ...proposition, piece: null, niveau: null }), true);
 	assert.equal(estProposition({ ...proposition, eligible_lot: 1 }), false);
-	assert.equal(estPageFile({ propositions: [proposition], suivant: '2026-03-15_' + B }), true);
-	assert.equal(estPageFile({ propositions: [proposition], suivant: '../x' }), false);
-	assert.equal(estPageFile({ propositions: [{}] }), false);
+	const limites = { lot_eleves_max: 50 };
+	assert.equal(
+		estPageFile({ propositions: [proposition], limites, suivant: '2026-03-15_' + B }),
+		true
+	);
+	assert.equal(estPageFile({ propositions: [proposition], limites, suivant: '../x' }), false);
+	assert.equal(estPageFile({ propositions: [{}], limites }), false);
+	// Le plafond vient de l'API : absent, hors de 1 à 100 ou mal typé, la page est refusée.
+	assert.equal(estPageFile({ propositions: [proposition] }), false);
+	for (const mauvais of [0, 101, -1, 1.5, '50', null]) {
+		assert.equal(
+			estPageFile({ propositions: [], limites: { lot_eleves_max: mauvais } }),
+			false,
+			String(mauvais)
+		);
+	}
+	assert.equal(estPageFile({ propositions: [], limites: { lot_eleves_max: 100 } }), true);
+	assert.equal(estPageFile({ propositions: [], limites: { lot_eleves_max: 1 } }), true);
 });
 
 test('garde des pages et des doublons', () => {
@@ -98,13 +115,17 @@ test('l’adresse de l’image est toujours une route de l’API, la page est bo
 
 test('lecture de la file, des pages et des doublons : chemins et gardes', async () => {
 	const { api, appels } = client((a) => {
-		if (a.chemin.includes('/file-validation')) return json({ propositions: [proposition] });
+		if (a.chemin.includes('/file-validation')) {
+			return json({ propositions: [proposition], limites: { lot_eleves_max: 20 } });
+		}
 		if (a.chemin.endsWith('/pages')) {
 			return json({ pages: [{ page: 1, largeur: 10, hauteur: 20, taille: 3 }] });
 		}
 		return json([]);
 	});
-	assert.equal((await listerFile(api, C, D)).propositions.length, 1);
+	const premiere = await listerFile(api, C, D);
+	assert.equal(premiere.propositions.length, 1);
+	assert.equal(premiere.limites.lot_eleves_max, 20);
 	await listerFile(api, C, D, `2026-03-15_${B}`);
 	await listerFile(api, C, D, '../etc');
 	assert.equal((await listerPages(api, C, D, P)).length, 1);
@@ -122,7 +143,9 @@ test('lecture de la file, des pages et des doublons : chemins et gardes', async 
 });
 
 test('une réponse hors garde est refusée (reponse_invalide)', async () => {
-	const { api } = client(() => json({ propositions: [{ ...proposition, version: 'x' }] }));
+	const { api } = client(() =>
+		json({ propositions: [{ ...proposition, version: 'x' }], limites: { lot_eleves_max: 50 } })
+	);
 	await assert.rejects(
 		() => listerFile(api, C, D),
 		(e) => e instanceof ErreurApi && e.code === 'reponse_invalide'
@@ -167,4 +190,39 @@ test('décision de doublon : la fusion cite la pièce conservée, les autres non
 	assert.equal('conservee' in (appels[1].corps as object), false);
 	assert.equal(appels[0].chemin, `/api/cabinets/${C}/dossiers/${D}/pieces/${P}/doublons/decision`);
 	assert.equal(appels[0].methode, 'POST');
+});
+
+test('lot des élevés : chemin, méthode, corps {brouillons:[{brouillon, version}]} et garde', async () => {
+	const reponse = {
+		elements: [
+			{ brouillon: B, resultat: 'valide', numero: 'AC-2026-000001', rang: 1 },
+			{ brouillon: P, resultat: 'deja_valide' }
+		],
+		valides: 1,
+		deja_valides: 1
+	};
+	const { api, appels } = client(() => json(reponse));
+	const r = await validerLotEleves(api, C, D, [
+		{ brouillon: B, version: 3 },
+		{ brouillon: P, version: 1 }
+	]);
+	assert.equal(appels[0].methode, 'POST');
+	assert.equal(
+		appels[0].chemin,
+		`/api/cabinets/${C}/dossiers/${D}/file-validation/validation-par-lot`
+	);
+	assert.deepEqual(appels[0].corps, {
+		brouillons: [
+			{ brouillon: B, version: 3 },
+			{ brouillon: P, version: 1 }
+		]
+	});
+	assert.equal(r.valides, 1);
+	assert.equal(r.elements[1].numero, null);
+	assert.equal(estResultatLotEleves(reponse), true);
+	assert.equal(estResultatLotEleves({ ...reponse, valides: '1' }), false);
+	assert.equal(
+		estResultatLotEleves({ ...reponse, elements: [{ brouillon: B, resultat: 'autre' }] }),
+		false
+	);
 });

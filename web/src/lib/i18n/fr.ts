@@ -33,6 +33,8 @@ export const fr = {
 
 	// Codes de l'API sans motif précis.
 	'erreur.requete_invalide': 'La demande est invalide.',
+	'erreur.lot_trop_grand':
+		'Le lot compte trop de propositions pour cette instance : désélectionnez-en (la limite est affichée au-dessus de la liste).',
 	'erreur.non_authentifie': 'Votre session est fermée ou a expiré. Reconnectez-vous.',
 	'erreur.interdit': 'Action refusée par le serveur.',
 	'erreur.introuvable': 'Élément introuvable.',
@@ -81,6 +83,9 @@ export const fr = {
 		'La pièce à conserver a déjà été absorbée par une autre fusion.',
 	'saisie.motif.doublon_fusion_sans_effet':
 		'La fusion n’a rien à joindre : la pièce conservée n’a ni brouillon ni écriture validée.',
+	'saisie.motif.brouillon_absent':
+		'Cette proposition n’existe plus ou n’appartient pas à ce dossier : rechargez la file.',
+	'saisie.motif.origine_non_ia': 'Ce brouillon n’est pas une proposition de l’IA.',
 	'saisie.motif.proposition_non_rejetable':
 		'Cette proposition ne peut plus être rejetée : la pièce n’est plus en attente de validation. Rechargez la file.',
 	'saisie.motif.proposition_deja_rejetee':
@@ -868,6 +873,15 @@ export const fr = {
 		'La fenêtre de temps du seuil (cumul de plusieurs opérations) n’est pas contrôlée.',
 	'prelevement.controle.aide':
 		'Le montant du relevé n’est jamais recalculé : le calcul sert de contrôle, un écart est signalé et n’empêche rien.',
+	'fv.lot.sans.vide': 'Aucune proposition n’est sélectionnée.',
+	'fv.lot.sans.trop_grand':
+		'Le lot dépasse le plafond de l’instance : désélectionnez des propositions.',
+	'fv.lot.sans.montant_illisible':
+		'Le montant total du lot n’a pas pu être calculé : le lot ne peut pas être validé.',
+	'fv.lot.sans.identifiant_illisible':
+		'Une proposition du lot a un identifiant illisible : rechargez la file.',
+	'fv.lot.change':
+		'La file ou la sélection a changé pendant la confirmation : la confirmation est fermée et rien n’a été validé. Relisez le lot, puis rouvrez la confirmation.',
 	'fv.code_inconnu': 'Code « {code} » (non reconnu par cette version de l’interface)',
 	'fv.niveau.faible': 'Faible',
 	'fv.niveau.moyen': 'Moyen',
