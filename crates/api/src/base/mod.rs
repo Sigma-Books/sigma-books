@@ -76,6 +76,7 @@ pub mod releve_extrait;
 pub mod releves;
 pub mod reponses_client;
 pub mod session;
+pub(crate) mod sql_a_justifier;
 pub mod taches;
 pub mod tiers;
 pub mod traitement;

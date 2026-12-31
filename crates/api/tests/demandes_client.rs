@@ -3711,7 +3711,7 @@ type Resume = (Option<String>, String, i64, String, String, i64, i64, i64);
 
 fn resume(r: &Reponse) -> Vec<Resume> {
     assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
-    r.json()["groupes"]
+    r.json()["synthese"]
         .as_array()
         .unwrap()
         .iter()
@@ -3770,7 +3770,7 @@ async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
     let l1 = b.ligne_datee(&j1, "1000", None, &attente).await;
     let l2 = b.ligne_datee(&j1, "-250", None, &attente).await;
     let l3 = b.ligne_datee(&j1, "400", None, &attente).await;
-    let _validee = b
+    let l_validee = b
         .ligne_datee(&j1, "30", None, &Proposition::AttenteValidee(validee))
         .await;
     // Jamais « à justifier » : règle du dossier, proposition d'attente abandonnée.
@@ -3779,6 +3779,10 @@ async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
     b.ligne_datee(&j1, "20", None, &Proposition::AttenteAbandonnee)
         .await;
     let l4 = b.ligne_datee(&j2, "-100", None, &attente).await;
+    // La devise est lue comme celle des propositions : casse et espaces sans effet.
+    for (montant, devise) in [("10", "xof"), ("20", " XOF "), ("30", "XOF")] {
+        b.ligne_datee(&j2, montant, Some(devise), &attente).await;
+    }
     let l5 = b
         .ligne_datee("1999-06-15", "50", Some("EUR"), &attente)
         .await;
@@ -3849,29 +3853,81 @@ async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
             groupe(None, "repondue", 1, ("400", "0"), (1, 2, 1)),
         ]
     );
-    assert_eq!(r.json()["groupes"][0]["periode"]["id"], p1.to_string());
-    assert_eq!(r.json()["groupes"][0]["periode"]["debut"], j1);
-    // Ni le texte des réponses, ni le message du cabinet, ni un libellé de relevé.
-    let corps = r.texte();
-    for absent in [
-        "TEXTE-DE-REPONSE",
-        "Merci de justifier",
-        "Mouvement de test",
+    assert_eq!(r.json()["synthese"][0]["periode"]["id"], p1.to_string());
+    assert_eq!(r.json()["synthese"][0]["periode"]["debut"], j1);
+    // Lignes de la période 1, par date puis identifiant : montant signé, état et demande de chacune.
+    let corps = r.json();
+    assert_eq!(corps["total"], 4);
+    let lignes = corps["lignes"].as_array().unwrap();
+    assert_eq!(lignes.len(), 4);
+    let ordre: Vec<(&str, &str)> = lignes
+        .iter()
+        .map(|l| (l["date"].as_str().unwrap(), l["id"].as_str().unwrap()))
+        .collect();
+    assert!(ordre.windows(2).all(|w| w[0] <= w[1]), "{ordre:?}");
+    let par_id = |id: Uuid| {
+        lignes
+            .iter()
+            .find(|l| l["id"] == id.to_string())
+            .unwrap_or_else(|| panic!("ligne {id} absente"))
+    };
+    for (id, montant, etat) in [
+        (l1, "1000", "ouverte"),
+        (l2, "-250", "ouverte"),
+        (l3, "400", "repondue"),
+        (l_validee, "30", "aucune"),
     ] {
+        let l = par_id(id);
+        assert_eq!(
+            (l["montant"].as_str().unwrap(), l["etat"].as_str().unwrap()),
+            (montant, etat)
+        );
+        assert!(l["devise"].is_null());
+        assert_eq!(l["periode"], p1.to_string());
+        assert_eq!(
+            l["compte_tresorerie"]["journal"]
+                .as_str()
+                .map(str::is_empty),
+            Some(false)
+        );
+        assert_eq!(
+            l["compte_tresorerie"]["compte"].as_str().map(str::is_empty),
+            Some(false)
+        );
+    }
+    assert!(par_id(l_validee)["demande"].is_null());
+    assert_eq!(par_id(l3)["demande"], d3);
+    // Le libellé du relevé est réservé au cabinet et rendu avec ses alertes ; le texte des
+    // réponses du client et le message du cabinet n'en sortent jamais.
+    assert_eq!(par_id(l1)["libelle"], "Mouvement de test");
+    assert_eq!(par_id(l1)["alertes"].as_array().unwrap().len(), 0);
+    let texte = r.texte();
+    for absent in ["TEXTE-DE-REPONSE", "Merci de justifier"] {
         assert!(
-            !corps.contains(absent),
-            "le tableau ne montre pas un texte libre"
+            !texte.contains(absent),
+            "le tableau ne montre pas le texte du client ni du cabinet"
         );
     }
     let r = b.tableau(&admin, &format!("periode={p2}")).await;
     assert_eq!(
         resume(&r),
-        [groupe(None, "annulee", 1, ("0", "-100"), (1, 0, 0))]
+        [
+            groupe(None, "annulee", 1, ("0", "-100"), (1, 0, 0)),
+            groupe(Some("XOF"), "aucune", 3, ("60", "0"), (0, 0, 0)),
+        ]
     );
+    // Filtre de devise : `xof` ou ` XOF ` désigne la même devise ; trois lettres exigées.
+    for devise in ["xof", "XOF", "%20xof%20"] {
+        let r = b.tableau(&admin, &format!("devise={devise}")).await;
+        assert_eq!(r.json()["total"], 3, "{devise}");
+        assert_eq!(resume(&r).len(), 1);
+    }
+    let r = b.tableau(&admin, "devise=EUR").await;
+    assert_eq!(r.json()["total"], 1);
     // Sans filtre : le mouvement hors de toute période est en dernier, en EUR, « traitée ».
     let r = b.tableau(&admin, "").await;
     let tout = resume(&r);
-    let derniere = &r.json()["groupes"]
+    let derniere = &r.json()["synthese"]
         .as_array()
         .unwrap()
         .last()
@@ -3889,14 +3945,88 @@ async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
         .tableau(&admin, &format!("periode={p1}&etat=repondue"))
         .await;
     assert_eq!(resume(&r).len(), 1);
-    // Une seule définition de « à justifier » : le tableau compte exactement ce que L3 compte.
-    let ids: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM ligne_releve WHERE cabinet_id = $1 AND dossier_id = $2")
-            .bind(b.a.cabinet.uuid())
-            .bind(b.a.dossier.uuid())
-            .fetch_all(&b.env.admin)
-            .await
-            .unwrap();
+    // Une seule définition de « à justifier » : le tableau liste exactement les lignes que L3
+    // donne au statut `a_justifier` (jeu varié : attente en brouillon ou validée, règle, attente
+    // abandonnée, sans proposition, hors période) et celles que la demande au client retient.
+    let import: Uuid = sqlx::query_scalar("SELECT import_id FROM ligne_releve WHERE id = $1")
+        .bind(b.lignes[0])
+        .fetch_one(&b.env.admin)
+        .await
+        .unwrap();
+    let r = b
+        .appel(
+            "GET",
+            &format!(
+                "/api/cabinets/{}/dossiers/{}/releves/imports/{import}/lignes?limite=500",
+                b.a.cabinet, b.a.dossier
+            ),
+            &admin,
+            "",
+        )
+        .await;
+    assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+    let lues_l3 = r.json();
+    assert!(
+        lues_l3["suivant"].is_null(),
+        "tout l'import tient en une page"
+    );
+    let statuts: std::collections::BTreeSet<&str> = lues_l3["lignes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["statut"].as_str().unwrap())
+        .collect();
+    assert!(
+        statuts.contains("a_justifier") && statuts.len() >= 3,
+        "le jeu mêle « à justifier » et d'autres statuts de L3 : {statuts:?}"
+    );
+    let de_l3: std::collections::BTreeSet<String> = lues_l3["lignes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["statut"] == "a_justifier")
+        .map(|l| l["id"].as_str().unwrap().to_owned())
+        .collect();
+    // Toutes les pages du tableau, deux lignes à la fois : sans doublon, sans trou, ordre stable.
+    let mut du_tableau = Vec::new();
+    let mut apres = String::new();
+    loop {
+        let r = b.tableau(&admin, &format!("limite=2{apres}")).await;
+        assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
+        let corps = r.json();
+        assert_eq!(corps["total"], i64::try_from(de_l3.len()).unwrap());
+        let page = corps["lignes"].as_array().unwrap();
+        assert!(page.len() <= 2);
+        du_tableau.extend(page.iter().map(|l| {
+            (
+                l["date"].as_str().unwrap().to_owned(),
+                l["id"].as_str().unwrap().to_owned(),
+            )
+        }));
+        match corps["suivant"].as_str() {
+            Some(c) => apres = format!("&apres={c}"),
+            None => break,
+        }
+    }
+    assert!(du_tableau.windows(2).all(|w| w[0] < w[1]), "ordre date, id");
+    assert_eq!(
+        du_tableau
+            .iter()
+            .map(|(_, id)| id.clone())
+            .collect::<std::collections::BTreeSet<_>>(),
+        de_l3,
+        "le tableau et le statut a_justifier de L3 désignent les mêmes lignes"
+    );
+    assert_eq!(
+        tout.iter().map(|g| g.2).sum::<i64>(),
+        i64::try_from(de_l3.len()).unwrap()
+    );
+    let ids: Vec<Uuid> = lues_l3["lignes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| Uuid::parse_str(l["id"].as_str().unwrap()).unwrap())
+        .collect();
     let mut tx = api::base::ouvrir_transaction(
         &b.env.application,
         api::base::ContexteTenant::dossier(b.a.cabinet, b.a.dossier, b.a.administrateur),
@@ -3907,31 +4037,23 @@ async fn le_tableau_regroupe_par_periode_devise_et_etat(b: &Banc) {
         .await
         .unwrap();
     tx.annuler().await.unwrap();
-    let attendu = i64::try_from(candidates.iter().filter(|l| l.a_justifier).count()).unwrap();
-    // Les lignes du banc (sur le compte d'attente) et les six du scénario.
-    assert_eq!(attendu, i64::try_from(b.lignes.len()).unwrap() + 6);
-    assert_eq!(tout.iter().map(|g| g.2).sum::<i64>(), attendu);
-    // Pages : une par groupe, mêmes groupes, même ordre ; la dernière n'a pas de suivante.
-    let mut pages = Vec::new();
-    let mut decalage = 0;
-    loop {
-        let r = b
-            .tableau(&admin, &format!("limite=1&decalage={decalage}"))
-            .await;
-        pages.extend(resume(&r));
-        match r.json()["suivant"].as_i64() {
-            Some(n) => decalage = n,
-            None => break,
-        }
-    }
-    assert_eq!(pages, tout);
+    let retenues: std::collections::BTreeSet<String> = candidates
+        .iter()
+        .filter(|l| l.a_justifier)
+        .map(|l| l.id.to_string())
+        .collect();
+    assert_eq!(retenues, de_l3);
     // Paramètres invalides : 400 ; période ou exercice d'un autre dossier ou inconnu : 404.
     for p in [
         "etat=perdue",
         "limite=0",
         "limite=101",
-        "decalage=10001",
-        "decalage=-1",
+        "decalage=1",
+        "apres=x",
+        "apres=2026-01-01",
+        "apres=2026-13-01_00000000-0000-0000-0000-000000000000",
+        "devise=EURO",
+        "devise=E1R",
         "exercice=x",
         "periode=x",
         "inconnu=1",
@@ -4030,7 +4152,9 @@ async fn le_tableau_est_reserve_au_cabinet_et_isole_par_dossier_et_cabinet() {
         )
         .await;
     assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
-    assert_eq!(r.json()["groupes"].as_array().unwrap().len(), 0);
+    assert_eq!(r.json()["synthese"].as_array().unwrap().len(), 0);
+    assert_eq!(r.json()["lignes"].as_array().unwrap().len(), 0);
+    assert_eq!(r.json()["total"], 0);
     // `sigma_ia` ne lit ni les demandes ni leurs réponses : refus de la base, jamais absorbé.
     let ia = pool_sous_role(ROLE_IA).await;
     for table in [

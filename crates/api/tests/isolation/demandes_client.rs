@@ -78,7 +78,7 @@ fn attentes(route: &Route, m: &Monde) -> Option<Vec<Attendu>> {
         ],
         // Tableau des mouvements à justifier (PR 13b-4) : lecture seule des trois rôles qui gèrent les
         // demandes ; l'auditeur est refusé (403) ; un dossier non affecté ou d'un autre cabinet est
-        // absent (404). Le contenu agrégé d'un dossier : `tests/mouvements_a_justifier.rs`.
+        // absent (404). Le contenu du tableau d'un dossier : `tests/demandes_client.rs`.
         Cas::Mouvements => vec![
             attendu(a.administrateur, a.cabinet, a.dossier, ok()),
             attendu(a.administrateur, a.cabinet, a.autre_dossier, ok()),

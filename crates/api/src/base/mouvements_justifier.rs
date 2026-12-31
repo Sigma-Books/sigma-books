@@ -1,28 +1,38 @@
-//! Tableau des mouvements à justifier, par période (L4, PR 13b-4 ; spec §9.6 ; ADR 0042,
-//! amendement de la PR 13b-4) : **lecture seule**, agrégée, pour le cabinet.
+//! Tableau des mouvements à justifier (L4, PR 13b-4 ; spec §9.6 ; ADR 0042, amendement de la PR
+//! 13b-4) : **lecture seule**, pour le cabinet, **ligne par ligne** (paginé) avec une **synthèse**
+//! par période, devise et état de la demande, calculées à partir de la même requête de base.
 //!
 //! Une ligne de relevé est « à justifier » au sens de L3 (`docs/lots/L3.md:56`) : sa **dernière**
 //! proposition a pour contrepartie le compte d'attente du dossier et son brouillon existe ou a été
-//! validé. La requête reprend **mot pour mot** le prédicat de
-//! [`super::demandes_client::lignes_candidates`] (une seule définition dans le produit : un test
-//! compare les deux). Chaque ligne est rangée dans la **période comptable** du dossier qui contient
-//! sa date (`periode`, `debut <= date <= fin` ; une date sans période : « hors période »), et dans
-//! l'état de sa **dernière demande** : `aucune`, `ouverte`, `repondue` (au moins une réponse, pas
-//! close), `traitee`, `annulee`. Aucune date n'est lue sur une horloge : les périodes sont celles
-//! du dossier, aucune valeur de pays n'est écrite ici.
+//! validé. Le prédicat est écrit **une seule fois** ([`super::sql_a_justifier`]) et repris par la
+//! liste des lignes d'un import (L3), le choix des lignes d'une demande (13b-1) et ce tableau ; un
+//! test compare en plus le tableau au statut `a_justifier` de L3 sur un jeu varié. Chaque ligne est
+//! rangée dans la **période comptable** du dossier qui contient sa date (`periode`,
+//! `debut <= date <= fin` ; une date sans période : « hors période »), et dans l'état de sa
+//! **dernière demande** : `aucune`, `ouverte`, `repondue` (au moins une réponse, pas close),
+//! `traitee`, `annulee`. Aucune date n'est lue sur une horloge : les périodes sont celles du
+//! dossier, aucune valeur de pays n'est écrite ici.
+//!
+//! La devise est lue comme le font les propositions (`upper(btrim())`, trois lettres) : `xof` et
+//! ` XOF ` comptent avec `XOF` ; une devise illisible compte comme absente (celle du dossier).
 //!
 //! Le contenu des réponses du client (texte libre) n'est **jamais** lu : seulement des **comptes**
-//! (réponses, pièces jointes). Chaque requête filtre par cabinet **et** dossier du contexte, en
-//! plus de la RLS (ADR 0011).
+//! (réponses, pièces jointes). Le libellé du relevé est un texte du fichier, **réservé au cabinet**
+//! et rendu avec ses alertes (F7.6). Chaque requête filtre par cabinet **et** dossier du contexte,
+//! en plus de la RLS (ADR 0011).
 
 use time::Date;
 use uuid::Uuid;
 
 use super::brouillard::decimal_canonique;
+use super::sql_a_justifier::requete;
 use super::{ErreurBase, TransactionTenant};
 
 /// États d'une ligne selon sa dernière demande (valeurs du filtre `etat`).
 pub const ETATS: [&str; 5] = ["aucune", "ouverte", "repondue", "traitee", "annulee"];
+
+/// Groupes de la synthèse au plus (périodes x devises x états ; au-delà, `complete` est faux).
+pub const GROUPES_MAX: i64 = 1_000;
 
 /// Un groupe : période, devise et état de la dernière demande.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +79,61 @@ pub struct Filtres<'a> {
     pub periode: Option<Uuid>,
     /// Un état de [`ETATS`].
     pub etat: Option<&'a str>,
+    /// Devise sur trois lettres majuscules (devise lue, normalisée).
+    pub devise: Option<&'a str>,
+}
+
+/// Une ligne à justifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LigneTableau {
+    /// Identifiant de la ligne de relevé.
+    pub id: Uuid,
+    /// Date de l'opération.
+    pub date: Date,
+    /// Libellé du fichier de relevé (texte non fiable : réservé au cabinet, avec ses alertes).
+    pub libelle: String,
+    /// Alertes du fichier, forme stockée `champ:code,…`.
+    pub alertes: String,
+    /// Montant signé (entrée positive, sortie négative), décimal canonique.
+    pub montant: String,
+    /// Devise normalisée (trois lettres), absente : celle du dossier.
+    pub devise: Option<String>,
+    /// Compte de trésorerie du relevé, avec son numéro de compte et son journal.
+    pub compte_tresorerie: Option<CompteLu>,
+    /// Période du dossier, absente : hors de toute période.
+    pub periode: Option<Uuid>,
+    /// État de la dernière demande.
+    pub etat: String,
+    /// Dernière demande qui cite la ligne.
+    pub demande: Option<Uuid>,
+}
+
+/// Compte de trésorerie d'une ligne.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompteLu {
+    /// Identifiant.
+    pub id: Uuid,
+    /// Nom du compte de trésorerie.
+    pub nom: String,
+    /// Numéro du compte comptable.
+    pub numero: String,
+    /// Code du journal.
+    pub journal: String,
+}
+
+/// Le tableau : synthèse, page de lignes, total.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tableau {
+    /// Synthèse par période, devise et état (mêmes filtres que les lignes).
+    pub groupes: Vec<Groupe>,
+    /// Faux si la synthèse a été tronquée à [`GROUPES_MAX`].
+    pub complete: bool,
+    /// Lignes de la page, par date puis identifiant.
+    pub lignes: Vec<LigneTableau>,
+    /// Nombre total de lignes qui répondent aux filtres.
+    pub total: i64,
+    /// Curseur de la page suivante `(date, identifiant)` de la dernière ligne ; absent à la fin.
+    pub suivant: Option<(Date, Uuid)>,
 }
 
 /// Vrai si `exercice` (ou `periode`) existe dans le dossier du contexte.
@@ -103,46 +168,28 @@ fn tenant(tx: &TransactionTenant) -> Result<(Uuid, Uuid), ErreurBase> {
     Ok((tx.contexte().id_cabinet().uuid(), dossier.uuid()))
 }
 
-/// Une page de groupes, par période croissante (hors période en dernier), devise puis état.
-/// `limite` groupes au plus à partir du rang `decalage`.
-///
-/// # Errors
-/// Contexte sans dossier, erreur de PostgreSQL.
-#[allow(clippy::too_many_lines)] // Une seule requête SQL, lisible d'un bloc.
-pub async fn tableau(
-    tx: &mut TransactionTenant,
-    filtres: Filtres<'_>,
-    limite: i64,
-    decalage: i64,
-) -> Result<Vec<Groupe>, ErreurBase> {
-    let (cabinet, dossier) = tenant(tx)?;
-    let lues = sqlx::query!(
-        r#"WITH j AS (
-            SELECT l.montant,
-                   CASE WHEN l.devise ~ '^[A-Z]{3}$' THEN l.devise END AS devise,
-                   pe.id AS periode_id, pe.debut, pe.fin, pe.exercice_id,
-                   dm.demande_id,
-                   CASE WHEN dm.demande_id IS NULL THEN 'aucune'
-                        WHEN dm.cloture IS NOT NULL THEN dm.cloture
-                        WHEN dm.reponses > 0 THEN 'repondue'
-                        ELSE 'ouverte' END AS etat
+/// Requête de base commune (`WITH bornes, j`), suivie de la suite de la requête (même syntaxe que
+/// [`requete`]) : paramètres `$1` cabinet, `$2` dossier, `$3` exercice, `$4` période, `$5` état,
+/// `$6` devise. Le filtre de date de la période ou de l'exercice demandé est posé **sur la table des
+/// lignes**, avant les jointures latérales.
+macro_rules! requete_tableau {
+    ([$($macro:tt)+] [$($tete:tt)*] $($suite:tt)*) => {
+        requete!(
+            [$($macro)+] [$($tete)*]
+            r#"WITH bornes AS (
+            SELECT min(q.debut) AS debut, max(q.fin) AS fin FROM periode q
+             WHERE q.cabinet_id = $1 AND q.dossier_id = $2
+               AND ($3::uuid IS NULL OR q.exercice_id = $3) AND ($4::uuid IS NULL OR q.id = $4)
+        ), j AS (
+            SELECT l.id, l.date, l.libelle, l.alertes, l.montant, l.compte_tresorerie_id,
+                   dv.code AS devise, pe.id AS periode_id, pe.debut, pe.fin, pe.exercice_id,
+                   dm.demande_id, et.etat
               FROM ligne_releve l
-              JOIN LATERAL (
-                  SELECT u.brouillon_id, u.nature FROM (
-                      SELECT q.brouillon_id, q.nature, q.cree_le, q.id FROM proposition_releve q
-                       WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id
-                         AND q.ligne_releve_id = l.id
-                      UNION ALL
-                      SELECT r.brouillon_id, 'prelevement', r.cree_le, r.id
-                        FROM proposition_prelevement_ligne s
-                        JOIN proposition_prelevement r
-                          ON r.cabinet_id = s.cabinet_id AND r.dossier_id = s.dossier_id
-                         AND r.id = s.proposition_id
-                       WHERE s.cabinet_id = l.cabinet_id AND s.dossier_id = l.dossier_id
-                         AND s.ligne_releve_id = l.id
-                  ) u
-                  ORDER BY u.cree_le DESC, u.id DESC LIMIT 1
-              ) p ON true
+             CROSS JOIN bornes b
+             CROSS JOIN LATERAL (
+                 SELECT CASE WHEN upper(btrim(l.devise)) ~ '^[A-Z]{3}$'
+                             THEN upper(btrim(l.devise)) END AS code
+             ) dv "# derniere_proposition r#"
               LEFT JOIN LATERAL (
                   SELECT e.id, e.debut, e.fin, e.exercice_id FROM periode e
                    WHERE e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id
@@ -165,24 +212,55 @@ pub async fn tableau(
                      AND x.ligne_releve_id = l.id
                    ORDER BY d.cree_le DESC, d.id DESC LIMIT 1
               ) dm ON true
+             CROSS JOIN LATERAL (
+                 SELECT CASE WHEN dm.demande_id IS NULL THEN 'aucune'
+                             WHEN dm.cloture IS NOT NULL THEN dm.cloture
+                             WHEN dm.reponses > 0 THEN 'repondue'
+                             ELSE 'ouverte' END AS etat
+             ) et
              WHERE l.cabinet_id = $1 AND l.dossier_id = $2
-               AND p.nature = 'attente'
-               AND (EXISTS (SELECT 1 FROM ecriture_validee e
-                             WHERE e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id
-                               AND e.id = p.brouillon_id)
-                    OR EXISTS (SELECT 1 FROM brouillon b
-                                WHERE b.cabinet_id = l.cabinet_id AND b.dossier_id = l.dossier_id
-                                  AND b.id = p.brouillon_id))
+               AND ($3::uuid IS NULL AND $4::uuid IS NULL
+                    OR l.date BETWEEN b.debut AND b.fin)
+               AND ($6::text IS NULL OR dv.code = $6)
+               AND "# a_justifier r#"
                AND ($3::uuid IS NULL OR pe.exercice_id = $3)
                AND ($4::uuid IS NULL OR pe.id = $4)
-        ), g AS (
+               AND ($5::text IS NULL OR et.etat = $5)
+        )"#
+            $($suite)*
+        )
+    };
+}
+
+/// Le tableau : la synthèse (jusqu'à [`GROUPES_MAX`] groupes, par période croissante, hors période
+/// en dernier, devise puis état), une page de `limite` lignes (ordre `date, id`) après le curseur
+/// `apres`, et le total des lignes. Une seule transaction de lecture : un seul instantané.
+///
+/// # Errors
+/// Contexte sans dossier, erreur de PostgreSQL.
+#[allow(clippy::too_many_lines)] // Trois requêtes SQL sur la même base, lisibles d'un bloc.
+pub async fn tableau(
+    tx: &mut TransactionTenant,
+    filtres: Filtres<'_>,
+    limite: i64,
+    apres: Option<(Date, Uuid)>,
+) -> Result<Tableau, ErreurBase> {
+    let (cabinet, dossier) = tenant(tx)?;
+    let Filtres {
+        exercice,
+        periode,
+        etat,
+        devise,
+    } = filtres;
+    let mut groupes = requete_tableau!(
+        [sqlx::query!] []
+            r#", g AS (
             SELECT periode_id, debut, fin, exercice_id, devise, etat,
                    count(*) AS lignes,
                    COALESCE(sum(montant) FILTER (WHERE montant > 0), 0) AS entrees,
                    COALESCE(sum(montant) FILTER (WHERE montant < 0), 0) AS sorties,
                    count(DISTINCT demande_id) AS demandes
               FROM j
-             WHERE $5::text IS NULL OR etat = $5
              GROUP BY periode_id, debut, fin, exercice_id, devise, etat
         ), s AS (
             SELECT d.periode_id, d.devise, d.etat,
@@ -215,36 +293,122 @@ pub async fn tableau(
          ORDER BY g.debut NULLS LAST, g.devise NULLS FIRST,
                   CASE g.etat WHEN 'aucune' THEN 1 WHEN 'ouverte' THEN 2 WHEN 'repondue' THEN 3
                               WHEN 'traitee' THEN 4 ELSE 5 END
-         LIMIT $6 OFFSET $7"#,
+         LIMIT $7"#
+        ;
         cabinet,
         dossier,
-        filtres.exercice,
-        filtres.periode,
-        filtres.etat,
-        limite,
-        decalage,
+        exercice,
+        periode,
+        etat,
+        devise,
+        GROUPES_MAX + 1,
     )
     .fetch_all(tx.connexion())
+    .await?
+    .into_iter()
+    .map(|l| Groupe {
+        periode: l.periode_id.zip(l.debut).zip(l.fin).zip(l.exercice).map(
+            |(((id, debut), fin), exercice)| PeriodeLue {
+                id,
+                debut,
+                fin,
+                exercice,
+            },
+        ),
+        devise: l.devise,
+        etat: l.etat,
+        lignes: l.lignes,
+        entrees: decimal_canonique(&l.entrees),
+        sorties: decimal_canonique(&l.sorties),
+        demandes: l.demandes,
+        reponses: l.reponses,
+        pieces: l.pieces,
+    })
+    .collect::<Vec<_>>();
+    let complete = i64::try_from(groupes.len()).is_ok_and(|n| n <= GROUPES_MAX);
+    groupes.truncate(usize::try_from(GROUPES_MAX).unwrap_or(0));
+
+    let total = requete_tableau!(
+        [sqlx::query_scalar!] []
+        r#" SELECT count(*) AS "total!" FROM j"#
+        ;
+        cabinet,
+        dossier,
+        exercice,
+        periode,
+        etat,
+        devise,
+    )
+    .fetch_one(tx.connexion())
     .await?;
-    Ok(lues
-        .into_iter()
-        .map(|l| Groupe {
-            periode: l.periode_id.zip(l.debut).zip(l.fin).zip(l.exercice).map(
-                |(((id, debut), fin), exercice)| PeriodeLue {
-                    id,
-                    debut,
-                    fin,
-                    exercice,
-                },
-            ),
-            devise: l.devise,
-            etat: l.etat,
-            lignes: l.lignes,
-            entrees: decimal_canonique(&l.entrees),
-            sorties: decimal_canonique(&l.sorties),
-            demandes: l.demandes,
-            reponses: l.reponses,
-            pieces: l.pieces,
-        })
-        .collect())
+
+    let (apres_date, apres_id) = apres.unzip();
+    let mut lignes = requete_tableau!(
+        [sqlx::query!] []
+            r#"
+        SELECT j.id, j.date, j.libelle, j.alertes, j.montant::text AS "montant!", j.devise,
+               j.periode_id AS "periode_id?", j.etat AS "etat!", j.demande_id AS "demande_id?",
+               ct.id AS "compte_id?", ct.nom AS "compte_nom?", c.numero AS "compte_numero?",
+               jo.code AS "journal_code?"
+          FROM j
+          LEFT JOIN compte_tresorerie ct
+                 ON ct.cabinet_id = $1 AND ct.dossier_id = $2 AND ct.id = j.compte_tresorerie_id
+          LEFT JOIN compte c
+                 ON c.cabinet_id = ct.cabinet_id AND c.dossier_id = ct.dossier_id
+                AND c.id = ct.compte_id
+          LEFT JOIN journal jo
+                 ON jo.cabinet_id = ct.cabinet_id AND jo.dossier_id = ct.dossier_id
+                AND jo.id = ct.journal_id
+         WHERE $7::date IS NULL OR (j.date, j.id) > ($7::date, $8::uuid)
+         ORDER BY j.date, j.id
+         LIMIT $9"#
+        ;
+        cabinet,
+        dossier,
+        exercice,
+        periode,
+        etat,
+        devise,
+        apres_date,
+        apres_id,
+        limite + 1,
+    )
+    .fetch_all(tx.connexion())
+    .await?
+    .into_iter()
+    .map(|l| LigneTableau {
+        id: l.id,
+        date: l.date,
+        libelle: l.libelle,
+        alertes: l.alertes,
+        montant: decimal_canonique(&l.montant),
+        devise: l.devise,
+        compte_tresorerie: l
+            .compte_id
+            .zip(l.compte_nom)
+            .zip(l.compte_numero)
+            .zip(l.journal_code)
+            .map(|(((id, nom), numero), journal)| CompteLu {
+                id,
+                nom,
+                numero,
+                journal,
+            }),
+        periode: l.periode_id,
+        etat: l.etat,
+        demande: l.demande_id,
+    })
+    .collect::<Vec<_>>();
+    let suite = i64::try_from(lignes.len()).is_ok_and(|n| n > limite);
+    lignes.truncate(usize::try_from(limite).unwrap_or(0));
+    let suivant = suite
+        .then(|| lignes.last().map(|l| (l.date, l.id)))
+        .flatten();
+    Ok(Tableau {
+        groupes,
+        complete,
+        lignes,
+        total,
+        suivant,
+    })
 }

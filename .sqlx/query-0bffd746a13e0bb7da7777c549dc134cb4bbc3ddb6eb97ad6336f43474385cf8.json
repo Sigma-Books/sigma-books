@@ -1,0 +1,126 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH bornes AS (\n            SELECT min(q.debut) AS debut, max(q.fin) AS fin FROM periode q\n             WHERE q.cabinet_id = $1 AND q.dossier_id = $2\n               AND ($3::uuid IS NULL OR q.exercice_id = $3) AND ($4::uuid IS NULL OR q.id = $4)\n        ), j AS (\n            SELECT l.id, l.date, l.libelle, l.alertes, l.montant, l.compte_tresorerie_id,\n                   dv.code AS devise, pe.id AS periode_id, pe.debut, pe.fin, pe.exercice_id,\n                   dm.demande_id, et.etat\n              FROM ligne_releve l\n             CROSS JOIN bornes b\n             CROSS JOIN LATERAL (\n                 SELECT CASE WHEN upper(btrim(l.devise)) ~ '^[A-Z]{3}$'\n                             THEN upper(btrim(l.devise)) END AS code\n             ) dv LEFT JOIN LATERAL (\n            SELECT u.brouillon_id, u.nature FROM (\n                SELECT q.brouillon_id, q.nature, q.cree_le, q.id FROM proposition_releve q\n                 WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id\n                   AND q.ligne_releve_id = l.id\n                UNION ALL\n                SELECT r.brouillon_id, 'prelevement', r.cree_le, r.id\n                  FROM proposition_prelevement_ligne s\n                  JOIN proposition_prelevement r\n                    ON r.cabinet_id = s.cabinet_id AND r.dossier_id = s.dossier_id\n                   AND r.id = s.proposition_id\n                 WHERE s.cabinet_id = l.cabinet_id AND s.dossier_id = l.dossier_id\n                   AND s.ligne_releve_id = l.id\n            ) u\n            ORDER BY u.cree_le DESC, u.id DESC LIMIT 1\n        ) p ON true\n              LEFT JOIN LATERAL (\n                  SELECT e.id, e.debut, e.fin, e.exercice_id FROM periode e\n                   WHERE e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id\n                     AND l.date BETWEEN e.debut AND e.fin\n                   ORDER BY e.debut LIMIT 1\n              ) pe ON true\n              LEFT JOIN LATERAL (\n                  SELECT d.id AS demande_id, c.motif AS cloture,\n                         (SELECT count(*) FROM reponse_client r\n                           WHERE r.cabinet_id = d.cabinet_id AND r.dossier_id = d.dossier_id\n                             AND r.demande_id = d.id) AS reponses\n                    FROM demande_client_ligne x\n                    JOIN demande_client d\n                      ON d.cabinet_id = x.cabinet_id AND d.dossier_id = x.dossier_id\n                     AND d.id = x.demande_id\n                    LEFT JOIN demande_client_cloture c\n                           ON c.cabinet_id = d.cabinet_id AND c.dossier_id = d.dossier_id\n                          AND c.demande_id = d.id\n                   WHERE x.cabinet_id = l.cabinet_id AND x.dossier_id = l.dossier_id\n                     AND x.ligne_releve_id = l.id\n                   ORDER BY d.cree_le DESC, d.id DESC LIMIT 1\n              ) dm ON true\n             CROSS JOIN LATERAL (\n                 SELECT CASE WHEN dm.demande_id IS NULL THEN 'aucune'\n                             WHEN dm.cloture IS NOT NULL THEN dm.cloture\n                             WHEN dm.reponses > 0 THEN 'repondue'\n                             ELSE 'ouverte' END AS etat\n             ) et\n             WHERE l.cabinet_id = $1 AND l.dossier_id = $2\n               AND ($3::uuid IS NULL AND $4::uuid IS NULL\n                    OR l.date BETWEEN b.debut AND b.fin)\n               AND ($6::text IS NULL OR dv.code = $6)\n               AND (p.nature = 'attente' AND (EXISTS (SELECT 1 FROM ecriture_validee e\n                    WHERE e.cabinet_id = l.cabinet_id AND e.dossier_id = l.dossier_id\n                      AND e.id = p.brouillon_id) OR EXISTS (SELECT 1 FROM brouillon b\n                    WHERE b.cabinet_id = l.cabinet_id AND b.dossier_id = l.dossier_id\n                      AND b.id = p.brouillon_id)))\n               AND ($3::uuid IS NULL OR pe.exercice_id = $3)\n               AND ($4::uuid IS NULL OR pe.id = $4)\n               AND ($5::text IS NULL OR et.etat = $5)\n        ), g AS (\n            SELECT periode_id, debut, fin, exercice_id, devise, etat,\n                   count(*) AS lignes,\n                   COALESCE(sum(montant) FILTER (WHERE montant > 0), 0) AS entrees,\n                   COALESCE(sum(montant) FILTER (WHERE montant < 0), 0) AS sorties,\n                   count(DISTINCT demande_id) AS demandes\n              FROM j\n             GROUP BY periode_id, debut, fin, exercice_id, devise, etat\n        ), s AS (\n            SELECT d.periode_id, d.devise, d.etat,\n                   sum(x.reponses)::bigint AS reponses, sum(x.pieces)::bigint AS pieces\n              FROM (SELECT DISTINCT periode_id, devise, etat, demande_id FROM j\n                     WHERE demande_id IS NOT NULL) d\n              CROSS JOIN LATERAL (\n                  SELECT (SELECT count(*) FROM reponse_client r\n                           WHERE r.cabinet_id = $1 AND r.dossier_id = $2\n                             AND r.demande_id = d.demande_id) AS reponses,\n                         (SELECT count(*) FROM reponse_client_jointe pj\n                            JOIN reponse_client r\n                              ON r.cabinet_id = pj.cabinet_id AND r.dossier_id = pj.dossier_id\n                             AND r.id = pj.reponse_id\n                           WHERE pj.cabinet_id = $1 AND pj.dossier_id = $2\n                             AND r.demande_id = d.demande_id) AS pieces\n              ) x\n             GROUP BY d.periode_id, d.devise, d.etat\n        )\n        SELECT g.periode_id AS \"periode_id?\", g.debut AS \"debut?\", g.fin AS \"fin?\",\n               ex.code AS \"exercice?\", g.devise AS \"devise?\", g.etat AS \"etat!\",\n               g.lignes AS \"lignes!\", g.entrees::text AS \"entrees!\", g.sorties::text AS \"sorties!\",\n               g.demandes AS \"demandes!\", COALESCE(s.reponses, 0) AS \"reponses!\",\n               COALESCE(s.pieces, 0) AS \"pieces!\"\n          FROM g\n          LEFT JOIN s ON s.periode_id IS NOT DISTINCT FROM g.periode_id\n                     AND s.devise IS NOT DISTINCT FROM g.devise AND s.etat = g.etat\n          LEFT JOIN exercice ex ON ex.cabinet_id = $1 AND ex.dossier_id = $2\n                               AND ex.id = g.exercice_id\n         ORDER BY g.debut NULLS LAST, g.devise NULLS FIRST,\n                  CASE g.etat WHEN 'aucune' THEN 1 WHEN 'ouverte' THEN 2 WHEN 'repondue' THEN 3\n                              WHEN 'traitee' THEN 4 ELSE 5 END\n         LIMIT $7",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "periode_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "periode",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "debut?",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "periode",
+            "name": "debut"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "fin?",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "periode",
+            "name": "fin"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "exercice?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "exercice",
+            "name": "code"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "devise?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "etat!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "lignes!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "entrees!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "sorties!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "demandes!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "reponses!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "pieces!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "0bffd746a13e0bb7da7777c549dc134cb4bbc3ddb6eb97ad6336f43474385cf8"
+}

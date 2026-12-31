@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::super::{ErreurBase, TransactionTenant};
 use super::contexte;
+use crate::base::sql_a_justifier::requete;
 
 // --- Compteur de pointage (rang 8 de l'ordre des verrous, ADR 0032 point 8) -------------------
 
@@ -547,42 +548,20 @@ pub struct LigneLue {
 }
 
 macro_rules! lignes {
-    ($filtre:tt, $($arg:expr),* $(,)?) => {
-        sqlx::query_as!(
-            LigneLue,
+    ([$($filtre:tt)*], $($arg:expr),* $(,)?) => {
+        requete!(
+            [sqlx::query_as!] [LigneLue,]
             r#"SELECT l.id, l.import_id, l.compte_tresorerie_id, l.ligne, l.date, l.date_valeur,
                    l.libelle, l.reference, l.montant::text AS "montant!", l.solde::text AS solde,
                    l.devise, l.identifiant_transaction, l.alertes, l.empreinte, l.rang,
                    l.confirmee, p.brouillon_id AS "brouillon?", p.nature AS "nature?",
                    (CASE WHEN p.brouillon_id IS NULL THEN NULL
-                         WHEN EXISTS (SELECT 1 FROM ecriture_validee e
-                                       WHERE e.cabinet_id = l.cabinet_id
-                                         AND e.dossier_id = l.dossier_id
-                                         AND e.id = p.brouillon_id) THEN 'validee'
-                         WHEN EXISTS (SELECT 1 FROM brouillon b
-                                       WHERE b.cabinet_id = l.cabinet_id
-                                         AND b.dossier_id = l.dossier_id
-                                         AND b.id = p.brouillon_id) THEN 'brouillon'
+                         WHEN "# brouillon_valide r#" THEN 'validee'
+                         WHEN "# brouillon_existant r#" THEN 'brouillon'
                          ELSE 'abandonnee' END) AS "etat?"
-            FROM ligne_releve l
-            LEFT JOIN LATERAL (
-                SELECT u.brouillon_id, u.nature FROM (
-                    SELECT q.brouillon_id, q.nature, q.cree_le, q.id FROM proposition_releve q
-                    WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id
-                      AND q.ligne_releve_id = l.id
-                    UNION ALL
-                    SELECT r.brouillon_id, 'prelevement', r.cree_le, r.id
-                    FROM proposition_prelevement_ligne s
-                    JOIN proposition_prelevement r
-                      ON r.cabinet_id = s.cabinet_id AND r.dossier_id = s.dossier_id
-                     AND r.id = s.proposition_id
-                    WHERE s.cabinet_id = l.cabinet_id AND s.dossier_id = l.dossier_id
-                      AND s.ligne_releve_id = l.id
-                ) u
-                ORDER BY u.cree_le DESC, u.id DESC LIMIT 1
-            ) p ON true
+            FROM ligne_releve l "# derniere_proposition r#"
             WHERE l.cabinet_id = $1 AND l.dossier_id = $2 "#
-                + $filtre,
+            $($filtre)* ;
             $($arg),*
         )
     };
@@ -601,7 +580,7 @@ pub async fn lignes_de_l_import(
 ) -> Result<Vec<LigneLue>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
     Ok(lignes!(
-        "AND l.import_id = $3 AND l.ligne > $4 ORDER BY l.ligne LIMIT $5",
+        ["AND l.import_id = $3 AND l.ligne > $4 ORDER BY l.ligne LIMIT $5"],
         cabinet,
         dossier,
         import,
@@ -628,12 +607,9 @@ pub async fn lignes_a_proposer(
 ) -> Result<Vec<LigneLue>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
     Ok(lignes!(
-        "AND l.import_id = $3
-           AND NOT (p.brouillon_id IS NOT NULL AND (
-               EXISTS (SELECT 1 FROM ecriture_validee e WHERE e.cabinet_id = l.cabinet_id
-                         AND e.dossier_id = l.dossier_id AND e.id = p.brouillon_id)
-               OR EXISTS (SELECT 1 FROM brouillon b WHERE b.cabinet_id = l.cabinet_id
-                         AND b.dossier_id = l.dossier_id AND b.id = p.brouillon_id)))
+        [
+            "AND l.import_id = $3 AND NOT (p.brouillon_id IS NOT NULL AND " brouillon_en_cours
+            r#")
            AND l.montant <> 0
            AND (l.devise IS NULL OR upper(btrim(l.devise)) = $4)
            AND EXISTS (SELECT 1 FROM dossier d WHERE d.cabinet_id = l.cabinet_id
@@ -645,7 +621,8 @@ pub async fn lignes_a_proposer(
                        WHERE q.cabinet_id = l.cabinet_id AND q.dossier_id = l.dossier_id
                          AND q.debut <= l.date AND q.fin >= l.date
                          AND q.statut <> 'cloturee' AND x.statut <> 'cloture')
-         ORDER BY l.ligne LIMIT $5",
+         ORDER BY l.ligne LIMIT $5"#
+        ],
         cabinet,
         dossier,
         import,
@@ -829,7 +806,7 @@ pub async fn lignes_par_id(
 ) -> Result<Vec<LigneLue>, ErreurBase> {
     let (cabinet, dossier) = contexte(tx)?;
     Ok(lignes!(
-        "AND l.id = ANY($3::uuid[]) ORDER BY l.import_id, l.ligne",
+        ["AND l.id = ANY($3::uuid[]) ORDER BY l.import_id, l.ligne"],
         cabinet,
         dossier,
         ids,

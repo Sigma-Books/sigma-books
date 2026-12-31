@@ -23,7 +23,7 @@
 //! plafonds d'instance (lignes par demande, demandes non closes par dossier, menace F3.4).
 //! Création **idempotente** : la clé `cle` (UUID tiré par l'appelant) rejoue la demande déjà créée
 //! (même motif que le dépôt du portail, `0662`). Le choix des lignes est celui du comptable ; le
-//! tableau des mouvements à justifier par période de la spec §9.6 est la PR 13b-4 (`L4.md`).
+//! tableau des mouvements à justifier de la spec §9.6 est la PR 13b-4 (`L4.md`).
 //!
 //! # Audit
 //! Création et annulation sont inscrites à l'audit du dossier : identifiant, nature, destinataire
@@ -54,7 +54,9 @@ use crate::base::demandes_client::{
     lignes_candidates, lignes_deja_demandees, lire_demande, lister_demandes,
     nombre_demandes_ouvertes,
 };
-use crate::base::mouvements_justifier::{ETATS, Filtres, Groupe, filtre_connu, tableau};
+use crate::base::mouvements_justifier::{
+    ETATS, Filtres, Groupe, LigneTableau, filtre_connu, tableau,
+};
 use crate::base::organisation::{lire_appartenance, lire_dossier_visible};
 use crate::base::reponses_client::{
     ReponseArchivee, essayer_verrou_reponses, lier_piece, lister_reponses, nombre_reponses,
@@ -89,7 +91,8 @@ pub enum Cas {
     Materialiser,
     /// Clôture « traitée » d'une demande répondue (PR 13b-2).
     Clore,
-    /// Tableau des mouvements à justifier par période, en lecture seule (PR 13b-4).
+    /// Tableau des mouvements à justifier, ligne par ligne et par période, en lecture seule
+    /// (PR 13b-4).
     Mouvements,
 }
 
@@ -369,25 +372,103 @@ fn vue_groupe(g: &Groupe) -> VueGroupe {
 }
 
 #[derive(Debug, Serialize)]
-struct VueTableau {
-    groupes: Vec<VueGroupe>,
-    /// Décalage de la page suivante, absent à la dernière.
-    suivant: Option<i64>,
+struct VueCompteTresorerie {
+    id: String,
+    nom: String,
+    /// Numéro du compte comptable du compte de trésorerie.
+    compte: String,
+    /// Code du journal du compte de trésorerie.
+    journal: String,
 }
 
-/// Décalage maximal d'une page (le tableau d'un dossier tient en quelques centaines de groupes :
-/// périodes, devises et cinq états).
-const DECALAGE_MAX: u64 = 10_000;
+#[derive(Debug, Serialize)]
+struct VueAlerte {
+    champ: String,
+    code: String,
+}
 
-/// Tableau par période des mouvements à justifier (spec §9.6 ; PR 13b-4) : lecture seule, groupes
-/// bornés par `limite` et `decalage`, filtres `exercice`, `periode` et `etat`.
+/// Une ligne à justifier. Le libellé est un texte du fichier de relevé : **réservé au cabinet**,
+/// toujours accompagné de ses alertes, jamais rendu sans elles (F7.6).
+#[derive(Debug, Serialize)]
+struct VueLigneTableau {
+    id: String,
+    date: String,
+    /// Décimal signé : positif pour une entrée, négatif pour une sortie.
+    montant: String,
+    /// Trois lettres, absente : la devise du dossier.
+    devise: Option<String>,
+    libelle: String,
+    alertes: Vec<VueAlerte>,
+    compte_tresorerie: Option<VueCompteTresorerie>,
+    /// Période comptable du dossier, absente : date hors de toute période.
+    periode: Option<String>,
+    /// `aucune`, `ouverte`, `repondue`, `traitee` ou `annulee` (dernière demande de la ligne).
+    etat: String,
+    /// Dernière demande qui cite la ligne.
+    demande: Option<String>,
+}
+
+fn vue_ligne_tableau(l: &LigneTableau) -> VueLigneTableau {
+    VueLigneTableau {
+        id: l.id.to_string(),
+        date: interne::date(l.date),
+        montant: l.montant.clone(),
+        devise: l.devise.clone(),
+        libelle: l.libelle.clone(),
+        alertes: l
+            .alertes
+            .split(',')
+            .filter_map(|a| a.split_once(':'))
+            .map(|(champ, code)| VueAlerte {
+                champ: champ.to_owned(),
+                code: code.to_owned(),
+            })
+            .collect(),
+        compte_tresorerie: l.compte_tresorerie.as_ref().map(|c| VueCompteTresorerie {
+            id: c.id.to_string(),
+            nom: c.nom.clone(),
+            compte: c.numero.clone(),
+            journal: c.journal.clone(),
+        }),
+        periode: l.periode.map(|p| p.to_string()),
+        etat: l.etat.clone(),
+        demande: l.demande.map(|d| d.to_string()),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct VueTableau {
+    /// Synthèse par période, devise et état : mêmes filtres que les lignes.
+    synthese: Vec<VueGroupe>,
+    /// Faux si la synthèse a été tronquée (plus de groupes que le plafond).
+    synthese_complete: bool,
+    /// Une page de lignes, par date puis identifiant.
+    lignes: Vec<VueLigneTableau>,
+    /// Nombre de lignes qui répondent aux filtres.
+    total: i64,
+    /// Curseur `apres` de la page suivante, absent à la dernière.
+    suivant: Option<String>,
+}
+
+/// Curseur de page : `AAAA-MM-JJ_<identifiant de la ligne>`.
+fn lire_curseur(texte: &str) -> Result<(time::Date, Uuid), ErreurApi> {
+    let (date, id) = texte.split_once('_').ok_or(ErreurApi::RequeteInvalide)?;
+    Ok((
+        interne::lire_date(date).map_err(|_| ErreurApi::RequeteInvalide)?,
+        Uuid::try_parse(id).map_err(|_| ErreurApi::RequeteInvalide)?,
+    ))
+}
+
+/// Tableau des mouvements à justifier (spec §9.6 ; PR 13b-4) : lecture seule, **ligne par ligne**
+/// (page bornée par `limite`, curseur `apres`, ordre `date, id`) et synthèse par période, devise et
+/// état ; filtres `exercice`, `periode`, `etat` et `devise`.
 async fn mouvements(
     tx: &mut TransactionTenant,
     requete: &Requete<'_>,
 ) -> Result<Resultat, ErreurApi> {
     let lus = parametres(
         requete.parametres,
-        &["exercice", "periode", "etat", "limite", "decalage"],
+        &["exercice", "periode", "etat", "devise", "limite", "apres"],
     )?;
     let uuid = |nom| {
         valeur(&lus, nom)
@@ -404,38 +485,50 @@ async fn mouvements(
                 .ok_or(ErreurApi::RequeteInvalide)
         })
         .transpose()?;
-    let borne = |nom, defaut: i64, min: u64, max: u64| match valeur(&lus, nom) {
-        None => Ok(defaut),
+    // Même lecture de la devise que les propositions : espaces et casse tolérées, trois lettres.
+    let devise = valeur(&lus, "devise")
+        .map(|v| {
+            let d = v.trim().to_ascii_uppercase();
+            (d.len() == 3 && d.bytes().all(|c| c.is_ascii_uppercase()))
+                .then_some(d)
+                .ok_or(ErreurApi::RequeteInvalide)
+        })
+        .transpose()?;
+    let limite = match valeur(&lus, "limite") {
+        None => PAGE_PAR_DEFAUT,
         Some(v) => v
             .parse::<u64>()
             .ok()
-            .filter(|n| (min..=max).contains(n))
+            .filter(|n| (1..=PAGE_MAX).contains(n))
             .and_then(|n| i64::try_from(n).ok())
-            .ok_or(ErreurApi::RequeteInvalide),
+            .ok_or(ErreurApi::RequeteInvalide)?,
     };
-    let limite = borne("limite", PAGE_PAR_DEFAUT, 1, PAGE_MAX)?;
-    let decalage = borne("decalage", 0, 0, DECALAGE_MAX)?;
+    let apres = valeur(&lus, "apres").map(lire_curseur).transpose()?;
     // Un exercice ou une période qui n'est pas de ce dossier : 404 uniforme.
     if !filtre_connu(tx, exercice, periode).await? {
         return Err(ErreurApi::Introuvable);
     }
-    let groupes = tableau(
+    let t = tableau(
         tx,
         Filtres {
             exercice,
             periode,
             etat,
+            devise: devise.as_deref(),
         },
         limite,
-        decalage,
+        apres,
     )
     .await?;
-    let suivant = (i64::try_from(groupes.len()).is_ok_and(|n| n == limite))
-        .then(|| decalage.saturating_add(limite));
     Ok(Resultat::lecture(
         Json(VueTableau {
-            groupes: groupes.iter().map(vue_groupe).collect(),
-            suivant,
+            synthese: t.groupes.iter().map(vue_groupe).collect(),
+            synthese_complete: t.complete,
+            lignes: t.lignes.iter().map(vue_ligne_tableau).collect(),
+            total: t.total,
+            suivant: t
+                .suivant
+                .map(|(date, id)| format!("{}_{id}", interne::date(date))),
         })
         .into_response(),
     ))
