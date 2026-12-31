@@ -86,11 +86,12 @@ pub struct LigneCandidate {
     pub date: Date,
     /// Libellé du relevé (brut : à nettoyer avant copie).
     pub libelle: String,
-    /// Montant signé, décimal canonique.
+    /// Montant **restant à justifier**, signé, décimal canonique : celui de la ligne, ou le
+    /// résiduel d'attente d'une écriture validée partiellement reclassée (PR 13b-5).
     pub montant: String,
     /// Devise du fichier, brute.
     pub devise: Option<String>,
-    /// Vrai si la ligne est « à justifier » au sens de L3 (statut `a_justifier`, spec §9.6).
+    /// Vrai si la ligne est « à justifier » (statut `a_justifier` de L3, spec §9.6).
     pub a_justifier: bool,
 }
 
@@ -98,11 +99,12 @@ pub struct LigneCandidate {
 /// absente), avec leur statut « à justifier ».
 ///
 /// **Règle** (celle de L3 : `docs/lots/L3.md:56`, statut `a_justifier` de
-/// `routes/releves/import.rs`, `statut`) : la **dernière** proposition de la ligne (proposition de
-/// relevé ou d'opération de prélèvement, la plus récente) est de nature `attente` (contrepartie
-/// sur le compte d'attente désigné par le dossier) et son brouillon existe encore ou a été validé.
-/// Le pointage bancaire n'y change rien : il apparie la ligne à une écriture de trésorerie, pas à
-/// une justification.
+/// `routes/releves/import.rs`, `statut`, prédicat SQL partagé `sql_a_justifier`) : la
+/// **dernière** proposition de la ligne (proposition de relevé ou d'opération de prélèvement, la
+/// plus récente) est de nature `attente` (contrepartie sur le compte d'attente désigné par le
+/// dossier) et son brouillon existe encore, **ou** son écriture validée laisse un **résiduel de
+/// lettrage** sur le compte d'attente (PR 13b-5). Le pointage bancaire n'y change rien : il
+/// apparie la ligne à une écriture de trésorerie, pas à une justification.
 ///
 /// # Errors
 /// Contexte sans dossier, erreur de PostgreSQL.
@@ -113,7 +115,7 @@ pub async fn lignes_candidates(
     let (cabinet, dossier) = tenant(tx)?;
     let lues = requete!(
         [sqlx::query!] []
-        r#"SELECT l.id, l.date, l.libelle, l.montant::text AS "montant!", l.devise,
+        r#"SELECT l.id, l.date, l.libelle, "# montant_a_justifier r#"::text AS "montant!", l.devise,
                   "# a_justifier r#" AS "a_justifier"
              FROM ligne_releve l "# derniere_proposition r#"
             WHERE l.cabinet_id = $1 AND l.dossier_id = $2 AND l.id = ANY($3::uuid[])

@@ -65,6 +65,33 @@ pub async fn ecriture_lettrable_datee(
     sens: &str,
     jour: time::Date,
 ) -> Uuid {
+    let c = super::referentiel::comptes();
+    let oppose = if sens == "debit" { "credit" } else { "debit" };
+    ecriture_validee_de(
+        admin,
+        cabinet,
+        dossier,
+        utilisateur,
+        jour,
+        &[
+            (c.collectif.to_string(), sens, "1000", Some(tiers)),
+            (c.caisse.to_string(), oppose, "1000", None),
+        ],
+    )
+    .await
+}
+
+/// Insère, par le super-utilisateur, une écriture validée du jour `jour` (contenu canonique et
+/// empreintes fictifs, rang et séquence suivants) aux lignes données `(compte, sens, montant,
+/// tiers)`, dans l'ordre des positions 1, 2… Rend son identifiant.
+pub async fn ecriture_validee_de(
+    admin: &PgPool,
+    cabinet: IdCabinet,
+    dossier: IdDossier,
+    utilisateur: IdUtilisateur,
+    jour: time::Date,
+    lignes: &[(String, &str, &str, Option<Uuid>)],
+) -> Uuid {
     let id = Uuid::new_v4();
     let code = super::brouillard::journal_de_saisie();
     let journal: Uuid =
@@ -112,15 +139,11 @@ pub async fn ecriture_lettrable_datee(
     .execute(admin)
     .await
     .unwrap();
-    let c = super::referentiel::comptes();
-    let oppose = if sens == "debit" { "credit" } else { "debit" };
-    for (position, compte, sens, tiers) in [
-        (1i16, c.collectif.to_string(), sens, Some(tiers)),
-        (2, c.caisse.to_string(), oppose, None),
-    ] {
+    for (i, (compte, sens, montant, tiers)) in lignes.iter().enumerate() {
+        let position = i16::try_from(i + 1).unwrap();
         sqlx::query(
             "INSERT INTO ecriture_validee_ligne (cabinet_id, dossier_id, ecriture_id, position, \
-             compte_numero, sens, montant, tiers_id) VALUES ($1, $2, $3, $4, $5, $6, 1000, $7)",
+             compte_numero, sens, montant, tiers_id) VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8)",
         )
         .bind(cabinet.uuid())
         .bind(dossier.uuid())
@@ -128,6 +151,7 @@ pub async fn ecriture_lettrable_datee(
         .bind(position)
         .bind(compte)
         .bind(sens)
+        .bind(montant)
         .bind(tiers)
         .execute(admin)
         .await

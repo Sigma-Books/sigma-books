@@ -416,6 +416,8 @@ pub(crate) struct ChargeLue {
     pub(crate) lettrages: Vec<LettrageLu>,
     /// Tiers résolu de chaque tiers des lignes.
     resolus: BTreeMap<Uuid, Uuid>,
+    /// Le compte est le compte d'attente désigné par le dossier : lettrable par sa désignation.
+    attente_designee: bool,
 }
 
 /// Rebâtit le registre du compte `numero` à partir des lignes `initiales` (toutes sur ce compte).
@@ -467,10 +469,12 @@ pub(crate) async fn lire_charge(
         .into_iter()
         .collect();
     let resolus = base::tiers_resolus(tx, &tiers).await?;
+    let attente_designee = base::compte_designe_attente(tx, compte_id).await?;
     Ok(ChargeLue {
         lignes,
         lettrages,
         resolus,
+        attente_designee,
     })
 }
 
@@ -499,8 +503,9 @@ fn rebatir_avec_references(
         lignes,
         lettrages,
         resolus,
+        attente_designee,
     } = lue;
-    let lettrable = officiel()?.est_lettrable(numero);
+    let lettrable = attente_designee || officiel()?.est_lettrable(numero);
     let mut registre =
         RegistreLettrage::ouvrir(numero.clone(), lettrable).map_err(|e| refus(&e))?;
     let mut ids = BTreeMap::new();
@@ -1050,7 +1055,7 @@ async fn lettrer(
         return Err(validation(MotifValidation::LettrageComptesDifferents));
     }
     let numero = NumeroCompte::parse(&compte).map_err(|_| donnee())?;
-    if !officiel()?.est_lettrable(&numero) {
+    if !officiel()?.est_lettrable(&numero) && !base::compte_designe_attente(tx, compte_id).await? {
         return Err(validation(MotifValidation::LettrageCompteNonLettrable));
     }
     // Proposition validée : le groupe (compte, tiers résolu) de la sélection, dont toutes les
@@ -1359,7 +1364,8 @@ fn limite_sql(p: Page) -> Result<i64, ErreurApi> {
     i64::try_from(p.limite + 1).map_err(|_| donnee())
 }
 
-/// Vues par compte lettrable des lignes lues (les comptes non lettrables sont omis), dans l'ordre
+/// Vues par compte lettrable des lignes lues (les comptes non lettrables sont omis ; le compte
+/// d'attente désigné par le dossier est lettrable par sa désignation), dans l'ordre
 /// des numéros de comptes ; chaque ligne porte le libellé de son écriture et son échéance
 /// effective au jour `jour` du dossier (deux requêtes pour la page, jamais une par écriture).
 async fn vues_par_compte(
@@ -1389,7 +1395,9 @@ async fn vues_par_compte(
     let mut vues = Vec::new();
     for (compte, (compte_id, lignes)) in par_compte {
         let numero = NumeroCompte::parse(&compte).map_err(|_| donnee())?;
-        if !officiel()?.est_lettrable(&numero) {
+        if !officiel()?.est_lettrable(&numero)
+            && !base::compte_designe_attente(tx, compte_id).await?
+        {
             continue;
         }
         let affichees: Vec<RefLigne> = lignes.iter().map(LigneLue::reference).collect();
@@ -1442,7 +1450,7 @@ async fn lire_compte(
         .await?
         .ok_or(ErreurApi::Introuvable)?;
     let numero = NumeroCompte::parse(&numero).map_err(|_| donnee())?;
-    if !officiel()?.est_lettrable(&numero) {
+    if !officiel()?.est_lettrable(&numero) && !base::compte_designe_attente(tx, id).await? {
         return Err(validation(MotifValidation::LettrageCompteNonLettrable));
     }
     let tenue = dossier.contexte().tenue()?;

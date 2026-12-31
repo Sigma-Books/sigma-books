@@ -963,3 +963,102 @@ async fn le_curseur_saute_d_un_compte_au_suivant() {
     assert!(fin.iter().all(|t| t.1 == "terminee"), "{fin:?}");
     assert_eq!(fin.last().unwrap().2.as_deref(), Some("appliquee"));
 }
+
+/// Le compte désigné pour les lignes de relevé en attente n'est **jamais** lettré automatiquement
+/// (choix Sigma, ADR 0042 : sans tiers, un appariement par montant solderait à tort des attentes
+/// sans rapport), **même s'il porte la marque `lettrable` du plan** : ni par la file (événements),
+/// ni par `…/propositions` ni par `…/application` (422). Une paire d'un compte lettrable non
+/// désigné, elle, est lettrée (témoin).
+#[tokio::test]
+async fn le_compte_d_attente_designe_est_exclu_du_lettrage_automatique() {
+    let _verrou = FILE.lock().await;
+    let b = banc().await;
+    vider_la_file(&b.env.admin).await;
+    // Un compte de mouvement, non collectif, actif, lettrable par le plan.
+    let candidats: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT c.id, c.numero FROM compte c WHERE c.dossier_id = $1 AND NOT c.collectif \
+            AND c.actif AND NOT EXISTS (SELECT 1 FROM compte f WHERE f.dossier_id = c.dossier_id \
+                                         AND f.parent_numero = c.numero) ORDER BY c.numero",
+    )
+    .bind(b.c.dossier.uuid())
+    .fetch_all(&b.env.admin)
+    .await
+    .unwrap();
+    let (compte_id, numero) = candidats
+        .into_iter()
+        .find(|(_, n)| api::base::lettrage::compte_lettrable(n).unwrap())
+        .expect("un compte de mouvement lettrable non collectif dans le plan");
+    parametrer(&b, true).await;
+    let paire = |montant: &'static str| {
+        let (b, numero) = (&b, numero.clone());
+        async move {
+            for (sens, oppose) in [("debit", "credit"), ("credit", "debit")] {
+                commun::lettrage::ecriture_validee_de(
+                    &b.env.admin,
+                    b.c.cabinet,
+                    b.c.dossier,
+                    b.c.administrateur,
+                    commun::brouillard::aujourd_hui(),
+                    &[
+                        (numero.clone(), sens, montant, None),
+                        (caisse().to_owned(), oppose, montant, None),
+                    ],
+                )
+                .await;
+            }
+        }
+    };
+    // Témoin : avant la désignation, la paire est lettrée par la file.
+    paire("100").await;
+    assert!(planifier(&b).await);
+    let bilan = applicateur(&b).passer().await.unwrap();
+    assert_eq!((bilan.prises, bilan.lettrages, bilan.erreurs), (1, 1, 0));
+    assert_eq!(lettrages(&b).await.len(), 1);
+
+    // Désignation (par le super-utilisateur, sans l'API) puis une seconde paire : jamais lettrée.
+    sqlx::query(
+        "INSERT INTO compte_role_dossier (cabinet_id, dossier_id, role, version, compte_id, \
+                                          cree_par, cree_le) \
+         SELECT $1, $2, 'attente_releve', COALESCE(max(version), 0) + 1, $3, $4, now() \
+           FROM compte_role_dossier WHERE cabinet_id = $1 AND dossier_id = $2 \
+            AND role = 'attente_releve'",
+    )
+    .bind(b.c.cabinet.uuid())
+    .bind(b.c.dossier.uuid())
+    .bind(compte_id)
+    .bind(b.c.administrateur.uuid())
+    .execute(&b.env.admin)
+    .await
+    .unwrap();
+    paire("200").await;
+    assert!(planifier(&b).await);
+    let bilan = applicateur(&b).passer().await.unwrap();
+    assert_eq!((bilan.prises, bilan.lettrages, bilan.erreurs), (1, 0, 0));
+    assert_eq!(
+        lettrages(&b).await.len(),
+        1,
+        "la paire de l'attente reste ouverte"
+    );
+
+    // Routes : 422 sur les propositions ET sur l'application.
+    let r = appeler(
+        &b.routeur,
+        Request::builder()
+            .method("GET")
+            .uri(lettrage(&b, &format!("/comptes/{compte_id}/propositions")))
+            .header(EN_TETE_UTILISATEUR, b.c.administrateur.to_string())
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.texte());
+    let r = envoyer(
+        &b.routeur,
+        &lettrage(&b, &format!("/comptes/{compte_id}/application")),
+        Some(b.c.administrateur),
+        "{}",
+        None,
+    )
+    .await;
+    assert_eq!(r.statut, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.texte());
+}

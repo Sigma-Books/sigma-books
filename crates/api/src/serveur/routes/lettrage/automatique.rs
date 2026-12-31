@@ -711,7 +711,8 @@ async fn calculer_page(
     })
 }
 
-/// Compte lettrable du chemin : 404 s'il est absent du dossier, 422 s'il n'est pas lettrable.
+/// Compte du chemin lettrable **automatiquement** : 404 s'il est absent du dossier, 422 s'il n'est
+/// pas lettrable ou s'il est désigné comme compte d'attente des lignes de relevé.
 async fn compte_du_chemin(
     tx: &mut TransactionTenant,
     requete: &Requete<'_>,
@@ -721,7 +722,9 @@ async fn compte_du_chemin(
         .await?
         .ok_or(ErreurApi::Introuvable)?;
     let numero = NumeroCompte::parse(&numero).map_err(|_| donnee())?;
-    if !officiel()?.est_lettrable(&numero) {
+    // Le compte d'attente désigné est lettrable à la main, jamais automatiquement : sans tiers, un
+    // appariement par montant solderait à tort des attentes sans rapport (choix Sigma, ADR 0042).
+    if !officiel()?.est_lettrable(&numero) || base::compte_designe_attente(tx, id).await? {
         return Err(validation(MotifValidation::LettrageCompteNonLettrable));
     }
     Ok((id, numero))

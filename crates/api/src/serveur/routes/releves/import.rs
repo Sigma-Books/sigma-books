@@ -464,17 +464,24 @@ struct VueLigne {
     rang: i32,
     confirmee: bool,
     /// `a_proposer`, `proposee`, `comptabilisee` ou `a_justifier` (proposition sur le compte
-    /// d'attente, spec §9.6).
+    /// d'attente non soldé par le lettrage, spec §9.6).
     statut: &'static str,
+    /// Seulement pour `a_justifier` : montant restant à justifier (le montant de la ligne, ou le
+    /// résiduel d'attente d'une écriture partiellement reclassée).
+    montant_a_justifier: Option<String>,
     proposition: Option<VueProposition>,
 }
 
-/// Statut d'une ligne d'après sa dernière proposition.
+/// Statut d'une ligne d'après sa dernière proposition. « À justifier » vient du **prédicat SQL
+/// partagé** (`base::sql_a_justifier`, résiduel de lettrage de l'attente : PR 13b-5), non d'une
+/// seconde écriture de la règle ici.
 pub(super) fn statut(l: &LigneLue) -> &'static str {
-    match (l.etat.as_deref(), l.nature.as_deref()) {
-        (Some("brouillon" | "validee"), Some("attente")) => "a_justifier",
-        (Some("brouillon"), _) => "proposee",
-        (Some("validee"), _) => "comptabilisee",
+    if l.a_justifier {
+        return "a_justifier";
+    }
+    match l.etat.as_deref() {
+        Some("brouillon") => "proposee",
+        Some("validee") => "comptabilisee",
         _ => "a_proposer",
     }
 }
@@ -497,6 +504,7 @@ fn vue_ligne(l: &LigneLue) -> Result<VueLigne, ErreurApi> {
         rang: l.rang,
         confirmee: l.confirmee,
         statut: statut(l),
+        montant_a_justifier: l.montant_a_justifier.as_deref().map(texte_decimal),
         proposition: l.brouillon.zip(l.nature.clone()).zip(l.etat.clone()).map(
             |((b, nature), etat)| VueProposition {
                 brouillon: b.to_string(),
@@ -1528,6 +1536,8 @@ mod tests {
             brouillon: None,
             nature: None,
             etat: None,
+            a_justifier: false,
+            montant_a_justifier: None,
         };
         assert_eq!(statut(&l), "a_proposer");
         l.brouillon = Some(Uuid::nil());
@@ -1536,8 +1546,13 @@ mod tests {
         assert_eq!(statut(&l), "proposee");
         l.etat = Some("validee".into());
         assert_eq!(statut(&l), "comptabilisee");
+        // Une attente validée dont le résiduel de lettrage est nul est comptabilisée ; « à
+        // justifier » vient du prédicat SQL.
         l.nature = Some("attente".into());
+        assert_eq!(statut(&l), "comptabilisee");
+        l.a_justifier = true;
         assert_eq!(statut(&l), "a_justifier");
+        l.a_justifier = false;
         l.etat = Some("abandonnee".into());
         assert_eq!(statut(&l), "a_proposer");
         assert_eq!(

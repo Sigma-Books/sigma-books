@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT r.compte_id FROM compte_role_dossier r\n          WHERE r.cabinet_id = $1 AND r.dossier_id = $2 AND r.role = ANY($3::text[])",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "compte_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "compte_role_dossier",
+            "name": "compte_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "46315f2b618c8b56eb03c1bbd55bcb4b8d2884fa223e11ce1b57c7757affe70d"
+}

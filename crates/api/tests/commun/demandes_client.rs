@@ -119,7 +119,8 @@ pub async fn doter(
 pub enum Proposition {
     /// Contrepartie sur le compte d'attente, brouillon encore au brouillard : « à justifier ».
     AttenteBrouillon,
-    /// Contrepartie sur le compte d'attente, écriture validée : encore « à justifier » (L3).
+    /// Contrepartie sur le compte d'attente, écriture validée (à citer : [`ecriture_attente_de`]) :
+    /// « à justifier » tant que l'attente n'est pas soldée par le lettrage (PR 13b-5).
     AttenteValidee(Uuid),
     /// Contrepartie sur le compte d'attente, brouillon disparu : abandonnée, plus à justifier.
     AttenteAbandonnee,
@@ -186,6 +187,87 @@ pub async fn proposer(
     .await
     .expect("proposition de test");
     brouillon
+}
+
+/// Désigne, au besoin, le compte d'attente du dossier (rôle `attente_releve`, version 1 : le
+/// sous-compte fixe du référentiel de test, [`super::releves::compte_contrepartie`]) puis insère,
+/// par le super-utilisateur, une **écriture validée** du jour dont la ligne 1 est sur ce compte
+/// (`sens` : `debit` pour une sortie de banque, `credit` pour une entrée) et la ligne 2 sur la
+/// caisse, au sens opposé : l'écriture que produit la validation d'une proposition d'attente. Rend
+/// son identifiant (à citer par [`Proposition::AttenteValidee`]).
+pub async fn ecriture_sur_attente(
+    admin: &PgPool,
+    cabinet: IdCabinet,
+    dossier: IdDossier,
+    auteur: IdUtilisateur,
+    montant: &str,
+    sens: &str,
+) -> Uuid {
+    let attente = super::releves::compte_contrepartie();
+    sqlx::query(
+        "INSERT INTO compte_role_dossier (cabinet_id, dossier_id, role, version, compte_id, \
+                                          cree_par, cree_le) \
+         SELECT $1, $2, 'attente_releve', 1, c.id, $4, now() FROM compte c \
+          WHERE c.cabinet_id = $1 AND c.dossier_id = $2 AND c.numero = $3 \
+            AND NOT EXISTS (SELECT 1 FROM compte_role_dossier r WHERE r.cabinet_id = $1 \
+                              AND r.dossier_id = $2 AND r.role = 'attente_releve')",
+    )
+    .bind(cabinet.uuid())
+    .bind(dossier.uuid())
+    .bind(&attente)
+    .bind(auteur.uuid())
+    .execute(admin)
+    .await
+    .expect("désignation du compte d'attente de test");
+    let oppose = if sens == "debit" { "credit" } else { "debit" };
+    super::lettrage::ecriture_validee_de(
+        admin,
+        cabinet,
+        dossier,
+        auteur,
+        super::brouillard::aujourd_hui(),
+        &[
+            (attente, sens, montant, None),
+            (
+                super::referentiel::comptes().caisse.to_string(),
+                oppose,
+                montant,
+                None,
+            ),
+        ],
+    )
+    .await
+}
+
+/// [`ecriture_sur_attente`] pour la ligne de relevé `ligne` : le montant entier de la ligne est
+/// sur le compte d'attente (débit pour une sortie, crédit pour une entrée).
+pub async fn ecriture_attente_de(
+    admin: &PgPool,
+    cabinet: IdCabinet,
+    dossier: IdDossier,
+    auteur: IdUtilisateur,
+    ligne: Uuid,
+) -> Uuid {
+    let montant: String =
+        sqlx::query_scalar("SELECT abs(montant)::text FROM ligne_releve WHERE id = $1")
+            .bind(ligne)
+            .fetch_one(admin)
+            .await
+            .unwrap();
+    let sortie: bool = sqlx::query_scalar("SELECT montant < 0 FROM ligne_releve WHERE id = $1")
+        .bind(ligne)
+        .fetch_one(admin)
+        .await
+        .unwrap();
+    ecriture_sur_attente(
+        admin,
+        cabinet,
+        dossier,
+        auteur,
+        &montant,
+        if sortie { "debit" } else { "credit" },
+    )
+    .await
 }
 
 /// Inscrit, par le super-utilisateur, une réponse du client à la demande `demande` : la pièce
