@@ -17,7 +17,7 @@ mod commun;
 
 use std::sync::Arc;
 
-use api::pieces::s3::{ConfigurationS3, StockageS3, VALIDITE_SIGNATURE};
+use api::pieces::s3::{ConfigurationS3, StockageS3, VALIDITE_SIGNATURE, instant_s3};
 use api::pieces::{CleObjet, ErreurStockage, ObjetADeposer, Pieces, ReglagesPieces, Stockage};
 use api::serveur::{Application, Reglages, routeur};
 use authz::Autorisation;
@@ -399,7 +399,10 @@ async fn le_verrou_refuse_suppression_et_raccourcissement() {
         let r = signer_et_envoyer(action, &[], Vec::new()).await;
         refuse_par_le_verrou(&r);
         // Raccourcir la rétention : refusé.
-        let (corps, somme) = corps_retention("2027-01-01T00:00:00Z");
+        // Plus courte que celle posée au dépôt (dix ans), mais **encore dans le futur** : une date
+        // passée serait refusée pour une autre raison (`MalformedXML`), pas par le verrou.
+        let plus_courte = OffsetDateTime::now_utc() + time::Duration::days(365);
+        let (corps, somme) = corps_retention(&instant_s3(plus_courte));
         let mut action = PutObject::new(&bucket, Some(&identifiants), cle.as_str());
         action.query_mut().insert("retention", "");
         action.query_mut().insert("versionId", version.as_str());
@@ -425,7 +428,9 @@ async fn le_verrou_refuse_suppression_et_raccourcissement() {
     );
     assert_eq!(s.lire(&cle, &version, PDF.len()).await.unwrap(), PDF);
     // La prolonger : admis (le verrou ne peut que s'allonger).
-    let (corps, somme) = corps_retention("2060-01-01T00:00:00Z");
+    let plus_longue =
+        api::pieces::ajouter_annees(OffsetDateTime::now_utc(), 10) + time::Duration::days(3653);
+    let (corps, somme) = corps_retention(&instant_s3(plus_longue));
     let mut action = PutObject::new(&bucket, Some(&app), cle.as_str());
     action.query_mut().insert("retention", "");
     action.query_mut().insert("versionId", version.as_str());
