@@ -22,6 +22,20 @@ permit (
 )
 when { principal.role == Sigma::Role::"administrateur" };
 
+// Lire les paramètres IA du dossier (PR 17-2) : les quatre rôles du cabinet, jamais le client. La
+// spec §20 est muette (écart au C14, rôles proposés) ; les paramètres sont des réglages techniques, sans
+// donnée personnelle ; les écrire reste réservé à l'administrateur (ci-dessus).
+@id("adr0036-consulter-parametres-ia")
+permit (principal, action == Sigma::Action::"ConsulterParametresIa", resource)
+when {
+  [
+    Sigma::Role::"administrateur",
+    Sigma::Role::"valideur",
+    Sigma::Role::"collaborateur",
+    Sigma::Role::"auditeur"
+  ].contains(principal.role)
+};
+
 // Retraiter une pièce, confirmer ou refuser un doublon, rejeter une proposition, créer une
 // demande au client : comme « Saisir, corriger dans le brouillard ».
 @id("adr0037-traiter-propositions")

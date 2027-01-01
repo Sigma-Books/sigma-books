@@ -139,6 +139,9 @@ pub enum RefusSaisie {
     /// Mot-clé d'une règle d'imputation refusé : expression trop longue, trop complexe ou
     /// invalide (même moteur borné que les règles de relevé, ADR 0034 point 8).
     RegleImputationMotif,
+    /// Valeur d'un paramètre IA du dossier hors de sa borne ou mal formée ; `ligne` = rang du
+    /// paramètre dans la réponse de la lecture, à partir de 1 (L4, PR 17-2).
+    ParametreIaInvalide,
 }
 
 impl RefusSaisie {
@@ -175,11 +178,12 @@ impl RefusSaisie {
             Self::EcheanceSansTiers => "echeance_sans_tiers",
             Self::RegleImputationInvalide => "regle_imputation_invalide",
             Self::RegleImputationMotif => "regle_imputation_motif",
+            Self::ParametreIaInvalide => "parametre_ia_invalide",
         }
     }
 
     /// Tous les motifs (test de l'unicité des codes).
-    pub const TOUS: [Self; 29] = [
+    pub const TOUS: [Self; 30] = [
         Self::JournalInconnu,
         Self::JournalSansSaisie,
         Self::DateHorsExercice,
@@ -209,6 +213,7 @@ impl RefusSaisie {
         Self::EcheanceSansTiers,
         Self::RegleImputationInvalide,
         Self::RegleImputationMotif,
+        Self::ParametreIaInvalide,
     ];
 }
 

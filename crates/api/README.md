@@ -167,6 +167,17 @@ Routes d'un dossier, décidées par Cedar (`roles/ia.cedar`) ; le rôle est relu
 - Rejet (PR 17-1, ADR 0041 amendement 17-1, migration `0700`) : corps `{"version": n, "motif": texte}` (`version` du critère vue : 409 `regle_imputation_perimee` ; motif obligatoire, 1 000 octets, jamais dans l'audit) ; règle apprise `proposee` seulement (409 `regle_imputation_etat`), 404 uniforme, **idempotent** (même motif : 200 `deja_rejetee`) ; `rejetee` n'est admis en base que du rôle `sigma_application`, avec la trace de `regle_imputation_rejet` ; la règle rejetée n'est reproposée qu'avec au moins le seuil de corrections **postérieures au rejet** (pas rebloquée à vie) et **ne compte pas** dans le plafond de 500 (les archivées comptent toujours : question ouverte, ADR 0041).
 - Audit chaîné de la création, de la désactivation et de la proposition d'une règle apprise : identifiant, origine, état, rang, compte ; **jamais le mot-clé**.
 
+### Paramètres IA du dossier (PR 17-2, ADR 0036 amendement, migration `0701`)
+
+| Route | Action Cedar | Rôles |
+|---|---|---|
+| `GET …/dossiers/{dossier}/parametres-ia` | `ConsulterParametresIa` | administrateur, valideur, collaborateur, auditeur (jamais le client ; écart au C14) |
+| `POST …/dossiers/{dossier}/parametres-ia` | `ParametrerIaDossier` | administrateur seul (relu en base) |
+
+- Lecture : `{"version", "parametres": {…20 paramètres, `null` = pas de réglage…}, "defauts": {…valeur du paquet `parametres-ia.toml` des **cinq** paramètres qui en ont une…}, "modifie_par", "modifie_le"}` ; version 0 = aucun réglage. `ia_active_dossier` n'est que l'interrupteur **du dossier** (l'IA exige aussi l'instance et la politique de localisation). Les décimaux sont des textes. Un paquet illisible est une erreur (500), jamais des défauts absents.
+- Écriture : `{"version": n, …}` ; seuls les paramètres cités changent, `null` revient à l'absence de réglage (valeur du paquet si elle existe, sinon comportement de la fonction : défauts de rapprochement et d'engagement dans le code). Verrou optimiste (409 `parametre_ia_perime`), **idempotent** (200 `inchange`), bornes = `CHECK` de la table (422 `parametre_ia_invalide`, `ligne` = rang du paramètre, aussi pour une valeur qui dépasse sa colonne), champ inconnu ou `version` absente : 400. Audit chaîné : version et, par paramètre changé, ancienne et nouvelle valeur.
+- **Restent des réglages d'instance** (jamais exposés en écriture) : `SIGMA_IA_ACTIVEE`, la politique de localisation, les plafonds de coût, de pièces et de pages, l'attestation de transfert. Un dossier ne peut que **restreindre** la politique. `sigma_ia` ne peut rien écrire (règle absolue 6). Surcharge durcissante des seuils de qualité d'image (`SIGMA_QUALITE_IMAGE_*`) : PR 17-2b (taille). L'étape `proposition` relit l'interrupteur du dossier avant tout brouillon (`ia_desactivee`).
+
 
 ## Tests
 
@@ -1086,7 +1097,7 @@ appel réel** tant qu'un fournisseur n'est pas retenu (B1) et qu'aucune pièce r
 - **Garde** (`ServiceIa::appeler`) : à chaque essai, transaction de contrôle (réglage du dossier, pays, `ia::evaluer`, plafonds, **réservation** au coût maximal estimé) ; appel hors transaction ; transaction de résultat (jetons, durée, issue, coût réel). Un refus n'envoie rien et ne laisse aucune ligne. Le service est générique sur `FournisseurModele` : le pipeline (PR 8 et 9) l'emploie, les tests passent un fictif.
 - **Client** (`ia::http`) : hôte exact de la région, TLS vérifié (rustls, racines du système), aucune redirection, adresses non publiques refusées (sauf hôte déclaré en mode « instance »), délai et taille bornés, clé en en-tête sensible jamais journalisée. Famille `chat_completions` (aucun outil, température 0).
 - **Pays** : `fiscal::RegistreProtection` (série `protection-donnees.toml` par pays, ADR 0030 amendé) fournit l'obligation de stockage sur le territoire ; aucun pays n'est écrit dans le code.
-- **Reporté** : route d'administration du réglage, action Cedar et audit (PR 17), alerte `plafond_ia` (PR 9).
+- **Reporté** : alerte `plafond_ia` (PR 9). Route d'administration du réglage, action Cedar et audit : faits par la PR 17-2 (`POST …/parametres-ia`).
 - **Tests** : `tests/fournisseur_ia.rs` (PostgreSQL : désactivé par défaut, localisation, plafonds, concurrence, essais, ajout seul, isolation, droits de `sigma_ia`) ; unitaires dans `src/ia/*` (client contre un serveur local en clair, configuration, déclarations, protocole, adresses) ; `ia/tests/politique.rs`, `fiscal/tests/protection.rs`.
 
 ## Pipeline d'extraction (L4-20, PR 8 ; ADR 0022, 0037, 0038, 0039)
@@ -1129,7 +1140,7 @@ pièce reste `analysee`).
   couche 4, motif `recu_facture_achat`), dans les deux ordres d'arrivée ; ni avoir ni vente ; aucune
   migration (choix Sigma, à confirmer par l'expert-comptable : ADR 0040, amendement de la PR 10b-2).
   **La fenêtre est celle de la couche 3** (`0657` : écart avis ↔ relevé) : la régler règle aussi la
-  couche 4 ; un réglage distinct (migration `0636`) est reporté à la PR 17. Limites : reçu contre reçu
+  couche 4 ; un réglage distinct (migration `0636`) reste reporté (la route d'écriture existe depuis la PR 17-2). Limites : reçu contre reçu
   non traité (seul le hachage les signale) ; « reçu = preuve du règlement » non matérialisé (la
   décision `lien` n'a aucun effet).
 - **Tests** : `tests/extraction.rs` (PostgreSQL, fournisseur fictif : flux complet SN et ZZ, refus de

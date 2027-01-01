@@ -3,8 +3,9 @@
 //!
 //! - **`parametre_ia_dossier`** : interrupteur du dossier (faux par défaut : une ligne absente vaut
 //!   « désactivé ») et restriction facultative de la politique. La route d'administration, son action
-//!   Cedar et son audit sont ceux de l'interface des paramètres IA (PR 17, spec §20) : ce module ne
-//!   fournit que l'accès en base.
+//!   Cedar et son audit sont ceux de `base::parametres_ia` (PR 17-2) : ce module ne fournit que la
+//!   lecture du réglage de la politique et une écriture de ses seules colonnes (qui compte une
+//!   version, comme la route).
 //! - **`appel_ia`** (ajout seul) : une **réservation** posée avant l'appel, au coût maximal estimé,
 //!   puis un **résultat** qui la solde. **Aucun contenu** (F2.11).
 //! - **`consommation_ia_cabinet`** : cumul du mois du cabinet, verrouillé avant le contrôle d'un
@@ -76,10 +77,13 @@ pub async fn lire_parametre(
 }
 
 /// Pose le réglage IA du dossier du contexte (création ou modification), au nom de l'utilisateur
-/// du contexte. Les contraintes de la table refusent un nom, une étape ou une classe hors format.
+/// du contexte. **Outil de test** (fonctionnalité `tests-postgres`) : sans audit, ce n'est pas une
+/// voie de production ; l'écriture de production est `base::parametres_ia::ecrire`, derrière la route
+/// `POST …/parametres-ia` (PR 17-2). Les contraintes de la table refusent un nom, une étape ou une classe hors format.
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, valeur refusée par la base, ou erreur de PostgreSQL.
+#[cfg(feature = "tests-postgres")]
 pub async fn ecrire_parametre(
     tx: &mut TransactionTenant,
     parametre: &ParametreIaDossier,
@@ -94,7 +98,8 @@ pub async fn ecrire_parametre(
          ON CONFLICT (cabinet_id, dossier_id) DO UPDATE SET \
              ia_active = EXCLUDED.ia_active, fournisseurs = EXCLUDED.fournisseurs, \
              regions = EXCLUDED.regions, etapes = EXCLUDED.etapes, classes = EXCLUDED.classes, \
-             modifie_par = EXCLUDED.modifie_par, modifie_le = EXCLUDED.modifie_le",
+             modifie_par = EXCLUDED.modifie_par, modifie_le = EXCLUDED.modifie_le, \
+             version = parametre_ia_dossier.version + 1",
         cabinet.uuid(),
         dossier.uuid(),
         parametre.ia_active,
