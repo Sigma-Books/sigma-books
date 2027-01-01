@@ -94,7 +94,7 @@ async fn scenario(b: &Banc) {
     )
     .await;
     assert_eq!(r.statut, StatusCode::CONFLICT, "{}", r.texte());
-    assert_eq!(code(&r), "parametres_ia_perimes");
+    assert_eq!(code(&r), "parametre_ia_perime");
     assert_eq!(
         voir(b, admin).await.json()["parametres"]["corrections_avant_regle"],
         5

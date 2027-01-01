@@ -21,7 +21,7 @@
 //! # Écriture
 //! `POST` avec `{"version": n, …}` : seuls les paramètres cités changent (`null` = retour à la valeur
 //! du paquet). `version` : celle de la lecture (0 : aucun réglage encore) ; sur une autre version,
-//! 409 `parametres_ia_perimes` (verrou optimiste, ligne verrouillée `FOR UPDATE` avant l'écriture).
+//! 409 `parametre_ia_perime` (verrou optimiste, ligne verrouillée `FOR UPDATE` avant l'écriture).
 //! **Idempotent** : si tout ce que le corps demande est déjà en place, 200 `inchange` sans écriture
 //! (quelle que soit la version), une trace de rejeu. Bornes : celles des `CHECK` de la table (422
 //! `parametre_ia_invalide`, `ligne` = rang du paramètre dans la lecture). Les valeurs décimales

@@ -595,7 +595,7 @@ impl MotifConflit {
             Self::ReglesImputationMax => "regles_imputation_max",
             Self::RegleImputationEtat => "regle_imputation_etat",
             Self::RegleImputationPerimee => "regle_imputation_perimee",
-            Self::ParametresIaPerimes => "parametres_ia_perimes",
+            Self::ParametresIaPerimes => "parametre_ia_perime",
             Self::DoublonDejaDecide => "doublon_deja_decide",
             Self::DoublonFusionSansEffet => "doublon_fusion_sans_effet",
             Self::PieceDejaAbsorbee => "piece_deja_absorbee",

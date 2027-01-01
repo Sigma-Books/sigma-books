@@ -175,7 +175,7 @@ Routes d'un dossier, décidées par Cedar (`roles/ia.cedar`) ; le rôle est relu
 | `POST …/dossiers/{dossier}/parametres-ia` | `ParametrerIaDossier` | administrateur seul (relu en base) |
 
 - Lecture : `{"version", "parametres": {…20 paramètres, `null` = pas de réglage…}, "defauts": {…valeurs du paquet `parametres-ia.toml`…}, "modifie_par", "modifie_le"}` ; version 0 = aucun réglage (IA désactivée). Les décimaux sont des textes.
-- Écriture : `{"version": n, …}` ; seuls les paramètres cités changent, `null` revient à la valeur du paquet. Verrou optimiste (409 `parametres_ia_perimes`), **idempotent** (200 `inchange`), bornes = `CHECK` de la table (422 `parametre_ia_invalide`, `ligne` = rang du paramètre), champ inconnu ou `version` absente : 400. Audit chaîné : version et, par paramètre changé, ancienne et nouvelle valeur.
+- Écriture : `{"version": n, …}` ; seuls les paramètres cités changent, `null` revient à la valeur du paquet. Verrou optimiste (409 `parametre_ia_perime`), **idempotent** (200 `inchange`), bornes = `CHECK` de la table (422 `parametre_ia_invalide`, `ligne` = rang du paramètre), champ inconnu ou `version` absente : 400. Audit chaîné : version et, par paramètre changé, ancienne et nouvelle valeur.
 - **Restent des réglages d'instance** (jamais exposés en écriture) : `SIGMA_IA_ACTIVEE`, la politique de localisation, les plafonds de coût, de pièces et de pages, l'attestation de transfert. Un dossier ne peut que **restreindre** la politique. `sigma_ia` ne peut rien écrire (règle absolue 6). Seuils de qualité d'image : pas encore (pas de plancher d'instance ; ADR 0036).
 
 
