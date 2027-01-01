@@ -1,8 +1,9 @@
-<!-- Navigation entre les écrans de saisie d'un dossier (saisie, brouillard, écritures validées, éditions, éditions de tiers, lettrage, échéancier, trésorerie, relevés, rapprochement, intégrité, alertes). -->
+<!-- Navigation entre les écrans de saisie d'un dossier (saisie, brouillard, à valider, à justifier, écritures validées, éditions, éditions de tiers, lettrage, échéancier, trésorerie, relevés, rapprochement, intégrité, alertes). -->
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { ROLES_INTEGRITE } from '#lib/api/integrite.ts';
 	import type { Uuid } from '#lib/api/types.ts';
+	import { ROLES_SAISIE } from '#lib/contexte-dossier.ts';
 
 	interface Props {
 		cabinet: Uuid;
@@ -11,6 +12,7 @@
 			| 'saisie'
 			| 'brouillard'
 			| 'file-validation'
+			| 'justification'
 			| 'ecritures'
 			| 'editions'
 			| 'editions-tiers'
@@ -29,6 +31,8 @@
 
 	let { cabinet, dossier, actif, role }: Props = $props();
 	const avecIntegrite = $derived(role === undefined || ROLES_INTEGRITE.includes(role));
+	/** Mouvements à justifier : administrateur, valideur, collaborateur (`CreerDemandeClient` ; le serveur décide). */
+	const avecJustification = $derived(role === undefined || ROLES_SAISIE.includes(role));
 </script>
 
 <nav class="onglets" aria-label="Écrans du dossier">
@@ -57,6 +61,16 @@
 				À valider
 			</a>
 		</li>
+		{#if avecJustification}
+			<li>
+				<a
+					href={resolve(`justification/?cabinet=${cabinet}&dossier=${dossier}`)}
+					aria-current={actif === 'justification' ? 'page' : undefined}
+				>
+					À justifier
+				</a>
+			</li>
+		{/if}
 		<li>
 			<a
 				href={resolve(`ecritures/?cabinet=${cabinet}&dossier=${dossier}`)}

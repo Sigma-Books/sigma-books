@@ -882,6 +882,13 @@ export const fr = {
 		'Une proposition du lot a un identifiant illisible : rechargez la file.',
 	'fv.lot.change':
 		'La file ou la sélection a changé pendant la confirmation : la confirmation est fermée et rien n’a été validé. Relisez le lot, puis rouvrez la confirmation.',
+	'mj.etat.aucune': 'Aucune demande',
+	'mj.etat.ouverte': 'Demande ouverte',
+	'mj.etat.repondue': 'Répondue',
+	'mj.etat.traitee': 'Traitée',
+	'mj.etat.annulee': 'Demande annulée',
+	'mj.hors_periode': 'Hors de toute période',
+	'mj.periode': '{debut} au {fin} (exercice {exercice})',
 	'fv.code_inconnu': 'Code « {code} » (non reconnu par cette version de l’interface)',
 	'fv.niveau.faible': 'Faible',
 	'fv.niveau.moyen': 'Moyen',
