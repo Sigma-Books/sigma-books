@@ -248,8 +248,11 @@ actions! {
     // Domaine « IA » (`schema/ia.cedarschema`, lot L4 ; ADR 0037 point 6, plan C14). Les deux
     // actions de l'acteur IA (`AgentIA`) sont à part : [`crate::ActionIa`].
     // ---------------------------------------------------------------------
-    /// Activer ou désactiver l'IA d'un dossier (administrateur).
+    /// Activer ou désactiver l'IA d'un dossier et régler ses paramètres (administrateur).
     ParametrerIaDossier => Dossier,
+    /// Lire les paramètres IA d'un dossier (administrateur, valideur, collaborateur, auditeur ;
+    /// jamais le client ; L4 PR 17-2).
+    ConsulterParametresIa => Dossier,
     /// Voir le coût de l'IA (administrateur).
     ConsulterCoutIa => Dossier,
     /// Gérer l'adresse de dépôt par courriel du dossier (administrateur).

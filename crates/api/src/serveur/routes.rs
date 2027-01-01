@@ -27,6 +27,7 @@ pub mod integrite;
 pub mod moi;
 pub mod organisation;
 pub mod parametres_fiscaux;
+pub mod parametres_ia;
 pub mod passkeys;
 pub mod pieces;
 pub mod portail;
@@ -233,6 +234,8 @@ pub enum CasUsage {
     Portail(portail::Cas),
     /// Règles d'imputation du dossier (L4 PR 11a, [`regles_imputation`]).
     ReglesImputation(regles_imputation::Cas),
+    /// Paramètres IA du dossier (L4 PR 17-2, [`parametres_ia`]).
+    ParametresIa(parametres_ia::Cas),
     /// Adresse de dépôt par courriel du dossier (L4 PR 14b-1, [`depot_courriel`]).
     DepotCourriel(depot_courriel::Cas),
     /// Demandes du cabinet au client (L4 PR 13b-1, [`demandes_client`]).
@@ -279,6 +282,7 @@ impl CasUsage {
             Self::Prelevements(_) => prelevements::MODULE.nom,
             Self::Portail(_) => portail::MODULE.nom,
             Self::ReglesImputation(_) => regles_imputation::MODULE.nom,
+            Self::ParametresIa(_) => parametres_ia::MODULE.nom,
             Self::DepotCourriel(_) => depot_courriel::MODULE.nom,
             Self::DemandesClient(_) => demandes_client::MODULE.nom,
         }
@@ -364,6 +368,8 @@ pub const MODULES: &[Module] = &[
     portail::MODULE,
     // Lot L4, règles d'imputation (PR 11a).
     regles_imputation::MODULE,
+    // Lot L4, paramètres IA du dossier (PR 17-2).
+    parametres_ia::MODULE,
     // Lot L4, adresse de dépôt par courriel (PR 14b-1).
     depot_courriel::MODULE,
     // Lot L4, demandes du cabinet au client (PR 13b-1).
@@ -524,6 +530,7 @@ pub(crate) async fn executer(
         CasUsage::ReglesImputation(cas) => {
             regles_imputation::executer(cas, tx, garde, requete).await
         }
+        CasUsage::ParametresIa(cas) => parametres_ia::executer(cas, tx, garde, requete).await,
         CasUsage::DepotCourriel(cas) => depot_courriel::executer(cas, tx, garde, requete).await,
         CasUsage::DemandesClient(cas) => demandes_client::executer(cas, tx, garde, requete).await,
     }

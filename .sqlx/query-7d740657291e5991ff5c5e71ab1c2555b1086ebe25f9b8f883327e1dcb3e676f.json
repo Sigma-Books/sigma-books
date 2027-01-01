@@ -1,0 +1,273 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT version, ia_active, fournisseurs, regions, etapes, classes,\n                  seuil_immobilisation::text AS seuil, exemples_historique_max,\n                  montant_comparables_min, montant_ecarts_types::text AS ecarts,\n                  montant_fenetre_max, doublon_fenetre_jours, rapprochement_fenetre_jours,\n                  rapprochement_reference_min, engagement_fenetre_jours,\n                  engagement_ecart_pourcent::text AS ecart,\n                  engagement_frais_montants::text[] AS frais, corrections_avant_regle,\n                  regle_seuil_suspension, regle_fenetre_suspension,\n                  regle_echantillon_suspension, modifie_par, modifie_le\n             FROM parametre_ia_dossier WHERE cabinet_id = $1 AND dossier_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "ia_active",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "ia_active"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "fournisseurs",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "fournisseurs"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "regions",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "regions"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "etapes",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "etapes"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "classes",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "classes"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "seuil",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "exemples_historique_max",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "exemples_historique_max"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "montant_comparables_min",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "montant_comparables_min"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "ecarts",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "montant_fenetre_max",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "montant_fenetre_max"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "doublon_fenetre_jours",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "doublon_fenetre_jours"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "rapprochement_fenetre_jours",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "rapprochement_fenetre_jours"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "rapprochement_reference_min",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "rapprochement_reference_min"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "engagement_fenetre_jours",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "engagement_fenetre_jours"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "ecart",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "frais",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "corrections_avant_regle",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "corrections_avant_regle"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "regle_seuil_suspension",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "regle_seuil_suspension"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "regle_fenetre_suspension",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "regle_fenetre_suspension"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "regle_echantillon_suspension",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "regle_echantillon_suspension"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "modifie_par",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "modifie_par"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "modifie_le",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "parametre_ia_dossier",
+            "name": "modifie_le"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      null,
+      true,
+      true,
+      null,
+      true,
+      true,
+      true,
+      true,
+      true,
+      null,
+      null,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "7d740657291e5991ff5c5e71ab1c2555b1086ebe25f9b8f883327e1dcb3e676f"
+}

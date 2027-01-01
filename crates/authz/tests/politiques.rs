@@ -185,6 +185,8 @@ const MATRICE_L4: &[(Action, [bool; 5])] = &[
     // Interrupteur du dossier, coût, adresse de dépôt, accès des clients : administrateur.
     (Action::ParametrerIaDossier, [OUI, NON, NON, NON, NON]),
     (Action::ConsulterCoutIa, [OUI, NON, NON, NON, NON]),
+    // PR 17-2 : lire les paramètres IA du dossier (écart au C14), jamais le client.
+    (Action::ConsulterParametresIa, [OUI, OUI, OUI, OUI, NON]),
     (Action::GererAdresseDepot, [OUI, NON, NON, NON, NON]),
     (Action::InviterClient, [OUI, NON, NON, NON, NON]),
     (Action::AffecterClient, [OUI, NON, NON, NON, NON]),

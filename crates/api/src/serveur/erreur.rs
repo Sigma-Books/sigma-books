@@ -357,6 +357,9 @@ pub enum MotifConflit {
     /// Règle d'imputation dont le critère a changé depuis la version que l'humain a vue : relire
     /// avant de rejeter (verrou optimiste, L4 PR 17-1).
     RegleImputationPerimee,
+    /// Paramètres IA du dossier modifiés depuis la version que l'administrateur a lue (verrou
+    /// optimiste, L4 PR 17-2).
+    ParametresIaPerimes,
     /// La proposition de doublon a déjà une décision humaine : une seule par proposition, la
     /// seconde de deux décisions simultanées reçoit ce refus (L4, PR 10b).
     DoublonDejaDecide,
@@ -388,7 +391,7 @@ pub enum MotifConflit {
 
 impl MotifConflit {
     /// Tous les motifs.
-    pub const TOUS: [Self; 103] = [
+    pub const TOUS: [Self; 104] = [
         Self::PeriodeDejaCloturee,
         Self::PeriodeNonOuverte,
         Self::PeriodeNonVerrouillee,
@@ -481,6 +484,7 @@ impl MotifConflit {
         Self::ReglesImputationMax,
         Self::RegleImputationEtat,
         Self::RegleImputationPerimee,
+        Self::ParametresIaPerimes,
         Self::DoublonDejaDecide,
         Self::DoublonFusionSansEffet,
         Self::PieceDejaAbsorbee,
@@ -591,6 +595,7 @@ impl MotifConflit {
             Self::ReglesImputationMax => "regles_imputation_max",
             Self::RegleImputationEtat => "regle_imputation_etat",
             Self::RegleImputationPerimee => "regle_imputation_perimee",
+            Self::ParametresIaPerimes => "parametres_ia_perimes",
             Self::DoublonDejaDecide => "doublon_deja_decide",
             Self::DoublonFusionSansEffet => "doublon_fusion_sans_effet",
             Self::PieceDejaAbsorbee => "piece_deja_absorbee",

@@ -223,7 +223,7 @@ Cumul du mois d'un cabinet (coût et pièces distinctes), état dérivé verroui
 nom = "parametre_ia_dossier"
 select = true
 justification = """
-Interrupteur et restriction de politique de l'IA du dossier : lecture seule (l'administrateur du cabinet les modifie). Migration `0612` (PR 7)."""
+Interrupteur et restriction de politique de l'IA du dossier : lecture seule (l'administrateur du cabinet les modifie par `POST …/parametres-ia`, PR 17-2). Migration `0612` (PR 7)."""
 
 [[droit_ia]]
 nom = "extraction"

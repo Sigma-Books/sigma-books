@@ -64,6 +64,7 @@ pub mod liens;
 pub mod mouvements_justifier;
 pub mod organisation;
 pub mod parametres_fiscaux;
+pub mod parametres_ia;
 pub mod passkeys;
 pub mod portail;
 pub mod prelevements;

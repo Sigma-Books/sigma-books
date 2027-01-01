@@ -167,6 +167,17 @@ Routes d'un dossier, décidées par Cedar (`roles/ia.cedar`) ; le rôle est relu
 - Rejet (PR 17-1, ADR 0041 amendement 17-1, migration `0700`) : corps `{"version": n, "motif": texte}` (`version` du critère vue : 409 `regle_imputation_perimee` ; motif obligatoire, 1 000 octets, jamais dans l'audit) ; règle apprise `proposee` seulement (409 `regle_imputation_etat`), 404 uniforme, **idempotent** (même motif : 200 `deja_rejetee`) ; `rejetee` n'est admis en base que du rôle `sigma_application`, avec la trace de `regle_imputation_rejet` ; la règle rejetée n'est reproposée qu'avec au moins le seuil de corrections **postérieures au rejet** (pas rebloquée à vie) et **ne compte pas** dans le plafond de 500 (les archivées comptent toujours : question ouverte, ADR 0041).
 - Audit chaîné de la création, de la désactivation et de la proposition d'une règle apprise : identifiant, origine, état, rang, compte ; **jamais le mot-clé**.
 
+### Paramètres IA du dossier (PR 17-2, ADR 0036 amendement, migration `0701`)
+
+| Route | Action Cedar | Rôles |
+|---|---|---|
+| `GET …/dossiers/{dossier}/parametres-ia` | `ConsulterParametresIa` | administrateur, valideur, collaborateur, auditeur (jamais le client ; écart au C14) |
+| `POST …/dossiers/{dossier}/parametres-ia` | `ParametrerIaDossier` | administrateur seul (relu en base) |
+
+- Lecture : `{"version", "parametres": {…20 paramètres, `null` = pas de réglage…}, "defauts": {…valeurs du paquet `parametres-ia.toml`…}, "modifie_par", "modifie_le"}` ; version 0 = aucun réglage (IA désactivée). Les décimaux sont des textes.
+- Écriture : `{"version": n, …}` ; seuls les paramètres cités changent, `null` revient à la valeur du paquet. Verrou optimiste (409 `parametres_ia_perimes`), **idempotent** (200 `inchange`), bornes = `CHECK` de la table (422 `parametre_ia_invalide`, `ligne` = rang du paramètre), champ inconnu ou `version` absente : 400. Audit chaîné : version et, par paramètre changé, ancienne et nouvelle valeur.
+- **Restent des réglages d'instance** (jamais exposés en écriture) : `SIGMA_IA_ACTIVEE`, la politique de localisation, les plafonds de coût, de pièces et de pages, l'attestation de transfert. Un dossier ne peut que **restreindre** la politique. `sigma_ia` ne peut rien écrire (règle absolue 6). Seuils de qualité d'image : pas encore (pas de plancher d'instance ; ADR 0036).
+
 
 ## Tests
 

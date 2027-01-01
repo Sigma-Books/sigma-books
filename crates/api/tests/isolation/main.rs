@@ -52,6 +52,7 @@ mod demandes_client;
 mod echeancier;
 mod editions_tiers;
 mod lettrage;
+mod parametres_ia;
 mod prelevements;
 mod rapprochement;
 mod regles_imputation;
@@ -404,6 +405,7 @@ fn cas_du_module(nom: &str) -> Option<&'static CasModule> {
         "rapprochement" => &rapprochement::CAS,
         "prelevements" => &prelevements::CAS,
         "regles_imputation" => &regles_imputation::CAS,
+        "parametres_ia" => &parametres_ia::CAS,
         "demandes_client" => &demandes_client::CAS,
         "depot_courriel" => &depot_courriel::CAS,
         _ => return None,

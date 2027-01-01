@@ -2807,16 +2807,21 @@ async fn les_reglages_d_imputation_se_posent_ensemble_ou_pas_du_tout() {
     );
     assert!(ecrire("exemples_historique_max", "3").await.is_ok());
     assert!(ecrire("seuil_immobilisation", "0").await.is_err());
-    // Le rôle applicatif ne les modifie pas : ni route, ni action Cedar, ni audit avant la PR 17.
+    // Seul le rôle applicatif les modifie (la route des paramètres IA, PR 17-2, `0701`) : `sigma_ia`
+    // n'a que `SELECT` (règle absolue 6), même pour ses propres seuils.
+    let ia = commun::pool_sous_role(commun::ROLE_IA).await;
     for colonne in [
         "seuil_immobilisation = 1",
         "exemples_historique_max = 1",
         "montant_fenetre_max = 30",
+        "corrections_avant_regle = 5",
+        "regle_seuil_suspension = 50",
+        "version = 9",
     ] {
         let e = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE parametre_ia_dossier SET {colonne}"
         )))
-        .execute(&env.application)
+        .execute(&ia)
         .await
         .unwrap_err();
         assert_eq!(commun::code_sql(&e).as_deref(), Some("42501"), "{colonne}");

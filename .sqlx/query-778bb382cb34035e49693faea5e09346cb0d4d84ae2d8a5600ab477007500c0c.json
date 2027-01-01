@@ -1,0 +1,39 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE parametre_ia_dossier SET ia_active = $3, fournisseurs = $4, regions = $5, etapes = $6, classes = $7, seuil_immobilisation = $8::text::numeric, exemples_historique_max = $9, montant_comparables_min = $10, montant_ecarts_types = $11::text::numeric, montant_fenetre_max = $12, doublon_fenetre_jours = $13, rapprochement_fenetre_jours = $14, rapprochement_reference_min = $15, engagement_fenetre_jours = $16, engagement_ecart_pourcent = $17::text::numeric, engagement_frais_montants = $18::text[]::numeric[], corrections_avant_regle = $19, regle_seuil_suspension = $20, regle_fenetre_suspension = $21, regle_echantillon_suspension = $22, modifie_par = $23, modifie_le = $24, version = $25 WHERE cabinet_id = $1 AND dossier_id = $2 AND version = $26",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Text",
+        "Int4",
+        "Int4",
+        "Text",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Text",
+        "TextArray",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Uuid",
+        "Timestamptz",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "778bb382cb34035e49693faea5e09346cb0d4d84ae2d8a5600ab477007500c0c"
+}

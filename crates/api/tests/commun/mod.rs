@@ -28,6 +28,7 @@ pub mod demandes_client;
 pub mod echeancier;
 pub mod editions_tiers;
 pub mod lettrage;
+pub mod parametres_ia;
 pub mod prelevements;
 pub mod rapprochement;
 pub mod regles_imputation;

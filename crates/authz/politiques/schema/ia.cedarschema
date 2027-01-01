@@ -41,6 +41,8 @@ namespace Sigma {
 
   // Activer ou désactiver l'IA d'un dossier (interrupteur du dossier, B'9).
   action ParametrerIaDossier appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
+  // Lire les paramètres IA du dossier (PR 17-2) : lecture seule, l'acteur IA n'en a aucune.
+  action ConsulterParametresIa appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // Voir le coût de l'IA (spec §8.10).
   action ConsulterCoutIa appliesTo { principal: Appartenance, resource: Dossier, context: Contexte };
   // Gérer l'adresse de dépôt par courriel du dossier (ADR 0042).
