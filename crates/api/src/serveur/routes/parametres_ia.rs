@@ -3,14 +3,18 @@
 //!
 //! # Ce que le cabinet règle, et ce qui reste à l'instance
 //! **Par dossier** (colonnes de `parametre_ia_dossier`, toutes facultatives : `null` = pas de réglage,
-//! donc la valeur du paquet de données `parametres-ia.toml` ou le comportement documenté de la
-//! fonction) : l'interrupteur IA ; quatre restrictions de la politique de localisation (un dossier ne
+//! donc la valeur du paquet de données `parametres-ia.toml` quand il en chiffre une (lecture :
+//! `defauts`, cinq paramètres), sinon le comportement documenté de la fonction, dont les défauts de
+//! rapprochement et d'engagement du code) : l'interrupteur IA **du dossier** (`ia_active_dossier` : l'IA
+//! ne s'exécute que si l'instance et la politique de localisation le permettent aussi) ; quatre restrictions de la politique de localisation (un dossier ne
 //! peut que **restreindre** : `ia::evaluer` intersecte, jamais d'élargissement) ; les seuils de
 //! l'imputation (immobilisation, exemples d'historique, contrôle de montant), du doublon logique, des
 //! rapprochements, des règles apprises (corrections avant proposition, suspension). **À l'instance,
 //! jamais exposés en écriture** : `SIGMA_IA_ACTIVEE`, la politique de localisation d'instance
 //! (fournisseurs, régions, étapes), les plafonds de coût, de pièces et de pages par cabinet et par
 //! dossier, l'attestation de transfert, les limites du bac à sable ; le plafond d'instance reste maître.
+//! `ia_active_dossier` n'est **que** l'interrupteur du dossier : l'IA ne s'exécute que si l'instance et la
+//! politique de localisation la permettent aussi (ADR 0036 point 2).
 //!
 //! # Droits
 //! Lecture `ConsulterParametresIa` : les quatre rôles du cabinet, jamais le client. Écriture
@@ -19,12 +23,13 @@
 //! table (`0612`, `0701`) : l'IA ne peut ni s'activer ni régler ses seuils.
 //!
 //! # Écriture
-//! `POST` avec `{"version": n, …}` : seuls les paramètres cités changent (`null` = retour à la valeur
-//! du paquet). `version` : celle de la lecture (0 : aucun réglage encore) ; sur une autre version,
+//! `POST` avec `{"version": n, …}` : seuls les paramètres cités changent (`null` = retour à l'absence de
+//! réglage). `version` : celle de la lecture (0 : aucun réglage encore) ; sur une autre version,
 //! 409 `parametre_ia_perime` (verrou optimiste, ligne verrouillée `FOR UPDATE` avant l'écriture).
 //! **Idempotent** : si tout ce que le corps demande est déjà en place, 200 `inchange` sans écriture
 //! (quelle que soit la version), une trace de rejeu. Bornes : celles des `CHECK` de la table (422
-//! `parametre_ia_invalide`, `ligne` = rang du paramètre dans la lecture). Les valeurs décimales
+//! `parametre_ia_invalide`, `ligne` = rang du paramètre dans la lecture ; une valeur qui dépasse sa colonne
+//! numérique est refusée **avant** l'écriture, avec le même rang). Les valeurs décimales
 //! s'écrivent en **texte** (règle absolue 2).
 //!
 //! # Audit
@@ -97,7 +102,7 @@ pub const ROUTES: &[Route] = &[
 /// Paramètres de la lecture, **dans l'ordre** de la réponse : le rang (à partir de 1) d'un paramètre
 /// est le `ligne` d'un refus de valeur.
 pub const CHAMPS: [&str; 20] = [
-    "ia_active",
+    "ia_active_dossier",
     "fournisseurs",
     "regions",
     "etapes",
@@ -137,6 +142,11 @@ const CODES_PAQUET: [(&str, &str); 5] = [
 const ECHELLE_SEUIL: u32 = 8;
 const ECHELLE_ECARTS: u32 = 3;
 const ECHELLE_POURCENT: u32 = 2;
+/// Chiffres de la partie entière des mêmes colonnes : au-delà, la base refuse (`22003`), donc la route
+/// refuse avant d'écrire, avec le rang du paramètre.
+const ENTIERS_SEUIL: u32 = 12;
+const ENTIERS_ECARTS: u32 = 3;
+const ENTIERS_POURCENT: u32 = 3;
 
 // --- Corps et vues -----------------------------------------------------------------------------
 
@@ -182,7 +192,7 @@ fn non_nul<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
 struct Corps {
     version: i32,
     #[serde(default, deserialize_with = "non_nul")]
-    ia_active: Option<bool>,
+    ia_active_dossier: Option<bool>,
     #[serde(default)]
     fournisseurs: Modif<Vec<String>>,
     #[serde(default)]
@@ -252,18 +262,26 @@ fn donnee() -> ErreurApi {
     ErreurApi::Interne(crate::serveur::erreur::CategorieErreur::Donnee)
 }
 
-/// Valeurs par défaut du paquet (socle commun, `parametres-ia.toml`), chargées une fois.
-fn defauts_du_paquet() -> &'static [(&'static str, Option<u32>)] {
-    static DEFAUTS: OnceLock<Vec<(&'static str, Option<u32>)>> = OnceLock::new();
-    DEFAUTS.get_or_init(|| {
-        let valeurs = syscohada::Referentiel::officiel()
-            .and_then(|r| r.parametres_ia())
-            .ok();
-        CODES_PAQUET
-            .iter()
-            .map(|(champ, code)| (*champ, valeurs.as_ref().and_then(|p| p.valeur(code))))
-            .collect()
-    })
+/// Valeurs par défaut du paquet (socle commun, `parametres-ia.toml`), chargées une fois. Un paquet
+/// illisible est une **erreur** (jamais des défauts absents présentés comme « sans valeur »).
+fn defauts_du_paquet() -> Result<&'static [(&'static str, Option<u32>)], ErreurApi> {
+    type Defauts = Vec<(&'static str, Option<u32>)>;
+    static DEFAUTS: OnceLock<Option<Defauts>> = OnceLock::new();
+    DEFAUTS
+        .get_or_init(|| {
+            let p = syscohada::Referentiel::officiel()
+                .ok()?
+                .parametres_ia()
+                .ok()?;
+            Some(
+                CODES_PAQUET
+                    .iter()
+                    .map(|(champ, code)| (*champ, p.valeur(code)))
+                    .collect(),
+            )
+        })
+        .as_deref()
+        .ok_or_else(donnee)
 }
 
 /// Texte d'audit et de comparaison d'un paramètre (décimaux normalisés, listes jointes par `,`).
@@ -317,7 +335,7 @@ fn parametres_json(r: &Reglages) -> Value {
             .collect::<Vec<_>>()
     });
     json!({
-        "ia_active": r.ia_active,
+        "ia_active_dossier": r.ia_active,
         "fournisseurs": r.fournisseurs,
         "regions": r.regions,
         "etapes": r.etapes,
@@ -340,19 +358,19 @@ fn parametres_json(r: &Reglages) -> Value {
     })
 }
 
-fn vue(l: &ReglagesLus, inchange: Option<bool>) -> Vue {
-    let defauts: serde_json::Map<String, Value> = defauts_du_paquet()
+fn vue(l: &ReglagesLus, inchange: Option<bool>) -> Result<Vue, ErreurApi> {
+    let defauts: serde_json::Map<String, Value> = defauts_du_paquet()?
         .iter()
         .map(|(champ, v)| ((*champ).to_owned(), json!(v)))
         .collect();
-    Vue {
+    Ok(Vue {
         version: l.version,
         parametres: parametres_json(&l.reglages),
         defauts: Value::Object(defauts),
         modifie_par: l.modifie_par.map(|u| u.to_string()),
         modifie_le: l.modifie_le.map(interne::instant),
         inchange,
-    }
+    })
 }
 
 // --- Validation et application du corps --------------------------------------------------------
@@ -377,9 +395,11 @@ fn liste_valide(champ: &str, l: Vec<String>) -> Result<Vec<String>, ErreurApi> {
     }
 }
 
-fn decimal_valide(champ: &str, t: &str, echelle: u32) -> Result<Decimal, ErreurApi> {
+fn decimal_valide(champ: &str, t: &str, colonne: (u32, u32)) -> Result<Decimal, ErreurApi> {
+    let (echelle, entiers) = colonne;
     let d = Decimal::from_str(t).map_err(|_| invalide(champ))?;
-    if d.scale() > echelle {
+    let plafond = Decimal::from(10_i64.pow(entiers));
+    if d.scale() > echelle || d.abs() >= plafond {
         return Err(invalide(champ));
     }
     Ok(d)
@@ -388,7 +408,7 @@ fn decimal_valide(champ: &str, t: &str, echelle: u32) -> Result<Decimal, ErreurA
 /// Le réglage courant, modifié par les seuls paramètres cités par le corps.
 fn appliquer(courant: &Reglages, c: Corps) -> Result<Reglages, ErreurApi> {
     let mut r = courant.clone();
-    if let Some(v) = c.ia_active {
+    if let Some(v) = c.ia_active_dossier {
         r.ia_active = v;
     }
     c.fournisseurs
@@ -401,15 +421,19 @@ fn appliquer(courant: &Reglages, c: Corps) -> Result<Reglages, ErreurApi> {
         .vers(&mut r.classes, |l| liste_valide("classes", l))?;
     c.seuil_immobilisation
         .vers(&mut r.seuil_immobilisation, |t| {
-            decimal_valide("seuil_immobilisation", &t, ECHELLE_SEUIL)
+            decimal_valide("seuil_immobilisation", &t, (ECHELLE_SEUIL, ENTIERS_SEUIL))
         })?;
     c.montant_ecarts_types
         .vers(&mut r.montant_ecarts_types, |t| {
-            decimal_valide("montant_ecarts_types", &t, ECHELLE_ECARTS)
+            decimal_valide("montant_ecarts_types", &t, (ECHELLE_ECARTS, ENTIERS_ECARTS))
         })?;
     c.engagement_ecart_pourcent
         .vers(&mut r.engagement_ecart_pourcent, |t| {
-            decimal_valide("engagement_ecart_pourcent", &t, ECHELLE_POURCENT)
+            decimal_valide(
+                "engagement_ecart_pourcent",
+                &t,
+                (ECHELLE_POURCENT, ENTIERS_POURCENT),
+            )
         })?;
     c.engagement_frais_montants
         .vers(&mut r.engagement_frais_montants, |l| {
@@ -486,7 +510,7 @@ pub(crate) async fn executer(
             .await?;
             let l = base::lire(tx).await?;
             Ok(Resultat {
-                reponse: (StatusCode::OK, Json(vue(&l, None))).into_response(),
+                reponse: (StatusCode::OK, Json(vue(&l, None)?)).into_response(),
                 traces: Vec::new(),
             })
         }
@@ -536,7 +560,7 @@ async fn ecrire(
         // laisse une trace (ADR 0014) : celle-ci le dit.
         trace.donnees.push(("rejeu", "oui".to_owned()));
         return Ok(Resultat {
-            reponse: (StatusCode::OK, Json(vue(&avant, Some(true)))).into_response(),
+            reponse: (StatusCode::OK, Json(vue(&avant, Some(true))?)).into_response(),
             traces: vec![trace],
         });
     }
@@ -577,7 +601,7 @@ async fn ecrire(
     }
     trace.donnees.push(("version", nouvelle.to_string()));
     Ok(Resultat {
-        reponse: (StatusCode::OK, Json(vue(&apres, Some(false)))).into_response(),
+        reponse: (StatusCode::OK, Json(vue(&apres, Some(false))?)).into_response(),
         traces: vec![trace],
     })
 }

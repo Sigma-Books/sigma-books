@@ -2191,6 +2191,57 @@ async fn une_regle_active_impute_avant_l_historique(pays: &str) {
     );
 }
 
+/// Désactivation de l'IA du dossier entre l'extraction et la proposition : la pièce, imputée par une
+/// règle active (donc sans appel au modèle, que le contrôle du service IA ne voit pas), passe en
+/// `manuelle` (`ia_desactivee`) sans aucun brouillon (ADR 0039 points 1 et 3 ; ADR 0036 point 2).
+async fn la_desactivation_arrete_une_piece_imputee_par_regle(pays: &str) {
+    let charge = Banc::compte_de_charge();
+    let b = banc(pays, &[pays], true, programmes_sans_imputation()).await;
+    let tiers = b.avec_fournisseur().await;
+    b.regle(
+        1,
+        &CritereRegle {
+            tiers: Some(tiers),
+            mot_cle: Some(("contient", "FOURNITURES")),
+        },
+        &charge,
+    )
+    .await;
+    b.analysee(&Banc::png(), false).await;
+    // Classification, extraction : deux appels ; on s'arrête avant la proposition.
+    for _ in 0..6 {
+        if b.etats().await.last().map(|e| e.0.as_str()) == Some("extraite") {
+            break;
+        }
+        b.pipeline.passer().await.unwrap();
+    }
+    assert_eq!(b.etats().await.last().unwrap().0, "extraite");
+    sqlx::query("UPDATE parametre_ia_dossier SET ia_active = false WHERE dossier_id = $1")
+        .bind(b.cabinet.dossier.uuid())
+        .execute(&b.env.admin)
+        .await
+        .unwrap();
+    b.tout_passer().await;
+    assert_eq!(
+        b.etats().await.last().unwrap(),
+        &etat("manuelle", Some("ia_desactivee")),
+        "{:?}",
+        b.etats().await
+    );
+    assert_eq!(b.fictif.nombre_appels(), 2, "aucun appel d'imputation");
+    assert_eq!(b.nombre("brouillon").await, 0, "aucun brouillon `ia`");
+}
+
+#[tokio::test]
+async fn la_desactivation_arrete_une_piece_imputee_par_regle_sn() {
+    la_desactivation_arrete_une_piece_imputee_par_regle("SN").await;
+}
+
+#[tokio::test]
+async fn la_desactivation_arrete_une_piece_imputee_par_regle_zz() {
+    la_desactivation_arrete_une_piece_imputee_par_regle("ZZ").await;
+}
+
 #[tokio::test]
 async fn une_regle_active_impute_avant_l_historique_et_sans_appeler_le_modele_sn() {
     une_regle_active_impute_avant_l_historique("SN").await;

@@ -6,7 +6,7 @@ use api::serveur::routes::parametres_ia::Cas;
 /// Rejoué par un autre administrateur sur le même dossier, il ne change rien (200 `inchange`).
 pub fn corps(cas: Cas) -> &'static str {
     match cas {
-        Cas::Ecrire => r#"{"version":0,"ia_active":true}"#,
+        Cas::Ecrire => r#"{"version":0,"ia_active_dossier":true}"#,
         Cas::Lire => "",
     }
 }

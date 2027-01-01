@@ -395,6 +395,16 @@ impl<F: FournisseurModele + 'static> Pipeline<F> {
                 code,
             ))))
         };
+        // Interrupteur du dossier relu **avant tout brouillon** (ADR 0039 point 1 : « à chaque étape,
+        // avant tout appel » ; ADR 0036 point 2 : désactiver à mi-parcours arrête le traitement). Le
+        // contrôle du service IA ne précède que l'appel au modèle : une pièce imputée par règle ou par
+        // historique, sans appel, donnerait sinon encore un brouillon `ia` après la désactivation.
+        if !crate::base::appel_ia::lire_parametre(tx)
+            .await?
+            .is_some_and(|p| p.ia_active)
+        {
+            return manuel("ia_desactivee");
+        }
         // Idempotence (ADR 0039 point 2) : aucun brouillon d'origine `ia` déjà lié à la pièce.
         if brouillon_ia_existe(tx, tache.piece).await? {
             return manuel("proposition_existante");

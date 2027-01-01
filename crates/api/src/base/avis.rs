@@ -162,7 +162,7 @@ pub struct ReglagesRapprochement {
     pub reference_min: Option<usize>,
 }
 
-/// Réglages du rapprochement du dossier (aucune route d'écriture avant la PR 17).
+/// Réglages du rapprochement du dossier (écrits par `POST …/parametres-ia`, PR 17-2).
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, valeur négative, ou erreur de PostgreSQL.

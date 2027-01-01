@@ -23,7 +23,7 @@
 //!   virement émis), date de la ligne à `± fenêtre` jours de celle de l'avis. Ni OCA ni Tryton n'ont ce
 //!   critère : leurs règles apparient un relevé à une **facture** (voir plus bas).
 //! - **Fenêtre** : 30 jours par défaut ([`FENETRE_PAR_DEFAUT_JOURS`]), réglable par dossier
-//!   (`parametre_ia_dossier.rapprochement_fenetre_jours`, **aucune route d'écriture avant la PR 17**).
+//!   (`parametre_ia_dossier.rapprochement_fenetre_jours`, écrit par `POST …/parametres-ia`, PR 17-2).
 //! - **Force** de la proposition ([`Force`], sans prétendre aux niveaux du §9.4 : une ligne de relevé n'a
 //!   pas de tiers) : `avis_reference` si la référence de l'avis, **d'au moins
 //!   [`REFERENCE_MIN_PAR_DEFAUT`] caractères normalisés** (réglable : `rapprochement_reference_min`),

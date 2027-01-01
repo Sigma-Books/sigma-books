@@ -55,7 +55,7 @@ async fn scenario(b: &Banc) {
         assert_eq!(r.statut, StatusCode::OK, "{}", r.texte());
         let v = r.json();
         assert_eq!(v["version"], 0);
-        assert_eq!(v["parametres"]["ia_active"], false);
+        assert_eq!(v["parametres"]["ia_active_dossier"], false);
         assert_eq!(v["parametres"]["corrections_avant_regle"], Value::Null);
         assert_eq!(v["defauts"]["corrections_avant_regle"], 3);
         assert_eq!(v["defauts"]["regle_seuil_suspension"], 20);
@@ -63,7 +63,7 @@ async fn scenario(b: &Banc) {
         assert_eq!(v["defauts"]["regle_echantillon_suspension"], 5);
     }
     // Écriture : administrateur seul (Cedar) ; rien ne change pour les autres.
-    let corps = json!({"version": 0, "ia_active": true, "corrections_avant_regle": 5,
+    let corps = json!({"version": 0, "ia_active_dossier": true, "corrections_avant_regle": 5,
                        "regle_seuil_suspension": 10});
     for u in [b.valideur, b.c.collaborateur, b.auditeur] {
         let r = ecrire(b, u, &corps).await;
@@ -76,7 +76,7 @@ async fn scenario(b: &Banc) {
     let v = r.json();
     assert_eq!(v["version"], 1);
     assert_eq!(v["inchange"], false);
-    assert_eq!(v["parametres"]["ia_active"], true);
+    assert_eq!(v["parametres"]["ia_active_dossier"], true);
     assert_eq!(v["parametres"]["corrections_avant_regle"], 5);
     assert_eq!(v["parametres"]["regle_seuil_suspension"], 10);
     assert_eq!(v["parametres"]["regle_fenetre_suspension"], Value::Null);
@@ -104,7 +104,7 @@ async fn scenario(b: &Banc) {
     let r = ecrire(
         b,
         admin,
-        &json!({"version": 1, "corrections_avant_regle": null, "ia_active": false,
+        &json!({"version": 1, "corrections_avant_regle": null, "ia_active_dossier": false,
                 "seuil_immobilisation": "500000.50", "etapes": ["imputation"],
                 "fournisseurs": [], "montant_comparables_min": 10,
                 "montant_ecarts_types": "2.5", "montant_fenetre_max": 30,
@@ -117,7 +117,7 @@ async fn scenario(b: &Banc) {
     assert_eq!(v["version"], 2);
     let p = &v["parametres"];
     assert_eq!(p["corrections_avant_regle"], Value::Null);
-    assert_eq!(p["ia_active"], false);
+    assert_eq!(p["ia_active_dossier"], false);
     assert_eq!(p["seuil_immobilisation"], "500000.5");
     assert_eq!(p["etapes"], json!(["imputation"]));
     assert_eq!(p["fournisseurs"], json!([]));
@@ -132,7 +132,7 @@ async fn scenario(b: &Banc) {
         3,
         "création, rejeu, modification : {entrees:?}"
     );
-    assert!(entrees[0].contains("ia_active"), "{}", entrees[0]);
+    assert!(entrees[0].contains("ia_active_dossier"), "{}", entrees[0]);
     assert!(
         entrees[0].contains("corrections_avant_regle"),
         "{}",
@@ -147,7 +147,7 @@ async fn scenario(b: &Banc) {
     for attendu in [
         "action=ParametrerIaDossier",
         "donnee=version\nvaleur=2",
-        "champ=ia_active\navant=true\napres=false",
+        "champ=ia_active_dossier\navant=true\napres=false",
         "champ=corrections_avant_regle\navant=5\n",
         "champ=engagement_frais_montants\napres=100,250.5",
     ] {
@@ -183,6 +183,18 @@ async fn scenario(b: &Banc) {
     )
     .await;
     refus(json!({"version": 2, "seuil_immobilisation": "1e30"}), 6).await;
+    // Dépassement de la colonne numérique (`numeric(20, 8)`) : refusé avant l'écriture, avec son rang.
+    refus(
+        json!({"version": 2, "seuil_immobilisation": "1000000000000"}),
+        6,
+    )
+    .await;
+    refus(json!({"version": 2, "montant_ecarts_types": "1000"}), 9).await;
+    refus(
+        json!({"version": 2, "engagement_ecart_pourcent": "1000"}),
+        15,
+    )
+    .await;
     refus(json!({"version": 2, "exemples_historique_max": 21}), 7).await;
     refus(json!({"version": 2, "doublon_fenetre_jours": 3651}), 11).await;
     refus(json!({"version": 2, "engagement_ecart_pourcent": "51"}), 15).await;
@@ -201,10 +213,10 @@ async fn scenario(b: &Banc) {
     // Refus de forme : champ inconnu, version absente ou négative, type faux, corps illisible (400).
     for corps in [
         json!({"version": 2, "inconnu": 1}),
-        json!({"ia_active": true}),
-        json!({"version": -1, "ia_active": true}),
+        json!({"ia_active_dossier": true}),
+        json!({"version": -1, "ia_active_dossier": true}),
         json!({"version": 2, "corrections_avant_regle": "3"}),
-        json!({"version": 2, "ia_active": null}),
+        json!({"version": 2, "ia_active_dossier": null}),
     ] {
         let r = ecrire(b, admin, &corps).await;
         assert_eq!(r.statut, StatusCode::BAD_REQUEST, "{corps} {}", r.texte());

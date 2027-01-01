@@ -77,10 +77,13 @@ pub async fn lire_parametre(
 }
 
 /// Pose le réglage IA du dossier du contexte (création ou modification), au nom de l'utilisateur
-/// du contexte. Les contraintes de la table refusent un nom, une étape ou une classe hors format.
+/// du contexte. **Outil de test** (fonctionnalité `tests-postgres`) : sans audit, ce n'est pas une
+/// voie de production ; l'écriture de production est `base::parametres_ia::ecrire`, derrière la route
+/// `POST …/parametres-ia` (PR 17-2). Les contraintes de la table refusent un nom, une étape ou une classe hors format.
 ///
 /// # Errors
 /// Hors du contexte d'un dossier, valeur refusée par la base, ou erreur de PostgreSQL.
+#[cfg(feature = "tests-postgres")]
 pub async fn ecrire_parametre(
     tx: &mut TransactionTenant,
     parametre: &ParametreIaDossier,
